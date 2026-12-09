@@ -198,7 +198,7 @@ fn one_view_start(sc: &Scene, c: &Compiled, sizes: &IndexMap<String, [f64; 2]>, 
     Some((Start { wps: vec![], x, radii, orphans: like.orphans.clone(), loose: like.loose.clone(), notes: like.notes.clone(), ranges: None, cams: Some(cams) }, fov))
 }
 
-fn pnp(world: &[V3], image: &[V2], w: f64, h: f64, fov: Option<f64>) -> Option<(f64, Camera)> {
+fn pnp(world: &[V3], image: &[V2], w: f64, h: f64, fov: Option<f64>) -> Vec<(f64, Camera)> {
     let n = world.len() as f64;
     let cen = [world.iter().map(|p| p[0]).sum::<f64>() / n, world.iter().map(|p| p[1]).sum::<f64>() / n, world.iter().map(|p| p[2]).sum::<f64>() / n];
     let spread = world.iter().map(|p| (p[0] - cen[0]).hypot(p[1] - cen[1])).fold(5.0, f64::max);
@@ -210,31 +210,47 @@ fn pnp(world: &[V3], image: &[V2], w: f64, h: f64, fov: Option<f64>) -> Option<(
     for &f in &fs {
         for el in [8.0, 20.0, 35.0, 50.0, 65.0, 80.0, 89.0] {
             for k in 0..12 {
-                starts.push((f, el, 30.0 * k as f64));
+                for fix in [true, fov.is_none()] {
+                    starts.push((f, el, 30.0 * k as f64, fix));
+                }
             }
         }
     }
+    starts.dedup();
     let rms = |cam: &Camera| (world.iter().zip(image).map(|(p, q)| dist2(&cam.project(p).0, q).powi(2)).sum::<f64>() / n).sqrt();
-    starts
+    let found: Vec<((f64, bool), f64, Camera)> = starts
         .par_iter()
-        .filter_map(|&(f, el, az)| {
+        .filter_map(|&(f, el, az, fix)| {
             let range = spread * f / (0.3 * w);
             let (sa, ca, se, ce) = ((az / RAD).sin(), (az / RAD).cos(), (el / RAD).sin(), (el / RAD).cos());
             let eye = [cen[0] - range * sa * ce, cen[1] - range * ca * ce, cen[2] + range * se];
             let cam = Camera::look_at(eye, cen, f, w / 2.0, h / 2.0);
-            let cam = refine_camera(&cam, world, image, fov.is_some());
+            let cam = refine_camera(&cam, world, image, fix);
             let e = rms(&cam);
-            (e.is_finite() && cam.f > 0.0 && world.iter().all(|p| cam.project(p).1 > 0.0)).then_some((e, cam))
+            (e.is_finite() && cam.f > 0.0 && world.iter().all(|p| cam.project(p).1 > 0.0)).then_some(((f, fix), e, cam))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .collect();
+    let keys: Vec<(f64, bool)> = fs.iter().flat_map(|&f| [(f, true), (f, false)]).collect();
+    let mut best: Vec<(f64, Camera)> = keys
+        .iter()
+        .filter_map(|k0| found.iter().filter(|(k, ..)| k == k0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(_, e, cam)| (*e, *cam)))
+        .collect();
+    best.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut kept: Vec<(f64, Camera)> = vec![];
+    for (e, cam) in best {
+        if kept.iter().all(|(_, k)| (k.f / cam.f - 1.0).abs() > 0.05 || norm(&sub(&k.center(), &cam.center())) > 0.02 * norm(&sub(&k.center(), &cen))) {
+            kept.push((e, cam));
+        }
+    }
+    kept
 }
 
-fn control_start(c: &Compiled, like: &Start) -> Option<Start> {
+fn control_starts(c: &Compiled, like: &Start) -> Vec<Start> {
     let placed: Vec<&Ctl> = c.controls.iter().filter(|k| k.xy.is_some()).collect();
     if placed.len() < 3 {
-        return None;
+        return vec![];
     }
-    let mut state = State::default();
+    let mut per_view = vec![];
     for v in 0..c.nv() {
         let (mut world, mut image) = (vec![], vec![]);
         for k in &placed {
@@ -246,17 +262,29 @@ fn control_start(c: &Compiled, like: &Start) -> Option<Start> {
         }
         let fov = c.specs[v].firm_fov();
         if world.len() < 4 && !(world.len() >= 3 && fov.is_some()) {
-            return None;
+            return vec![];
         }
         let [w, h] = c.sizes[v];
-        let (_, cam) = pnp(&world, &image, w, h, fov)?;
-        state.cameras.insert(c.views[v].clone(), cam);
+        let cams = pnp(&world, &image, w, h, fov);
+        if cams.is_empty() {
+            return vec![];
+        }
+        per_view.push(cams);
     }
-    for k in &placed {
-        let xy = k.xy.unwrap();
-        state.positions.insert(c.refs[k.r].clone(), [xy[0], xy[1], k.z.unwrap_or(0.0)]);
-    }
-    warm_start(c, &state, like)
+    let most = per_view.iter().map(|v| v.len()).max().unwrap_or(0);
+    (0..most)
+        .filter_map(|i| {
+            let mut state = State::default();
+            for (v, cams) in per_view.iter().enumerate() {
+                state.cameras.insert(c.views[v].clone(), cams[i.min(cams.len() - 1)].1);
+            }
+            for k in &placed {
+                let xy = k.xy.unwrap();
+                state.positions.insert(c.refs[k.r].clone(), [xy[0], xy[1], k.z.unwrap_or(0.0)]);
+            }
+            warm_start(c, &state, like)
+        })
+        .collect()
 }
 
 fn reseed_circles(c: &Compiled, prob: &Problem, p: &[f64]) -> Vec<f64> {
@@ -391,11 +419,11 @@ pub fn fit(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, inne
     let (mut cands, err) = make(&inits);
     let bare = Start { wps: vec![], x: vec![[0.0; 3]; c.n()], radii: vec![1.0; c.circles.len()], orphans: Default::default(), loose: Default::default(), notes: vec![], ranges: None, cams: None };
     let like = cands.first().map(|cd| cd.st.clone()).unwrap_or(bare);
-    if let Some(st) = control_start(&c, &like) {
+    for (i, st) in control_starts(&c, &like).into_iter().enumerate() {
         let prob = Problem::build(&c, &st, None);
         let cost = cost_of(&c, &prob, &prob.start);
         if cost.is_finite() {
-            cands.insert(0, Cand { st, prob, cost });
+            cands.insert(i.min(cands.len()), Cand { st, prob, cost });
         }
     }
     if cands.is_empty() {

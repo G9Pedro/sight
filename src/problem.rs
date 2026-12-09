@@ -158,6 +158,8 @@ pub struct Ctl {
 
 pub const EARTH_R: f64 = 6378137.0;
 
+const RING: usize = 96;
+const TAU: f64 = std::f64::consts::TAU;
 pub const RIM_SPREAD: f64 = 0.3;
 
 pub fn enu(origin: &V2, ll: &V2) -> V2 {
@@ -1025,18 +1027,25 @@ impl Problem {
             let ctr = self.at(p, circ.r);
             for rim in &circ.rims {
                 let cam = &cams[rim.v];
-                let cc = centers[rim.v];
-                let rt = tr3(&cam.r);
+                let at = |t: f64| cam.project(&[ctr[0] + rad * t.cos(), ctr[1] + rad * t.sin(), ctr[2]]).0;
+                let ring: Vec<V2> = (0..RING).map(|k| at(k as f64 * TAU / RING as f64)).collect();
                 let mut around = [0.0, 0.0];
                 for q in &rim.pts {
-                    let d = mv3(&rt, &[(q[0] - cam.cx) / cam.f, (q[1] - cam.cy) / cam.f, 1.0]);
-                    let mu = (ctr[2] - cc[2]) / if d[2].abs() < 1e-9 { 1e-9 } else { d[2] };
-                    let gx = cc[0] + mu * d[0] - ctr[0];
-                    let gy = cc[1] + mu * d[1] - ctr[1];
-                    let nn = gx.hypot(gy).max(1e-12);
-                    around[0] += gx / nn / rim.pts.len() as f64;
-                    around[1] += gy / nn / rim.pts.len() as f64;
-                    let (pp, _) = cam.project(&[ctr[0] + rad * gx / nn, ctr[1] + rad * gy / nn, ctr[2]]);
+                    let k0 = (0..RING).min_by(|a, b| dist2(&ring[*a], q).total_cmp(&dist2(&ring[*b], q))).unwrap_or(0);
+                    let step = TAU / RING as f64;
+                    let (mut lo, mut hi) = ((k0 as f64 - 1.0) * step, (k0 as f64 + 1.0) * step);
+                    for _ in 0..30 {
+                        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                        if dist2(&at(m1), q) < dist2(&at(m2), q) {
+                            hi = m2;
+                        } else {
+                            lo = m1;
+                        }
+                    }
+                    let t = (lo + hi) / 2.0;
+                    around[0] += t.cos() / rim.pts.len() as f64;
+                    around[1] += t.sin() / rim.pts.len() as f64;
+                    let pp = at(t);
                     out.push((pp[0] - q[0]) / c.click);
                     out.push((pp[1] - q[1]) / c.click);
                 }
