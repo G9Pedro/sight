@@ -1,0 +1,4 @@
+target/
+bin/native/
+*.tgz
+.DS_Store

@@ -1,0 +1,25 @@
+[package]
+name = "sight"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone Rust spatial geometry and sub-inch 3D reconstruction CLI for agents and developers"
+license = "MIT"
+repository = "https://github.com/G9Pedro/sight"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1"
+indexmap = { version = "2", features = ["serde"] }
+png = "0.18"
+zune-jpeg = "0.5"
+zune-core = "0.5"
+
+[profile.release]
+opt-level = 3
+debug = false
+codegen-units = 16
+lto = "thin"
+
+[profile.dev]
+opt-level = 2
