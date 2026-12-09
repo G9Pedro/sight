@@ -222,7 +222,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
             "registered": model.registered_count(),
             "tracks": model.tracks.len(),
             "inlierTracks": model.inlier_tracks,
-            "meanReprojPx": if model.mean_reproj_px.is_finite() { json!(model.mean_reproj_px) } else { Value::Null },
+            "meanReprojPx": if model.mean_reproj_px.is_finite() && !model.tracks.is_empty() { json!(model.mean_reproj_px) } else { Value::Null },
             "geometryPoints": cloud.points.len(),
             "silhouetteIou": hull_iou.filter(|v| v.is_finite()),
             "stageSeconds": st.timings,

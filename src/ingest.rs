@@ -373,6 +373,22 @@ fn requests_from(v: &Value) -> Vec<MeasurementRequest> {
     .unwrap_or_default()
 }
 
+fn scale_hints_from(v: &Value) -> Vec<ScaleHint> {
+    v.get("scaleHints")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| {
+                    let kind = str_field(h, "kind")?;
+                    let value_m = num_field(h, "valueM").or_else(|| num_field(h, "value_m")).filter(|x| x.is_finite() && *x > 0.0)?;
+                    let sigma_m = num_field(h, "sigmaM").or_else(|| num_field(h, "sigma_m")).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
+                    Some(ScaleHint { kind, value_m, sigma_m })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn scale_intrinsics(k: &Intrinsics, w: u32, h: u32, warnings: &mut Vec<String>) -> Intrinsics {
     if k.width == w && k.height == h || w == 0 || h == 0 {
         return k.clone();
@@ -623,8 +639,14 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
     if intrinsics.is_none() {
         warnings.push("no intrinsics supplied; focal length and lens distortion are self-calibrated".into());
     }
-    let requests = match &args.requests {
-        Some(p) => requests_from(&read_json(p)?.ok_or_else(|| format!("ingest: requests {} not found", p.display()))?),
+    let request_doc = match &args.requests {
+        Some(p) => Some(read_json(p)?.ok_or_else(|| format!("ingest: requests {} not found", p.display()))?),
+        None => None,
+    };
+    let mut scale_hints: Vec<ScaleHint> = meta.as_ref().map(scale_hints_from).unwrap_or_default();
+    scale_hints.extend(request_doc.as_ref().map(scale_hints_from).unwrap_or_default());
+    let requests = match &request_doc {
+        Some(v) => requests_from(v),
         None => meta.as_ref().map(requests_from).unwrap_or_default(),
     };
     let loc_meta = meta.as_ref().and_then(|m| m.get("location")).filter(|l| l.is_object());
@@ -680,5 +702,5 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
         }
     }
     let full_optical = n > 0 && intrinsics.is_some() && masks.iter().all(|m| m.is_some());
-    Ok(IngestedPacket { frames, masks, intrinsics, location, footprints, requests, scale_hints: vec![], full_optical, has_masks, gsd_floor_m: None, warnings })
+    Ok(IngestedPacket { frames, masks, intrinsics, location, footprints, requests, scale_hints, full_optical, has_masks, gsd_floor_m: None, warnings })
 }
