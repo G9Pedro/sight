@@ -735,6 +735,7 @@ struct Track {
 struct Recon {
     views: Vec<View>,
     lenses: Vec<[f64; 7]>,
+    focal_priors: Vec<f64>,
     lens_dims: Vec<(f64, f64)>,
     lens_known: bool,
     tracks: Vec<Track>,
@@ -872,7 +873,7 @@ impl Recon {
         }
         let d = packet.frames.iter().map(|f| f.width.max(f.height)).max().unwrap_or(1000) as f64;
         let thr_px = if packet.intrinsics.is_some() { (0.003 * d).max(2.0) } else { (0.006 * d).max(3.0) };
-        let mut r = Recon { views, lenses, lens_dims: dims, lens_known: packet.intrinsics.is_some(), tracks: tracks.to_vec(), order: vec![], thr_px, min_angle: 1.5f64.to_radians(), last_global: 0, seed };
+        let mut r = Recon { views, focal_priors: lenses.iter().map(|l| l[0]).collect(), lenses, lens_dims: dims, lens_known: packet.intrinsics.is_some(), tracks: tracks.to_vec(), order: vec![], thr_px, min_angle: 1.5f64.to_radians(), last_global: 0, seed };
         r.update_norm();
         r
     }
@@ -1030,13 +1031,14 @@ impl Recon {
                 angles.push(ray_angle(&[0.0; 3], &c2, &x));
             }
         }
-        if angles.len() < 30 {
+        let min_support = if self.lens_known { 20 } else { 30 };
+        if angles.len() < min_support {
             return None;
         }
         let good = angles.iter().filter(|&&a| a >= self.min_angle).count();
         angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med = angles[angles.len() / 2];
-        if good < 30 || med < 0.75 * self.min_angle {
+        if good < min_support || med < 0.75 * self.min_angle {
             return None;
         }
         let score = good as f64 * (med / 4f64.to_radians()).min(1.0);
@@ -1179,6 +1181,10 @@ impl Recon {
     }
 
     fn run_ba(&mut self, global: bool, window: Option<&[usize]>, lens_free: bool, iters: usize) {
+        self.run_ba_with_huber(global, window, lens_free, iters, 0.5 * self.thr_px);
+    }
+
+    fn run_ba_with_huber(&mut self, global: bool, window: Option<&[usize]>, lens_free: bool, iters: usize, huber_px: f64) {
         let in_window: Vec<bool> = match window {
             Some(w) => {
                 let mut m = vec![false; self.views.len()];
@@ -1215,7 +1221,12 @@ impl Recon {
                     if lens_of[l] == usize::MAX {
                         lens_of[l] = prob.lenses.len();
                         let (w, h) = self.lens_dims[l];
-                        prob.lenses.push(if lens_free && !self.lens_known { ba::self_calibration_lens(self.lenses[l], w, h, nreg) } else { BaLens::fixed(self.lenses[l]) });
+                        prob.lenses.push(if lens_free && !self.lens_known {
+                            let mut lens = ba::self_calibration_lens(self.lenses[l], w, h, nreg);
+                            lens.prior[0] = self.focal_priors[l];
+                            lens.sigma[0] = 0.35 * lens.prior[0];
+                            lens
+                        } else { BaLens::fixed(self.lenses[l]) });
                     }
                     cam_of[v] = prob.cameras.len();
                     prob.cameras.push(BaCamera { r: view.r, t: view.t, lens: lens_of[l], fixed: !global && !in_window[v], fixed_t: [false; 3] });
@@ -1240,7 +1251,7 @@ impl Recon {
             prob.cameras.iter().position(|c| c.fixed).unwrap_or_else(|| (0..prob.cameras.len()).min_by_key(|&c| self.order.iter().position(|&v| cam_of[v] == c).unwrap_or(usize::MAX)).unwrap_or(0))
         };
         ba::fix_gauge(&mut prob, anchor);
-        ba::solve(&mut prob, &BaOptions { max_iters: iters, huber_px: 0.5 * self.thr_px, rel_tol: 1e-6 });
+        ba::solve(&mut prob, &BaOptions { max_iters: iters, huber_px, rel_tol: 1e-6 });
         for (v, &c) in cam_of.iter().enumerate() {
             if c != usize::MAX {
                 self.views[v].r = prob.cameras[c].r;
@@ -1332,6 +1343,113 @@ impl Recon {
         self.filter();
     }
 
+    fn complete_tracks(&mut self, features: &[FeatureSet]) -> (usize, usize) {
+        let mut by_frame = vec![&[][..]; self.views.len()];
+        for fs in features {
+            if let Some(slot) = by_frame.get_mut(fs.frame_idx) {
+                *slot = fs.keypoints.as_slice();
+            }
+        }
+        let mut occupied: Vec<Vec<bool>> = by_frame.iter().map(|kps| vec![false; kps.len()]).collect();
+        for t in self.tracks.iter().filter(|t| t.has) {
+            for (&(f, k), &active) in t.obs.iter().zip(&t.active) {
+                if active {
+                    occupied[f as usize][k as usize] = true;
+                }
+            }
+        }
+        let proposals: Vec<_> = self.order.par_iter().map(|&f| {
+            let view = &self.views[f];
+            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+            let cell = |x: f64| (x / 4.0).floor() as i32;
+            for (k, xy) in view.px.iter().enumerate() {
+                if !occupied[f][k] {
+                    grid.entry((cell(xy[0]), cell(xy[1]))).or_default().push(k);
+                }
+            }
+            let mut candidates = Vec::new();
+            let mut within_radius = 0;
+            for (ti, t) in self.tracks.iter().enumerate().filter(|(_, t)| t.has) {
+                if t.obs.iter().zip(&t.active).any(|(o, &active)| active && o.0 as usize == f) {
+                    continue;
+                }
+                let Some(q) = ba::project_px(&view.r, &view.t, &self.lenses[view.lens], &t.xyz) else { continue };
+                let (w, h) = self.lens_dims[view.lens];
+                if !(q[0] >= -3.0 && q[0] < w + 3.0 && q[1] >= -3.0 && q[1] < h + 3.0) {
+                    continue;
+                }
+                let (gx, gy) = (cell(q[0]), cell(q[1]));
+                let mut best = None;
+                let mut nearby = false;
+                for y in gy - 1..=gy + 1 {
+                    for x in gx - 1..=gx + 1 {
+                        let Some(keys) = grid.get(&(x, y)) else { continue };
+                        for &k in keys {
+                            let px = view.px[k];
+                            let d2 = (px[0] - q[0]).powi(2) + (px[1] - q[1]).powi(2);
+                            if d2 > 9.0 {
+                                continue;
+                            }
+                            nearby = true;
+                            let descriptor = &by_frame[f][k].descriptor;
+                            let mut cosine = 0.0f32;
+                            let mut second = 0.0f32;
+                            for (&(v, j), &active) in t.obs.iter().zip(&t.active) {
+                                if active {
+                                    let dot = crate::features::dot128(descriptor, &by_frame[v as usize][j as usize].descriptor);
+                                    second = second.max(cosine.min(dot));
+                                    cosine = cosine.max(dot);
+                                }
+                            }
+                            if cosine >= 0.88 || (d2 <= 2.25 && cosine >= 0.84 && second >= 0.82) {
+                                let score = cosine - 0.025 * (d2 / 9.0) as f32;
+                                if best.is_none_or(|(s, _)| score > s) {
+                                    best = Some((score, k));
+                                }
+                            }
+                        }
+                    }
+                }
+                within_radius += usize::from(nearby);
+                if let Some((score, k)) = best {
+                    candidates.push((score, ti, k));
+                }
+            }
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut claimed = vec![false; view.px.len()];
+            let assigned = candidates.into_iter().filter_map(|(_, ti, k)| {
+                (!std::mem::replace(&mut claimed[k], true)).then_some((ti, f, k))
+            }).collect::<Vec<_>>();
+            (assigned, within_radius)
+        }).collect();
+        let within_radius = proposals.iter().map(|p| p.1).sum();
+        let mut additions = vec![Vec::new(); self.tracks.len()];
+        for (ti, f, k) in proposals.into_iter().flat_map(|p| p.0) {
+            additions[ti].push((f as u32, k as u32));
+        }
+        let mut added = 0;
+        for (ti, new) in additions.into_iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+            let t = &self.tracks[ti];
+            let old: Vec<_> = t.obs.iter().zip(&t.active).filter_map(|(&o, &active)| active.then_some(o)).collect();
+            let rays: Vec<_> = old.iter().chain(&new).map(|&(f, k)| {
+                let v = &self.views[f as usize];
+                (v.r, v.t, v.norm[k as usize])
+            }).collect();
+            let Some(x) = triangulate(&rays) else { continue };
+            if old.iter().any(|&(f, k)| self.err_px(f as usize, k as usize, &x) > self.thr_px.max(3.0))
+                || new.iter().any(|&(f, k)| self.err_px(f as usize, k as usize, &x) > 3.0) {
+                continue;
+            }
+            added += new.len();
+            let t = &mut self.tracks[ti];
+            t.xyz = x;
+            t.obs = old;
+            t.obs.extend(new);
+            t.active = vec![true; t.obs.len()];
+        }
+        (added, within_radius)
+    }
+
     fn inlier_score(&self) -> f64 {
         let mut s = 0.0;
         for t in &self.tracks {
@@ -1376,7 +1494,7 @@ impl Recon {
 }
 
 fn rank_init_pairs(base: &Recon, matches: &[MatchPair], limit: usize) -> Vec<(usize, f64, M3, V3)> {
-    let mut idx: Vec<usize> = (0..matches.len()).filter(|&k| matches[k].correspondences.len() >= 40).collect();
+    let mut idx: Vec<usize> = (0..matches.len()).filter(|&k| matches[k].correspondences.len() >= 20).collect();
     idx.sort_by(|&a, &b| matches[b].correspondences.len().cmp(&matches[a].correspondences.len()).then(a.cmp(&b)));
     idx.truncate(limit);
     let mut scored: Vec<(usize, f64, M3, V3)> = idx.par_iter().filter_map(|&k| base.evaluate_pair(&matches[k]).map(|(s, r, t)| (k, s, r, t))).collect();
@@ -1534,6 +1652,28 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
             break;
         }
         rc.polish(!known);
+    }
+    if known && packet.has_masks {
+        let mut support = vec![0; n];
+        for t in rc.tracks.iter().filter(|t| t.has) {
+            for (&(f, k), &active) in t.obs.iter().zip(&t.active) {
+                if active && rc.err_px(f as usize, k as usize, &t.xyz) <= 1.5 {
+                    support[f as usize] += 1;
+                }
+            }
+        }
+        if rc.order.iter().any(|&f| support[f] < 20) {
+            return Err("sfm: insufficient well-projected tracks for masked camera poses".into());
+        }
+    }
+    for _ in 0..2 {
+        let (added, nearby) = rc.complete_tracks(features);
+        notes.push(format!("guided completion attached {added} observations from {nearby} projected track-view pairs with unused keypoints within 3 px"));
+        if added == 0 {
+            break;
+        }
+        rc.run_ba_with_huber(true, None, !known, 40, 1.0);
+        rc.filter();
     }
     let m = &matches[init_k];
     notes.push(format!("initial pair {} / {}", packet.frames[m.i].id, packet.frames[m.j].id));
