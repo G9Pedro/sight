@@ -432,3 +432,53 @@ fn footprints_parse_polygons_and_multipolygons() {
     assert_eq!(fp[1].kind.as_deref(), Some("house"));
     assert_ne!(fp[1].id, fp[2].id);
 }
+
+#[test]
+fn guided_completion_recovers_withheld_observations() {
+    let sc = scene(6, 280, 97);
+    let (packet, mut features, mut matches, keys) = synthetic_packet(&sc, "complete", 0.1, 98);
+    let last = keys.len() - 1;
+    let visible: Vec<_> = (0..100).filter(|&p| keys.iter().all(|v| v[p].is_some())).collect();
+    assert!(visible.len() > 30);
+    for f in 0..keys.len() {
+        for &p in &visible {
+            features[f].keypoints[keys[f][p].unwrap() as usize].descriptor[p] = 1.0;
+        }
+    }
+    let hidden: std::collections::HashSet<_> = visible.iter().map(|&p| keys[last][p].unwrap()).collect();
+    for m in &mut matches {
+        if m.j == last {
+            m.correspondences.retain(|c| !hidden.contains(&c[1]));
+        }
+    }
+    for (i, &p) in visible.iter().enumerate() {
+        let keypoint = &mut features[last].keypoints[keys[last][p].unwrap() as usize];
+        match i % 3 {
+            0 => keypoint.descriptor = [0.0; 128],
+            1 => keypoint.x += 9.0,
+            _ => {}
+        }
+    }
+    let model = sfm::reconstruct_sparse(&packet, &features, &matches).unwrap();
+    assert_eq!(model.registered_count(), keys.len());
+    let mut recovered = 0;
+    for (i, &p) in visible.iter().enumerate() {
+        let anchor = (0, keys[0][p].unwrap() as usize);
+        let target = (last, keys[last][p].unwrap() as usize);
+        let track = model.tracks.iter().find(|t| t.obs.contains(&anchor)).unwrap();
+        assert_eq!(track.obs.contains(&target), i % 3 == 2);
+        recovered += usize::from(track.obs.contains(&target));
+    }
+    assert_eq!(recovered, visible.len() / 3);
+    assert!(model.mean_reproj_px < 0.3);
+}
+
+#[test]
+fn calibrated_pair_with_twenty_four_inliers_can_initialize() {
+    let sc = scene(2, 24, 107);
+    let (packet, features, matches, _) = synthetic_packet(&sc, "small", 0.03, 108);
+    let model = sfm::reconstruct_sparse(&packet, &features, &matches).unwrap();
+    assert_eq!(model.registered_count(), 2);
+    assert!(model.inlier_tracks >= 20);
+    assert!(model.mean_reproj_px < 0.3);
+}

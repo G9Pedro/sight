@@ -700,7 +700,7 @@ pub fn lens_params(pose: &crate::auto_types::CameraPose) -> [f64; 7] {
 
 pub fn self_calibration_lens(p: [f64; 7], width: f64, height: f64, registered: usize) -> BaLens {
     let d = width.max(height).max(1.0);
-    let mut l = BaLens { p, free: [false; 7], prior: [p[0], (width - 1.0) / 2.0, (height - 1.0) / 2.0, 0.0, 0.0, 0.0, 0.0], sigma: [0.0, 0.03 * d, 0.03 * d, 0.0, 0.0, 0.002, 0.002] };
+    let mut l = BaLens { p, free: [false; 7], prior: [p[0], (width - 1.0) / 2.0, (height - 1.0) / 2.0, 0.0, 0.0, 0.0, 0.0], sigma: [0.35 * p[0], 0.03 * d, 0.03 * d, 0.4, 0.8, 0.005, 0.005] };
     if registered >= 3 {
         l.free[0] = true;
         l.free[3] = true;
@@ -771,7 +771,7 @@ pub fn bundle_adjust(packet: &IngestedPacket, model: &mut SparseModel) -> Result
     }
     let anchor = (0..prob.cameras.len()).min_by_key(|&c| reg[c]).unwrap_or(0);
     fix_gauge(&mut prob, anchor);
-    let huber = 1.5;
+    let huber = 1.0;
     let first = solve(&mut prob, &BaOptions { max_iters: 40, huber_px: huber, rel_tol: 1e-8 });
     let errs = obs_errors(&prob);
     let mut sorted: Vec<f64> = errs.iter().copied().filter(|e| e.is_finite()).collect();
@@ -798,7 +798,7 @@ pub fn bundle_adjust(packet: &IngestedPacket, model: &mut SparseModel) -> Result
     prob.obs = prob.obs.iter().zip(&keep).filter(|(o, k)| **k && remap[o.point] != usize::MAX).map(|(o, _)| BaObs { point: remap[o.point], ..*o }).collect();
     prob.points = new_points;
     let track_of_point = new_tracks;
-    let second = solve(&mut prob, &BaOptions { max_iters: 25, huber_px: huber, rel_tol: 1e-9 });
+    let second = solve(&mut prob, &BaOptions { max_iters: 40, huber_px: huber, rel_tol: 1e-9 });
     let cov = covariances(&prob, huber);
     let errs = obs_errors(&prob);
     for (&i, cam) in reg.iter().zip(&prob.cameras) {
