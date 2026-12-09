@@ -45,6 +45,11 @@ JSON is already a scene.
   sight priors [query]                                 objects of published size
   sight eval <case.json>...                            check measures against known truth
   sight eval-points <case.json>                        measure a points file case blind: checks in order, value or lngLat, errorM
+  sight auto --input <dir> --out <dir>                 automatic reconstruction: frames (and masks, intrinsics,
+        [--requests <file>] [--footprints <file>]      footprints, measurement requests) in, result.json with
+        [--masks <dir>] [--intrinsics <file>]          cameras, elements, dimensions with errorM and geometry out
+        [--video <file>] [--max-frames N]
+  sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
 
@@ -442,7 +447,13 @@ pub fn next_step(ctx: &Ctx, sc: &Scene, path: &str, sizes: Option<&IndexMap<Stri
     }
 }
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub fn run(argv: Vec<String>) -> R<Value> {
+    if matches!(argv.first().map(|s| s.as_str()), Some("--version" | "-V" | "version")) {
+        println!("sight {VERSION}");
+        return Ok(Value::Null);
+    }
     let a = parse(&argv);
     let pri: Vec<String> = argv.windows(2).filter(|w| w[0] == "--priors").map(|w| w[1].clone()).collect();
     let ctx = Ctx { priors: Priors::load(&pri)?, no_solve: a.flags.contains_key("no-solve"), pretty: a.flags.contains_key("pretty"), full: a.flags.contains_key("full") };
@@ -532,6 +543,7 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             let n = done.len();
             solve_and_save(&ctx, &path, &mut sc, Some(format!("batch of {n}")))?
         }
+        "auto" => crate::auto::run(&crate::auto::parse_args(&a.flags)?)?,
         "eval" => crate::eval::run(&a.pos[1..], &ctx.priors)?,
         "eval-points" => crate::eval::points_case(a.need(1, "case file")?, &ctx.priors)?,
         "import" => {

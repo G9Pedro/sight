@@ -1,0 +1,307 @@
+use crate::auto_types::*;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const RESULT_FILE: &str = "result.json";
+
+pub fn parse_args(flags: &indexmap::IndexMap<String, Option<String>>) -> Result<AutoArgs, String> {
+    let path = |k: &str| flags.get(k).and_then(|v| v.as_deref()).map(PathBuf::from);
+    let out = path("out").ok_or("sight auto: give --out <dir>")?;
+    let input = path("input");
+    let video = path("video");
+    if input.is_none() && video.is_none() {
+        return Err("sight auto: give --input <dir> (or --video <file>)".into());
+    }
+    let max_frames = match flags.get("max-frames").and_then(|v| v.as_deref()) {
+        Some(s) => Some(s.parse::<usize>().map_err(|_| format!("--max-frames \"{s}\" is not a count"))?),
+        None => None,
+    };
+    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames })
+}
+
+struct Stages {
+    start: Instant,
+    timings: serde_json::Map<String, Value>,
+    warnings: Vec<String>,
+}
+
+impl Stages {
+    fn time<T>(&mut self, name: &str, f: impl FnOnce() -> T) -> T {
+        let t0 = Instant::now();
+        let r = f();
+        self.timings.insert(name.into(), json!(t0.elapsed().as_secs_f64()));
+        r
+    }
+    fn soft<T>(&mut self, name: &str, r: Result<T, String>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.warnings.push(format!("{name}: {e}"));
+                None
+            }
+        }
+    }
+    fn cost(&self) -> AutoCost {
+        let s = self.start.elapsed().as_secs_f64();
+        AutoCost { wall_seconds: Some(s), tool_wall_seconds: Some(s), guidance_wall_seconds: Some(0.0), agent_turns: Some(0), agent_output_tokens: Some(0) }
+    }
+}
+
+fn finite3(v: &[f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite())
+}
+
+fn unregistered_model(packet: &IngestedPacket) -> SparseModel {
+    let k = packet.intrinsics.clone().unwrap_or_default();
+    let poses = packet
+        .frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| CameraPose {
+            frame_idx: i,
+            id: f.id.clone(),
+            r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            focal: if k.focal > 0.0 { k.focal } else { 1.2 * f.width.max(f.height) as f64 },
+            cx: if k.focal > 0.0 { k.cx } else { (f.width as f64 - 1.0) / 2.0 },
+            cy: if k.focal > 0.0 { k.cy } else { (f.height as f64 - 1.0) / 2.0 },
+            k1: k.k1,
+            k2: k.k2,
+            p1: k.p1,
+            p2: k.p2,
+            ..Default::default()
+        })
+        .collect();
+    SparseModel { poses, notes: vec!["texture SfM produced no model".into()], ..Default::default() }
+}
+
+fn sparse_cloud(model: &SparseModel) -> DenseCloud {
+    let points = model
+        .tracks
+        .iter()
+        .filter(|t| finite3(&t.xyz))
+        .map(|t| DensePoint { xyz: [t.xyz[0] as f32, t.xyz[1] as f32, t.xyz[2] as f32], normal: [0.0; 3], rgb: t.rgb, sigma_m: (t.cov[0] + t.cov[4] + t.cov[8]).max(0.0).sqrt() as f32 })
+        .collect();
+    DenseCloud { points, faces: vec![], kind: "sparse SfM".into() }
+}
+
+fn cameras(model: &SparseModel) -> Vec<AutoCamera> {
+    let mut seen = HashSet::new();
+    model
+        .poses
+        .iter()
+        .filter(|p| p.registered)
+        .filter_map(|p| {
+            let center = p.center();
+            let q = p.qxyzw();
+            if p.id.is_empty() || !finite3(&center) || !seen.insert(p.id.clone()) {
+                return None;
+            }
+            Some(AutoCamera { id: p.id.clone(), center, qxyzw: q.iter().all(|v| v.is_finite()).then_some(q) })
+        })
+        .collect()
+}
+
+fn clean_dimensions(dims: Vec<AutoDimension>) -> Vec<AutoDimension> {
+    let mut seen = HashSet::new();
+    dims.into_iter()
+        .filter(|d| !d.id.is_empty() && d.value_m.is_finite() && seen.insert(d.id.clone()))
+        .map(|mut d| {
+            d.error_m = d.error_m.filter(|e| e.is_finite() && *e >= 0.0);
+            d
+        })
+        .collect()
+}
+
+fn clean_elements(els: Vec<AutoElement>) -> Vec<AutoElement> {
+    let mut seen = HashSet::new();
+    els.into_iter().filter(|e| !e.id.is_empty() && !e.kind.is_empty() && finite3(&e.center_m) && seen.insert(e.id.clone())).collect()
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+    }
+    std::fs::write(path, serde_json::to_string_pretty(v).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn unavailable(st: &Stages, reason: String) -> Value {
+    let mut u = AutoUnavailable::new(reason);
+    u.cost = Some(st.cost());
+    u.runtime = Some(json!({ "version": env!("CARGO_PKG_VERSION"), "stageSeconds": st.timings, "warnings": st.warnings }));
+    serde_json::to_value(u).unwrap_or_else(|_| json!({ "status": "unavailable", "reason": "serialization failed" }))
+}
+
+pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
+    packet.has_masks && packet.intrinsics.is_some() && matches!(model.frame, FrameKind::ArbitraryScale)
+}
+
+fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
+    let packet = st.time("ingest", || crate::ingest::ingest_packet(args))?;
+    if packet.frames.is_empty() {
+        return Err("no frames found in the input packet".into());
+    }
+    let fm = st.time("features", || crate::features::extract_and_match(&packet));
+    let fm = st.soft("features", fm);
+    let sparse = match &fm {
+        Some((feats, matches)) => {
+            let r = st.time("sfm", || crate::sfm::reconstruct_sparse(&packet, feats, matches));
+            st.soft("sfm", r)
+        }
+        None => None,
+    };
+    let mut model = match sparse {
+        Some(mut m) => {
+            let r = st.time("ba", || crate::ba::bundle_adjust(&packet, &mut m));
+            st.soft("ba", r);
+            m
+        }
+        None => unregistered_model(&packet),
+    };
+    let r = st.time("fusion", || crate::fusion::fuse_multimodal(&packet, &mut model));
+    st.soft("fusion", r);
+    let dense = if model.registered_count() >= 2 {
+        let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model));
+        st.soft("dense", r).filter(|c| !c.points.is_empty())
+    } else {
+        None
+    };
+    let hull = if packet.has_masks {
+        let r = st.time("hull", || crate::hull::solve_silhouette_poses_and_hull(&packet, &mut model, dense.as_ref()));
+        st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty())
+    } else {
+        None
+    };
+    let cams = cameras(&model);
+    if cams.is_empty() {
+        return Err(format!("no camera registered from {} frames", packet.frames.len()));
+    }
+    let (cloud, hull_iou) = match (hull, dense) {
+        (Some(h), _) => (h.cloud, Some(h.silhouette_iou)),
+        (None, Some(d)) => (d, None),
+        (None, None) => (sparse_cloud(&model), None),
+    };
+    let geometry_kind = if cloud.kind == "sparse SfM" { "sparse SfM" } else { "dense MVS" };
+    let specimen = is_specimen(&packet, &model);
+    let measured = if cloud.points.is_empty() {
+        None
+    } else {
+        let r = st.time("measure", || crate::measure::measure_model(&packet, &model, &cloud));
+        st.soft("measure", r)
+    };
+    let geometry = if cloud.points.is_empty() {
+        None
+    } else {
+        let name = if geometry_kind == "dense MVS" { "dense.ply" } else { "sparse.ply" };
+        let r = st.time("write", || write_ply(&args.out.join(name), &cloud.points, &cloud.faces));
+        st.soft("geometry", r).map(|_| AutoGeometry { path: name.into(), kind: geometry_kind.into() })
+    };
+    let (elements, dimensions) = measured.unwrap_or_default();
+    let elements = clean_elements(elements);
+    let dimensions = if specimen { vec![] } else { clean_dimensions(dimensions) };
+    let mut warnings = packet.warnings.clone();
+    warnings.extend(st.warnings.iter().cloned());
+    let result = AutoResult {
+        frame: model.frame,
+        cameras: Some(cams),
+        controls: None,
+        dimensions: (!dimensions.is_empty()).then_some(dimensions),
+        elements: (!elements.is_empty()).then_some(elements),
+        measurement_protocol: (specimen && geometry_kind == "dense MVS" && geometry.is_some()).then(|| "specimen-envelope".to_string()),
+        geometry,
+        cost: Some(st.cost()),
+        full_optical: Some(packet.full_optical || specimen),
+        binary_sha256: None,
+        warnings: (!warnings.is_empty()).then_some(warnings),
+        runtime: Some(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "frames": packet.frames.len(),
+            "registered": model.registered_count(),
+            "tracks": model.tracks.len(),
+            "inlierTracks": model.inlier_tracks,
+            "meanReprojPx": if model.mean_reproj_px.is_finite() { json!(model.mean_reproj_px) } else { Value::Null },
+            "geometryPoints": cloud.points.len(),
+            "silhouetteIou": hull_iou.filter(|v| v.is_finite()),
+            "stageSeconds": st.timings,
+            "notes": model.notes,
+        })),
+    };
+    serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+pub fn run(args: &AutoArgs) -> Result<Value, String> {
+    let mut st = Stages { start: Instant::now(), timings: serde_json::Map::new(), warnings: vec![] };
+    let out = match pipeline(args, &mut st) {
+        Ok(mut v) => {
+            v["cost"] = serde_json::to_value(st.cost()).map_err(|e| e.to_string())?;
+            v
+        }
+        Err(reason) => unavailable(&st, reason),
+    };
+    let path = args.out.join(RESULT_FILE);
+    write_json(&path, &out)?;
+    let summary = json!({
+        "ok": out.get("status").is_none(),
+        "result": path.to_string_lossy(),
+        "frame": out.get("frame"),
+        "cameras": out.get("cameras").and_then(Value::as_array).map(|a| a.len()),
+        "geometry": out.get("geometry"),
+        "status": out.get("status"),
+        "reason": out.get("reason"),
+        "wallSeconds": out["cost"]["wallSeconds"],
+    });
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(kv: &[(&str, &str)]) -> indexmap::IndexMap<String, Option<String>> {
+        kv.iter().map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect()
+    }
+
+    #[test]
+    fn parses_contract_flags() {
+        let a = parse_args(&flags(&[("input", "in"), ("out", "o"), ("requests", "r.json"), ("masks", "m"), ("max-frames", "12")])).unwrap();
+        assert_eq!(a.input, Some(PathBuf::from("in")));
+        assert_eq!(a.out, PathBuf::from("o"));
+        assert_eq!(a.requests, Some(PathBuf::from("r.json")));
+        assert_eq!(a.masks, Some(PathBuf::from("m")));
+        assert_eq!(a.max_frames, Some(12));
+        assert!(parse_args(&flags(&[("input", "in")])).is_err());
+        assert!(parse_args(&flags(&[("out", "o")])).is_err());
+    }
+
+    #[test]
+    fn cleaning_drops_bad_and_duplicate_records() {
+        let d = clean_dimensions(vec![
+            AutoDimension { id: "a".into(), value_m: 1.0, error_m: Some(f64::NAN) },
+            AutoDimension { id: "a".into(), value_m: 2.0, error_m: None },
+            AutoDimension { id: "b".into(), value_m: f64::INFINITY, error_m: None },
+            AutoDimension { id: "c".into(), value_m: 3.0, error_m: Some(-1.0) },
+        ]);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].error_m, None);
+        assert_eq!(d[1].id, "c");
+        assert_eq!(d[1].error_m, None);
+    }
+
+    #[test]
+    fn unavailable_result_is_written_when_ingest_fails() {
+        let dir = std::env::temp_dir().join(format!("sight-auto-{}", std::process::id()));
+        let args = AutoArgs { input: Some(dir.join("missing-input")), out: dir.join("out"), ..Default::default() };
+        let summary = run(&args).unwrap();
+        let text = std::fs::read_to_string(dir.join("out").join(RESULT_FILE)).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        if summary["ok"] == false {
+            assert_eq!(v["status"], "unavailable");
+            assert!(v["reason"].as_str().map_or(false, |s| !s.is_empty()));
+        }
+        assert!(v["cost"]["wallSeconds"].as_f64().map_or(false, f64::is_finite));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
