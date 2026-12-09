@@ -2,7 +2,7 @@ use crate::auto_types::{
     CameraPose, DenseCloud, DensePoint, IngestedPacket, MaskImage, SparseModel, VisualHull,
 };
 use crate::geom::{
-    add, cross, dot, lm_small, mul3, mv3, norm, rodrigues, row, sub, tr3, unit, V2, V3,
+    add, cross, dot, lm_small, mul3, mv3, norm, rodrigues, row, sub, tr3, unit, M3, V2, V3,
 };
 use crate::image::{load, Img};
 use crate::linalg::solve_small;
@@ -420,13 +420,11 @@ fn prism_poses(bases: &[CameraPose], outlines: &[Outline]) -> Option<(Vec<Camera
     }
     let aspect = percentile(&mut aspect_samples, 0.48);
     let radius = [aspect, 1.0, (0.82 * narrowest).clamp(0.012, 0.15)];
-    let phases = ring_phase(outlines);
-    let mut fitted: Vec<_> = fits
+    let hypotheses: Vec<_> = fits
         .into_par_iter()
         .zip(outlines)
         .zip(bases)
-        .zip(&phases)
-        .map(|(((fit, outline), base), &phase)| {
+        .map(|((fit, outline), base)| {
             let [w, h] = outline.extent();
             let depth = 2.0 * base.focal / h.max(w);
             let centered = [
@@ -437,36 +435,151 @@ fn prism_poses(bases: &[CameraPose], outlines: &[Outline]) -> Option<(Vec<Camera
             let init = fit
                 .filter(|(p, _)| (2.0..40.0).contains(&p.t_w2c[2]))
                 .map(|(p, _)| p);
-            let mut best = init.map(|p| fit_prism(&p, outline, radius, 36));
-            if best.as_ref().is_none_or(|p| p.1 > 1.4) {
-                for yaw in [-1.52_f64, -1.11, -0.65, 0.0, 0.65, 1.11, 1.52] {
-                    let (s, c) = yaw.sin_cos();
-                    let mut pose = camera_from_center(base, [s, 0.35, c], [0.0; 3], 0.0);
-                    pose.t_w2c = centered;
-                    let candidate = fit_prism(&pose, outline, radius, 34);
-                    if best.as_ref().is_none_or(|p| candidate.1 < p.1) {
-                        best = Some(candidate);
-                    }
-                }
-            }
-            let (mut pose, error) = best.unwrap();
-            let center = pose.center();
-            let angle = center[0].atan2(center[2]);
-            let flip = (angle - phase).cos() < 0.0;
-            if flip {
-                pose.r_w2c = mul3(
-                    &pose.r_w2c,
-                    &[-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
-                );
-            }
-            (pose, error)
+            prism_hypotheses(base, outline, radius, init, centered)
         })
+        .collect();
+    let choice = choose_sequence(&hypotheses);
+    let fitted: Vec<_> = hypotheses
+        .into_iter()
+        .zip(choice)
+        .map(|(mut options, k)| options.swap_remove(k))
         .collect();
     let mut errors: Vec<_> = fitted.iter().map(|p| p.1).collect();
     if percentile(&mut errors, 0.65) > 4.0 {
         return None;
     }
-    Some((fitted.drain(..).map(|(pose, _)| pose).collect(), radius))
+    Some((fitted.into_iter().map(|(pose, _)| pose).collect(), radius))
+}
+
+const BOX_SYMMETRIES: [[f64; 9]; 4] = [
+    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
+    [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+    [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0],
+];
+
+fn rotation_gap(a: &[f64; 9], b: &[f64; 9]) -> f64 {
+    let trace: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos()
+}
+
+fn direction_gap(a: &CameraPose, b: &CameraPose) -> f64 {
+    dot(&unit(&a.center()), &unit(&b.center()))
+        .clamp(-1.0, 1.0)
+        .acos()
+}
+
+fn prism_hypotheses(
+    base: &CameraPose,
+    outline: &Outline,
+    radius: V3,
+    init: Option<CameraPose>,
+    centered: V3,
+) -> Vec<(CameraPose, f64)> {
+    let mut found: Vec<_> = init
+        .iter()
+        .map(|p| fit_prism(p, outline, radius, 36))
+        .collect();
+    for elevation in [0.05_f64, 0.4, 0.75, 1.1, 1.42] {
+        for k in 0..5 {
+            let (s, c) = (k as f64 * PI / 5.0).sin_cos();
+            let direction = [s * elevation.cos(), elevation.sin(), c * elevation.cos()];
+            let mut pose = camera_from_center(base, direction, [0.0; 3], 0.0);
+            pose.t_w2c = centered;
+            found.push(fit_prism(&pose, outline, radius, 34));
+        }
+    }
+    found.retain(|(pose, error)| error.is_finite() && pose.t_w2c[2] > 0.0);
+    found.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let Some(best) = found.first().map(|f| f.1) else {
+        return vec![(base.clone(), f64::INFINITY)];
+    };
+    let mut kept: Vec<(CameraPose, f64)> = Vec::new();
+    for (pose, error) in found {
+        if error > best * 1.6 + 0.2 || kept.len() >= 4 {
+            break;
+        }
+        let duplicate = kept.iter().any(|(other, _)| {
+            BOX_SYMMETRIES
+                .iter()
+                .any(|s| rotation_gap(&other.r_w2c, &mul3(&pose.r_w2c, s)) < 0.08)
+        });
+        if !duplicate {
+            kept.push((pose, error));
+        }
+    }
+    kept.iter()
+        .flat_map(|(pose, error)| {
+            BOX_SYMMETRIES.iter().map(move |s| {
+                let mut copy = pose.clone();
+                copy.r_w2c = mul3(&pose.r_w2c, s);
+                (copy, *error)
+            })
+        })
+        .collect()
+}
+
+fn choose_sequence(hypotheses: &[Vec<(CameraPose, f64)>]) -> Vec<usize> {
+    let n = hypotheses.len();
+    let best: Vec<_> = hypotheses
+        .iter()
+        .map(|h| h.iter().map(|o| o.1).fold(f64::INFINITY, f64::min))
+        .collect();
+    let mut steps: Vec<_> = (1..n)
+        .filter_map(|i| {
+            let previous = hypotheses[i - 1].first()?;
+            hypotheses[i]
+                .iter()
+                .filter(|o| o.1 <= best[i])
+                .map(|o| direction_gap(&previous.0, &o.0))
+                .reduce(f64::min)
+        })
+        .collect();
+    let smooth = if steps.is_empty() {
+        0.0
+    } else {
+        0.6 * ((0.6 - percentile(&mut steps, 0.5)) / 0.3).clamp(0.0, 1.0)
+    };
+    let unary = |i: usize, k: usize| {
+        let gap = hypotheses[i][k].1 - best[i];
+        if gap.is_finite() {
+            gap
+        } else {
+            0.0
+        }
+    };
+    let mut cost: Vec<f64> = (0..hypotheses[0].len()).map(|k| unary(0, k)).collect();
+    let mut back: Vec<Vec<usize>> = vec![vec![]];
+    for i in 1..n {
+        let mut next = Vec::with_capacity(hypotheses[i].len());
+        let mut from = Vec::with_capacity(hypotheses[i].len());
+        for (k, (pose, _)) in hypotheses[i].iter().enumerate() {
+            let (j, c) = cost
+                .iter()
+                .enumerate()
+                .map(|(j, c)| {
+                    let gap = direction_gap(&hypotheses[i - 1][j].0, pose).min(1.0);
+                    (j, c + smooth * gap)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap_or((0, 0.0));
+            next.push(c + unary(i, k));
+            from.push(j);
+        }
+        cost = next;
+        back.push(from);
+    }
+    let mut k = (0..cost.len())
+        .min_by(|&a, &b| cost[a].total_cmp(&cost[b]))
+        .unwrap_or(0);
+    let mut choice = vec![0; n];
+    for i in (0..n).rev() {
+        choice[i] = k;
+        if i > 0 {
+            k = back[i][k];
+        }
+    }
+    choice
 }
 fn template(packet: &IngestedPacket, model: &SparseModel, frame: usize) -> Option<CameraPose> {
     let existing = model.poses.iter().find(|p| p.frame_idx == frame);
@@ -490,7 +603,13 @@ fn template(packet: &IngestedPacket, model: &SparseModel, frame: usize) -> Optio
     (pose.focal.is_finite() && pose.focal > 0.0).then_some(pose)
 }
 
-fn ring_poses(bases: &[CameraPose], outlines: &[Outline], elevation: f64) -> Vec<CameraPose> {
+fn ring_poses(
+    bases: &[CameraPose],
+    outlines: &[Outline],
+    elevations: &[f64],
+    phases: &[f64],
+    scaled: bool,
+) -> Vec<CameraPose> {
     let mut sizes: Vec<_> = outlines
         .iter()
         .zip(bases)
@@ -503,11 +622,15 @@ fn ring_poses(bases: &[CameraPose], outlines: &[Outline], elevation: f64) -> Vec
     bases
         .iter()
         .zip(outlines)
-        .zip(ring_phase(outlines))
-        .map(|((base, outline), phase)| {
+        .zip(elevations.iter().zip(phases))
+        .map(|((base, outline), (&elevation, &phase))| {
             let (sin, cos) = phase.sin_cos();
             let [w, h] = outline.extent();
-            let distance = (median * base.focal / w.max(h)).clamp(0.92, 1.08);
+            let distance = if scaled {
+                (median * base.focal / w.max(h)).clamp(0.92, 1.08)
+            } else {
+                1.0
+            };
             let radius = elevation.cos() * distance;
             let mut pose = camera_from_center(
                 base,
@@ -521,6 +644,85 @@ fn ring_poses(bases: &[CameraPose], outlines: &[Outline], elevation: f64) -> Vec
             pose
         })
         .collect()
+}
+
+fn arc_breaks(outlines: &[Outline]) -> Vec<usize> {
+    let jumps: Vec<f64> = outlines
+        .windows(2)
+        .map(|pair| {
+            let [a, b] = [&pair[0], &pair[1]];
+            let size = a.extent()[0].max(a.extent()[1]).max(1.0);
+            let shift = (b.centroid[0] - a.centroid[0]).hypot(b.centroid[1] - a.centroid[1]) / size;
+            let grow = (b.extent()[0].max(b.extent()[1]) / size).ln().abs();
+            let fill = (b.area as f64 / a.area.max(1) as f64).ln().abs();
+            shift + grow + 0.5 * fill
+        })
+        .collect();
+    if jumps.len() < 8 {
+        return vec![];
+    }
+    let mut sorted = jumps.clone();
+    let threshold = (5.0 * percentile(&mut sorted, 0.5)).max(0.25);
+    let mut order: Vec<_> = (0..jumps.len()).filter(|&i| jumps[i] > threshold).collect();
+    order.sort_unstable_by(|&a, &b| jumps[b].total_cmp(&jumps[a]));
+    let mut breaks: Vec<usize> = Vec::new();
+    for i in order {
+        let start = i + 1;
+        let fits = std::iter::once(0)
+            .chain(breaks.iter().copied())
+            .chain(std::iter::once(outlines.len()))
+            .all(|edge| start.abs_diff(edge) >= 4);
+        if fits && breaks.len() < 3 {
+            breaks.push(start);
+        }
+    }
+    breaks.sort_unstable();
+    breaks
+}
+
+fn ring_layouts(outlines: &[Outline]) -> Vec<(Vec<f64>, Vec<f64>)> {
+    let n = outlines.len();
+    let phase = ring_phase(outlines);
+    let mut layouts: Vec<_> = [
+        0.0, 0.08, 0.15, 0.25, 0.35, 0.5, 0.65, 0.8, 1.0, 1.25, -0.15, -0.32, -0.53, -0.75,
+    ]
+    .into_iter()
+    .map(|e| (vec![e; n], phase.clone()))
+    .collect();
+    let breaks = arc_breaks(outlines);
+    if breaks.is_empty() {
+        return layouts;
+    }
+    let edges: Vec<_> = std::iter::once(0)
+        .chain(breaks)
+        .chain(std::iter::once(n))
+        .collect();
+    let rings = edges.len() - 1;
+    let mut phases = vec![0.0; n];
+    for range in edges.windows(2) {
+        for (i, p) in (range[0]..range[1]).zip(ring_phase(&outlines[range[0]..range[1]])) {
+            phases[i] = p;
+        }
+    }
+    let levels = [0.22, 0.42, 0.65, 0.9];
+    for mask in 0_u32..16 {
+        if mask.count_ones() as usize != rings {
+            continue;
+        }
+        let chosen: Vec<f64> = (0..4)
+            .filter(|k| mask >> k & 1 == 1)
+            .map(|k| levels[k])
+            .collect();
+        for descending in [false, true] {
+            let mut elevations = vec![0.0; n];
+            for (r, range) in edges.windows(2).enumerate() {
+                let level = chosen[if descending { rings - 1 - r } else { r }];
+                elevations[range[0]..range[1]].fill(level);
+            }
+            layouts.push((elevations, phases.clone()));
+        }
+    }
+    layouts
 }
 
 struct Frontier {
@@ -578,40 +780,120 @@ fn angle_pairs(count: usize, i: usize) -> Vec<usize> {
     near
 }
 
-fn align_initial(poses: &mut [CameraPose], bases: &[CameraPose]) {
-    let Some(anchor) = bases.iter().position(|p| p.registered) else {
-        return;
-    };
-    let reference = bases[anchor].center();
-    let origin = poses[anchor].center();
-    let rotation = mul3(&tr3(&bases[anchor].r_w2c), &poses[anchor].r_w2c);
-    let mut ratios: Vec<_> = poses
+fn similarity(from: &[V3], to: &[V3]) -> Option<(M3, f64, V3)> {
+    let n = from.len() as f64;
+    let mean = |v: &[V3]| v.iter().fold([0.0; 3], |a, p| add(&a, p, 1.0 / n));
+    let (mx, my) = (mean(from), mean(to));
+    let mut m = [[0.0; 3]; 3];
+    let mut spread = 0.0;
+    for (x, y) in from.iter().zip(to) {
+        let x = sub(x, &mx);
+        let y = sub(y, &my);
+        spread += dot(&x, &x);
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += x[i] * y[j];
+            }
+        }
+    }
+    let n4 = vec![
+        vec![
+            m[0][0] + m[1][1] + m[2][2],
+            m[1][2] - m[2][1],
+            m[2][0] - m[0][2],
+            m[0][1] - m[1][0],
+        ],
+        vec![
+            m[1][2] - m[2][1],
+            m[0][0] - m[1][1] - m[2][2],
+            m[0][1] + m[1][0],
+            m[2][0] + m[0][2],
+        ],
+        vec![
+            m[2][0] - m[0][2],
+            m[0][1] + m[1][0],
+            -m[0][0] + m[1][1] - m[2][2],
+            m[1][2] + m[2][1],
+        ],
+        vec![
+            m[0][1] - m[1][0],
+            m[2][0] + m[0][2],
+            m[1][2] + m[2][1],
+            -m[0][0] - m[1][1] + m[2][2],
+        ],
+    ];
+    let (values, vectors) = crate::linalg::sym_eig(&n4);
+    let q = vectors.last()?;
+    if !(spread > 1e-12) || !values.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    let r = [
+        w * w + x * x - y * y - z * z,
+        2.0 * (x * y - w * z),
+        2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z),
+        w * w - x * x + y * y - z * z,
+        2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y),
+        2.0 * (y * z + w * x),
+        w * w - x * x - y * y + z * z,
+    ];
+    let scale = from
         .iter()
-        .zip(bases)
-        .filter_map(|(pose, verified)| {
-            let length = norm(&sub(&pose.center(), &origin));
-            (verified.registered && length > 1e-5)
-                .then(|| norm(&sub(&verified.center(), &reference)) / length)
+        .zip(to)
+        .map(|(x, y)| dot(&sub(y, &my), &mv3(&r, &sub(x, &mx))))
+        .sum::<f64>()
+        / spread;
+    let shift = add(&my, &mv3(&r, &mx), -scale);
+    (scale.is_finite() && scale > 1e-9).then_some((r, scale, shift))
+}
+
+fn align_initial(poses: &mut [CameraPose], bases: &[CameraPose]) {
+    let anchors: Vec<_> = (0..poses.len()).filter(|&i| bases[i].registered).collect();
+    if anchors.is_empty() {
+        return;
+    }
+    let fitted = (anchors.len() >= 3)
+        .then(|| {
+            let from: Vec<_> = anchors.iter().map(|&i| poses[i].center()).collect();
+            let to: Vec<_> = anchors.iter().map(|&i| bases[i].center()).collect();
+            similarity(&from, &to)
         })
-        .filter(|r| *r > 1e-6 && r.is_finite())
-        .collect();
-    let scale = if ratios.is_empty() {
-        1.0
-    } else {
-        percentile(&mut ratios, 0.5)
-    };
+        .flatten();
+    let (rotation, scale, shift) = fitted.unwrap_or_else(|| {
+        let anchor = anchors[0];
+        let reference = bases[anchor].center();
+        let origin = poses[anchor].center();
+        let rotation = mul3(&tr3(&bases[anchor].r_w2c), &poses[anchor].r_w2c);
+        let mut ratios: Vec<_> = anchors
+            .iter()
+            .filter_map(|&i| {
+                let length = norm(&sub(&poses[i].center(), &origin));
+                (length > 1e-5).then(|| norm(&sub(&bases[i].center(), &reference)) / length)
+            })
+            .filter(|r| *r > 1e-6 && r.is_finite())
+            .collect();
+        let scale = if ratios.is_empty() {
+            1.0
+        } else {
+            percentile(&mut ratios, 0.5)
+        };
+        (
+            rotation,
+            scale,
+            add(&reference, &mv3(&rotation, &origin), -scale),
+        )
+    });
     for (pose, verified) in poses.iter_mut().zip(bases) {
         if verified.registered {
             *pose = verified.clone();
             continue;
         }
-        let position = add(
-            &reference,
-            &mv3(&rotation, &sub(&pose.center(), &origin)),
-            scale,
-        );
+        let position = add(&shift, &mv3(&rotation, &pose.center()), scale);
         pose.r_w2c = mul3(&pose.r_w2c, &tr3(&rotation));
         pose.t_w2c = mv3(&pose.r_w2c, &position).map(|v| -v);
+        pose.registered = true;
     }
 }
 
@@ -709,7 +991,6 @@ fn initial_poses(outlines: &[Outline], bases: &[CameraPose]) -> (Vec<CameraPose>
             return (poses, true);
         }
     }
-    let mut best = ring_poses(bases, outlines, 0.0);
     let frontiers: Vec<_> = bases
         .iter()
         .zip(outlines)
@@ -718,22 +999,47 @@ fn initial_poses(outlines: &[Outline], bases: &[CameraPose]) -> (Vec<CameraPose>
             middle: camera_ray(p, o.centroid),
         })
         .collect();
-    let mut lowest = f64::INFINITY;
-    for elevation in [0.0, 0.15, -0.15, 0.32, -0.32, 0.53, -0.53, 0.75, -0.75] {
-        let poses = ring_poses(bases, outlines, elevation);
-        let mut score = 0.0;
-        for i in 0..poses.len() {
-            for j in angle_pairs(poses.len(), i) {
-                score += tangent_error(&poses[i], &poses[j], &frontiers[i], &frontiers[j])
-                    .unwrap_or(0.045);
+    let scored: Vec<_> = ring_layouts(outlines)
+        .into_iter()
+        .flat_map(|layout| [(layout.clone(), false), (layout, true)])
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|((elevations, phases), scaled)| {
+            let poses = ring_poses(bases, outlines, &elevations, &phases, scaled);
+            let mut errors = Vec::new();
+            for i in 0..poses.len() {
+                for j in angle_pairs(poses.len(), i) {
+                    errors.push(
+                        tangent_error(&poses[i], &poses[j], &frontiers[i], &frontiers[j])
+                            .unwrap_or(0.045),
+                    );
+                }
             }
-        }
-        score += poses.len() as f64 * 0.015 * elevation.abs();
-        if score < lowest {
-            best = poses;
-            lowest = score;
-        }
-    }
+            let tilt = elevations.iter().fold(0.0_f64, |m, e| m.max(e.abs()));
+            (errors, tilt + f64::from(u8::from(scaled)) * 1e-9, poses)
+        })
+        .collect();
+    let Some(best) = scored
+        .iter()
+        .min_by(|a, b| a.0.iter().sum::<f64>().total_cmp(&b.0.iter().sum::<f64>()))
+        .map(|s| s.0.clone())
+    else {
+        return (bases.to_vec(), false);
+    };
+    let Some((_, _, mut best)) = scored
+        .into_iter()
+        .filter(|s| {
+            let count = best.len().max(1) as f64;
+            let gaps: Vec<_> = s.0.iter().zip(&best).map(|(a, b)| a - b).collect();
+            let mean = gaps.iter().sum::<f64>() / count;
+            let spread = (gaps.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / count).sqrt();
+            let level = best.iter().sum::<f64>() / count;
+            mean <= (2.0 * spread / count.sqrt()).max(0.25 * level) + 1e-12
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return (bases.to_vec(), false);
+    };
     align_initial(&mut best, bases);
     (best, false)
 }
@@ -745,7 +1051,7 @@ struct MaskField {
 }
 
 impl MaskField {
-    fn new(mask: &MaskImage, outline: &Outline, repair: bool) -> Self {
+    fn new(mask: &MaskImage, outline: &Outline, repair: bool, thin_margin: f64) -> Self {
         let padding = 9;
         let first = outline.min.map(|v| v as i32 - padding);
         let size =
@@ -838,6 +1144,30 @@ impl MaskField {
         for (d, b) in distance.iter_mut().zip(bits) {
             if !b {
                 *d = -*d;
+            }
+        }
+        if thin_margin > 0.0 {
+            let reach = 5;
+            let mut rows = vec![0_i16; distance.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    rows[y * w + x] = (x.saturating_sub(reach)..=(x + reach).min(w - 1))
+                        .map(|k| distance[y * w + k].max(0))
+                        .max()
+                        .unwrap_or(0);
+                }
+            }
+            let add = (thin_margin * 8.0).round() as i16;
+            for y in 0..h {
+                for x in 0..w {
+                    let thickest = (y.saturating_sub(reach)..=(y + reach).min(h - 1))
+                        .map(|k| rows[k * w + x])
+                        .max()
+                        .unwrap_or(0);
+                    if thickest > 0 && thickest < 24 {
+                        distance[y * w + x] += add;
+                    }
+                }
             }
         }
         Self {
@@ -968,9 +1298,9 @@ impl Carver<'_> {
     }
 
     fn tighten(&self, center: V3, radius: f64) -> (V3, f64) {
-        let resolution = 32;
+        let resolution = 64;
         let spacing = 2.0 * radius / resolution as f64;
-        let reach = 1.225 * spacing;
+        let reach = 1.6 * spacing;
         let occupied: Vec<_> = (0..resolution * resolution * resolution)
             .into_par_iter()
             .filter_map(|i| {
@@ -1003,11 +1333,40 @@ impl Carver<'_> {
             }
         }
         let extent = sub(&hi, &lo).into_iter().fold(0.0, f64::max) * 0.5 + 0.85 * spacing;
-        if extent < radius {
-            (std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5), extent)
+        let middle = std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5);
+        if extent < radius && self.covers(middle, extent) {
+            (middle, extent)
         } else {
             (center, radius)
         }
+    }
+
+    fn covers(&self, center: V3, radius: f64) -> bool {
+        let clipped = self
+            .views
+            .iter()
+            .filter(|view| {
+                let mut lo = [f64::INFINITY; 2];
+                let mut hi = [f64::NEG_INFINITY; 2];
+                for corner in CORNERS {
+                    let point = std::array::from_fn(|k| {
+                        center[k] + if corner[k] == 0 { -radius } else { radius }
+                    });
+                    let Some(q) = view.pose.project(&point) else {
+                        return true;
+                    };
+                    for k in 0..2 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                }
+                (0..2).any(|k| {
+                    lo[k] > view.outline.min[k] as f64 - 1.0
+                        || hi[k] < view.outline.max[k] as f64 + 1.0
+                })
+            })
+            .count();
+        clipped <= self.votes
     }
 }
 
@@ -1195,7 +1554,39 @@ fn raster_triangle(raster: &mut [bool], w: usize, h: usize, p: [V2; 3]) {
     }
 }
 
-fn measured_iou(view: &CarveView<'_>, surface: &[SurfaceCell], faces: &[[u32; 3]]) -> f64 {
+fn audit(views: &[CarveView<'_>], surface: &[SurfaceCell], center: V3) -> (f64, usize) {
+    let stride = (surface.len() / 4000).max(1);
+    let samples: Vec<_> = surface.iter().step_by(stride).collect();
+    let needed = (views.len() * 4).div_ceil(5);
+    let supported = samples
+        .par_iter()
+        .filter(|cell| {
+            views
+                .iter()
+                .filter(|view| {
+                    view.pose
+                        .project(&cell.xyz)
+                        .is_some_and(|[u, v]| view.field.at(u, v) + view.tolerance >= -1.0)
+                })
+                .count()
+                >= needed
+        })
+        .count();
+    let framed = views
+        .iter()
+        .filter(|view| {
+            view.pose.project(&center).is_some_and(|[u, v]| {
+                u >= 0.0
+                    && v >= 0.0
+                    && u < f64::from(view.mask.width)
+                    && v < f64::from(view.mask.height)
+            })
+        })
+        .count();
+    (supported as f64 / samples.len().max(1) as f64, framed)
+}
+
+fn measured_iou(view: &CarveView<'_>, surface: &[SurfaceCell], faces: &[[u32; 3]]) -> (f64, f64) {
     let skip = if view.mask.width.max(view.mask.height) > 700 {
         2
     } else {
@@ -1219,16 +1610,22 @@ fn measured_iou(view: &CarveView<'_>, surface: &[SurfaceCell], faces: &[[u32; 3]
             raster_triangle(&mut raster, w, h, [a, b, c]);
         }
     }
-    let mut intersection = 0;
-    let mut union = 0;
+    let mut raw = [0_usize; 2];
+    let mut repaired = [0_usize; 2];
     for (i, predicted) in raster.into_iter().enumerate() {
-        let observed = view
-            .mask
-            .is_foreground(((i % w) * skip) as i64, ((i / w) * skip) as i64);
-        intersection += usize::from(predicted && observed);
-        union += usize::from(predicted || observed);
+        let x = (i % w) * skip;
+        let y = (i / w) * skip;
+        let observed = view.mask.is_foreground(x as i64, y as i64);
+        raw[0] += usize::from(predicted && observed);
+        raw[1] += usize::from(predicted || observed);
+        let filled = view.field.at(x as f64, y as f64) >= 0.0;
+        repaired[0] += usize::from(predicted && filled);
+        repaired[1] += usize::from(predicted || filled);
     }
-    intersection as f64 / union.max(1) as f64
+    (
+        raw[0] as f64 / raw[1].max(1) as f64,
+        repaired[0] as f64 / repaired[1].max(1) as f64,
+    )
 }
 
 struct CoarseProjection {
@@ -1485,6 +1882,109 @@ fn fuse(dense: &DenseCloud, hull: &mut DenseCloud, carver: &Carver<'_>) {
     }
 }
 
+fn carve(
+    views: &[CarveView<'_>],
+    center: V3,
+    radius: f64,
+    votes: usize,
+) -> (V3, f64, Vec<SurfaceCell>) {
+    let mut carver = Carver {
+        views,
+        origin: center.map(|v| v - radius),
+        step: radius * 2.0 / GRID as f64,
+        votes,
+    };
+    let (carve_center, carve_radius) = carver.tighten(center, radius);
+    carver.origin = carve_center.map(|v| v - carve_radius);
+    carver.step = carve_radius * 2.0 / GRID as f64;
+    let initial = 16;
+    let step = GRID / initial;
+    let surface = (0..initial * initial * initial)
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let grid = [
+                i % initial * step,
+                i / initial % initial * step,
+                i / initial / initial * step,
+            ];
+            let mut surface = Vec::new();
+            refine_octree(&carver, grid, step, &mut HashMap::new(), &mut surface);
+            surface
+        })
+        .collect();
+    (carver.origin, carver.step, surface)
+}
+
+fn refine_rims(views: &mut [CarveView<'_>], locked: &[bool], surface: &[SurfaceCell]) -> bool {
+    let stride = (surface.len() / 60_000).max(1);
+    let samples: Vec<_> = surface.iter().step_by(stride).collect();
+    let moved: usize = views
+        .par_iter_mut()
+        .zip(locked)
+        .map(|(view, &locked)| {
+            if locked {
+                return 0;
+            }
+            let base = view.pose.clone();
+            let eye = base.center();
+            let mut rim: Vec<V3> = samples
+                .iter()
+                .filter(|c| dot(&c.normal, &unit(&sub(&c.xyz, &eye))).abs() < 0.12)
+                .filter(|c| {
+                    base.project(&c.xyz)
+                        .is_some_and(|[u, v]| view.field.at(u, v).abs() < 6.0)
+                })
+                .map(|c| c.xyz)
+                .collect();
+            if rim.len() < 40 {
+                return 0;
+            }
+            let keep = (rim.len() / 500).max(1);
+            rim = rim.into_iter().step_by(keep).collect();
+            let middle = rim
+                .iter()
+                .fold([0.0; 3], |a, p| add(&a, p, 1.0 / rim.len() as f64));
+            let depth = base.to_camera(&middle)[2].max(1e-9);
+            let [w, h] = view.outline.extent();
+            let reach = 0.5 * w.max(h);
+            let units = [
+                1.0 / base.focal,
+                1.0 / base.focal,
+                1.0 / base.focal,
+                depth / base.focal,
+                depth / base.focal,
+                depth / reach,
+            ];
+            let tolerance = view.tolerance;
+            let field = &view.field;
+            let residual = |x: &[f64]| {
+                let delta: Vec<_> = x.iter().zip(units).map(|(a, b)| a * b).collect();
+                let pose = adjust_pose(&base, &delta);
+                let mut r: Vec<_> = rim
+                    .iter()
+                    .map(|p| {
+                        let e = pose
+                            .project(p)
+                            .map_or(-12.0, |[u, v]| field.at(u, v) + tolerance);
+                        e / (1.0 + (e / 3.0).abs()).sqrt()
+                    })
+                    .collect();
+                r.extend(x.iter().map(|v| 0.3 * v));
+                r
+            };
+            let start: f64 = residual(&[0.0; 6]).iter().map(|v| v * v).sum();
+            let (x, cost) = lm_small(&[0.0; 6], &residual, 15);
+            if !(cost < start * 0.98) || x.iter().any(|v| !v.is_finite() || v.abs() > 25.0) {
+                return 0;
+            }
+            let delta: Vec<_> = x.iter().zip(units).map(|(a, b)| a * b).collect();
+            view.pose = adjust_pose(&base, &delta);
+            1
+        })
+        .sum();
+    moved > 0
+}
+
 pub fn solve_silhouette_poses_and_hull(
     packet: &IngestedPacket,
     model: &mut SparseModel,
@@ -1503,7 +2003,7 @@ pub fn solve_silhouette_poses_and_hull(
         return Ok(None);
     }
     let registered = bases.iter().filter(|p| p.registered).count();
-    let recover = registered * 5 < outlines.len() * 3;
+    let recover = registered < outlines.len();
     let (mut poses, cautious) = if recover {
         initial_poses(&outlines, &bases)
     } else {
@@ -1520,14 +2020,8 @@ pub fn solve_silhouette_poses_and_hull(
                 return None;
             }
             let mask = packet.masks[outline.frame].as_ref()?;
-            let field = MaskField::new(mask, outline, cautious);
-            let tolerance = if cautious {
-                1.6
-            } else if recover {
-                0.25
-            } else {
-                0.0
-            };
+            let field = MaskField::new(mask, outline, cautious, 0.8);
+            let tolerance = if cautious { 1.0 } else { 0.25 };
             Some(CarveView {
                 pose,
                 outline,
@@ -1568,46 +2062,56 @@ pub fn solve_silhouette_poses_and_hull(
         };
         order.push(views.swap_remove(index));
     }
-    let views = order;
+    let mut views = order;
     let votes = if views.len() >= 9 {
-        (views.len() / if cautious { 13 } else { 35 }).clamp(1, 5)
+        (views.len() / if cautious { 27 } else { 35 }).clamp(1, 5)
     } else {
         0
     };
-    let mut carver = Carver {
+    let mut carved = carve(&views, center, radius, votes);
+    if recover {
+        let locked: Vec<_> = views
+            .iter()
+            .map(|v| {
+                bases
+                    .iter()
+                    .any(|b| b.registered && b.frame_idx == v.pose.frame_idx)
+            })
+            .collect();
+        if refine_rims(&mut views, &locked, &carved.2) {
+            carved = carve(&views, center, radius, votes);
+        }
+    }
+    let (origin_grid, size, surface) = carved;
+    let carver = Carver {
         views: &views,
-        origin: center.map(|v| v - radius),
-        step: radius * 2.0 / GRID as f64,
+        origin: origin_grid,
+        step: size,
         votes,
     };
-    let (carve_center, carve_radius) = carver.tighten(center, radius);
-    let size = carve_radius * 2.0 / GRID as f64;
-    carver.origin = carve_center.map(|v| v - carve_radius);
-    carver.step = size;
-    let initial = 16;
-    let step = GRID / initial;
-    let surface: Vec<_> = (0..initial * initial * initial)
-        .into_par_iter()
-        .flat_map_iter(|i| {
-            let grid = [
-                i % initial * step,
-                i / initial % initial * step,
-                i / initial / initial * step,
-            ];
-            let mut surface = Vec::new();
-            refine_octree(&carver, grid, step, &mut HashMap::new(), &mut surface);
-            surface
-        })
-        .collect();
     if surface.is_empty() {
         return Ok(None);
     }
     let faces = surface_faces(&surface);
-    let silhouette_iou = views
+    let per_view: Vec<_> = views
         .par_iter()
         .map(|v| measured_iou(v, &surface, &faces))
-        .sum::<f64>()
-        / views.len() as f64;
+        .collect();
+    let (supported, framed) = audit(&views, &surface, center);
+    if framed * 2 < views.len() {
+        return Ok(None);
+    }
+    model.notes.push(format!(
+        "hull audit: {:.1}% of sampled vertices project into the foreground of at least 80% of {} views; hull center inside {}/{} view frustums; silhouette IoU {:.4} raw, {:.4} against hole-repaired masks",
+        100.0 * supported,
+        views.len(),
+        framed,
+        views.len(),
+        per_view.iter().map(|v| v.0).sum::<f64>() / views.len() as f64,
+        per_view.iter().map(|v| v.1).sum::<f64>() / views.len() as f64,
+    ));
+    let per_view: Vec<_> = per_view.into_iter().map(|v| v.0).collect();
+    let silhouette_iou = per_view.iter().sum::<f64>() / views.len() as f64;
     let mut cloud = surface_cloud(packet, &views, &surface, faces, size);
     if let Some(dense) = dense {
         if registered > 0 {
