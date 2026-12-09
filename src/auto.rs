@@ -210,7 +210,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         controls: None,
         dimensions: (!dimensions.is_empty()).then_some(dimensions),
         elements: (!elements.is_empty()).then_some(elements),
-        measurement_protocol: (specimen && geometry_kind == "dense MVS" && geometry.is_some()).then(|| "specimen-envelope".to_string()),
+        measurement_protocol: (specimen && geometry.is_some()).then(|| "specimen-envelope".to_string()),
         geometry,
         cost: Some(st.cost()),
         full_optical: Some(packet.full_optical || specimen),

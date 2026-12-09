@@ -3,7 +3,7 @@ use sight::auto_types::{
     Track3D,
 };
 use sight::dense::reconstruct_dense;
-use sight::geom::{cross, dot, mv3, norm, sub, tr3, unit, V3};
+use sight::geom::{add, cross, dot, mul3, mv3, norm, rodrigues, sub, tr3, unit, V3};
 use sight::hull::solve_silhouette_poses_and_hull;
 use sight::image::{load, save_png, Img};
 use std::f64::consts::TAU;
@@ -258,6 +258,132 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn rotation_degrees(a: &CameraPose, b: &CameraPose) -> f64 {
+    let trace: f64 = a.r_w2c.iter().zip(&b.r_w2c).map(|(x, y)| x * y).sum();
+    ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+#[test]
+fn partially_registered_orbit_aligns_recovered_views_to_sfm_frame() {
+    let radius = 0.115;
+    let (packet, truth) = masked_ring(36, |_| 0.0, |c, d| sphere_hit(c, d, radius));
+    let scale = 2.3;
+    let turn = rodrigues(&[0.31, -0.82, 0.47]);
+    let shift = [0.4, -1.1, 2.7];
+    let moved: Vec<_> = truth
+        .poses
+        .iter()
+        .map(|p| {
+            let center = add(&shift, &mv3(&turn, &p.center()), scale);
+            let r_w2c = mul3(&p.r_w2c, &tr3(&turn));
+            CameraPose {
+                t_w2c: mv3(&r_w2c, &center).map(|v| -v),
+                r_w2c,
+                ..p.clone()
+            }
+        })
+        .collect();
+    let missing = [5, 6, 7, 19, 20, 31, 32];
+    let mut estimated = SparseModel {
+        poses: moved
+            .iter()
+            .map(|p| {
+                if missing.contains(&p.frame_idx) {
+                    CameraPose {
+                        frame_idx: p.frame_idx,
+                        id: p.id.clone(),
+                        focal: p.focal,
+                        cx: p.cx,
+                        cy: p.cy,
+                        ..CameraPose::default()
+                    }
+                } else {
+                    p.clone()
+                }
+            })
+            .collect(),
+        ..SparseModel::default()
+    };
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(estimated.registered_count(), moved.len());
+    for (result, expected) in estimated.poses.iter().zip(&moved) {
+        let center_error = norm(&sub(&result.center(), &expected.center())) / scale;
+        let degrees = rotation_degrees(result, expected);
+        if missing.contains(&result.frame_idx) {
+            assert!(
+                center_error < 0.02 && degrees < 1.5,
+                "{}: {center_error}, {degrees}",
+                result.frame_idx
+            );
+        } else {
+            assert!(
+                center_error < 1e-9 && degrees < 1e-6,
+                "{}: {center_error}, {degrees}",
+                result.frame_idx
+            );
+        }
+    }
+    assert!(hull.silhouette_iou > 0.95, "{}", hull.silhouette_iou);
+    assert!(estimated
+        .notes
+        .iter()
+        .any(|n| n.starts_with("hull audit: 100.0%")));
+}
+
+#[test]
+fn silhouette_only_tilted_orbit_keeps_its_elevation() {
+    let tilt: f64 = 0.55;
+    let (packet, expected) = masked_ring(36, |_| tilt, |c, d| box_hit(c, d, [0.07, 0.13, 0.05]));
+    let mut estimated = SparseModel {
+        poses: expected
+            .poses
+            .iter()
+            .map(|p| CameraPose {
+                frame_idx: p.frame_idx,
+                id: p.id.clone(),
+                focal: p.focal,
+                cx: p.cx,
+                cy: p.cy,
+                ..CameraPose::default()
+            })
+            .collect(),
+        ..SparseModel::default()
+    };
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(estimated.registered_count(), expected.poses.len());
+    let centers: Vec<_> = estimated.poses.iter().map(|p| p.center()).collect();
+    let mut normal = [0.0; 3];
+    for k in 0..centers.len() {
+        let a = sub(&centers[k], &centers[0]);
+        let b = sub(&centers[(k + 9) % centers.len()], &centers[0]);
+        let n = cross(&a, &b);
+        let n = if dot(&n, &normal) < 0.0 {
+            n.map(|v| -v)
+        } else {
+            n
+        };
+        normal = add(&normal, &n, 1.0);
+    }
+    let normal = unit(&normal);
+    let mut elevations: Vec<_> = estimated
+        .poses
+        .iter()
+        .map(|p| dot(&row_of(&p.r_w2c, 2), &normal).abs().asin())
+        .collect();
+    elevations.sort_unstable_by(f64::total_cmp);
+    let median = elevations[elevations.len() / 2];
+    assert!((median - tilt).abs() < 0.1, "{median}");
+    assert!(hull.silhouette_iou > 0.9, "{}", hull.silhouette_iou);
+}
+
+fn row_of(m: &[f64; 9], k: usize) -> V3 {
+    [m[3 * k], m[3 * k + 1], m[3 * k + 2]]
 }
 
 #[test]
