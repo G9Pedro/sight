@@ -1,6 +1,7 @@
 pub mod auto;
 pub mod auto_types;
 pub mod ba;
+pub mod blueprint;
 pub mod cli;
 pub mod connect;
 pub mod dense;
