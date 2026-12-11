@@ -337,7 +337,14 @@ pub fn look(sc: &Scene, scene_path: &str, view: &str, at: Option<[f64; 2]>, radi
         "marks": marks,
         "read": "Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.",
         "next": match at {
-            None => format!("zoom where you will pick: sight look {scene_path} {view} X,Y --r 30"),
+            None => {
+                let lower = scene_path.to_lowercase();
+                if [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
+                    format!("zoom where you will pick: sight look {scene_path} X,Y --r 30")
+                } else {
+                    format!("zoom where you will pick: sight look {scene_path} {view} X,Y --r 30")
+                }
+            }
             Some(_) => format!("pick what you read: sight pick {scene_path} <name>@{view}=X,Y"),
         }
     }))

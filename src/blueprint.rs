@@ -507,7 +507,7 @@ fn collect_scale_priors(sc: &Scene) -> String {
     }
     for r in &sc.rects {
         let nm = r.name.as_deref().unwrap_or("rect");
-        parts.push(format!("{nm}={}x{}", format_length_val(&r.width), format_length_val(&r.height)));
+        parts.push(format!("{nm}={} x {}", format_length_val(&r.width), format_length_val(&r.height)));
     }
     if !sc.control.is_empty() {
         parts.push(format!("{} control", sc.control.len()));
@@ -1243,13 +1243,21 @@ pub fn render_svg(
     let line1 = format!("RES {} x {} px | HFOV {fov_s} | TILT {tilt_s}", fw.round() as i64, fh.round() as i64);
     let line2 = format!("RMS {rms_s} | OBS {pick_count} | OCCLUDED {occ_count} | CIRCLES {circles_drawn}");
     let priors_s = collect_scale_priors(sc);
-    let line3 = format!("SCALE PRIORS: {priors_s}");
+    let line3_raw = format!("SCALE PRIORS: {priors_s}");
     let line4 = format!("GRID {} px | VEC {}x | THEME {}", step.round() as i64, f1(opts.vec_scale), opts.theme.as_str().to_uppercase());
-    let max_chars = [title.chars().count(), line1.chars().count(), line2.chars().count(), line3.chars().count(), line4.chars().count()]
+    let max_chars = [title.chars().count(), line1.chars().count(), line2.chars().count(), line3_raw.chars().count(), line4.chars().count()]
         .into_iter()
         .max()
         .unwrap_or(32);
-    let hud_w = ((max_chars as f64 * 6.5 + 24.0).clamp(250.0, 480.0)).min((fw - 24.0).max(160.0));
+    let hud_w = ((max_chars as f64 * 6.5 + 24.0).clamp(250.0, 520.0)).min((fw - 24.0).max(160.0));
+    let max_line3 = ((hud_w - 22.0) / 6.2).floor().max(20.0) as usize;
+    let line3 = if line3_raw.chars().count() > max_line3 {
+        let mut s: String = line3_raw.chars().take(max_line3.saturating_sub(3)).collect();
+        s.push_str("...");
+        s
+    } else {
+        line3_raw
+    };
     let hud_h = 98.0_f64.min((fh - 24.0).max(76.0));
     let hx = (fw - hud_w - 14.0).max(12.0);
     let hy = (fh - hud_h - 14.0).max(12.0);

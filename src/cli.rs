@@ -42,11 +42,11 @@ JSON is already a scene.
   sight right <scene> A B C [--3d]                     right angle at B (plan or --3d)
   sight parallel <scene> A B C D [--sigma DEG]         AB parallel to CD, in plan
   sight equal <scene> A B C D [--sigma M]              |AB| = |CD|
-  sight plane <scene> <through> <along1> <along2> P... vertical plane (a wall) through points
+  sight plane <scene> <through-pt> <along-pt1> <along-pt2> P... vertical plane (wall) through point names
   sight horizon <scene> <view> X,Y X,Y ...             the sea-level or flat horizon
   sight measure <scene> <kind> A [B [C]] [--name N] [--truth M]
         kinds: distance, plan, rise, z, x, y, diameter, angle, angle3d
-  sight rm <scene> <point|pick|view|circle|cylinder|shadow|curve|bay|bar|rect|coplanar|level|measure> <name>
+  sight rm <scene> <point|pick|view|circle|cylinder|shadow|curve|bay|plane|bar|rect|coplanar|level|measure> <name>
   sight look <scene|frame> [view] [X,Y|pt...]          pixel grid, residuals, --plate, or --svg blueprint
         [--r PX] [--plate] [--out path] [--svg [path]] [--theme dark|light] [--embed-image]
   sight overlay <scene> [view] [--out path]            reprojection crosses, error vectors, circles,
@@ -513,6 +513,9 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
                 "bay" => {
                     sc.bays.retain(|b| b.name.as_deref() != Some(name));
                 }
+                "plane" => {
+                    sc.planes.retain(|p| p.name.as_deref() != Some(name) && p.through != name);
+                }
                 "level" => {
                     sc.level.shift_remove(name);
                 }
@@ -520,7 +523,7 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
                 "rect" => sc.rects.retain(|r| r.name.as_deref() != Some(name)),
                 "coplanar" => sc.coplanar.retain(|c| c.name.as_deref() != Some(name)),
                 "measure" => sc.measures.retain(|m| m.label() != name),
-                _ => return Err("rm kinds: point, pick, view, circle, cylinder, shadow, curve, bay, level, bar, rect, coplanar, measure".into()),
+                _ => return Err("rm kinds: point, pick, view, circle, cylinder, shadow, curve, bay, plane, level, bar, rect, coplanar, measure".into()),
             }
             Ok(format!("removed {kind} {name}"))
         }
@@ -606,6 +609,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn run(argv: Vec<String>) -> R<Value> {
     if matches!(argv.first().map(|s| s.as_str()), Some("--version" | "-V" | "version")) {
         println!("sight {VERSION}");
+        return Ok(Value::Null);
+    }
+    if argv.iter().any(|s| s == "--help" || s == "-h") {
+        print!("{HELP}");
         return Ok(Value::Null);
     }
     let a = parse(&argv);

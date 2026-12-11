@@ -249,8 +249,8 @@ fn published_industrial_rail_aerospace_priors_resolve_accurately() {
         ("jersey-barrier-32in", "height", 0.813, 0.02, "standard"),
         ("jersey-barrier-32in", "width", 0.610, 0.02, "standard"),
         ("jersey-barrier-32in", "length", 3.048, 0.02, "standard"),
-        ("parking-stall-us", "width", 2.743, 0.15, "typical"),
-        ("parking-stall-us", "length", 5.486, 0.15, "typical"),
+        ("parking-stall-9x18", "width", 2.743, 0.12, "typical"),
+        ("parking-stall-9x18", "length", 5.486, 0.12, "typical"),
     ];
 
     for &(id, dim, expected_m, expected_sigma, expected_basis) in cases {
