@@ -193,7 +193,8 @@ fn cost_of(c: &Compiled, prob: &Problem, p: &[f64]) -> f64 {
 
 fn one_view_start(sc: &Scene, c: &Compiled, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, seed: usize, like: &Start) -> Option<(Start, f64)> {
     let n = c.n();
-    let whole: Vec<usize> = (0..c.nv()).filter(|v| c.seen[*v].len() == n).collect();
+    let picked_n = n - c.unpicked.len();
+    let whole: Vec<usize> = (0..c.nv()).filter(|v| c.seen[*v].len() == picked_n).collect();
     let v0 = if whole.contains(&seed) { seed } else { *whole.first()? };
     let name = &c.views[v0];
     let mut view = sc.views[name].clone();
@@ -209,6 +210,11 @@ fn one_view_start(sc: &Scene, c: &Compiled, sizes: &IndexMap<String, [f64; 2]>, 
     for circ in sub.circles.values_mut() {
         circ.rim.retain(|k, _| k == name);
     }
+    sub.shadows.retain(|s| s.view == *name);
+    for cy in sub.cylinders.values_mut() {
+        cy.limbs.retain(|k, _| k == name);
+    }
+    sub.cylinders.retain(|_, cy| !cy.limbs.is_empty());
     let one = fit(&sub, sizes, priors, true, None).ok()?;
     let cam0 = one.prob.cam(&one.c, &one.p, 0);
     let x: Vec<V3> = c.refs.iter().map(|nm| one.c.ref_index.get(nm).map(|r| one.prob.at(&one.p, *r))).collect::<Option<Vec<_>>>()?;
@@ -376,10 +382,14 @@ fn reseed_circles(c: &Compiled, prob: &Problem, p: &[f64]) -> Vec<f64> {
 fn warm_start(c: &Compiled, state: &State, like: &Start) -> Option<Start> {
     let cams: Vec<Camera> = c.views.iter().map(|v| state.cameras.get(v).copied()).collect::<Option<Vec<_>>>()?;
     let dz = if c.abs_z { 0.0 } else { state.positions.get(&c.refs[c.datum_ref]).map(|p| p[2]).unwrap_or(0.0) };
-    let mut x = vec![];
+    let mut x_opt: Vec<Option<V3>> = Vec::with_capacity(c.n());
     for (r, nm) in c.refs.iter().enumerate() {
         if let Some(p) = state.positions.get(nm) {
-            x.push(*p);
+            x_opt.push(Some(*p));
+            continue;
+        }
+        if c.unpicked.contains(&r) {
+            x_opt.push(None);
             continue;
         }
         let vs: Vec<(usize, V2)> = (0..c.nv()).filter_map(|v| c.seen[v].get(&r).map(|q| (v, *q))).collect();
@@ -408,8 +418,10 @@ fn warm_start(c: &Compiled, state: &State, like: &Start) -> Option<Start> {
             }
             Some(add(o, d, (zt - o[2]) / d[2]))
         })?;
-        x.push(p);
+        x_opt.push(Some(p));
     }
+    c.seed_unpicked_metric(&mut x_opt);
+    let mut x: Vec<V3> = x_opt.into_iter().map(|p| p.unwrap_or([0.0; 3])).collect();
     let mut radii: Vec<f64> = c.circles.iter().enumerate().map(|(i, ci)| state.radii.get(&ci.name).copied().unwrap_or(like.radii.get(i).copied().unwrap_or(1.0))).collect();
     for (i, ci) in c.circles.iter().enumerate() {
         if ci.vertical || state.radii.contains_key(&ci.name) || state.positions.contains_key(&c.refs[ci.r]) {
@@ -443,27 +455,8 @@ fn warm_start(c: &Compiled, state: &State, like: &Start) -> Option<Start> {
 }
 
 fn irls_weights(c: &Compiled, prob: &Problem, p: &[f64], tukey: bool) -> (Vec<f64>, bool) {
-    let mut saved = prob.weights.clone();
-    let _ = &mut saved;
     let r = {
-        let mut p_unw = Problem {
-            r0: prob.r0.clone(),
-            t0: prob.t0.clone(),
-            start: prob.start.clone(),
-            prior: prob.prior.iter().map(|x| ViewPrior { lr: x.lr, sigma: x.sigma, lf: x.lf, f_sigma: x.f_sigma }).collect(),
-            orphans: prob.orphans.clone(),
-            loose: prob.loose.clone(),
-            yaw_ref: prob.yaw_ref,
-            yaw0: prob.yaw0,
-            xo: prob.xo,
-            ro: prob.ro,
-            dto: prob.dto,
-            kidx: prob.kidx.clone(),
-            azidx: prob.azidx.clone(),
-            p: prob.p,
-            weights: vec![],
-            partition: prob.partition.clone(),
-        };
+        let mut p_unw = prob.clone();
         p_unw.weights.clear();
         p_unw.residuals(c, p, None)
     };
@@ -792,10 +785,16 @@ impl Fit {
         let dr = c.datum_ref;
         let f: Func = match m.kind.as_str() {
             "diameter" => {
-                let ci = c.circles.iter().position(|x| x.name == m.a).ok_or_else(|| format!("measure {}: no circle named \"{}\"", m.label(), m.a))?;
-                let widen = if c.circles[ci].diameter.is_none() { arc_widening(c.circles[ci].rims.iter().map(|r| r.arc).fold(0.0, f64::max)) } else { 1.0 };
-                let ro = prob.ro;
-                return Ok((Box::new(move |p: &[f64]| 2.0 * p[ro + ci]), "m", widen));
+                if let Some(ci) = c.circles.iter().position(|x| x.name == m.a) {
+                    let widen = if c.circles[ci].diameter.is_none() { arc_widening(c.circles[ci].rims.iter().map(|r| r.arc).fold(0.0, f64::max)) } else { 1.0 };
+                    let ro = prob.ro;
+                    return Ok((Box::new(move |p: &[f64]| 2.0 * p[ro + ci]), "m", widen));
+                }
+                if let Some(cyi) = c.cylinders.iter().position(|x| x.name == m.a) {
+                    let ri = prob.cyl_rad_idx[cyi];
+                    return Ok((Box::new(move |p: &[f64]| 2.0 * p[ri]), "m", 1.0));
+                }
+                return Err(format!("measure {}: no circle or cylinder named \"{}\"", m.label(), m.a));
             }
             "z" | "height" if m.b.is_none() => {
                 let a = rf(&m.a)?;
@@ -1010,6 +1009,28 @@ impl Fit {
                 let rel_s = ci.sigma / d.max(1e-9);
                 w_rel_sum += 1.0 / (rel_s * rel_s);
                 anchors.push(json!({ "kind": "circle", "name": ci.name, "knownM": r3(d), "fittedM": r3(fitted), "missM": r3(miss), "sigmaM": r3(ci.sigma), "z": r3(z), "source": ci.source }));
+            }
+        }
+        for (i, cy) in self.c.cylinders.iter().enumerate() {
+            if let Some(d) = cy.diameter {
+                let fitted = 2.0 * self.p[self.prob.cyl_rad_idx[i]];
+                let miss = fitted - d;
+                let z = miss / cy.sigma;
+                chi2 += z * z;
+                let rel_s = cy.sigma / d.max(1e-9);
+                w_rel_sum += 1.0 / (rel_s * rel_s);
+                anchors.push(json!({ "kind": "cylinder", "name": cy.name, "knownM": r3(d), "fittedM": r3(fitted), "missM": r3(miss), "sigmaM": r3(cy.sigma), "z": r3(z), "source": cy.source }));
+            }
+        }
+        for (bi, bay) in self.c.bays.iter().enumerate() {
+            if let Some(pk) = bay.pitch {
+                let fitted = self.p[self.prob.bayo + 6 * bi + 5];
+                let miss = fitted - pk;
+                let z = miss / bay.pitch_sigma;
+                chi2 += z * z;
+                let rel_s = bay.pitch_sigma / pk.max(1e-9);
+                w_rel_sum += 1.0 / (rel_s * rel_s);
+                anchors.push(json!({ "kind": "bay", "name": bay.name, "knownM": r3(pk), "fittedM": r3(fitted), "missM": r3(miss), "sigmaM": r3(bay.pitch_sigma), "z": r3(z), "source": bay.source }));
             }
         }
         let fused_rel = if w_rel_sum > 0.0 { (1.0 / w_rel_sum).sqrt() } else { f64::NAN };
@@ -1396,12 +1417,50 @@ pub fn report(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, f
         out["lensScan"] = lens_scan;
     }
     let circle_refs: Vec<usize> = c.circles.iter().map(|x| x.r).collect();
+    let project_point_views = |r: usize| -> IndexMap<String, Value> {
+        let pt = fit.at(r);
+        let mut bp = IndexMap::new();
+        for v in 0..nv {
+            let (q, depth) = cams[v].project(&pt);
+            if depth > 0.0 && q[0].is_finite() && q[1].is_finite() {
+                bp.insert(c.views[v].clone(), json!([r3(q[0]), r3(q[1])]));
+            }
+        }
+        bp
+    };
+    if !c.unpicked.is_empty() {
+        let mut bps: IndexMap<String, Value> = IndexMap::new();
+        let mut occ: IndexMap<String, Value> = IndexMap::new();
+        for r in 0..c.n() {
+            if !c.unpicked.contains(&r) {
+                continue;
+            }
+            let bp = project_point_views(r);
+            let e: Vec<Value> = (0..3).map(|k| r3(fit.error(&|p: &[f64]| p[fit.prob.xo + 3 * r + k]))).collect();
+            bps.insert(c.refs[r].clone(), json!(bp));
+            occ.insert(
+                c.refs[r].clone(),
+                json!({
+                    "xyz": fit.at(r).iter().map(|x| r3(*x)).collect::<Vec<_>>(),
+                    "errorM": e,
+                    "backprojections": bp,
+                }),
+            );
+        }
+        out["backprojections"] = json!(bps);
+        out["occluded"] = json!(occ);
+    }
     if full {
         let pts: IndexMap<String, Value> = (0..c.n())
             .filter(|r| !circle_refs.contains(r))
             .map(|r| {
                 let e: Vec<Value> = (0..3).map(|k| r3(fit.error(&|p: &[f64]| p[fit.prob.xo + 3 * r + k]))).collect();
-                (c.refs[r].clone(), json!({ "xyz": fit.at(r).iter().map(|x| r3(*x)).collect::<Vec<_>>(), "errorM": e }))
+                let mut o = json!({ "xyz": fit.at(r).iter().map(|x| r3(*x)).collect::<Vec<_>>(), "errorM": e });
+                if c.unpicked.contains(&r) {
+                    o["occluded"] = json!(true);
+                    o["backprojections"] = json!(project_point_views(r));
+                }
+                (c.refs[r].clone(), o)
             })
             .collect();
         out["points"] = json!(pts);
@@ -1418,6 +1477,192 @@ pub fn report(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, f
                 json!({ "name": ci.name, "orientation": if ci.vertical { "vertical" } else { "level" }, "diameterM": r3(2.0 * fit.p[ro + i]), "errorM": r3(2.0 * fit.error(&|p: &[f64]| p[ro + i]) * w) })
             })
             .collect::<Vec<_>>());
+    }
+    if !c.shadows.is_empty() {
+        let suno = fit.prob.suno;
+        let mut sun_map: IndexMap<String, Value> = IndexMap::new();
+        for (g, gname) in c.sun_groups.iter().enumerate() {
+            let az = fit.p[suno + 2 * g];
+            let el = fit.p[suno + 2 * g + 1];
+            let sv = sun_vec(az, el);
+            let az_deg = (sv[1].atan2(sv[0]) * RAD + 360.0) % 360.0;
+            let el_deg = sv[2].clamp(-1.0, 1.0).asin() * RAD;
+            let az_err = fit.error(&|p: &[f64]| p[suno + 2 * g] * RAD);
+            let el_err = fit.error(&|p: &[f64]| p[suno + 2 * g + 1] * RAD);
+            let sh_list: Vec<Value> = c
+                .shadows
+                .iter()
+                .filter(|sh| sh.group == g)
+                .map(|sh| {
+                    let d = sub(&fit.at(sh.top), &fit.at(sh.tip));
+                    let dh = unit(&d);
+                    let ang = dot(&dh, &sv).clamp(-1.0, 1.0).acos() * RAD;
+                    json!({ "top": c.refs[sh.top], "tip": c.refs[sh.tip], "view": c.views[sh.view], "angleErrDeg": r3(ang) })
+                })
+                .collect();
+            sun_map.insert(
+                gname.clone(),
+                json!({
+                    "azimuthDeg": r3(az_deg),
+                    "elevationDeg": r3(el_deg),
+                    "elevationErrorDeg": r3(el_err),
+                    "azimuthErrorDeg": r3(az_err),
+                    "shadows": sh_list,
+                }),
+            );
+        }
+        out["sun"] = json!(sun_map);
+    }
+    if !c.curves.is_empty() {
+        let dz = if c.abs_z { 0.0 } else { fit.at(c.datum_ref)[2] };
+        let cv_out: Vec<Value> = c
+            .curves
+            .iter()
+            .enumerate()
+            .map(|(ci, cv)| {
+                let (orig, tang, norm2, d_pl) = fit.prob.curve_plane_basis(c, &fit.p, ci);
+                let poff = fit.prob.curve_profile_off(c, ci);
+                let (p0, p1, p2) = (fit.p[poff], fit.p[poff + 1], fit.p[poff + 2]);
+                let mut u_min = f64::INFINITY;
+                let mut u_max = f64::NEG_INFINITY;
+                let mut sum_z = 0.0;
+                let mut ss = 0.0;
+                for &r in &cv.refs {
+                    let pt = fit.at(r);
+                    let ex = pt[0] - orig[0];
+                    let ey = pt[1] - orig[1];
+                    let u = tang[0] * ex + tang[1] * ey;
+                    let v = norm2[0] * ex + norm2[1] * ey;
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    sum_z += pt[2];
+                    let pe = match cv.kind {
+                        CurveKind::Parabola => pt[2] - (p0 + p1 * u + p2 * u * u),
+                        CurveKind::Circle => (u - p0).hypot(pt[2] - p1) - p2,
+                        CurveKind::Catenary => pt[2] - (p1 + catenary_term(p2, u - p0).0),
+                    };
+                    ss += (v - d_pl).powi(2) + pe * pe;
+                }
+                let span_m = (u_max - u_min).max(0.0);
+                let rms_m = (ss / cv.refs.len().max(1) as f64).sqrt();
+                let (apex_abs, sag_m, radius_m) = match cv.kind {
+                    CurveKind::Parabola => {
+                        let z_at = |u: f64| p0 + p1 * u + p2 * u * u;
+                        let u_mid = 0.5 * (u_min + u_max);
+                        let z_ends = 0.5 * (z_at(u_min) + z_at(u_max));
+                        let (apex_abs, sag) = if p2.abs() > 1e-9 {
+                            let uv = -p1 / (2.0 * p2);
+                            if uv >= u_min - span_m && uv <= u_max + span_m {
+                                let zv = z_at(uv);
+                                (zv, (zv - z_ends).abs())
+                            } else {
+                                (z_at(u_mid), (z_at(u_mid) - z_ends).abs())
+                            }
+                        } else {
+                            (z_at(u_mid), (z_at(u_mid) - z_ends).abs())
+                        };
+                        let rad = if p2.abs() > 1e-9 { 1.0 / (2.0 * p2.abs()) } else { f64::NAN };
+                        (apex_abs, sag, rad)
+                    }
+                    CurveKind::Circle => {
+                        let rad = p2.abs();
+                        let mean_z = sum_z / cv.refs.len().max(1) as f64;
+                        let sgn = if mean_z >= p1 { 1.0 } else { -1.0 };
+                        let apex_abs = p1 + sgn * rad;
+                        let z_at = |u: f64| p1 + sgn * (rad * rad - (u - p0).powi(2)).max(0.0).sqrt();
+                        let z_ends = 0.5 * (z_at(u_min) + z_at(u_max));
+                        (apex_abs, (apex_abs - z_ends).abs(), rad)
+                    }
+                    CurveKind::Catenary => {
+                        let z_at = |u: f64| p1 + catenary_term(p2, u - p0).0;
+                        let z_ends = 0.5 * (z_at(u_min) + z_at(u_max));
+                        let rad = if p2.abs() > 1e-9 { 1.0 / p2.abs() } else { f64::NAN };
+                        (p1, (p1 - z_ends).abs(), rad)
+                    }
+                };
+                json!({
+                    "name": cv.name,
+                    "kind": cv.kind.as_str(),
+                    "spanM": r3(span_m),
+                    "sagM": r3(sag_m),
+                    "apexZ": r3(apex_abs - dz),
+                    "radiusM": r3(radius_m),
+                    "rmsM": r3(rms_m),
+                })
+            })
+            .collect();
+        out["curves"] = json!(cv_out);
+    }
+    if !c.bays.is_empty() {
+        let bay_out: Vec<Value> = c
+            .bays
+            .iter()
+            .enumerate()
+            .map(|(bi, bay)| {
+                let bo = fit.prob.bayo + 6 * bi;
+                let orig = [fit.p[bo], fit.p[bo + 1], fit.p[bo + 2]];
+                let dir = sun_vec(fit.p[bo + 3], fit.p[bo + 4]);
+                let pitch = fit.p[bo + 5];
+                let pitch_err = fit.error(&|p: &[f64]| p[bo + 5]);
+                let i_min = bay.indices.iter().cloned().fold(f64::INFINITY, f64::min);
+                let i_max = bay.indices.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let ss: f64 = bay
+                    .refs
+                    .iter()
+                    .zip(&bay.indices)
+                    .map(|(&r, &ik)| {
+                        let d = sub(&fit.at(r), &add(&orig, &dir, ik * pitch));
+                        dot(&d, &d)
+                    })
+                    .sum();
+                let rms_m = (ss / bay.refs.len().max(1) as f64).sqrt();
+                json!({
+                    "name": bay.name,
+                    "pitchM": r3(pitch),
+                    "pitchErrorM": r3(pitch_err),
+                    "totalSpanM": r3(pitch.abs() * (i_max - i_min)),
+                    "count": bay.refs.len(),
+                    "rmsM": r3(rms_m),
+                })
+            })
+            .collect();
+        out["bays"] = json!(bay_out);
+    }
+    if !c.cylinders.is_empty() {
+        let cyl_out: Vec<Value> = c
+            .cylinders
+            .iter()
+            .enumerate()
+            .map(|(cyi, cy)| {
+                let [cx, cy_y] = fit.prob.cyl_center_xy(c, &fit.p, cyi);
+                let ri = fit.prob.cyl_rad_idx[cyi];
+                let rad = fit.p[ri];
+                let diam_err = 2.0 * fit.error(&|p: &[f64]| p[ri]);
+                let mut ss_px = 0.0;
+                let mut n_px = 0usize;
+                let mut ranges: IndexMap<String, Value> = IndexMap::new();
+                for (li, limb) in cy.limbs.iter().enumerate() {
+                    let es = eval_cylinder_limb(&cams[limb.v], cx, cy_y, rad, limb, fit.prob.cyl_limb_flip[cyi][li], 1.0);
+                    for e in es {
+                        ss_px += e * e;
+                        n_px += 1;
+                    }
+                    let eye = cams[limb.v].center();
+                    ranges.insert(c.views[limb.v].clone(), r3((cx - eye[0]).hypot(cy_y - eye[1])));
+                }
+                let rms_px = (ss_px / n_px.max(1) as f64).sqrt();
+                json!({
+                    "name": cy.name,
+                    "cx": r3(cx),
+                    "cy": r3(cy_y),
+                    "diameterM": r3(2.0 * rad),
+                    "errorM": r3(diam_err),
+                    "rmsPx": r3(rms_px),
+                    "rangeM": ranges,
+                })
+            })
+            .collect();
+        out["cylinders"] = json!(cyl_out);
     }
     let state = State { solves, measures: mstate, journal: prev.map(|s| s.journal.clone()).unwrap_or_default(), ..state_of(&fit) };
     Ok(Report { json: out, state })
@@ -1472,6 +1717,8 @@ pub fn explain(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, 
             .map(|b| json!(format!("{} = {} m +- {} ({})", b.name, b.l, b.sigma, b.source)))
             .chain(fit.c.rects.iter().map(|rc| json!(format!("rect {} = {}x{} m +- {} ({})", rc.name, rc.w, rc.h, rc.w_sigma, rc.source))))
             .chain(fit.c.circles.iter().filter_map(|ci| ci.diameter.map(|d| json!(format!("{} diameter = {} m +- {} ({})", ci.name, d, ci.sigma, ci.source.clone().unwrap_or_default())))))
+            .chain(fit.c.cylinders.iter().filter_map(|cy| cy.diameter.map(|d| json!(format!("{} cylinder diameter = {} m +- {} ({})", cy.name, d, cy.sigma, cy.source.clone().unwrap_or_default())))))
+            .chain(fit.c.bays.iter().filter_map(|b| b.pitch.map(|pk| json!(format!("{} bay pitch = {} m +- {} ({})", b.name, pk, b.pitch_sigma, b.source.clone().unwrap_or_default())))))
             .collect();
         let mut o = json!({
             "name": m.label(),
