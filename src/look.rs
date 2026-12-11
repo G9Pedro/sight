@@ -1,9 +1,10 @@
-use crate::cli::sizes;
+use crate::blueprint::{write_svg, BlueprintOpts, BlueprintTheme};
+use crate::cli::{sizes, Args};
 use crate::geom::{add, cross, dist2, dot, norm, sub, unit, Camera, V2, V3};
 use crate::image::{arrow, crosshair, dashed_line, ellipse_outline, line, load, rect_fill, save_png, text, text_width, thick_line, Img};
 use crate::linalg::sym_eig;
 use crate::priors::Priors;
-use crate::scene::Scene;
+use crate::scene::{Scene, State};
 use crate::solve;
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -36,6 +37,87 @@ fn fmt_grid_m(v: f64, step: f64) -> String {
     } else {
         format!("{:.2}M", v)
     }
+}
+
+fn circle_point_3d(ctr: &V3, rad: f64, az: Option<f64>, t: f64) -> V3 {
+    if let Some(az) = az {
+        let (sa, ca) = az.sin_cos();
+        let (st, ct) = t.sin_cos();
+        [ctr[0] + rad * ct * ca, ctr[1] + rad * ct * sa, ctr[2] + rad * st]
+    } else {
+        [ctr[0] + rad * t.cos(), ctr[1] + rad * t.sin(), ctr[2]]
+    }
+}
+
+fn clip_segment(a: V2, b: V2, max_x: f64, max_y: f64) -> Option<(V2, V2)> {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+        return None;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    for (p, q) in [(-dx, a[0]), (dx, max_x - a[0]), (-dy, a[1]), (dy, max_y - a[1])] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some(([a[0] + t0 * dx, a[1] + t0 * dy], [a[0] + t1 * dx, a[1] + t1 * dy]))
+}
+
+pub fn blueprint_opts_from_args(args: &Args) -> Result<BlueprintOpts, String> {
+    let mut opts = BlueprintOpts::default();
+    if let Some(Some(t)) = args.flags.get("theme") {
+        opts.theme = BlueprintTheme::parse(t)?;
+    }
+    if let Some(Some(vs)) = args.flags.get("vec-scale") {
+        opts.vec_scale = vs.parse::<f64>().map_err(|_| format!("\"{vs}\" is not a number"))?;
+    }
+    if let Some(Some(gs)) = args.flags.get("grid") {
+        opts.grid_step_px = Some(gs.parse::<f64>().map_err(|_| format!("\"{gs}\" is not a number"))?);
+    }
+    if args.flags.contains_key("embed-image") {
+        opts.embed_image = true;
+    }
+    Ok(opts)
+}
+
+pub fn write_svg_if_requested(
+    sc: &Scene,
+    scene_path: &str,
+    view: &str,
+    solved: Option<&Value>,
+    args: &Args,
+) -> Result<Option<Value>, String> {
+    let Some(flag_val) = args.flags.get("svg") else { return Ok(None) };
+    let opts = blueprint_opts_from_args(args)?;
+    let out_path = match flag_val {
+        Some(p) if !p.is_empty() => p.clone(),
+        _ => {
+            let dir = Path::new(scene_path).parent().map(Path::to_path_buf).unwrap_or_default();
+            dir.join("look").join(format!("blueprint-{view}.svg")).to_string_lossy().into_owned()
+        }
+    };
+    write_svg(sc, scene_path, Some(view), &out_path, solved, &opts).map(Some)
 }
 
 pub fn frame_path(sc: &Scene, scene_path: &str, view: &str) -> Result<String, String> {
@@ -114,6 +196,48 @@ fn render_crop(sc: &Scene, img: &Img, view: &str, x0: f64, y0: f64, x1: f64, y1:
     let arm = if zoomed { (s * 1.4).clamp(8.0, 26.0) } else { 9.0 };
     let cam_opt = sc.state.as_ref().and_then(|st| st.cameras.get(view));
     let vec_amp = if zoomed { 1.0 } else { 8.0 };
+    if let (Some(st), Some(cam)) = (&sc.state, cam_opt) {
+        for (cname, cspec) in &sc.circles {
+            let Some(rad) = st.radii.get(cname).copied() else { continue };
+            let Some(ctr) = st.positions.get(&format!("{cname}.center")).or_else(|| st.positions.get(cname)) else { continue };
+            let az = st.circle_azimuths.get(cname).copied().or_else(|| {
+                cspec.orientation.as_deref().filter(|o| o.eq_ignore_ascii_case("vertical")).map(|_| 0.0)
+            });
+            let segs = 128usize;
+            let mut prev: Option<V2> = None;
+            for k in 0..=segs {
+                let t = k as f64 / segs as f64 * std::f64::consts::TAU;
+                let p3 = circle_point_3d(ctr, rad, az, t);
+                let (q, z) = cam.project(&p3);
+                if z > 0.0 {
+                    let qp = to_out(q[0], q[1]);
+                    if let Some(pr) = prev {
+                        if let Some((ca, cb)) = clip_segment(pr, qp, ow as f64 - 1.0, oh as f64 - 1.0) {
+                            thick_line(&mut o, ca, cb, 1, CIRCLE_COL, 0.9);
+                        }
+                    }
+                    prev = Some(qp);
+                } else {
+                    prev = None;
+                }
+            }
+            let (cq, cz) = cam.project(ctr);
+            if cz > 0.0 && cq[0] >= x0 && cq[1] >= y0 && cq[0] <= x1 && cq[1] <= y1 {
+                let cp = to_out(cq[0], cq[1]);
+                crosshair(&mut o, cp, 3.0, arm, CIRCLE_COL, 1.0);
+                let lab = format!("{} D={:.3}M", cname, 2.0 * rad);
+                text(&mut o, (cp[0] + arm * 0.7 + 2.0) as i64, (cp[1] - 8.0) as i64, &lab, 2, CIRCLE_COL, [0, 0, 0]);
+                n += 1;
+                marks.push(json!({
+                    "n": n,
+                    "name": cname,
+                    "at": [(cq[0] * 100.0).round() / 100.0, (cq[1] * 100.0).round() / 100.0],
+                    "diameterM": (2.0 * rad * 1000.0).round() / 1000.0,
+                    "kind": "circle"
+                }));
+            }
+        }
+    }
     for (name, e) in &sc.points {
         if !e.contains_key(view) {
             continue;
@@ -146,7 +270,10 @@ fn render_crop(sc: &Scene, img: &Img, view: &str, x0: f64, y0: f64, x1: f64, y1:
     }
     if let (Some(st), Some(cam)) = (&sc.state, cam_opt) {
         for (name, x) in &st.positions {
-            if sc.point_pixel(name, view).is_some() {
+            if sc.point_pixel(name, view).is_some()
+                || sc.circles.contains_key(name)
+                || name.strip_suffix(".center").is_some_and(|c| sc.circles.contains_key(c))
+            {
                 continue;
             }
             let (q, d) = cam.project(x);
@@ -172,6 +299,11 @@ fn render_crop(sc: &Scene, img: &Img, view: &str, x0: f64, y0: f64, x1: f64, y1:
 }
 
 pub fn look(sc: &Scene, scene_path: &str, view: &str, at: Option<[f64; 2]>, radius: Option<f64>, out: Option<&str>) -> Result<Value, String> {
+    if let Some(p) = out {
+        if p.to_ascii_lowercase().ends_with(".svg") {
+            return write_svg(sc, scene_path, Some(view), p, None, &BlueprintOpts::default());
+        }
+    }
     let img = load(&frame_path(sc, scene_path, view)?)?;
     let (fw, fh) = (img.w as f64, img.h as f64);
     let (x0, y0, x1, y1) = match at {
@@ -203,7 +335,7 @@ pub fn look(sc: &Scene, scene_path: &str, view: &str, at: Option<[f64; 2]>, radi
         "zoom": (s * 100.0).round() / 100.0,
         "gridPx": step,
         "marks": marks,
-        "read": "Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty.",
+        "read": "Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.",
         "next": match at {
             None => format!("zoom where you will pick: sight look {scene_path} {view} X,Y --r 30"),
             Some(_) => format!("pick what you read: sight pick {scene_path} <name>@{view}=X,Y"),
@@ -457,6 +589,41 @@ pub fn overlay(sc: &Scene, scene_path: &str, view: &str, priors: &Priors, out: O
             dir.join("look").join(format!("overlay-{view}.png")).to_string_lossy().into_owned()
         }
     };
+    if path.to_ascii_lowercase().ends_with(".svg") {
+        let mut sc_svg = sc.clone();
+        let mut st = State::default();
+        for v in 0..fit.c.nv() {
+            st.cameras.insert(fit.c.views[v].clone(), fit.cam(v));
+        }
+        for r in 0..fit.c.n() {
+            st.positions.insert(fit.c.refs[r].clone(), fit.at(r));
+        }
+        for (i, ci) in fit.c.circles.iter().enumerate() {
+            st.radii.insert(ci.name.clone(), fit.p[fit.prob.ro + i]);
+            if let Some(ai) = fit.prob.azidx[i] {
+                st.circle_azimuths.insert(ci.name.clone(), fit.p[ai]);
+            }
+        }
+        sc_svg.state = Some(st);
+        let measures_json: Vec<Value> = sc
+            .measures
+            .iter()
+            .filter_map(|m| {
+                let (f, unit, widen) = fit.measure_fn(m).ok()?;
+                let val = f(&fit.p);
+                let err = fit.error(&*f) * widen;
+                let key = if unit == "deg" { "errorDeg" } else { "errorM" };
+                Some(json!({ "name": m.label(), "value": val, key: err, "unit": unit }))
+            })
+            .collect();
+        let solved = json!({
+            "views": [{ "name": view, "rmsPx": (rms_px * 1000.0).round() / 1000.0, "tiltDeg": (tilt_deg * 100.0).round() / 100.0, "hfovDeg": (hfov_deg * 100.0).round() / 100.0 }],
+            "circles": circle_overlays,
+            "measures": measures_json,
+        });
+        let opts = BlueprintOpts { vec_scale: vamp, ..BlueprintOpts::default() };
+        return write_svg(&sc_svg, scene_path, Some(view), &path, Some(&solved), &opts);
+    }
     save_png(&o, &path)?;
     Ok(json!({
         "ok": true,

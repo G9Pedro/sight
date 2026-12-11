@@ -94,12 +94,20 @@ fn parse_unit_length(s: &str) -> Option<f64> {
     None
 }
 
+pub fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 impl Priors {
+    pub fn from_json(text: &str) -> Result<Priors, String> {
+        serde_json::from_str(strip_bom(text)).map_err(|e| format!("{e}"))
+    }
+
     pub fn load(extra: &[String]) -> Result<Priors, String> {
-        let mut p: Priors = serde_json::from_str(DEFAULT).map_err(|e| format!("default priors: {e}"))?;
+        let mut p = Self::from_json(DEFAULT).map_err(|e| format!("default priors: {e}"))?;
         for f in extra {
             let text = std::fs::read_to_string(f).map_err(|e| format!("priors {f}: {e}"))?;
-            let q: Priors = serde_json::from_str(&text).map_err(|e| format!("priors {f}: {e}"))?;
+            let q = Self::from_json(&text).map_err(|e| format!("priors {f}: {e}"))?;
             p.objects.extend(q.objects);
         }
         Ok(p)
