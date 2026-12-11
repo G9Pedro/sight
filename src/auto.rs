@@ -163,25 +163,43 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
     };
     let r = st.time("fusion", || crate::fusion::fuse_multimodal(&packet, &mut model));
     st.soft("fusion", r);
-    let dense = if model.registered_count() >= 2 {
-        let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model));
-        st.soft("dense", r).filter(|c| !c.points.is_empty())
-    } else {
-        None
-    };
-    let hull = if packet.has_masks {
+    let (hull, dense) = if packet.has_masks {
         let pre_feats = fm.as_ref().map(|(f, _)| f.as_slice());
-        let r = st.time("hull", || crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, dense.as_ref(), pre_feats));
-        st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty())
+        let r = st.time("hull", || crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, None, pre_feats));
+        let hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
+        let dense = if model.registered_count() >= 2 {
+            if let Some(h) = hull.as_ref() {
+                let r = st.time("dense", || crate::dense::reconstruct_dense_with_hull(&packet, &model, h));
+                st.soft("dense", r).and_then(|(c, note)| {
+                    if !note.is_empty() {
+                        model.notes.push(note);
+                    }
+                    (!c.points.is_empty()).then_some(c)
+                })
+            } else {
+                let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model));
+                st.soft("dense", r).filter(|c| !c.points.is_empty())
+            }
+        } else {
+            None
+        };
+        (hull, dense)
     } else {
-        None
+        let dense = if model.registered_count() >= 2 {
+            let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model));
+            st.soft("dense", r).filter(|c| !c.points.is_empty())
+        } else {
+            None
+        };
+        (None, dense)
     };
     let cams = cameras(&model);
     if cams.is_empty() {
         return Err(format!("no camera registered from {} frames", packet.frames.len()));
     }
     let (cloud, hull_iou) = match (hull, dense) {
-        (Some(h), _) => (h.cloud, Some(h.silhouette_iou)),
+        (Some(h), Some(d)) => (d, Some(h.silhouette_iou)),
+        (Some(h), None) => (h.cloud, Some(h.silhouette_iou)),
         (None, Some(d)) => (d, None),
         (None, None) => (sparse_cloud(&model), None),
     };

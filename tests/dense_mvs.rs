@@ -1,9 +1,11 @@
 use sight::auto_types::{
     CameraPose, DenseCloud, FrameEntry, IngestedPacket, MaskImage, SparseModel, Track3D,
 };
-use sight::dense::reconstruct_dense;
+use sight::dense::{reconstruct_dense, reconstruct_dense_with_hull};
 use sight::geom::{cross, dot, mv3, norm, sub, tr3, unit, V3};
+use sight::hull::solve_silhouette_poses_and_hull;
 use sight::image::{save_png, Img};
+use std::f64::consts::TAU;
 use std::path::PathBuf;
 
 const CENTER: V3 = [0.0, 0.0, 2.7];
@@ -223,4 +225,232 @@ fn finer_levels_improve_textured_plane() {
 #[test]
 fn finer_levels_improve_masked_sphere_without_sparse_tracks() {
     compare(Surface::Sphere, "sphere", 0.015);
+}
+
+fn bowl_hit(center: V3, ray: V3) -> Option<(V3, bool)> {
+    let r_out = 0.24_f64;
+    let rim_y = 0.06_f64;
+    let cav_center = [0.0, 0.20, 0.0];
+    let cav_r = 0.26_f64;
+    let aa = dot(&ray, &ray);
+    let b = dot(&center, &ray);
+    let c = dot(&center, &center) - r_out * r_out;
+    let disc = b * b - aa * c;
+    if disc <= 0.0 {
+        return None;
+    }
+    let sd = disc.sqrt();
+    let t0 = (-b - sd) / aa;
+    let t1 = (-b + sd) / aa;
+    if t1 <= 0.0 {
+        return None;
+    }
+    let mut best_t = f64::INFINITY;
+    let mut best_cav = false;
+    for t in [t0, t1] {
+        if t > 0.0 {
+            let p = std::array::from_fn(|k| center[k] + t * ray[k]);
+            if p[1] <= rim_y + 1e-6 && norm(&sub(&p, &cav_center)) >= cav_r - 1e-6 {
+                if t < best_t {
+                    best_t = t;
+                    best_cav = false;
+                }
+            }
+        }
+    }
+    let oc = sub(&center, &cav_center);
+    let bc = dot(&oc, &ray);
+    let cc = dot(&oc, &oc) - cav_r * cav_r;
+    let dc = bc * bc - aa * cc;
+    if dc > 0.0 {
+        let sdc = dc.sqrt();
+        for t in [(-bc - sdc) / aa, (-bc + sdc) / aa] {
+            if t > 0.0 {
+                let p = std::array::from_fn(|k| center[k] + t * ray[k]);
+                if p[1] <= rim_y + 1e-6 && norm(&p) <= r_out + 1e-6 {
+                    if t < best_t {
+                        best_t = t;
+                        best_cav = true;
+                    }
+                }
+            }
+        }
+    }
+    if best_t.is_finite() {
+        Some((
+            std::array::from_fn(|k| center[k] + best_t * ray[k]),
+            best_cav,
+        ))
+    } else {
+        None
+    }
+}
+
+fn dome_camera(frame_idx: usize, az: f64, elev: f64, size: (usize, usize)) -> CameraPose {
+    let (sa, ca) = az.sin_cos();
+    let (se, ce) = elev.sin_cos();
+    let center = [ce * sa, se, ce * ca];
+    let forward = unit(&sub(&[0.0, 0.0, 0.0], &center));
+    let right = unit(&cross(&forward, &[0.0, 1.0, 0.0]));
+    let down = cross(&forward, &right);
+    let r_w2c = std::array::from_fn(|k| [right, down, forward][k / 3][k % 3]);
+    CameraPose {
+        frame_idx,
+        id: format!("{frame_idx:03}"),
+        r_w2c,
+        t_w2c: mv3(&r_w2c, &center).map(|v| -v),
+        focal: 520.0,
+        cx: (size.0 - 1) as f64 * 0.5,
+        cy: (size.1 - 1) as f64 * 0.5,
+        registered: true,
+        ..CameraPose::default()
+    }
+}
+
+fn render_specimen(
+    root: &Scratch,
+    textured: bool,
+) -> (IngestedPacket, SparseModel) {
+    let size = (360usize, 300usize);
+    let mut packet = IngestedPacket {
+        has_masks: true,
+        ..IngestedPacket::default()
+    };
+    let mut model = SparseModel::default();
+    let mut idx = 0usize;
+    for elev in [0.35_f64, 0.85_f64] {
+        for k in 0..14 {
+            let az = k as f64 * TAU / 14.0 + if elev > 0.5 { 0.12 } else { 0.0 };
+            let cam = dome_camera(idx, az, elev, size);
+            let center = cam.center();
+            let inv = tr3(&cam.r_w2c);
+            let mut image = Img::new(size.0, size.1, [0, 0, 0]);
+            let mut foreground = vec![0u8; size.0 * size.1];
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let ray = mv3(
+                        &inv,
+                        &[
+                            (x as f64 - cam.cx) / cam.focal,
+                            (y as f64 - cam.cy) / cam.focal,
+                            1.0,
+                        ],
+                    );
+                    if let Some((pt, _)) = bowl_hit(center, ray) {
+                        let rgb = if textured {
+                            texture(pt.map(|v| v * 3.0))
+                        } else {
+                            [110, 110, 110]
+                        };
+                        image.set(x as i64, y as i64, rgb);
+                        foreground[y * size.0 + x] = 1;
+                    }
+                }
+            }
+            let path = root.0.join(format!("s-{idx:03}.png"));
+            save_png(&image, path.to_str().unwrap()).unwrap();
+            packet.frames.push(FrameEntry {
+                id: cam.id.clone(),
+                path,
+                width: size.0 as u32,
+                height: size.1 as u32,
+                ..FrameEntry::default()
+            });
+            packet.masks.push(Some(MaskImage {
+                width: size.0 as u32,
+                height: size.1 as u32,
+                foreground,
+            }));
+            model.poses.push(cam);
+            idx += 1;
+        }
+    }
+    (packet, model)
+}
+
+#[test]
+fn specimen_hull_guided_mvs_recovers_textured_concavity() {
+    let root = Scratch(std::env::temp_dir().join(format!(
+        "sight-specimen-cavity-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (packet, mut model) = render_specimen(&root, true);
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
+        .unwrap()
+        .unwrap();
+    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull).unwrap();
+    assert!(!note.is_empty());
+    assert!(cloud.points.len() > 2_000, "only {} points", cloud.points.len());
+    assert_eq!(cloud.kind, "dense MVS");
+    let cav_center = [0.0, 0.20, 0.0];
+    let cav_r = 0.26_f64;
+    let rim_y = 0.06_f64;
+    let mut interior_pts = 0usize;
+    let mut sil_ok_pts = 0usize;
+    let mut cav_errors = Vec::new();
+    for p in &cloud.points {
+        assert!(p.xyz.iter().all(|v| v.is_finite()));
+        assert!(p.sigma_m.is_finite() && p.sigma_m > 0.0);
+        let n_len = norm(&p.normal.map(f64::from));
+        assert!((n_len - 1.0).abs() < 1e-3, "normal len {n_len}");
+        let xyz = p.xyz.map(f64::from);
+        let mut in_frame = 0usize;
+        let mut in_mask = 0usize;
+        for (pose, mask) in model.poses.iter().zip(&packet.masks) {
+            let mask = mask.as_ref().unwrap();
+            if let Some([u, v]) = pose.project(&xyz) {
+                let x = u.round() as i64;
+                let y = v.round() as i64;
+                if x >= 0 && y >= 0 && x < i64::from(mask.width) && y < i64::from(mask.height) {
+                    in_frame += 1;
+                    let mut hit = false;
+                    for dy in -2..=2 {
+                        for dx in -2..=2 {
+                            if mask.is_foreground(x + dx, y + dy) {
+                                hit = true;
+                            }
+                        }
+                    }
+                    if hit {
+                        in_mask += 1;
+                    }
+                }
+            }
+        }
+        if in_frame > 0 && in_mask * 100 >= in_frame * 95 {
+            sil_ok_pts += 1;
+        }
+        let rad_xz = xyz[0].hypot(xyz[2]);
+        if rad_xz < 0.16 && xyz[1] < rim_y - 0.02 && xyz[1] > -0.10 {
+            interior_pts += 1;
+            cav_errors.push((norm(&sub(&xyz, &cav_center)) - cav_r).abs());
+        }
+    }
+    let sil_frac = sil_ok_pts as f64 / cloud.points.len() as f64;
+    assert!(sil_frac >= 0.99, "silhouette consistency {sil_frac}");
+    assert!(
+        interior_pts > cloud.points.len() / 20,
+        "too few interior cavity points: {interior_pts}/{}",
+        cloud.points.len()
+    );
+    cav_errors.sort_unstable_by(f64::total_cmp);
+    let med_err = cav_errors[cav_errors.len() / 2];
+    assert!(med_err < 0.015, "cavity median error {med_err}");
+}
+
+#[test]
+fn specimen_hull_guided_mvs_falls_back_on_textureless_object() {
+    let root = Scratch(std::env::temp_dir().join(format!(
+        "sight-specimen-fallback-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (packet, mut model) = render_specimen(&root, false);
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
+        .unwrap()
+        .unwrap();
+    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull).unwrap();
+    assert!(!note.is_empty());
+    assert_eq!(cloud.points.len(), hull.cloud.points.len());
 }
