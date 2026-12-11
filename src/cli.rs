@@ -15,20 +15,30 @@ and the measures you want. Every command that changes the scene saves it, re-sol
 together, and prints the measures with errorM, what limits each, and warnings. A scene-bundle
 JSON is already a scene.
 
-  sight init <scene>                                  new empty scene
+  sight init <scene> [--snap off|corner]              new empty scene
   sight view <scene> <name> --frame <png|jpg>          add or change a view
         [--size W,H] [--fov DEG [--fov-sigma DEG]] [--range M [--range-sigma LN]]
         [--tilt DEG --tilt-sigma DEG] [--lens <other view>] [--up X1,Y1,X2,Y2] [--video URL --t S]
   sight pick <scene> <point>@<view>=X,Y ...           pick points (X,Y in frame pixels); =- removes
-        [--sigma PX]                                   pick precision (default 1.5 px, clickPx)
+        [--sigma PX] [--snap off|corner]               pick precision (default 1.5 px, clickPx)
   sight circle <scene> <name> <view> X,Y X,Y ...       a circle's rim (6+ points, round >180 deg)
         [--diameter M|OBJECT.dim] [--sigma M] [--vertical]
+  sight cylinder <scene> <name> <view> L0 L1 R0 R1     vertical cylinder tangent limbs (X,Y pairs)
+        [--diameter M|OBJECT.dim] [--sigma M] [--axis PT]
+  sight edge-pair <scene|frame> [view] A B             sub-0.05 px parallel-edge separation (rails/bars)
+        [--along PX] [--r PX] [--polarity auto|same|opposite] [--apply]
   sight bar <scene> A B <M|OBJECT.DIM> [--sigma M]     a known length (scale). OBJECT from `sight priors`
   sight rect <scene> P0 P1 P2 P3 <W> <H>              a known-size rectangular facet (locks scale+pose)
         [--orientation horizontal|vertical|any] [--sigma M] [--name N]
   sight coplanar <scene> P0 P1 P2 P3 [P...]           3D coplanar constraint (sloped roof, ramp, slab)
   sight level <scene> <group> P... [--z M --z-sigma M] points at one height (first group is the datum)
   sight vertical <scene> A B                           B straight above A
+  sight shadow <scene> <top> <tip> <view>              shared directional sun-shadow ray
+        [--sigma DEG] [--group NAME]
+  sight curve <scene> <parabola|circle|catenary> P...  planar arch/rib curve through points
+        [--plane A,B,C] [--sigma M] [--name N]
+  sight bay <scene> P0 P1 P2 [P...]                    uniform periodic structural lattice
+        [--pitch M|OBJECT.DIM] [--indices 0,1,...] [--sigma M] [--name N]
   sight right <scene> A B C [--3d]                     right angle at B (plan or --3d)
   sight parallel <scene> A B C D [--sigma DEG]         AB parallel to CD, in plan
   sight equal <scene> A B C D [--sigma M]              |AB| = |CD|
@@ -36,17 +46,17 @@ JSON is already a scene.
   sight horizon <scene> <view> X,Y X,Y ...             the sea-level or flat horizon
   sight measure <scene> <kind> A [B [C]] [--name N] [--truth M]
         kinds: distance, plan, rise, z, x, y, diameter, angle, angle3d
-  sight rm <scene> <point|pick|view|circle|bar|rect|coplanar|level|measure> <name>
-  sight look <scene|frame> [view] [X,Y|pt...]          pixel grid, residuals, or --plate zoom tiles
-        [--r PX] [--plate] [--out path]
+  sight rm <scene> <point|pick|view|circle|cylinder|shadow|curve|bay|bar|rect|coplanar|level|measure> <name>
+  sight look <scene|frame> [view] [X,Y|pt...]          pixel grid, residuals, --plate, or --svg blueprint
+        [--r PX] [--plate] [--out path] [--svg [path]] [--theme dark|light] [--embed-image]
   sight overlay <scene> [view] [--out path]            reprojection crosses, error vectors, circles,
-        [--vec-scale N]                                horizon line, tilt HUD, and metric calipers
+        [--vec-scale N] [--svg [path]] [--theme dark|light] horizon line, tilt HUD, and metric calipers
   sight rectify <scene> <view> <plane>                 metric 1:1 orthographic plane unwarping
         [--ppm N] [--pad M] [--units m|in|both] [--out path]
   sight ortho <scene> [view]                           ground-plane metric orthophoto with ruler grid
         [--ppm N] [--z M] [--level G] [--pad M] [--units m|in|both] [--out path]
   sight snap <scene|frame> [view] [X,Y|pt...]          sub-0.1 px corner, saddle, edge-intersection,
-        [--r PX] [--mode auto|edge|rim] [--circle N]   or ellipse-rim sub-pixel localization
+        [--r PX] [--mode off|corner|edge|rim|edge-pair] [--circle N] [--along PX] [--polarity auto|same|opposite]
   sight connect <scene> [viewA viewB]                  wide-baseline affine cross-media tie stitching
         [--wide] [--max-ties N] [--prefix tie] [--apply]
   sight validate <scene>                               handedness, mirror-order & epipolar tie audit
@@ -83,7 +93,8 @@ fn emit(ctx: &Ctx, v: &Value) {
 
 pub fn load(path: &str) -> R<Scene> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let clean = crate::priors::strip_bom(&text);
+    let v: Value = serde_json::from_str(clean).map_err(|e| format!("{path}: {e}"))?;
     let inner = v.get("scene").or_else(|| v.get("bundle")).or_else(|| v.get("points").filter(|p| p.is_object() && v.get("views").is_none())).filter(|x| x.is_object()).cloned().unwrap_or(v);
     if crate::points::is_points_file(&inner) {
         return crate::points::to_scene(&inner).map_err(|e| format!("{path}: {e}"));
@@ -92,7 +103,7 @@ pub fn load(path: &str) -> R<Scene> {
 }
 
 pub fn save(path: &str, sc: &Scene) -> R<()> {
-    let old: Option<Value> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let old: Option<Value> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(crate::priors::strip_bom(&t)).ok());
     if old.as_ref().map_or(false, crate::points::is_points_file) {
         return Err(format!("{path} is a points file, which sight reads but does not rewrite: make a scene of it once with `sight import {path} scene.json`, then work on scene.json"));
     }
@@ -141,7 +152,7 @@ pub struct Args {
     pub pos: Vec<String>,
     pub flags: IndexMap<String, Option<String>>,
 }
-const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d"];
+const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d", "embed-image"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
     let mut flags = IndexMap::new();
@@ -237,6 +248,10 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
         }
         "pick" => {
             let sigma = a.f("sigma")?;
+            let snap_opt = match a.get("snap") {
+                Some(s) => Some(crate::snap::SnapMode::parse(s)? != crate::snap::SnapMode::Off),
+                None => None,
+            };
             let mut n = 0;
             for p in &a.pos[1..] {
                 let (lhs, rhs) = p.split_once('=').ok_or_else(|| format!("\"{p}\": give point@view=X,Y"))?;
@@ -259,9 +274,90 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
                 if let Some(s) = sigma {
                     e.insert("sigmaPx".into(), json!(s));
                 }
+                if let Some(sn) = snap_opt {
+                    e.insert("snap".into(), json!(sn));
+                }
                 n += 1;
             }
             Ok(format!("{n} picks"))
+        }
+        "cylinder" => {
+            let name = a.need(1, "cylinder name")?.to_string();
+            let view = a.need(2, "view")?.to_string();
+            if !sc.views.contains_key(&view) {
+                return Err(format!("no view \"{view}\" (add it with `sight view`)"));
+            }
+            let l0 = xy(a.need(3, "L0 X,Y")?)?;
+            let l1 = xy(a.need(4, "L1 X,Y")?)?;
+            let r0 = xy(a.need(5, "R0 X,Y")?)?;
+            let r1 = xy(a.need(6, "R1 X,Y")?)?;
+            let c = sc.cylinders.entry(name.clone()).or_insert(CylinderSpec {
+                limbs: IndexMap::new(),
+                diameter: None,
+                sigma: None,
+                axis_point: None,
+            });
+            c.limbs.insert(view, [[l0, l1], [r0, r1]]);
+            if let Some(d) = a.get("diameter") {
+                c.diameter = Some(length_value(d));
+            }
+            if let Some(s) = a.f("sigma")? {
+                c.sigma = Some(s);
+            }
+            if let Some(ax) = a.get("axis") {
+                c.axis_point = Some(ax.to_string());
+            }
+            Ok(format!("cylinder {name}"))
+        }
+        "shadow" => {
+            let top = a.need(1, "top point")?.to_string();
+            let tip = a.need(2, "shadow tip point")?.to_string();
+            let view = a.need(3, "view")?.to_string();
+            if !sc.views.contains_key(&view) {
+                return Err(format!("no view \"{view}\" (add it with `sight view`)"));
+            }
+            let sigma_deg = a.f("sigma")?;
+            let group = a.get("group").map(String::from);
+            sc.shadows.retain(|s| !(s.top == top && s.tip == tip && s.view == view));
+            sc.shadows.push(ShadowSpec { top: top.clone(), tip: tip.clone(), view, sigma_deg, group });
+            Ok(format!("shadow {top}->{tip}"))
+        }
+        "curve" => {
+            let kind = a.need(1, "curve kind (parabola|circle|catenary)")?.to_string();
+            let pts: Vec<String> = a.pos[2..].to_vec();
+            if pts.len() < 4 {
+                return Err("curve needs 4 or more point names".into());
+            }
+            let plane = match a.get("plane") {
+                Some(s) => {
+                    let parts: Vec<String> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                    if parts.len() != 3 {
+                        return Err("--plane needs three point names: through,along1,along2".into());
+                    }
+                    Some([parts[0].clone(), parts[1].clone(), parts[2].clone()])
+                }
+                None => None,
+            };
+            sc.curves.push(CurveSpec { name: a.get("name").map(String::from), kind: kind.clone(), points: pts, plane, sigma: a.f("sigma")? });
+            Ok(format!("curve {kind}"))
+        }
+        "bay" => {
+            let pts: Vec<String> = a.pos[1..].to_vec();
+            if pts.len() < 3 {
+                return Err("bay needs 3 or more point names".into());
+            }
+            let indices = match a.get("indices") {
+                Some(s) => Some(s.split(',').map(|x| num(x.trim())).collect::<R<Vec<f64>>>()?),
+                None => None,
+            };
+            sc.bays.push(BaySpec {
+                name: a.get("name").map(String::from),
+                points: pts,
+                indices,
+                pitch: a.get("pitch").map(length_value),
+                sigma: a.f("sigma")?,
+            });
+            Ok("bay".into())
         }
         "circle" => {
             let name = a.need(1, "circle name")?.to_string();
@@ -405,6 +501,18 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
                 "circle" => {
                     sc.circles.shift_remove(name);
                 }
+                "cylinder" => {
+                    sc.cylinders.shift_remove(name);
+                }
+                "shadow" => {
+                    sc.shadows.retain(|s| format!("{}-{}", s.top, s.tip) != name && s.top != name && s.group.as_deref() != Some(name));
+                }
+                "curve" => {
+                    sc.curves.retain(|c| c.name.as_deref() != Some(name));
+                }
+                "bay" => {
+                    sc.bays.retain(|b| b.name.as_deref() != Some(name));
+                }
                 "level" => {
                     sc.level.shift_remove(name);
                 }
@@ -412,7 +520,7 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
                 "rect" => sc.rects.retain(|r| r.name.as_deref() != Some(name)),
                 "coplanar" => sc.coplanar.retain(|c| c.name.as_deref() != Some(name)),
                 "measure" => sc.measures.retain(|m| m.label() != name),
-                _ => return Err("rm kinds: point, pick, view, circle, level, bar, rect, coplanar, measure".into()),
+                _ => return Err("rm kinds: point, pick, view, circle, cylinder, shadow, curve, bay, level, bar, rect, coplanar, measure".into()),
             }
             Ok(format!("removed {kind} {name}"))
         }
@@ -470,7 +578,11 @@ pub fn next_step(ctx: &Ctx, sc: &Scene, path: &str, sizes: Option<&IndexMap<Stri
     if picked == 0 {
         return format!("see the frame with a pixel grid, then pick: sight look {path} {v0}");
     }
-    let scaled = !sc.bars.is_empty() || !sc.rects.is_empty() || sc.circles.values().any(|c| c.diameter.is_some()) || !sc.control.is_empty();
+    let scaled = !sc.bars.is_empty()
+        || !sc.rects.is_empty()
+        || sc.circles.values().any(|c| c.diameter.is_some())
+        || sc.cylinders.values().any(|c| c.diameter.is_some())
+        || !sc.control.is_empty();
     if !scaled {
         return format!("give a scale, a known length between two picked points: sight bar {path} A B <meters|object.dim> (sight priors lists objects of published size)");
     }
@@ -527,14 +639,18 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             if Path::new(path).exists() {
                 return Err(format!("{path} exists"));
             }
-            let sc = Scene { version: Some(1), click_px: a.f("click")?, note: a.get("note").map(String::from), ..Default::default() };
+            let snap = match a.get("snap") {
+                Some(s) => Some(crate::snap::SnapMode::parse(s)? != crate::snap::SnapMode::Off),
+                None => None,
+            };
+            let sc = Scene { version: Some(1), click_px: a.f("click")?, snap, note: a.get("note").map(String::from), ..Default::default() };
             save(path, &sc)?;
             json!({ "ok": true, "saved": path, "next": format!("sight view {path} a --frame <png>") })
         }
         "solve" => {
             let path = a.need(1, "scene path")?.to_string();
             let mut sc = load(&path)?;
-            let raw: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
+            let raw: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(crate::priors::strip_bom(&t)).ok());
             if a.flags.contains_key("dry") || raw.as_ref().map_or(false, crate::points::is_points_file) {
                 let sizes = sizes(&sc, &path)?;
                 let (solved, snapped) = crate::snap::auto(&sc, &path);
@@ -566,7 +682,8 @@ pub fn run(argv: Vec<String>) -> R<Value> {
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
                 s
             } else {
-                std::fs::read_to_string(src).map_err(|e| format!("{src}: {e}"))?
+                let raw = std::fs::read_to_string(src).map_err(|e| format!("{src}: {e}"))?;
+                crate::priors::strip_bom(&raw).to_string()
             };
             let mut sc = if Path::new(&path).exists() { load(&path)? } else { Scene { version: Some(1), ..Default::default() } };
             let mut done = vec![];
@@ -602,6 +719,81 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             json!({ "ok": true, "saved": dst, "next": format!("sight solve {dst}") })
         }
         "snap" => crate::snap::run(&a, &ctx)?,
+        "edge-pair" => {
+            let target = a.need(1, "scene or frame")?.to_string();
+            let lower = target.to_lowercase();
+            let is_img = [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e));
+            let (mut sc, view, rest) = if is_img {
+                let mut sc = Scene::default();
+                sc.views.insert("a".into(), ViewSpec { frame: Some(target.clone()), ..Default::default() });
+                (sc, "a".to_string(), 2)
+            } else {
+                let sc = load(&target)?;
+                match a.pos.get(2) {
+                    Some(v) if sc.views.contains_key(v) => (sc, v.clone(), 3),
+                    _ => {
+                        let v = sc.views.keys().next().cloned().ok_or_else(|| format!("the scene has no views: sight view {target} a --frame <png|jpg>"))?;
+                        (sc, v, 2)
+                    }
+                }
+            };
+            let tok_a = a.need(rest, "first edge point or X,Y")?.to_string();
+            let tok_b = a.need(rest + 1, "second edge point or X,Y")?.to_string();
+            let resolve_pt = |tok: &str| -> R<(Option<String>, [f64; 2])> {
+                if let Ok(q) = xy(tok) {
+                    Ok((None, q))
+                } else if let Some(q) = sc.point_pixel(tok, &view) {
+                    Ok((Some(tok.to_string()), q))
+                } else {
+                    Err(format!("\"{tok}\" is neither X,Y nor a point picked in view \"{view}\""))
+                }
+            };
+            let (name_a, p0) = resolve_pt(&tok_a)?;
+            let (name_b, p1) = resolve_pt(&tok_b)?;
+            let frame = if is_img { target.clone() } else { crate::look::frame_path(&sc, &target, &view)? };
+            let img = crate::image::load(&frame)?;
+            let along_px = a.f("along")?.unwrap_or(140.0);
+            let search_px = a.f("r")?.unwrap_or(6.0);
+            let pol = match a.get("polarity") {
+                Some(s) => crate::edge_pair::EdgePolarity::parse(s)?,
+                None => crate::edge_pair::EdgePolarity::Auto,
+            };
+            let fit = crate::edge_pair::edge_pair_from_bar(&img, p0, p1, along_px, search_px, pol)?;
+            let mid_a = [0.5 * (fit.edge_a[0][0] + fit.edge_a[1][0]), 0.5 * (fit.edge_a[0][1] + fit.edge_a[1][1])];
+            let mid_b = [0.5 * (fit.edge_b[0][0] + fit.edge_b[1][0]), 0.5 * (fit.edge_b[0][1] + fit.edge_b[1][1])];
+            let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+            let r2p = |p: [f64; 2]| [(p[0] * 100.0).round() / 100.0, (p[1] * 100.0).round() / 100.0];
+            let mut out = json!({
+                "ok": true,
+                "view": view,
+                "separationPx": r3(fit.separation_px),
+                "sigmaPx": r3(fit.sigma_px),
+                "rmsPx": r3(fit.rms_px),
+                "angleDeg": (fit.angle_rad * crate::geom::RAD * 100.0).round() / 100.0,
+                "polarity": fit.polarity.as_str(),
+                "pointA": r2p(mid_a),
+                "pointB": r2p(mid_b),
+                "edgeA": [r2p(fit.edge_a[0]), r2p(fit.edge_a[1])],
+                "edgeB": [r2p(fit.edge_b[0]), r2p(fit.edge_b[1])],
+                "inliersA": fit.inliers_a,
+                "inliersB": fit.inliers_b,
+            });
+            if a.flags.contains_key("apply") && !is_img {
+                let (Some(na), Some(nb)) = (name_a, name_b) else {
+                    return Err("--apply requires two named scene points (not raw X,Y)".into());
+                };
+                let sigma_each = (fit.sigma_px / std::f64::consts::SQRT_2).max(0.01);
+                for (nm, q) in [(&na, mid_a), (&nb, mid_b)] {
+                    let e = sc.points.entry(nm.clone()).or_default();
+                    e.insert(view.clone(), json!([(q[0] * 1000.0).round() / 1000.0, (q[1] * 1000.0).round() / 1000.0]));
+                    e.insert("sigmaPx".into(), json!(r3(sigma_each)));
+                    e.insert("snap".into(), json!(false));
+                }
+                out["applied"] = json!([format!("{na}@{view}"), format!("{nb}@{view}")]);
+                out["solve"] = solve_and_save(&ctx, &target, &mut sc, Some(format!("edge-pair {na}-{nb}")))?;
+            }
+            out
+        }
         "look" => {
             let target = a.need(1, "scene or frame")?.to_string();
             let lower = target.to_lowercase();
@@ -616,42 +808,69 @@ pub fn run(argv: Vec<String>) -> R<Value> {
                 let v = a.pos.get(2).cloned().or_else(|| sc.views.keys().next().cloned()).ok_or("the scene has no views: sight view <scene> a --frame <png|jpg>")?;
                 (sc, target.clone(), v, 3)
             };
-            let want_plate = a.flags.contains_key("plate") || a.pos.len() > rest + 1;
-            if want_plate {
-                let mut targets: Vec<(String, [f64; 2])> = vec![];
-                for tok in &a.pos[rest..] {
-                    if let Ok(q) = xy(tok) {
-                        targets.push((format!("{:.0},{:.0}", q[0], q[1]), q));
-                    } else if let Some(q) = sc.point_pixel(tok, &view) {
-                        targets.push((tok.clone(), q));
-                    } else {
-                        return Err(format!("\"{tok}\" is neither X,Y nor a point picked in view \"{view}\""));
-                    }
-                }
-                if targets.is_empty() {
-                    for nm in sc.points.keys() {
-                        if let Some(q) = sc.point_pixel(nm, &view) {
-                            targets.push((nm.clone(), q));
+            if a.flags.contains_key("svg") {
+                let solved = if !is_img {
+                    sizes(&sc, &path).ok().and_then(|sz| {
+                        let s = crate::snap::auto(&sc, &path).0;
+                        solve::report(&s, &sz, &ctx.priors, true).ok().map(|r| r.json)
+                    })
+                } else {
+                    None
+                };
+                crate::look::write_svg_if_requested(&sc, &path, &view, solved.as_ref(), &a)?.unwrap()
+            } else {
+                let want_plate = a.flags.contains_key("plate") || a.pos.len() > rest + 1;
+                if want_plate {
+                    let mut targets: Vec<(String, [f64; 2])> = vec![];
+                    for tok in &a.pos[rest..] {
+                        if let Ok(q) = xy(tok) {
+                            targets.push((format!("{:.0},{:.0}", q[0], q[1]), q));
+                        } else if let Some(q) = sc.point_pixel(tok, &view) {
+                            targets.push((tok.clone(), q));
+                        } else {
+                            return Err(format!("\"{tok}\" is neither X,Y nor a point picked in view \"{view}\""));
                         }
                     }
+                    if targets.is_empty() {
+                        for nm in sc.points.keys() {
+                            if let Some(q) = sc.point_pixel(nm, &view) {
+                                targets.push((nm.clone(), q));
+                            }
+                        }
+                    }
+                    crate::look::look_plate(&sc, &path, &view, &targets, a.f("r")?.unwrap_or(28.0), a.get("out"))?
+                } else {
+                    let at = match a.pos.get(rest) {
+                        None => None,
+                        Some(tok) => match xy(tok) {
+                            Ok(q) => Some(q),
+                            Err(_) => Some(sc.point_pixel(tok, &view).ok_or_else(|| format!("\"{tok}\" is neither X,Y nor a point in view \"{view}\""))?),
+                        },
+                    };
+                    crate::look::look(&sc, &path, &view, at, a.f("r")?, a.get("out"))?
                 }
-                crate::look::look_plate(&sc, &path, &view, &targets, a.f("r")?.unwrap_or(28.0), a.get("out"))?
-            } else {
-                let at = match a.pos.get(rest) {
-                    None => None,
-                    Some(tok) => match xy(tok) {
-                        Ok(q) => Some(q),
-                        Err(_) => Some(sc.point_pixel(tok, &view).ok_or_else(|| format!("\"{tok}\" is neither X,Y nor a point in view \"{view}\""))?),
-                    },
-                };
-                crate::look::look(&sc, &path, &view, at, a.f("r")?, a.get("out"))?
             }
         }
         "overlay" => {
             let path = a.need(1, "scene path")?;
             let sc = load(path)?;
             let view = a.pos.get(2).cloned().or_else(|| sc.views.keys().next().cloned()).ok_or("scene has no views")?;
-            crate::look::overlay(&sc, path, &view, &ctx.priors, a.get("out"), a.f("vec-scale")?)?
+            if a.flags.contains_key("svg") {
+                let solved = sizes(&sc, path).ok().and_then(|sz| {
+                    let s = crate::snap::auto(&sc, path).0;
+                    solve::report(&s, &sz, &ctx.priors, true).ok().map(|r| r.json)
+                });
+                let svg_res = crate::look::write_svg_if_requested(&sc, path, &view, solved.as_ref(), &a)?.unwrap();
+                if a.get("out").is_some() {
+                    let mut png_res = crate::look::overlay(&sc, path, &view, &ctx.priors, a.get("out"), a.f("vec-scale")?)?;
+                    png_res["svg"] = svg_res;
+                    png_res
+                } else {
+                    svg_res
+                }
+            } else {
+                crate::look::overlay(&sc, path, &view, &ctx.priors, a.get("out"), a.f("vec-scale")?)?
+            }
         }
         "rectify" => {
             let path = a.need(1, "scene path")?;

@@ -91,7 +91,7 @@ fn synthetic_solved_scene(frame_path: Option<String>) -> (Scene, serde_json::Val
         level,
         vertical: vec![VerticalSpec::Pair(["A<base>&\"0\"".into(), "mast_top".into()])],
         bars: vec![BarSpec { name: Some("rail".into()), a: "A<base>&\"0\"".into(), b: "B".into(), length: json!("rail-standard.gauge"), sigma: Some(0.005) }],
-        shadows: vec![ShadowSpec { top: "mast_top".into(), tip: "shadow_tip".into(), view: "v<&1>".into(), sigma_deg: Some(0.5) }],
+        shadows: vec![ShadowSpec { top: "mast_top".into(), tip: "shadow_tip".into(), view: "v<&1>".into(), sigma_deg: Some(0.5), group: None }],
         measures: vec![
             MeasureSpec { name: Some("span <A&B>".into()), kind: "distance".into(), a: "A<base>&\"0\"".into(), b: Some("B".into()), c: None, truth: None },
             MeasureSpec { name: Some("corner_ang".into()), kind: "angle".into(), a: "A<base>&\"0\"".into(), b: Some("B".into()), c: Some("C".into()), truth: None },
