@@ -179,6 +179,7 @@ fn image_bounds(img: &Img, mask: Option<&MaskImage>, pose: &CameraPose) -> Optio
     let lens = [
         pose.focal, pose.cx, pose.cy, pose.k1, pose.k2, pose.p1, pose.p2,
     ];
+    let aspect = if pose.focal > 0.0 { pose.fy() / pose.focal } else { 1.0 };
     let mut bounds = [
         f64::INFINITY,
         f64::INFINITY,
@@ -194,7 +195,7 @@ fn image_bounds(img: &Img, mask: Option<&MaskImage>, pose: &CameraPose) -> Optio
             [left as f64, y],
             [right as f64, y],
         ] {
-            let [u, v] = crate::ba::undistort(&lens, p);
+            let [u, v] = crate::ba::undistort_aspect(&lens, aspect, p);
             let u = u * pose.focal + pose.cx;
             let v = v * pose.focal + pose.cy;
             bounds[0] = bounds[0].min(u);
@@ -277,6 +278,7 @@ impl Level {
         let mut valid = vec![0u8; n];
         let use_aa = shrink > 1.05;
         let blur = (shrink - 1.0) * 0.35;
+        let fy = pose.fy();
         let taps: [(f64, f64, f32); 9] = [
             (-blur, -blur, 1.0),
             (0.0, -blur, 2.0),
@@ -294,7 +296,7 @@ impl Level {
                 let u = (left + x as f64 * shrink - pose.cx) / pose.focal;
                 let [a, b] = pose.distort_normalized(u, v);
                 let px = pose.cx + pose.focal * a;
-                let py = pose.cy + pose.focal * b;
+                let py = pose.cy + fy * b;
                 if px < 0.0 || py < 0.0 || px >= img.w as f64 || py >= img.h as f64 {
                     continue;
                 }

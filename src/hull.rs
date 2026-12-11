@@ -1045,13 +1045,17 @@ fn initial_poses(outlines: &[Outline], bases: &[CameraPose]) -> (Vec<CameraPose>
     (best, false)
 }
 
-struct MaskField {
+pub(crate) struct MaskField {
     first: [i32; 2],
     size: [usize; 2],
     distance: Vec<i16>,
 }
 
 impl MaskField {
+    pub(crate) fn from_mask(mask: &MaskImage) -> Option<Self> {
+        let outline = Outline::new(0, mask)?;
+        Some(Self::new(mask, &outline, true, 0.0))
+    }
     fn new(mask: &MaskImage, outline: &Outline, repair: bool, thin_margin: f64) -> Self {
         let padding = 9;
         let first = outline.min.map(|v| v as i32 - padding);
@@ -1178,7 +1182,7 @@ impl MaskField {
         }
     }
 
-    fn at(&self, u: f64, v: f64) -> f64 {
+    pub(crate) fn at(&self, u: f64, v: f64) -> f64 {
         let [w, h] = self.size;
         let u = u - self.first[0] as f64;
         let v = v - self.first[1] as f64;
@@ -1196,6 +1200,45 @@ impl MaskField {
         let top = value(i) + a * (value(i + 1) - value(i));
         let bottom = value(i + w) + a * (value(i + w + 1) - value(i + w));
         (top + b * (bottom - top)) * 0.125
+    }
+
+    pub(crate) fn at_and_grad(&self, u: f64, v: f64) -> (f64, f64, f64) {
+        let [w, h] = self.size;
+        let lu = u - self.first[0] as f64;
+        let lv = v - self.first[1] as f64;
+        if !(lu >= 0.0 && lv >= 0.0 && lu < (w - 1) as f64 && lv < (h - 1) as f64) {
+            let dx = if lu < 0.0 {
+                lu
+            } else if lu > (w - 1) as f64 {
+                lu - (w - 1) as f64
+            } else {
+                0.0
+            };
+            let dy = if lv < 0.0 {
+                lv
+            } else if lv > (h - 1) as f64 {
+                lv - (h - 1) as f64
+            } else {
+                0.0
+            };
+            let r = dx.hypot(dy).max(1e-9);
+            return (-7.0 - r, -dx / r, -dy / r);
+        }
+        let x = lu as usize;
+        let y = lv as usize;
+        let i = y * w + x;
+        let a = lu - x as f64;
+        let b = lv - y as f64;
+        let v00 = f64::from(self.distance[i]);
+        let v10 = f64::from(self.distance[i + 1]);
+        let v01 = f64::from(self.distance[i + w]);
+        let v11 = f64::from(self.distance[i + w + 1]);
+        let top = v00 + a * (v10 - v00);
+        let bottom = v01 + a * (v11 - v01);
+        let val = (top + b * (bottom - top)) * 0.125;
+        let du = ((1.0 - b) * (v10 - v00) + b * (v11 - v01)) * 0.125;
+        let dv = (bottom - top) * 0.125;
+        (val, du, dv)
     }
 }
 

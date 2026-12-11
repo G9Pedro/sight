@@ -173,6 +173,7 @@ pub struct CameraPose {
     pub r_w2c: [f64; 9],
     pub t_w2c: [f64; 3],
     pub focal: f64,
+    pub focal_y: f64,
     pub cx: f64,
     pub cy: f64,
     pub k1: f64,
@@ -184,6 +185,15 @@ pub struct CameraPose {
 }
 
 impl CameraPose {
+    #[inline]
+    pub fn fy(&self) -> f64 {
+        if self.focal_y > 0.0 && self.focal_y.is_finite() {
+            self.focal_y
+        } else {
+            self.focal
+        }
+    }
+
     pub fn center(&self) -> [f64; 3] {
         camera_center_from_w2c(&self.r_w2c, &self.t_w2c)
     }
@@ -213,7 +223,7 @@ impl CameraPose {
             return None;
         }
         let d = self.distort_normalized(c[0] / c[2], c[1] / c[2]);
-        Some([self.cx + self.focal * d[0], self.cy + self.focal * d[1]])
+        Some([self.cx + self.focal * d[0], self.cy + self.fy() * d[1]])
     }
 }
 
