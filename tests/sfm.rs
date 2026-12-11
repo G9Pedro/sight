@@ -482,3 +482,219 @@ fn calibrated_pair_with_twenty_four_inliers_can_initialize() {
     assert!(model.inlier_tracks >= 20);
     assert!(model.mean_reproj_px < 0.3);
 }
+
+fn rand_unit_desc(rng: &mut Rng) -> [f32; 128] {
+    let mut d = [0.0f32; 128];
+    let mut s = 0.0f32;
+    for v in &mut d {
+        let x = rng.range(0.0, 1.0) as f32;
+        *v = x;
+        s += x * x;
+    }
+    let inv = 1.0 / s.sqrt().max(1e-6);
+    for v in &mut d {
+        *v *= inv;
+    }
+    d
+}
+
+fn descent_packet(
+    cams: &[([f64; 9], [f64; 3], &str, f64)],
+    points: &[[f64; 3]],
+    descs: &[[f32; 128]],
+    tag: &str,
+    noise: f64,
+    seed: u64,
+    cross_take_matches: bool,
+) -> (IngestedPacket, Vec<FeatureSet>, Vec<MatchPair>) {
+    let mut rng = Rng::new(seed);
+    let l = lens();
+    let mut frames = vec![];
+    let mut feats = vec![];
+    let mut kp_of: Vec<Vec<Option<u32>>> = vec![];
+    for (i, (r, t, take, ts)) in cams.iter().enumerate() {
+        frames.push(FrameEntry {
+            id: format!("{take}-{i:02}"),
+            path: PathBuf::from(format!("synthetic-{tag}-{}/{take}-{i:02}.png", std::process::id())),
+            timestamp_s: Some(*ts),
+            take: Some((*take).to_string()),
+            width: W,
+            height: H,
+            sharpness: 1.0,
+        });
+        let mut kps = vec![];
+        let mut map = vec![None; points.len()];
+        for (pi, x) in points.iter().enumerate() {
+            if let Some(q) = ba::project_px(r, t, &l, x) {
+                if q[0] >= 4.0 && q[1] >= 4.0 && q[0] < W as f64 - 4.0 && q[1] < H as f64 - 4.0 {
+                    map[pi] = Some(kps.len() as u32);
+                    kps.push(Keypoint {
+                        x: (q[0] + noise * rng.gauss()) as f32,
+                        y: (q[1] + noise * rng.gauss()) as f32,
+                        scale: 2.0,
+                        angle: 0.0,
+                        response: 1.0,
+                        descriptor: descs[pi],
+                    });
+                }
+            }
+        }
+        feats.push(FeatureSet { frame_idx: i, keypoints: kps });
+        kp_of.push(map);
+    }
+    let mut matches = vec![];
+    for i in 0..cams.len() {
+        for j in i + 1..cams.len() {
+            if !cross_take_matches && cams[i].2 != cams[j].2 {
+                continue;
+            }
+            let corr: Vec<[u32; 2]> = (0..points.len()).filter_map(|p| Some([kp_of[i][p]?, kp_of[j][p]?])).collect();
+            if corr.len() >= 20 {
+                matches.push(MatchPair { i, j, correspondences: corr, inlier_f: None, inlier_e: None });
+            }
+        }
+    }
+    let intr = Intrinsics { width: W, height: H, focal: F, cx: l[1], cy: l[2], fixed: true, ..Default::default() };
+    let packet = IngestedPacket { frames, masks: vec![None; cams.len()], intrinsics: Some(intr), ..Default::default() };
+    (packet, feats, matches)
+}
+
+fn max_step_ratio(model: &SparseModel, indices: &[usize]) -> f64 {
+    let mut pts = vec![];
+    for &i in indices {
+        if model.poses[i].registered {
+            pts.push(model.poses[i].center());
+        }
+    }
+    let steps: Vec<f64> = pts.windows(2).map(|w| norm(&sub(&w[1], &w[0]))).collect();
+    if steps.len() < 2 {
+        return 0.0;
+    }
+    let mut s = steps.clone();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let med = s[s.len() / 2];
+    if med <= 1e-12 {
+        return 0.0;
+    }
+    steps.iter().copied().fold(0.0, f64::max) / med
+}
+
+#[test]
+fn near_field_parallax_initializes_with_distant_background() {
+    let mut rng = Rng::new(201);
+    let mut cams = vec![];
+    for i in 0..8 {
+        let z = 20.0 - 0.8 * i as f64;
+        let (r, t) = look_at([0.05 * i as f64, -12.0, z], [0.0, 0.0, z]);
+        cams.push((r, t, "take-a", i as f64 * 0.5));
+    }
+    let mut points = vec![];
+    for _ in 0..100 {
+        points.push([rng.range(-2.5, 2.5), rng.range(-1.0, 1.0), rng.range(12.0, 22.0)]);
+    }
+    for _ in 0..350 {
+        points.push([rng.range(-120.0, 120.0), rng.range(240.0, 320.0), rng.range(-30.0, 80.0)]);
+    }
+    let descs: Vec<[f32; 128]> = (0..points.len()).map(|_| rand_unit_desc(&mut rng)).collect();
+    let (packet, feats, matches) = descent_packet(&cams, &points, &descs, "nearbg", 0.2, 202, true);
+    let model = sfm::reconstruct_sparse(&packet, &feats, &matches).unwrap();
+    assert_eq!(model.registered_count(), 8, "{:?}", model.notes);
+    assert!(model.mean_reproj_px < 0.6, "{}", model.mean_reproj_px);
+    assert!(max_step_ratio(&model, &(0..8).collect::<Vec<_>>()) < 2.0);
+    let truth: Vec<[f64; 3]> = cams.iter().map(|(r, t, _, _)| camera_center_from_w2c(r, t)).collect();
+    let got: Vec<[f64; 3]> = model.poses.iter().map(|p| p.center()).collect();
+    assert!(umeyama_rms(&got, &truth) < 0.15);
+}
+
+#[test]
+fn multi_take_with_distant_background_avoids_pnp_jumps() {
+    let mut rng = Rng::new(301);
+    let mut cams = vec![];
+    for i in 0..8 {
+        let z = 30.0 - 0.9 * i as f64;
+        let (r, t) = look_at([0.04 * i as f64, -14.0, z], [0.0, 0.0, z]);
+        cams.push((r, t, "take-a", 1.0 + i as f64 * 0.5));
+    }
+    for i in 0..8 {
+        let z = 19.0 - 0.9 * i as f64;
+        let (r, t) = look_at([0.35 + 0.03 * i as f64, -14.0, z], [0.0, 0.0, z]);
+        cams.push((r, t, "take-b", 7.0 + i as f64 * 0.5));
+    }
+    let mut points = vec![];
+    for _ in 0..160 {
+        points.push([rng.range(-3.0, 3.0), rng.range(-1.5, 1.5), rng.range(10.0, 32.0)]);
+    }
+    for _ in 0..260 {
+        points.push([rng.range(-140.0, 140.0), rng.range(260.0, 340.0), rng.range(-40.0, 90.0)]);
+    }
+    let descs: Vec<[f32; 128]> = (0..points.len()).map(|_| rand_unit_desc(&mut rng)).collect();
+    let (packet, feats, matches) = descent_packet(&cams, &points, &descs, "multitake", 0.2, 302, true);
+    let model = sfm::reconstruct_sparse(&packet, &feats, &matches).unwrap();
+    assert_eq!(model.registered_count(), 16, "{:?}", model.notes);
+    assert!(model.mean_reproj_px < 0.6, "{}", model.mean_reproj_px);
+    assert!(max_step_ratio(&model, &(0..8).collect::<Vec<_>>()) < 2.5);
+    assert!(max_step_ratio(&model, &(8..16).collect::<Vec<_>>()) < 2.5);
+    let truth: Vec<[f64; 3]> = cams.iter().map(|(r, t, _, _)| camera_center_from_w2c(r, t)).collect();
+    let got: Vec<[f64; 3]> = model.poses.iter().map(|p| p.center()).collect();
+    assert!(umeyama_rms(&got, &truth) < 0.2);
+}
+
+#[test]
+fn multi_component_sim3_merge_joins_bridged_takes() {
+    let mut rng = Rng::new(401);
+    let mut cams = vec![];
+    for i in 0..8 {
+        let z = 24.0 - 0.8 * i as f64;
+        let (r, t) = look_at([0.03 * i as f64, -12.0, z], [0.0, 0.0, z]);
+        cams.push((r, t, "take-a", 1.0 + i as f64 * 0.5));
+    }
+    for i in 0..8 {
+        let z = 16.0 - 0.8 * i as f64;
+        let (r, t) = look_at([0.24 + 0.03 * i as f64, -12.0, z], [0.0, 0.0, z]);
+        cams.push((r, t, "take-b", 6.0 + i as f64 * 0.5));
+    }
+    let mut points = vec![];
+    for _ in 0..260 {
+        points.push([rng.range(-4.5, 4.5), rng.range(-2.5, 4.5), rng.range(8.0, 26.0)]);
+    }
+    let descs: Vec<[f32; 128]> = (0..points.len()).map(|_| rand_unit_desc(&mut rng)).collect();
+    let (packet, feats, matches) = descent_packet(&cams, &points, &descs, "sim3merge", 0.15, 402, false);
+    let model = sfm::reconstruct_sparse(&packet, &feats, &matches).unwrap();
+    assert_eq!(model.registered_count(), 16, "{:?}", model.notes);
+    assert!(model.mean_reproj_px < 0.6, "{}", model.mean_reproj_px);
+    assert!(max_step_ratio(&model, &(0..8).collect::<Vec<_>>()) < 2.5);
+    assert!(max_step_ratio(&model, &(8..16).collect::<Vec<_>>()) < 2.5);
+    let truth: Vec<[f64; 3]> = cams.iter().map(|(r, t, _, _)| camera_center_from_w2c(r, t)).collect();
+    let got: Vec<[f64; 3]> = model.poses.iter().map(|p| p.center()).collect();
+    assert!(umeyama_rms(&got, &truth) < 0.15);
+}
+
+#[test]
+fn disconnected_takes_without_visual_overlap_do_not_false_merge() {
+    let mut rng = Rng::new(501);
+    let mut cams = vec![];
+    for i in 0..8 {
+        let z = 30.0 - 0.8 * i as f64;
+        let (r, t) = look_at([0.02 * i as f64, -12.0, z], [0.0, 0.0, z]);
+        cams.push((r, t, "take-a", 1.0 + i as f64 * 0.5));
+    }
+    for i in 0..6 {
+        let z = -30.0 - 0.8 * i as f64;
+        let (r, t) = look_at([100.0 + 0.02 * i as f64, -12.0, z], [100.0, 0.0, z]);
+        cams.push((r, t, "take-b", 6.0 + i as f64 * 0.5));
+    }
+    let mut points = vec![];
+    for _ in 0..160 {
+        points.push([rng.range(-3.0, 3.0), rng.range(-1.5, 2.0), rng.range(22.0, 32.0)]);
+    }
+    for _ in 0..140 {
+        points.push([rng.range(97.0, 103.0), rng.range(-1.5, 2.0), rng.range(-36.0, -28.0)]);
+    }
+    let descs: Vec<[f32; 128]> = (0..points.len()).map(|_| rand_unit_desc(&mut rng)).collect();
+    let (packet, feats, matches) = descent_packet(&cams, &points, &descs, "disjoint", 0.15, 502, false);
+    let model = sfm::reconstruct_sparse(&packet, &feats, &matches).unwrap();
+    assert_eq!(model.registered_count(), 8, "{:?}", model.notes);
+    assert!(model.poses[..8].iter().all(|p| p.registered));
+    assert!(model.poses[8..].iter().all(|p| !p.registered));
+    assert!(model.mean_reproj_px < 0.6);
+}

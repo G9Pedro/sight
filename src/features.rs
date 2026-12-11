@@ -858,11 +858,11 @@ unsafe fn match_avx2(a: &[f32], na: usize, b: &[f32], nb: usize, rows: &mut [Row
     }
 }
 
-pub fn mutual_ratio_matches(a: &[f32], b: &[f32], ratio: f32) -> Vec<[u32; 2]> {
+fn match_tables(a: &[f32], b: &[f32]) -> (Vec<RowBest>, Vec<(f32, u32)>) {
     let na = a.len() / 128;
     let nb = b.len() / 128;
     if na == 0 || nb == 0 {
-        return vec![];
+        return (vec![], vec![]);
     }
     let mut rows = vec![RowBest { s1: -2.0, s2: -2.0, j: 0 }; na];
     let mut cols = vec![(-2.0f32, 0u32); nb];
@@ -876,6 +876,15 @@ pub fn mutual_ratio_matches(a: &[f32], b: &[f32], ratio: f32) -> Vec<[u32; 2]> {
     }
     #[cfg(not(target_arch = "x86_64"))]
     match_scalar(a, na, b, nb, &mut rows, &mut cols);
+    (rows, cols)
+}
+
+pub fn mutual_ratio_matches(a: &[f32], b: &[f32], ratio: f32) -> Vec<[u32; 2]> {
+    let nb = b.len() / 128;
+    let (rows, cols) = match_tables(a, b);
+    if rows.is_empty() || cols.is_empty() {
+        return vec![];
+    }
     let r2 = ratio * ratio;
     let mut out = vec![];
     for (i, r) in rows.iter().enumerate() {
@@ -890,6 +899,134 @@ pub fn mutual_ratio_matches(a: &[f32], b: &[f32], ratio: f32) -> Vec<[u32; 2]> {
         }
     }
     out
+}
+
+fn wrap_angle(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= 2.0 * std::f32::consts::PI;
+    }
+    while a < -std::f32::consts::PI {
+        a += 2.0 * std::f32::consts::PI;
+    }
+    a
+}
+
+fn dominant_ori_scale(ka: &[Keypoint], kb: &[Keypoint], cands: &[(u32, u32, f32)], ang_tol: f32, scale_tol: f32) -> (f32, f32, Vec<(u32, u32, f32)>) {
+    if cands.is_empty() {
+        return (0.0, 1.0, vec![]);
+    }
+    let mut bins = [0usize; 36];
+    for &(i, j, _) in cands {
+        let da = wrap_angle(kb[j as usize].angle - ka[i as usize].angle);
+        let b = ((da + std::f32::consts::PI) / (2.0 * std::f32::consts::PI) * 36.0).floor() as isize;
+        bins[b.rem_euclid(36) as usize] += 1;
+    }
+    let mut best_bin = 0usize;
+    let mut best_sum = 0usize;
+    for b in 0..36 {
+        let s = bins[(b + 35) % 36] + bins[b] + bins[(b + 1) % 36];
+        if s > best_sum {
+            best_sum = s;
+            best_bin = b;
+        }
+    }
+    let a0 = (best_bin as f32 + 0.5) / 36.0 * 2.0 * std::f32::consts::PI - std::f32::consts::PI;
+    let mut logs: Vec<f32> = cands
+        .iter()
+        .filter(|&&(i, j, _)| wrap_angle(kb[j as usize].angle - ka[i as usize].angle - a0).abs() <= ang_tol)
+        .filter_map(|&(i, j, _)| {
+            let sa = ka[i as usize].scale;
+            let sb = kb[j as usize].scale;
+            (sa > 1e-4 && sb > 1e-4).then(|| (sb / sa).log2())
+        })
+        .collect();
+    logs.sort_by(|a, b| a.total_cmp(b));
+    let ls0 = logs.get(logs.len() / 2).copied().unwrap_or(0.0);
+    let kept: Vec<(u32, u32, f32)> = cands
+        .iter()
+        .copied()
+        .filter(|&(i, j, _)| {
+            let da = wrap_angle(kb[j as usize].angle - ka[i as usize].angle - a0).abs();
+            let sa = ka[i as usize].scale.max(1e-4);
+            let sb = kb[j as usize].scale.max(1e-4);
+            let ls = (sb / sa).log2();
+            da <= ang_tol && (ls - ls0).abs() <= scale_tol
+        })
+        .collect();
+    (a0, 2f32.powf(ls0), kept)
+}
+
+fn spread_ok(pts: &[V2], diag: f64) -> bool {
+    if pts.len() < 4 {
+        return false;
+    }
+    let n = pts.len() as f64;
+    let mx = pts.iter().map(|p| p[0]).sum::<f64>() / n;
+    let my = pts.iter().map(|p| p[1]).sum::<f64>() / n;
+    let (mut cxx, mut cxy, mut cyy) = (0.0, 0.0, 0.0);
+    let (mut minx, mut maxx, mut miny, mut maxy) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for p in pts {
+        minx = minx.min(p[0]);
+        maxx = maxx.max(p[0]);
+        miny = miny.min(p[1]);
+        maxy = maxy.max(p[1]);
+        let dx = p[0] - mx;
+        let dy = p[1] - my;
+        cxx += dx * dx / n;
+        cxy += dx * dy / n;
+        cyy += dy * dy / n;
+    }
+    if (maxx - minx).hypot(maxy - miny) < 0.12 * diag {
+        return false;
+    }
+    let tr = cxx + cyy;
+    let disc = ((cxx - cyy).powi(2) + 4.0 * cxy * cxy).sqrt();
+    let lam_min = 0.5 * (tr - disc).max(0.0);
+    lam_min.sqrt() >= 0.015 * diag
+}
+
+fn local_motion_filter(pa: &[V2], pb: &[V2], cands: &[(u32, u32, f32)], a0: f32, sc0: f32, diag: f64, min_nb: usize) -> Vec<(u32, u32, f32)> {
+    let (ca, sa) = ((a0 as f64).cos(), (a0 as f64).sin());
+    let sc = sc0 as f64;
+    let pts1: Vec<V2> = cands.iter().map(|c| pa[c.0 as usize]).collect();
+    let pts2: Vec<V2> = cands.iter().map(|c| pb[c.1 as usize]).collect();
+    let shifts: Vec<V2> = pts1
+        .iter()
+        .zip(&pts2)
+        .map(|(a, b)| {
+            let rx = sc * (ca * a[0] - sa * a[1]);
+            let ry = sc * (sa * a[0] + ca * a[1]);
+            [b[0] - rx, b[1] - ry]
+        })
+        .collect();
+    let rad2 = (0.18 * diag).powi(2);
+    let tol2 = (0.045 * diag).powi(2);
+    let min_sep2 = 9.0;
+    let mut kept = vec![];
+    for i in 0..cands.len() {
+        let mut agree = 0usize;
+        for j in 0..cands.len() {
+            if i == j {
+                continue;
+            }
+            let d1 = (pts1[i][0] - pts1[j][0]).powi(2) + (pts1[i][1] - pts1[j][1]).powi(2);
+            let d2 = (pts2[i][0] - pts2[j][0]).powi(2) + (pts2[i][1] - pts2[j][1]).powi(2);
+            if d1 <= min_sep2 || d2 <= min_sep2 || d1 > rad2 {
+                continue;
+            }
+            let s2 = (shifts[i][0] - shifts[j][0]).powi(2) + (shifts[i][1] - shifts[j][1]).powi(2);
+            if s2 <= tol2 {
+                agree += 1;
+                if agree >= min_nb {
+                    break;
+                }
+            }
+        }
+        if agree >= min_nb {
+            kept.push(cands[i]);
+        }
+    }
+    kept
 }
 
 fn select_pairs(n: usize, previews: &[Vec<f32>]) -> Vec<(usize, usize)> {
@@ -925,50 +1062,13 @@ fn f_from_e(e: &M3, la: &[f64; 7], lb: &[f64; 7]) -> M3 {
     f.map(|v| v / n)
 }
 
-fn verify_pair(packet: &IngestedPacket, feats: &[FeatureSet], descs: &[Vec<f32>], i: usize, j: usize) -> Option<MatchPair> {
-    let masked = packet.has_masks && [i, j].iter().all(|&v| packet.masks.get(v).is_some_and(Option::is_some));
-    let tent = mutual_ratio_matches(&descs[i], &descs[j], if masked { 0.84 } else { 0.8 });
-    if tent.len() < 15 {
-        return None;
-    }
-    let ka = &feats[i].keypoints;
-    let kb = &feats[j].keypoints;
-    let pa: Vec<V2> = ka.iter().map(|k| [k.x as f64, k.y as f64]).collect();
-    let pb: Vec<V2> = kb.iter().map(|k| [k.x as f64, k.y as f64]).collect();
-    let d = packet.frames[i].width.max(packet.frames[i].height) as f64;
-    let thr = (0.005 * d).max(2.0);
-    let t1: Vec<V2> = tent.iter().map(|c| pa[c[0] as usize]).collect();
-    let t2: Vec<V2> = tent.iter().map(|c| pb[c[1] as usize]).collect();
-    let seed = 0x5eed ^ ((i as u64) << 32) ^ j as u64;
-    if let Some(k) = packet.intrinsics.as_ref().filter(|_| masked) {
-        let (fi, fj) = (&packet.frames[i], &packet.frames[j]);
-        let la = crate::sfm::lens_from_intrinsics(k, fi.width, fi.height);
-        let lb = crate::sfm::lens_from_intrinsics(k, fj.width, fj.height);
-        let n1: Vec<_> = t1.iter().map(|p| crate::ba::undistort(&la, *p)).collect();
-        let n2: Vec<_> = t2.iter().map(|p| crate::ba::undistort(&lb, *p)).collect();
-        let es = ransac_epipolar(&n1, &n2, 1.5 / la[0].max(lb[0]), seed, true, 2500)?;
-        if es.count < 15 {
-            return None;
-        }
-        let correspondences = tent.into_iter().zip(es.inliers).filter_map(|(c, ok)| ok.then_some(c)).collect();
-        return Some(MatchPair { i, j, correspondences, inlier_f: Some(f_from_e(&es.model, &la, &lb)), inlier_e: Some(es.model) });
-    }
-    let rs = ransac_epipolar(&t1, &t2, thr, seed, false, 2000)?;
-    if rs.count < 15 {
-        return None;
-    }
-    let mut corr: Vec<[u32; 2]> = tent.iter().zip(&rs.inliers).filter(|(_, &ok)| ok).map(|(c, _)| *c).collect();
+fn finalize_unmasked_pair(packet: &IngestedPacket, i: usize, j: usize, pa: &[V2], pb: &[V2], mut corr: Vec<[u32; 2]>, fm: M3, thr: f64, seed: u64) -> Option<MatchPair> {
     corr.sort_unstable();
-    if corr.len() < 15 {
-        return None;
-    }
     let c1: Vec<V2> = corr.iter().map(|c| pa[c[0] as usize]).collect();
     let c2: Vec<V2> = corr.iter().map(|c| pb[c[1] as usize]).collect();
-    let fm = crate::sfm::eight_point(&c1, &c2, false).filter(|f| {
-        let good = c1.iter().zip(&c2).filter(|(a, b)| sampson2(f, a, b) < thr * thr).count();
-        good >= rs.count
-    });
-    let fm = fm.unwrap_or(rs.model);
+    let fm = crate::sfm::eight_point(&c1, &c2, false)
+        .filter(|f| c1.iter().zip(&c2).filter(|(a, b)| sampson2(f, a, b) < thr * thr).count() >= corr.len())
+        .unwrap_or(fm);
     let mut pair = MatchPair { i, j, correspondences: corr, inlier_f: Some(fm), inlier_e: None };
     if let Some(k) = &packet.intrinsics {
         let fi = &packet.frames[i];
@@ -991,12 +1091,217 @@ fn verify_pair(packet: &IngestedPacket, feats: &[FeatureSet], descs: &[Vec<f32>]
     Some(pair)
 }
 
+fn verify_high_sim_fallback(packet: &IngestedPacket, ka: &[Keypoint], kb: &[Keypoint], pa: &[V2], pb: &[V2], rows: &[RowBest], cols: &[(f32, u32)], i: usize, j: usize, seed: u64) -> Option<MatchPair> {
+    let mut muts: Vec<(u32, u32, f32)> = vec![];
+    for (u, r) in rows.iter().enumerate() {
+        let v = r.j as usize;
+        if cols[v].1 as usize == u && r.s1 >= 0.85 {
+            muts.push((u as u32, v as u32, r.s1));
+        }
+    }
+    if muts.len() < 16 {
+        return None;
+    }
+    let (a0, sc0, filt) = dominant_ori_scale(ka, kb, &muts, 30f32.to_radians(), 1.1);
+    if filt.len() < 16 {
+        return None;
+    }
+    let d = packet.frames[i].width.max(packet.frames[i].height) as f64;
+    let diag = (packet.frames[i].width as f64).hypot(packet.frames[i].height as f64);
+    let mut coherent = local_motion_filter(pa, pb, &filt, a0, sc0, diag, 4);
+    if coherent.len() < 16 {
+        return None;
+    }
+    coherent.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+    let top_n = coherent.len().min(240);
+    let pool = &coherent[..top_n];
+    let p1: Vec<V2> = pool.iter().map(|c| pa[c.0 as usize]).collect();
+    let p2: Vec<V2> = pool.iter().map(|c| pb[c.1 as usize]).collect();
+    let thr = (0.0035 * d).max(1.5);
+    let thr2 = thr * thr;
+    let mut best_f: Option<(M3, usize)> = None;
+    for cap in [pool.len().min(60), pool.len()] {
+        if cap < 16 {
+            continue;
+        }
+        if let Some(rs) = ransac_epipolar(&p1[..cap], &p2[..cap], thr, seed ^ (cap as u64).wrapping_mul(0x9e37), false, 2500) {
+            let cnt = p1.iter().zip(&p2).filter(|(a, b)| sampson2(&rs.model, a, b) < thr2).count();
+            if best_f.map_or(true, |b| cnt > b.1) {
+                best_f = Some((rs.model, cnt));
+            }
+        }
+    }
+    let (fm, _) = best_f?;
+    let inl_epi: Vec<(u32, u32, f32)> = coherent
+        .iter()
+        .copied()
+        .filter(|c| sampson2(&fm, &pa[c.0 as usize], &pb[c.1 as usize]) < thr2)
+        .collect();
+    let mut inl = local_motion_filter(pa, pb, &inl_epi, a0, sc0, diag, 3);
+    if inl.len() < 16 {
+        return None;
+    }
+    inl.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let med_sim = inl[inl.len() / 2].2;
+    if med_sim < 0.88 {
+        return None;
+    }
+    let corr: Vec<[u32; 2]> = inl.iter().map(|c| [c.0, c.1]).collect();
+    let c1: Vec<V2> = corr.iter().map(|c| pa[c[0] as usize]).collect();
+    let c2: Vec<V2> = corr.iter().map(|c| pb[c[1] as usize]).collect();
+    if !spread_ok(&c1, diag) || !spread_ok(&c2, diag) {
+        return None;
+    }
+    finalize_unmasked_pair(packet, i, j, pa, pb, corr, fm, thr, seed ^ 0x22)
+}
+
+fn verify_pair_strict(packet: &IngestedPacket, feats: &[FeatureSet], descs: &[Vec<f32>], i: usize, j: usize) -> Option<MatchPair> {
+    let masked = packet.has_masks && [i, j].iter().all(|&v| packet.masks.get(v).is_some_and(Option::is_some));
+    let (rows, cols) = match_tables(&descs[i], &descs[j]);
+    if rows.is_empty() || cols.is_empty() {
+        return None;
+    }
+    let ratio = if masked { 0.84f32 } else { 0.8f32 };
+    let r2 = ratio * ratio;
+    let nb = cols.len();
+    let mut tent: Vec<[u32; 2]> = vec![];
+    for (u, r) in rows.iter().enumerate() {
+        let v = r.j as usize;
+        if cols[v].1 as usize != u {
+            continue;
+        }
+        let d1 = (2.0 - 2.0 * r.s1).max(0.0);
+        let d2 = (2.0 - 2.0 * r.s2).max(0.0);
+        if nb == 1 || d1 < r2 * d2 {
+            tent.push([u as u32, v as u32]);
+        }
+    }
+    if tent.len() < 15 {
+        return None;
+    }
+    let ka = &feats[i].keypoints;
+    let kb = &feats[j].keypoints;
+    let pa: Vec<V2> = ka.iter().map(|k| [k.x as f64, k.y as f64]).collect();
+    let pb: Vec<V2> = kb.iter().map(|k| [k.x as f64, k.y as f64]).collect();
+    let d = packet.frames[i].width.max(packet.frames[i].height) as f64;
+    let thr = (0.005 * d).max(2.0);
+    let seed = 0x5eed ^ ((i as u64) << 32) ^ j as u64;
+    let t1: Vec<V2> = tent.iter().map(|c| pa[c[0] as usize]).collect();
+    let t2: Vec<V2> = tent.iter().map(|c| pb[c[1] as usize]).collect();
+    if let Some(k) = packet.intrinsics.as_ref().filter(|_| masked) {
+        let (fi, fj) = (&packet.frames[i], &packet.frames[j]);
+        let la = crate::sfm::lens_from_intrinsics(k, fi.width, fi.height);
+        let lb = crate::sfm::lens_from_intrinsics(k, fj.width, fj.height);
+        let n1: Vec<_> = t1.iter().map(|p| crate::ba::undistort(&la, *p)).collect();
+        let n2: Vec<_> = t2.iter().map(|p| crate::ba::undistort(&lb, *p)).collect();
+        let es = ransac_epipolar(&n1, &n2, 1.5 / la[0].max(lb[0]), seed, true, 2500)?;
+        if es.count < 15 {
+            return None;
+        }
+        let correspondences = tent.into_iter().zip(es.inliers).filter_map(|(c, ok)| ok.then_some(c)).collect();
+        return Some(MatchPair { i, j, correspondences, inlier_f: Some(f_from_e(&es.model, &la, &lb)), inlier_e: Some(es.model) });
+    }
+    let rs = ransac_epipolar(&t1, &t2, thr, seed, false, 2000)?;
+    if rs.count < 15 {
+        return None;
+    }
+    let corr: Vec<[u32; 2]> = tent.iter().zip(&rs.inliers).filter(|(_, &ok)| ok).map(|(c, _)| *c).collect();
+    if !masked && corr.len() < 22 {
+        let cands: Vec<(u32, u32, f32)> = corr.iter().map(|c| (c[0], c[1], 1.0)).collect();
+        let (_, _, ori_ok) = dominant_ori_scale(ka, kb, &cands, 40f32.to_radians(), 1.5);
+        let tight = corr.iter().filter(|c| sampson2(&rs.model, &pa[c[0] as usize], &pb[c[1] as usize]) < 0.25 * thr * thr).count();
+        if ori_ok.len() * 2 < corr.len() || tight < 10 {
+            return None;
+        }
+    }
+    finalize_unmasked_pair(packet, i, j, &pa, &pb, corr, rs.model, thr, seed)
+}
+
+fn verify_pair_fallback(packet: &IngestedPacket, feats: &[FeatureSet], descs: &[Vec<f32>], i: usize, j: usize) -> Option<MatchPair> {
+    let masked = packet.has_masks && [i, j].iter().all(|&v| packet.masks.get(v).is_some_and(Option::is_some));
+    if masked {
+        return None;
+    }
+    let (rows, cols) = match_tables(&descs[i], &descs[j]);
+    if rows.is_empty() || cols.is_empty() {
+        return None;
+    }
+    let ka = &feats[i].keypoints;
+    let kb = &feats[j].keypoints;
+    let pa: Vec<V2> = ka.iter().map(|k| [k.x as f64, k.y as f64]).collect();
+    let pb: Vec<V2> = kb.iter().map(|k| [k.x as f64, k.y as f64]).collect();
+    let seed = 0x5eed ^ ((i as u64) << 32) ^ j as u64;
+    verify_high_sim_fallback(packet, ka, kb, &pa, &pb, &rows, &cols, i, j, seed)
+}
+
+fn component_ids(n: usize, matches: &[MatchPair]) -> (Vec<usize>, Vec<usize>) {
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut deg = vec![0usize; n];
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for m in matches {
+        if m.i < n && m.j < n {
+            deg[m.i] += 1;
+            deg[m.j] += 1;
+            let a = find(&mut parent, m.i);
+            let b = find(&mut parent, m.j);
+            if a != b {
+                parent[b] = a;
+            }
+        }
+    }
+    let comp = (0..n).map(|i| find(&mut parent, i)).collect();
+    (comp, deg)
+}
+
 pub fn match_features(packet: &IngestedPacket, feats: &[FeatureSet]) -> Vec<MatchPair> {
     let n = feats.len();
     let descs: Vec<Vec<f32>> = feats.par_iter().map(|f| flat(&f.keypoints, usize::MAX)).collect();
     let previews: Vec<Vec<f32>> = if n > 40 { feats.par_iter().map(|f| flat(&f.keypoints, 500)).collect() } else { Vec::new() };
     let pairs = select_pairs(n, &previews);
-    let mut out: Vec<MatchPair> = pairs.par_iter().filter_map(|&(i, j)| verify_pair(packet, feats, &descs, i, j)).collect();
+    let mut out: Vec<MatchPair> = pairs.par_iter().filter_map(|&(i, j)| verify_pair_strict(packet, feats, &descs, i, j)).collect();
+    if !packet.has_masks && n >= 2 {
+        let mut verified = std::collections::HashSet::with_capacity(out.len());
+        let mut take_edges: HashMap<(Option<&str>, Option<&str>), usize> = HashMap::new();
+        for m in &out {
+            verified.insert((m.i, m.j));
+            let ta = packet.frames.get(m.i).and_then(|f| f.take.as_deref());
+            let tb = packet.frames.get(m.j).and_then(|f| f.take.as_deref());
+            if ta != tb {
+                let key = if ta <= tb { (ta, tb) } else { (tb, ta) };
+                *take_edges.entry(key).or_default() += 1;
+            }
+        }
+        let (comp, deg) = component_ids(n, &out);
+        let fallback_pairs: Vec<(usize, usize)> = pairs
+            .iter()
+            .copied()
+            .filter(|&(i, j)| {
+                if verified.contains(&(i, j)) {
+                    return false;
+                }
+                if comp[i] != comp[j] || deg[i] < 3 || deg[j] < 3 {
+                    return true;
+                }
+                let ta = packet.frames.get(i).and_then(|f| f.take.as_deref());
+                let tb = packet.frames.get(j).and_then(|f| f.take.as_deref());
+                if ta != tb {
+                    let key = if ta <= tb { (ta, tb) } else { (tb, ta) };
+                    return take_edges.get(&key).copied().unwrap_or(0) < 3;
+                }
+                false
+            })
+            .collect();
+        if !fallback_pairs.is_empty() {
+            let extra: Vec<MatchPair> = fallback_pairs.par_iter().filter_map(|&(i, j)| verify_pair_fallback(packet, feats, &descs, i, j)).collect();
+            out.extend(extra);
+        }
+    }
     out.sort_by_key(|m| (m.i, m.j));
     out
 }
