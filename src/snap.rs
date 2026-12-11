@@ -1,11 +1,44 @@
 use crate::cli::{load, next_step, save, sizes, Args, Ctx};
-use crate::geom::{arc_covered, fit_ellipse, lm_small, Ellipse, Rng, V2};
+use crate::edge_pair::{edge_pair_from_bar, EdgePairFit, EdgePolarity};
+use crate::geom::{arc_covered, fit_ellipse, lm_small, Ellipse, Rng, V2, RAD};
 use crate::image::{line, load as load_img, save_png, text, Img};
 use crate::scene::{Scene, ViewSpec};
 use crate::solve;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapMode {
+    Off,
+    Corner,
+    Edge,
+    Rim,
+    EdgePair,
+}
+
+impl SnapMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Ok(SnapMode::Off),
+            "corner" | "auto" | "on" | "true" => Ok(SnapMode::Corner),
+            "edge" | "edge-intersect" | "edge_intersect" => Ok(SnapMode::Edge),
+            "rim" | "circle" => Ok(SnapMode::Rim),
+            "edge-pair" | "edge_pair" | "edgepair" | "pair" | "cylinder" => Ok(SnapMode::EdgePair),
+            _ => Err(format!("unknown snap mode \"{s}\": use off, corner, edge, rim, or edge-pair")),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SnapMode::Off => "off",
+            SnapMode::Corner => "corner",
+            SnapMode::Edge => "edge",
+            SnapMode::Rim => "rim",
+            SnapMode::EdgePair => "edge-pair",
+        }
+    }
+}
 
 pub struct Gray {
     pub w: usize,
@@ -923,9 +956,60 @@ fn sheet(img: &Img, snaps: &[Snapped], radius: f64) -> Img {
     out
 }
 
-pub fn auto(sc: &Scene, scene_path: &str) -> (Scene, Option<Value>) {
+pub fn snap_with_mode(img: &Img, from: [f64; 2], radius: f64, mode: SnapMode) -> Snapped {
+    match mode {
+        SnapMode::Off => Snapped {
+            from,
+            to: from,
+            moved: 0.0,
+            sharpness: 1.0,
+            sigma_px: f64::NAN,
+            corner: false,
+            kind: "off".into(),
+            alternatives: vec![],
+            warning: None,
+        },
+        SnapMode::Corner => snap_point(img, from, radius),
+        SnapMode::Edge => snap_edge_intersect(img, from, radius),
+        SnapMode::Rim => Snapped {
+            from,
+            to: from,
+            moved: 0.0,
+            sharpness: 0.0,
+            sigma_px: f64::NAN,
+            corner: false,
+            kind: "rim".into(),
+            alternatives: vec![],
+            warning: Some("rim snapping requires at least 5 points; use snap_rim".into()),
+        },
+        SnapMode::EdgePair => Snapped {
+            from,
+            to: from,
+            moved: 0.0,
+            sharpness: 0.0,
+            sigma_px: f64::NAN,
+            corner: false,
+            kind: "edge-pair".into(),
+            alternatives: vec![],
+            warning: Some("edge-pair snapping requires two opposing picks; use snap_edge_pair".into()),
+        },
+    }
+}
+
+pub fn snap_edge_pair(
+    img: &Img,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    along_px: f64,
+    search_px: f64,
+    polarity: EdgePolarity,
+) -> Result<EdgePairFit, String> {
+    edge_pair_from_bar(img, p0, p1, along_px, search_px, polarity)
+}
+
+pub fn auto_with_mode(sc: &Scene, scene_path: &str, mode: SnapMode) -> (Scene, Option<Value>) {
     let mut out = sc.clone();
-    if sc.snap == Some(false) {
+    if mode == SnapMode::Off || sc.snap == Some(false) {
         return (out, None);
     }
     let mut moves = vec![];
@@ -939,7 +1023,7 @@ pub fn auto(sc: &Scene, scene_path: &str) -> (Scene, Option<Value>) {
             .filter(|(_, e)| e.get("snap").and_then(|x| x.as_bool()) != Some(false))
             .filter_map(|(n, _)| sc.point_pixel(n, v).map(|q| (n.clone(), q)))
             .collect();
-        let snaps: Vec<Snapped> = picks.par_iter().map(|(_, q)| snap_point(&img, *q, 6.0)).collect();
+        let snaps: Vec<Snapped> = picks.par_iter().map(|(_, q)| snap_with_mode(&img, *q, 6.0, mode)).collect();
         for ((n, _), s) in picks.iter().zip(&snaps) {
             tried += 1;
             if s.corner && s.warning.is_none() {
@@ -958,8 +1042,12 @@ pub fn auto(sc: &Scene, scene_path: &str) -> (Scene, Option<Value>) {
     (out, Some(json!({ "picks": moves.len(), "of": tried, "medianMovePx": (median * 100.0).round() / 100.0, "read": "picks moved to the nearest corner in the frame for the solve; the scene keeps them as picked. \"snap\": false on a point, or on the scene, solves them as picked" })))
 }
 
+pub fn auto(sc: &Scene, scene_path: &str) -> (Scene, Option<Value>) {
+    auto_with_mode(sc, scene_path, SnapMode::Corner)
+}
+
 pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
-    let target = a.pos.get(1).ok_or("sight snap <scene|frame> [view] X,Y|point ... [--r PX] [--mode auto|edge|rim] [--circle NAME] [--apply [names]]")?.clone();
+    let target = a.pos.get(1).ok_or("sight snap <scene|frame> [view] X,Y|point ... [--r PX] [--mode off|corner|edge|rim|edge-pair] [--circle NAME] [--apply [names]]")?.clone();
     let lower = target.to_lowercase();
     let is_img = [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e));
     let (mut sc, view, rest) = if is_img {
@@ -985,7 +1073,8 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
     if !(1.5..=40.0).contains(&radius) {
         return Err("--r is 1.5 to 40 pixels".into());
     }
-    let mode = a.flags.get("mode").and_then(|v| v.as_deref()).unwrap_or("auto");
+    let mode_str = a.flags.get("mode").and_then(|v| v.as_deref()).unwrap_or("auto");
+    let snap_mode = SnapMode::parse(mode_str)?;
     if let Some(cname) = a.flags.get("circle").and_then(|v| v.as_deref()) {
         let circ = sc.circles.get(cname).ok_or_else(|| format!("no circle named \"{cname}\""))?;
         let pts = circ.rim.get(&view).ok_or_else(|| format!("circle \"{cname}\" has no rim picks in view \"{view}\""))?.clone();
@@ -1009,7 +1098,7 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
             "applied": a.flags.contains_key("apply"),
         }));
     }
-    if mode == "rim" {
+    if snap_mode == SnapMode::Rim {
         let mut pts = vec![];
         for t in &a.pos[rest..] {
             let (x, y) = t.split_once(',').ok_or_else(|| format!("\"{t}\": give X,Y"))?;
@@ -1024,6 +1113,43 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
             "medianMovePx": (sr.moved_median_px * 100.0).round() / 100.0,
             "ellipse": { "center": r2(sr.ellipse.center), "a": (sr.ellipse.a * 100.0).round() / 100.0, "b": (sr.ellipse.b * 100.0).round() / 100.0 },
             "points": sr.to.iter().map(|p| r2(*p)).collect::<Vec<_>>(),
+        }));
+    }
+    if snap_mode == SnapMode::EdgePair {
+        if a.pos.len() < rest + 2 {
+            return Err(format!("edge-pair needs two opposing picks: sight snap {target} {view} X0,Y0 X1,Y1 --mode edge-pair [--along PX] [--r PX]"));
+        }
+        let parse_xy = |t: &str| -> Result<[f64; 2], String> {
+            let (x, y) = t.split_once(',').ok_or_else(|| format!("\"{t}\": give X,Y"))?;
+            Ok([x.trim().parse::<f64>().map_err(|_| format!("\"{t}\""))?, y.trim().parse::<f64>().map_err(|_| format!("\"{t}\""))?])
+        };
+        let p0 = parse_xy(&a.pos[rest])?;
+        let p1 = parse_xy(&a.pos[rest + 1])?;
+        let along_px: f64 = match a.flags.get("along").and_then(|v| v.as_deref()) {
+            Some(s) => s.parse().map_err(|_| format!("--along \"{s}\" is not a number"))?,
+            None => 120.0,
+        };
+        let pol = match a.flags.get("polarity").and_then(|v| v.as_deref()) {
+            Some(s) => EdgePolarity::parse(s)?,
+            None => EdgePolarity::Auto,
+        };
+        let fit = snap_edge_pair(&img, p0, p1, along_px, radius, pol)?;
+        return Ok(json!({
+            "ok": true,
+            "mode": "edge-pair",
+            "separationPx": (fit.separation_px * 1000.0).round() / 1000.0,
+            "sigmaPx": (fit.sigma_px * 1000.0).round() / 1000.0,
+            "angleDeg": (fit.angle_rad * RAD * 100.0).round() / 100.0,
+            "normal": [ (fit.normal[0] * 10000.0).round() / 10000.0, (fit.normal[1] * 10000.0).round() / 10000.0 ],
+            "edgeA": [r2(fit.edge_a[0]), r2(fit.edge_a[1])],
+            "edgeB": [r2(fit.edge_b[0]), r2(fit.edge_b[1])],
+            "midpoint": r2(fit.midpoint),
+            "contrastA": (fit.contrast_a * 10.0).round() / 10.0,
+            "contrastB": (fit.contrast_b * 10.0).round() / 10.0,
+            "inliersA": fit.inliers_a,
+            "inliersB": fit.inliers_b,
+            "rmsPx": (fit.rms_px * 1000.0).round() / 1000.0,
+            "polarity": fit.polarity.as_str(),
         }));
     }
     let mut picks: Vec<(Option<String>, [f64; 2])> = vec![];
@@ -1045,12 +1171,23 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
         }
         picks = all;
     }
+    if snap_mode == SnapMode::Off {
+        let list: Vec<Value> = picks
+            .iter()
+            .enumerate()
+            .map(|(i, (n, q))| {
+                let mut o = json!({ "n": i + 1, "from": r2(*q), "to": r2(*q), "movedPx": 0.0, "kind": "off" });
+                if let Some(n) = n {
+                    o["point"] = json!(n);
+                }
+                o
+            })
+            .collect();
+        return Ok(json!({ "ok": true, "mode": "off", "snaps": list }));
+    }
     let snaps: Vec<Snapped> = picks
         .iter()
-        .map(|(_, q)| match mode {
-            "edge" | "edge-intersect" => snap_edge_intersect(&img, *q, radius),
-            _ => snap_point(&img, *q, radius),
-        })
+        .map(|(_, q)| snap_with_mode(&img, *q, radius, snap_mode))
         .collect();
     let dir = Path::new(&target).parent().map(Path::to_path_buf).unwrap_or_default();
     let out = match a.flags.get("out").and_then(|v| v.as_deref()) {
@@ -1124,7 +1261,7 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
         "ok": true,
         "picture": out,
         "radius": radius,
-        "mode": mode,
+        "mode": mode_str,
         "snaps": list,
         "read": "Magenta: your pick and the search radius. Green: the corner/intersection chosen. Cyan: other corners in reach.",
         "next": if unsure.is_empty() {

@@ -4,6 +4,7 @@ pub mod ba;
 pub mod cli;
 pub mod connect;
 pub mod dense;
+pub mod edge_pair;
 pub mod eval;
 pub mod features;
 pub mod fusion;
