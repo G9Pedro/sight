@@ -192,6 +192,47 @@ pub struct ShadowSpec {
     pub view: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurveSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub kind: String,
+    pub points: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<[String; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaySpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub points: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indices: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CylinderSpec {
+    pub limbs: IndexMap<String, [[V2; 2]; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<f64>,
+    #[serde(default, alias = "axis_point", skip_serializing_if = "Option::is_none")]
+    pub axis_point: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -264,6 +305,12 @@ pub struct Scene {
     pub snap: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadows: Vec<ShadowSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<CurveSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bays: Vec<BaySpec>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub cylinders: IndexMap<String, CylinderSpec>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub datums: IndexMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +370,9 @@ impl Scene {
         Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
     }
     pub fn has_ref(&self, n: &str) -> bool {
-        self.points.contains_key(n) || self.circles.contains_key(n) || n.strip_suffix(".center").is_some_and(|c| self.circles.contains_key(c))
+        self.points.contains_key(n)
+            || self.circles.contains_key(n)
+            || self.cylinders.contains_key(n)
+            || n.strip_suffix(".center").is_some_and(|c| self.circles.contains_key(c))
     }
 }
