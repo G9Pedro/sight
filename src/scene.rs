@@ -104,6 +104,32 @@ pub struct CircleSpec {
     pub diameter: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RectSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub points: [String; 4],
+    pub width: Value,
+    pub height: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoplanarSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub points: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,7 +241,13 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bars: Vec<BarSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rects: Vec<RectSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coplanar: Vec<CoplanarSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub right_angles: Vec<[String; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub right_angles_3d: Vec<[String; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_sigma_deg: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -269,6 +301,10 @@ pub struct State {
     pub positions: IndexMap<String, V3>,
     #[serde(default)]
     pub radii: IndexMap<String, f64>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub circle_azimuths: IndexMap<String, f64>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub reproj_sigma_px: IndexMap<String, IndexMap<String, [f64; 2]>>,
     #[serde(default)]
     pub measures: IndexMap<String, MeasureState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

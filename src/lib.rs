@@ -2,6 +2,7 @@ pub mod auto;
 pub mod auto_types;
 pub mod ba;
 pub mod cli;
+pub mod connect;
 pub mod dense;
 pub mod eval;
 pub mod features;

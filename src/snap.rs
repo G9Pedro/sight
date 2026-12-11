@@ -1,4 +1,5 @@
 use crate::cli::{load, next_step, save, sizes, Args, Ctx};
+use crate::geom::{arc_covered, fit_ellipse, lm_small, Ellipse, Rng, V2};
 use crate::image::{line, load as load_img, save_png, text, Img};
 use crate::scene::{Scene, ViewSpec};
 use crate::solve;
@@ -22,6 +23,17 @@ impl Gray {
             }
         }
         Gray { w, h, v }
+    }
+
+    pub fn sample(&self, x: f64, y: f64) -> f64 {
+        let x = x.clamp(0.0, (self.w - 1) as f64);
+        let y = y.clamp(0.0, (self.h - 1) as f64);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+        let a = self.v[y0 * self.w + x0] as f64 * (1.0 - fx) + self.v[y0 * self.w + x1] as f64 * fx;
+        let b = self.v[y1 * self.w + x0] as f64 * (1.0 - fx) + self.v[y1 * self.w + x1] as f64 * fx;
+        a * (1.0 - fy) + b * fy
     }
 }
 
@@ -63,6 +75,7 @@ pub struct Snapped {
     pub sharpness: f64,
     pub sigma_px: f64,
     pub corner: bool,
+    pub kind: String,
     pub alternatives: Vec<([f64; 2], f64)>,
     pub warning: Option<String>,
 }
@@ -72,6 +85,7 @@ struct Fields {
     h: usize,
     gx: Gray,
     gy: Gray,
+    mag: Vec<f32>,
     resp: Vec<f32>,
 }
 
@@ -80,11 +94,15 @@ fn fields(g: &Gray) -> Fields {
     let b = gauss_blur(&g.v, w, h, 0.8);
     let mut gx = vec![0f32; w * h];
     let mut gy = vec![0f32; w * h];
+    let mut mag = vec![0f32; w * h];
     for y in 1..h - 1 {
         for x in 1..w - 1 {
             let i = y * w + x;
-            gx[i] = (3.0 * (b[i + 1 - w] - b[i - 1 - w]) + 10.0 * (b[i + 1] - b[i - 1]) + 3.0 * (b[i + 1 + w] - b[i - 1 + w])) / 32.0;
-            gy[i] = (3.0 * (b[i + w - 1] - b[i - w - 1]) + 10.0 * (b[i + w] - b[i - w]) + 3.0 * (b[i + w + 1] - b[i - w + 1])) / 32.0;
+            let dx = (3.0 * (b[i + 1 - w] - b[i - 1 - w]) + 10.0 * (b[i + 1] - b[i - 1]) + 3.0 * (b[i + 1 + w] - b[i - 1 + w])) / 32.0;
+            let dy = (3.0 * (b[i + w - 1] - b[i - w - 1]) + 10.0 * (b[i + w] - b[i - w]) + 3.0 * (b[i + w + 1] - b[i - w + 1])) / 32.0;
+            gx[i] = dx;
+            gy[i] = dy;
+            mag[i] = dx.hypot(dy);
         }
     }
     let xx: Vec<f32> = gx.iter().map(|a| a * a).collect();
@@ -95,10 +113,10 @@ fn fields(g: &Gray) -> Fields {
         .map(|i| {
             let det = sxx[i] * syy[i] - sxy[i] * sxy[i];
             let tr = sxx[i] + syy[i];
-            det - 0.05 * tr * tr
+            det - 0.045 * tr * tr
         })
         .collect();
-    Fields { w, h, gx: Gray { w, h, v: gx }, gy: Gray { w, h, v: gy }, resp }
+    Fields { w, h, gx: Gray { w, h, v: gx }, gy: Gray { w, h, v: gy }, mag, resp }
 }
 
 fn refine(f: &Fields, start: [f64; 2], win: f64) -> Option<([f64; 2], f64, f64)> {
@@ -146,7 +164,7 @@ fn refine(f: &Fields, start: [f64; 2], win: f64) -> Option<([f64; 2], f64, f64)>
         let rss: f64 = samples.iter().map(|&(x, y, ix, iy, wt)| wt * (ix * (x - q[0]) + iy * (y - q[1])).powi(2)).sum();
         let dof = (samples.len() as f64 - 2.0).max(1.0);
         last = Some((rss / dof * (a + c) / det / 2.0).sqrt());
-        if step < 0.002 {
+        if step < 0.0015 {
             break;
         }
     }
@@ -163,18 +181,34 @@ fn phi(x: f64) -> f64 {
     0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
 }
 
+#[derive(Clone, Copy)]
+enum PatchKind {
+    Wedge,
+    Saddle,
+}
+
 struct Patch {
     xs: Vec<(f64, f64, f64, f64)>,
+    kind: PatchKind,
 }
 
 impl Patch {
-    fn model(p: &[f64], x: f64, y: f64) -> f64 {
+    fn model(&self, p: &[f64], x: f64, y: f64) -> f64 {
         let s = p[6].exp();
         let d1 = p[2].cos() * (x - p[0]) + p[2].sin() * (y - p[1]);
         let d2 = p[3].cos() * (x - p[0]) + p[3].sin() * (y - p[1]);
-        p[4] + (p[5] - p[4]) * phi(d1 / s) * phi(d2 / s)
+        let (p1, p2) = (phi(d1 / s), phi(d2 / s));
+        match self.kind {
+            PatchKind::Wedge => p[4] + (p[5] - p[4]) * p1 * p2,
+            PatchKind::Saddle => {
+                let u = 2.0 * p1 - 1.0;
+                let v = 2.0 * p2 - 1.0;
+                p[4] + p[5] * u * v
+            }
+        }
     }
-    fn grad(p: &[f64], x: f64, y: f64) -> (f64, [f64; 7]) {
+
+    fn grad(&self, p: &[f64], x: f64, y: f64) -> (f64, [f64; 7]) {
         let s = p[6].exp();
         let (c1, s1, c2, s2) = (p[2].cos(), p[2].sin(), p[3].cos(), p[3].sin());
         let (dx, dy) = (x - p[0], y - p[1]);
@@ -182,17 +216,34 @@ impl Patch {
         let (p1, p2) = (phi(u1), phi(u2));
         let k = 0.3989422804014327;
         let (q1, q2) = (k * (-0.5 * u1 * u1).exp(), k * (-0.5 * u2 * u2).exp());
-        let a = p[5] - p[4];
-        let m1 = a * q1 * p2 / s;
-        let m2 = a * p1 * q2 / s;
-        (
-            p[4] + a * p1 * p2,
-            [-m1 * c1 - m2 * c2, -m1 * s1 - m2 * s2, m1 * (-s1 * dx + c1 * dy), m2 * (-s2 * dx + c2 * dy), 1.0 - p1 * p2, p1 * p2, -a * (q1 * u1 * p2 + p1 * q2 * u2)],
-        )
+        match self.kind {
+            PatchKind::Wedge => {
+                let a = p[5] - p[4];
+                let m1 = a * q1 * p2 / s;
+                let m2 = a * p1 * q2 / s;
+                (
+                    p[4] + a * p1 * p2,
+                    [-m1 * c1 - m2 * c2, -m1 * s1 - m2 * s2, m1 * (-s1 * dx + c1 * dy), m2 * (-s2 * dx + c2 * dy), 1.0 - p1 * p2, p1 * p2, -a * (q1 * u1 * p2 + p1 * q2 * u2)],
+                )
+            }
+            PatchKind::Saddle => {
+                let f1 = 2.0 * p1 - 1.0;
+                let f2 = 2.0 * p2 - 1.0;
+                let a = p[5];
+                let m1 = 2.0 * a * q1 * f2 / s;
+                let m2 = 2.0 * a * f1 * q2 / s;
+                (
+                    p[4] + a * f1 * f2,
+                    [-m1 * c1 - m2 * c2, -m1 * s1 - m2 * s2, m1 * (-s1 * dx + c1 * dy), m2 * (-s2 * dx + c2 * dy), 1.0, f1 * f2, -2.0 * a * (q1 * u1 * f2 + f1 * q2 * u2)],
+                )
+            }
+        }
     }
+
     fn cost(&self, p: &[f64]) -> f64 {
-        self.xs.iter().map(|&(x, y, v, w)| w * (Self::model(p, x, y) - v).powi(2)).sum()
+        self.xs.iter().map(|&(x, y, v, w)| w * (self.model(p, x, y) - v).powi(2)).sum()
     }
+
     fn fit(&self, mut p: Vec<f64>) -> Option<(Vec<f64>, f64, Vec<Vec<f64>>)> {
         let n = p.len();
         let mut lam = 1e-3;
@@ -202,7 +253,7 @@ impl Patch {
             jtj = vec![vec![0.0; n]; n];
             let mut jtr = vec![0.0; n];
             for &(x, y, v, w) in &self.xs {
-                let (m0, g) = Self::grad(&p, x, y);
+                let (m0, g) = self.grad(&p, x, y);
                 let r = m0 - v;
                 for i in 0..n {
                     jtr[i] += w * g[i] * r;
@@ -219,7 +270,10 @@ impl Patch {
                     a[i][i] += 1e-12;
                 }
                 let neg: Vec<f64> = jtr.iter().map(|x| -x).collect();
-                let Some(d) = crate::linalg::solve_small(&a, &neg) else { lam *= 10.0; continue };
+                let Some(d) = crate::linalg::solve_small(&a, &neg) else {
+                    lam *= 10.0;
+                    continue;
+                };
                 let q: Vec<f64> = p.iter().zip(&d).map(|(a, b)| a + b).collect();
                 let c = self.cost(&q);
                 if c < cost {
@@ -243,12 +297,29 @@ impl Patch {
     }
 }
 
-fn model_fit(g: &Gray, f: &Fields, q0: [f64; 2], win: f64) -> Option<([f64; 2], f64)> {
+fn eval_patch_sigma(patch: &Patch, p: &[f64], cost: f64, jtj: &[Vec<f64>]) -> Option<f64> {
+    let wsum: f64 = patch.xs.iter().map(|x| x.3).sum();
+    let n_eff = wsum.powi(2) / patch.xs.iter().map(|x| x.3 * x.3).sum::<f64>().max(1e-12);
+    let s2 = cost / wsum.max(1e-12) * n_eff / (n_eff - 7.0).max(1.0);
+    let mut a = jtj.to_vec();
+    for i in 0..7 {
+        a[i][i] += 1e-9;
+    }
+    let cx_ = crate::linalg::solve_small(&a, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?;
+    let cy_ = crate::linalg::solve_small(&a, &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])?;
+    let scale = wsum / n_eff;
+    let sig = ((cx_[0] + cy_[1]) / 2.0 * s2 * scale).max(0.0).sqrt();
+    let _ = p;
+    Some((sig * sig + 0.045 * 0.045).sqrt())
+}
+
+fn model_fit(g: &Gray, f: &Fields, q0: [f64; 2], win: f64) -> Option<([f64; 2], f64, &'static str)> {
     let r = (win + 2.0).ceil() as i64;
     let (cx, cy) = (q0[0].round() as i64, q0[1].round() as i64);
     let sw = 2.0 * (win * 0.8).powi(2);
     let mut xs = vec![];
-    let mut hist = vec![0.0; 72];
+    let mut hist360 = vec![0.0; 72];
+    let mut hist180 = vec![0.0; 36];
     for y in cy - r..=cy + r {
         for x in cx - r..=cx + r {
             if x < 2 || y < 2 || x >= g.w as i64 - 2 || y >= g.h as i64 - 2 {
@@ -266,68 +337,447 @@ fn model_fit(g: &Gray, f: &Fields, q0: [f64; 2], win: f64) -> Option<([f64; 2], 
             let a = gy.atan2(gx).rem_euclid(std::f64::consts::TAU);
             let b = a / std::f64::consts::TAU * 72.0;
             let (b0, fr) = (b.floor() as usize % 72, b - b.floor());
-            hist[b0] += m2 * (1.0 - fr);
-            hist[(b0 + 1) % 72] += m2 * fr;
+            hist360[b0] += m2 * (1.0 - fr);
+            hist360[(b0 + 1) % 72] += m2 * fr;
+            let b180 = (a.rem_euclid(std::f64::consts::PI)) / std::f64::consts::PI * 36.0;
+            let (bi0, fri) = (b180.floor() as usize % 36, b180 - b180.floor());
+            hist180[bi0] += m2 * (1.0 - fri);
+            hist180[(bi0 + 1) % 36] += m2 * fri;
         }
     }
     if xs.len() < 20 {
         return None;
     }
-    let sm: Vec<f64> = (0..72).map(|i| hist[(i + 71) % 72] * 0.25 + hist[i] * 0.5 + hist[(i + 1) % 72] * 0.25).collect();
-    let mut peaks: Vec<(usize, f64)> = (0..72).filter(|&i| sm[i] > sm[(i + 71) % 72] && sm[i] >= sm[(i + 1) % 72]).map(|i| (i, sm[i])).collect();
-    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let first = *peaks.first()?;
-    let second = peaks.iter().skip(1).find(|p| {
-        let d = (p.0 as i64 - first.0 as i64).rem_euclid(72);
-        d.min(72 - d) >= 4
-    })?;
-    if second.1 < 0.08 * first.1 {
-        return None;
-    }
-    let ang = |i: usize| {
-        let (a, b, c) = (sm[(i + 71) % 72], sm[i], sm[(i + 1) % 72]);
-        let den = a - 2.0 * b + c;
-        let off = if den.abs() > 1e-12 { 0.5 * (a - c) / den } else { 0.0 };
-        (i as f64 + 0.5 + off) / 72.0 * std::f64::consts::TAU
-    };
-    let (a1, a2) = (ang(first.0), ang(second.0));
     let mut vals: Vec<f64> = xs.iter().map(|p| p.2).collect();
     vals.sort_by(|a, b| a.total_cmp(b));
     let (lo, hi) = (vals[vals.len() / 10], vals[vals.len() * 9 / 10]);
-    let patch = Patch { xs };
     let mid = 0.5 * (lo + hi);
-    let (bright, all) = patch.xs.iter().fold((0.0, 0.0), |(b, t), p| (b + if p.2 > mid { p.3 } else { 0.0 }, t + p.3));
-    let start = if bright < 0.5 * all {
-        vec![q0[0], q0[1], a1, a2, lo, hi, -0.5]
-    } else {
-        vec![q0[0], q0[1], a1 + std::f64::consts::PI, a2 + std::f64::consts::PI, hi, lo, -0.5]
+    let mut best_fit: Option<([f64; 2], f64, f64, &'static str)> = None;
+
+    let sm360: Vec<f64> = (0..72).map(|i| hist360[(i + 71) % 72] * 0.25 + hist360[i] * 0.5 + hist360[(i + 1) % 72] * 0.25).collect();
+    let mut peaks360: Vec<(usize, f64)> = (0..72).filter(|&i| sm360[i] > sm360[(i + 71) % 72] && sm360[i] >= sm360[(i + 1) % 72]).map(|i| (i, sm360[i])).collect();
+    peaks360.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if let Some(&first) = peaks360.first() {
+        if let Some(&second) = peaks360.iter().skip(1).find(|p| {
+            let d = (p.0 as i64 - first.0 as i64).rem_euclid(72);
+            d.min(72 - d) >= 4 && (d - 36).abs() >= 4
+        }) {
+            if second.1 >= 0.08 * first.1 {
+                let ang = |i: usize| {
+                    let (a, b, c) = (sm360[(i + 71) % 72], sm360[i], sm360[(i + 1) % 72]);
+                    let den = a - 2.0 * b + c;
+                    let off = if den.abs() > 1e-12 { 0.5 * (a - c) / den } else { 0.0 };
+                    (i as f64 + 0.5 + off) / 72.0 * std::f64::consts::TAU
+                };
+                let (a1, a2) = (ang(first.0), ang(second.0));
+                let patch = Patch { xs: xs.clone(), kind: PatchKind::Wedge };
+                let (bright, all) = patch.xs.iter().fold((0.0, 0.0), |(b, t), p| (b + if p.2 > mid { p.3 } else { 0.0 }, t + p.3));
+                let start = if bright < 0.5 * all {
+                    vec![q0[0], q0[1], a1, a2, lo, hi, -0.5]
+                } else {
+                    vec![q0[0], q0[1], a1 + std::f64::consts::PI, a2 + std::f64::consts::PI, hi, lo, -0.5]
+                };
+                if let Some((p, cost, jtj)) = patch.fit(start) {
+                    let at = [p[0], p[1]];
+                    let sep = ((p[2] - p[3]).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).abs();
+                    if ((at[0] - q0[0]).powi(2) + (at[1] - q0[1]).powi(2)).sqrt() <= 2.5
+                        && p[6].exp() < 4.0
+                        && (p[5] - p[4]).abs() >= 4.0
+                        && sep <= std::f64::consts::PI * 0.92
+                    {
+                        if let Some(sig) = eval_patch_sigma(&patch, &p, cost, &jtj) {
+                            best_fit = Some((at, sig, cost, "corner"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sm180: Vec<f64> = (0..36).map(|i| hist180[(i + 35) % 36] * 0.25 + hist180[i] * 0.5 + hist180[(i + 1) % 36] * 0.25).collect();
+    let mut peaks180: Vec<(usize, f64)> = (0..36).filter(|&i| sm180[i] > sm180[(i + 35) % 36] && sm180[i] >= sm180[(i + 1) % 36]).map(|i| (i, sm180[i])).collect();
+    peaks180.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if let Some(&first) = peaks180.first() {
+        let opp1 = (first.0 + 36) % 72;
+        let has_bipolar = sm360[first.0] > 0.2 * sm360[opp1].max(sm360[first.0]) && sm360[opp1] > 0.2 * sm360[opp1].max(sm360[first.0]);
+        if has_bipolar {
+            if let Some(&second) = peaks180.iter().skip(1).find(|p| {
+                let d = (p.0 as i64 - first.0 as i64).rem_euclid(36);
+                d.min(36 - d) >= 4
+            }) {
+                if second.1 >= 0.12 * first.1 {
+                    let ang180 = |i: usize| {
+                        let (a, b, c) = (sm180[(i + 35) % 36], sm180[i], sm180[(i + 1) % 36]);
+                        let den = a - 2.0 * b + c;
+                        let off = if den.abs() > 1e-12 { 0.5 * (a - c) / den } else { 0.0 };
+                        (i as f64 + 0.5 + off) / 36.0 * std::f64::consts::PI
+                    };
+                    let (a1, a2) = (ang180(first.0), ang180(second.0));
+                    let patch = Patch { xs, kind: PatchKind::Saddle };
+                    let amp0 = 0.5 * (hi - lo);
+                    for sign in [1.0, -1.0] {
+                        let start = vec![q0[0], q0[1], a1, a2, mid, sign * amp0, -0.5];
+                        if let Some((p, cost, jtj)) = patch.fit(start) {
+                            let at = [p[0], p[1]];
+                            let sep = (p[2] - p[3]).sin().abs();
+                            if ((at[0] - q0[0]).powi(2) + (at[1] - q0[1]).powi(2)).sqrt() <= 2.5
+                                && p[6].exp() < 4.0
+                                && p[5].abs() >= 3.0
+                                && sep > 0.25
+                            {
+                                if best_fit.as_ref().map_or(true, |b| cost < 0.85 * b.2) {
+                                    if let Some(sig) = eval_patch_sigma(&patch, &p, cost, &jtj) {
+                                        best_fit = Some((at, sig, cost, "saddle"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_fit.map(|(at, sig, _, kind)| (at, sig, kind))
+}
+
+#[derive(Clone, Copy)]
+struct Edgel {
+    x: f64,
+    y: f64,
+    ang: f64,
+    mag: f64,
+}
+
+fn fit_line_weighted(pts: &[Edgel]) -> Option<([f64; 3], f64, usize)> {
+    if pts.len() < 4 {
+        return None;
+    }
+    let mut rng = Rng::new(911);
+    let mut best: Option<([f64; 3], f64)> = None;
+    for _ in 0..64 {
+        let i = ((rng.next_f64() * pts.len() as f64) as usize).min(pts.len() - 1);
+        let j = ((rng.next_f64() * pts.len() as f64) as usize).min(pts.len() - 1);
+        let dx = pts[j].x - pts[i].x;
+        let dy = pts[j].y - pts[i].y;
+        let l = dx.hypot(dy);
+        if l < 2.0 {
+            continue;
+        }
+        let nx = -dy / l;
+        let ny = dx / l;
+        let c = -(nx * pts[i].x + ny * pts[i].y);
+        let sc: f64 = pts
+            .iter()
+            .map(|e| {
+                let d = (nx * e.x + ny * e.y + c).abs();
+                if d < 1.2 { e.mag * (1.0 - (d / 1.2).powi(2)) } else { 0.0 }
+            })
+            .sum();
+        if best.as_ref().map_or(true, |b| sc > b.1) {
+            best = Some(([nx, ny, c], sc));
+        }
+    }
+    let (mut line, _) = best?;
+    let mut inliers: Vec<&Edgel> = vec![];
+    for iter in 0..5 {
+        let gate = if iter < 2 { 1.5 } else { 0.8 };
+        inliers = pts.iter().filter(|e| (line[0] * e.x + line[1] * e.y + line[2]).abs() <= gate).collect();
+        if inliers.len() < 4 {
+            return None;
+        }
+        let mut wsum = 0.0;
+        let (mut mx, mut my) = (0.0, 0.0);
+        for e in &inliers {
+            let d = (line[0] * e.x + line[1] * e.y + line[2]).abs();
+            let rw = e.mag / (1.0 + (d / 0.3).powi(2));
+            wsum += rw;
+            mx += rw * e.x;
+            my += rw * e.y;
+        }
+        mx /= wsum;
+        my /= wsum;
+        let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+        for e in &inliers {
+            let d = (line[0] * e.x + line[1] * e.y + line[2]).abs();
+            let rw = e.mag / (1.0 + (d / 0.3).powi(2));
+            let dx = e.x - mx;
+            let dy = e.y - my;
+            sxx += rw * dx * dx;
+            sxy += rw * dx * dy;
+            syy += rw * dy * dy;
+        }
+        let th = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+        let nx = -th.sin();
+        let ny = th.cos();
+        line = [nx, ny, -(nx * mx + ny * my)];
+    }
+    let rss: f64 = inliers.iter().map(|e| (line[0] * e.x + line[1] * e.y + line[2]).powi(2)).sum();
+    let rms = (rss / (inliers.len() as f64 - 2.0).max(1.0)).sqrt();
+    Some((line, rms, inliers.len()))
+}
+
+pub fn snap_edge_intersect(img: &Img, from: [f64; 2], radius: f64) -> Snapped {
+    let none = |w: String| Snapped { from, to: from, moved: 0.0, sharpness: 0.0, sigma_px: f64::NAN, corner: false, kind: "none".into(), alternatives: vec![], warning: Some(w) };
+    let pad = radius.ceil() as i64 + 14;
+    let (fx, fy) = (from[0].round() as i64, from[1].round() as i64);
+    let x0 = (fx - pad).max(0) as usize;
+    let y0 = (fy - pad).max(0) as usize;
+    let x1 = ((fx + pad + 1) as usize).min(img.w);
+    let y1 = ((fy + pad + 1) as usize).min(img.h);
+    if x1 <= x0 + 16 || y1 <= y0 + 16 {
+        return none("edge-intersect pick too close to image border".into());
+    }
+    let g = Gray::of(img, x0, y0, x1 - x0, y1 - y0);
+    let f = fields(&g);
+    let local = [from[0] - x0 as f64, from[1] - y0 as f64];
+    let mag_gray = Gray { w: f.w, h: f.h, v: f.mag.clone() };
+    let search_r = radius + 6.0;
+    let mut max_m = 0.0f32;
+    for y in 3..f.h - 3 {
+        for x in 3..f.w - 3 {
+            if (x as f64 - local[0]).hypot(y as f64 - local[1]) <= search_r {
+                max_m = max_m.max(f.mag[y * f.w + x]);
+            }
+        }
+    }
+    let thr = (0.14 * max_m).max(3.5);
+    let mut edgels = vec![];
+    let mut hist = [0.0f64; 36];
+    for y in 3..f.h - 3 {
+        for x in 3..f.w - 3 {
+            let d_loc = (x as f64 - local[0]).hypot(y as f64 - local[1]);
+            if d_loc > search_r {
+                continue;
+            }
+            let i = y * f.w + x;
+            let m0 = f.mag[i] as f64;
+            if m0 < thr as f64 {
+                continue;
+            }
+            let gx = f.gx.v[i] as f64;
+            let gy = f.gy.v[i] as f64;
+            let nx = gx / m0;
+            let ny = gy / m0;
+            let mp = mag_gray.sample(x as f64 + nx, y as f64 + ny);
+            let mm = mag_gray.sample(x as f64 - nx, y as f64 - ny);
+            if m0 >= mp && m0 >= mm {
+                let den = mm - 2.0 * m0 + mp;
+                let off = if den < -1e-6 { (0.5 * (mm - mp) / den).clamp(-0.5, 0.5) } else { 0.0 };
+                let sx = x as f64 + off * nx;
+                let sy = y as f64 + off * ny;
+                let ang = gy.atan2(gx).rem_euclid(std::f64::consts::PI);
+                let b = ang / std::f64::consts::PI * 36.0;
+                let (b0, fr) = (b.floor() as usize % 36, b - b.floor());
+                hist[b0] += m0 * (1.0 - fr);
+                hist[(b0 + 1) % 36] += m0 * fr;
+                edgels.push(Edgel { x: sx, y: sy, ang, mag: m0 });
+            }
+        }
+    }
+    let sm: Vec<f64> = (0..36).map(|i| hist[(i + 35) % 36] * 0.25 + hist[i] * 0.5 + hist[(i + 1) % 36] * 0.25).collect();
+    let mut peaks: Vec<(usize, f64)> = (0..36).filter(|&i| sm[i] > sm[(i + 35) % 36] && sm[i] >= sm[(i + 1) % 36]).map(|i| (i, sm[i])).collect();
+    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if peaks.len() < 2 {
+        return none("fewer than two distinct edge orientations found in search window".into());
+    }
+    let first = peaks[0];
+    let Some(second) = peaks.iter().skip(1).find(|p| {
+        let d = (p.0 as i64 - first.0 as i64).rem_euclid(36);
+        d.min(36 - d) >= 4
+    }) else {
+        return none("only parallel edges found in search window".into());
     };
-    let (p, cost, jtj) = patch.fit(start)?;
-    let at = [p[0], p[1]];
-    if ((at[0] - q0[0]).powi(2) + (at[1] - q0[1]).powi(2)).sqrt() > 2.5 || !(p[6].exp() < 4.0) || (p[5] - p[4]).abs() < 4.0 {
-        return None;
+    let ang_of = |bin: usize| (bin as f64 + 0.5) / 36.0 * std::f64::consts::PI;
+    let a1 = ang_of(first.0);
+    let a2 = ang_of(second.0);
+    let tol_rad = 16.0f64.to_radians();
+    let adiff = |a: f64, b: f64| {
+        let d = (a - b).abs();
+        d.min(std::f64::consts::PI - d)
+    };
+    let c1: Vec<Edgel> = edgels.iter().copied().filter(|e| adiff(e.ang, a1) <= tol_rad).collect();
+    let c2: Vec<Edgel> = edgels.iter().copied().filter(|e| adiff(e.ang, a2) <= tol_rad).collect();
+    let (Some((l1, rms1, n1)), Some((l2, rms2, n2))) = (fit_line_weighted(&c1), fit_line_weighted(&c2)) else {
+        return none("could not fit two clean straight edges in window".into());
+    };
+    let det = l1[0] * l2[1] - l1[1] * l2[0];
+    if det.abs() < 0.22 {
+        return none("fitted edges are too close to parallel for reliable intersection".into());
     }
-    let sep = ((p[2] - p[3]).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).abs();
-    if sep > std::f64::consts::PI * 0.92 {
-        return None;
+    let ix = (l1[1] * l2[2] - l2[1] * l1[2]) / det + x0 as f64;
+    let iy = (l2[0] * l1[2] - l1[0] * l2[2]) / det + y0 as f64;
+    let moved = (ix - from[0]).hypot(iy - from[1]);
+    if moved > radius + 1.5 {
+        return none(format!("edge intersection landed {:.1} px away (outside radius {radius} px)", moved));
     }
-    let wsum: f64 = patch.xs.iter().map(|x| x.3).sum();
-    let n_eff = wsum.powi(2) / patch.xs.iter().map(|x| x.3 * x.3).sum::<f64>();
-    let s2 = cost / wsum * n_eff / (n_eff - 7.0).max(1.0);
-    let n = 7;
-    let mut a = jtj.clone();
-    for i in 0..n {
-        a[i][i] += 1e-9;
+    let s1 = rms1 / (n1 as f64).sqrt().max(1.0);
+    let s2 = rms2 / (n2 as f64).sqrt().max(1.0);
+    let sig = (s1.hypot(s2) / det.abs()).hypot(0.035);
+    Snapped {
+        from,
+        to: [ix, iy],
+        moved,
+        sharpness: det.abs().clamp(0.0, 1.0),
+        sigma_px: sig,
+        corner: true,
+        kind: "edge-intersect".into(),
+        alternatives: vec![],
+        warning: None,
     }
-    let cx_ = crate::linalg::solve_small(&a, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?;
-    let cy_ = crate::linalg::solve_small(&a, &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])?;
-    let scale = wsum / n_eff;
-    let sig = ((cx_[0] + cy_[1]) / 2.0 * s2 * scale).max(0.0).sqrt();
-    Some((at, (sig * sig + 0.045 * 0.045).sqrt()))
+}
+
+#[derive(Clone, Debug)]
+pub struct SnappedRim {
+    pub from: Vec<V2>,
+    pub to: Vec<V2>,
+    pub ellipse: Ellipse,
+    pub rms_px: f64,
+    pub arc_deg: f64,
+    pub moved_median_px: f64,
+    pub polarity: i8,
+}
+
+fn refine_ellipse_geometric(e0: Ellipse, pts: &[V2]) -> Ellipse {
+    let ang0 = e0.major[1].atan2(e0.major[0]);
+    let start = [e0.center[0], e0.center[1], e0.a.max(1.0).ln(), e0.b.max(1.0).ln(), ang0];
+    let res = |p: &[f64]| -> Vec<f64> {
+        let (cx, cy, a, b) = (p[0], p[1], p[2].exp(), p[3].exp());
+        let (st, ct) = p[4].sin_cos();
+        pts.iter()
+            .map(|q| {
+                let dx = q[0] - cx;
+                let dy = q[1] - cy;
+                let u = (dx * ct + dy * st) / a;
+                let v = (-dx * st + dy * ct) / b;
+                let r = u.hypot(v).max(1e-12);
+                let dist = (r - 1.0) * ((u / r) * a).hypot((v / r) * b);
+                let h = 1.5;
+                if dist.abs() <= h { dist } else { dist.signum() * (h * (2.0 * dist.abs() - h)).sqrt() }
+            })
+            .collect()
+    };
+    let (p, _) = lm_small(&start, &res, 40);
+    let (a, b, ang) = (p[2].exp(), p[3].exp(), p[4]);
+    let (a, b, major) = if a >= b { (a, b, [ang.cos(), ang.sin()]) } else { (b, a, [-ang.sin(), ang.cos()]) };
+    let minor = [-major[1], major[0]];
+    let ss: f64 = pts
+        .iter()
+        .map(|q| {
+            let dx = q[0] - p[0];
+            let dy = q[1] - p[1];
+            let u = (dx * major[0] + dy * major[1]) / a;
+            let v = (dx * minor[0] + dy * minor[1]) / b;
+            let r = u.hypot(v).max(1e-12);
+            ((r - 1.0) * ((u / r) * a).hypot((v / r) * b)).powi(2)
+        })
+        .sum();
+    Ellipse { center: [p[0], p[1]], a, b, major, rms_px: (ss / pts.len().max(1) as f64).sqrt() }
+}
+
+pub fn snap_rim(img: &Img, pts: &[V2], search_r: f64) -> Result<SnappedRim, String> {
+    if pts.len() < 5 {
+        return Err("rim snapping needs at least 5 points around the ellipse".into());
+    }
+    let e0 = fit_ellipse(pts).ok_or("could not fit initial ellipse to rim points")?;
+    let minor = [-e0.major[1], e0.major[0]];
+    let step = 0.5;
+    let n_half = (search_r / step).ceil().max(4.0) as i64;
+    let mut cands: Vec<Vec<(f64, f64, f64)>> = Vec::with_capacity(pts.len());
+    let mut pos_votes = 0.0;
+    let mut neg_votes = 0.0;
+    let mut normals: Vec<V2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        let dx = p[0] - e0.center[0];
+        let dy = p[1] - e0.center[1];
+        let u = (dx * e0.major[0] + dy * e0.major[1]) / (e0.a * e0.a).max(1.0);
+        let v = (dx * minor[0] + dy * minor[1]) / (e0.b * e0.b).max(1.0);
+        let nx0 = u * e0.major[0] + v * minor[0];
+        let ny0 = u * e0.major[1] + v * minor[1];
+        let nn = nx0.hypot(ny0).max(1e-9);
+        let n = [nx0 / nn, ny0 / nn];
+        normals.push(n);
+        let mut prof = Vec::with_capacity((2 * n_half + 1) as usize);
+        for k in -n_half..=n_half {
+            let s = k as f64 * step;
+            let sx = p[0] + s * n[0];
+            let sy = p[1] + s * n[1];
+            prof.push(img.gray(sx, sy));
+        }
+        let mut grad = vec![0.0; prof.len()];
+        for i in 1..prof.len() - 1 {
+            grad[i] = 0.5 * (prof[i + 1] - prof[i - 1]) / step;
+        }
+        let mut sm = vec![0.0; prof.len()];
+        for i in 1..prof.len() - 1 {
+            sm[i] = 0.25 * grad[i - 1] + 0.5 * grad[i] + 0.25 * grad[i + 1];
+        }
+        let mut best_p = (0.0, 0.0);
+        let mut best_n = (0.0, 0.0);
+        let mut peaks = vec![];
+        for i in 2..sm.len() - 2 {
+            let g0 = sm[i];
+            if g0 > sm[i - 1] && g0 >= sm[i + 1] && g0 > 2.0 {
+                let den = sm[i - 1] - 2.0 * g0 + sm[i + 1];
+                let off = if den.abs() > 1e-9 { (0.5 * (sm[i - 1] - sm[i + 1]) / den).clamp(-0.5, 0.5) } else { 0.0 };
+                let s_at = ((i as i64 - n_half) as f64 + off) * step;
+                peaks.push((s_at, g0, 1.0));
+                if g0 > best_p.1 {
+                    best_p = (s_at, g0);
+                }
+            } else if g0 < sm[i - 1] && g0 <= sm[i + 1] && g0 < -2.0 {
+                let den = sm[i - 1] - 2.0 * g0 + sm[i + 1];
+                let off = if den.abs() > 1e-9 { (0.5 * (sm[i - 1] - sm[i + 1]) / den).clamp(-0.5, 0.5) } else { 0.0 };
+                let s_at = ((i as i64 - n_half) as f64 + off) * step;
+                peaks.push((s_at, -g0, -1.0));
+                if -g0 > best_n.1 {
+                    best_n = (s_at, -g0);
+                }
+            }
+        }
+        pos_votes += best_p.1 / (1.0 + (best_p.0 / (search_r * 0.5)).powi(2));
+        neg_votes += best_n.1 / (1.0 + (best_n.0 / (search_r * 0.5)).powi(2));
+        cands.push(peaks);
+    }
+    let pol = if pos_votes >= neg_votes { 1.0 } else { -1.0 };
+    let mut snapped = Vec::with_capacity(pts.len());
+    let mut moves = Vec::with_capacity(pts.len());
+    for ((p, n), peaks) in pts.iter().zip(&normals).zip(&cands) {
+        let best = peaks
+            .iter()
+            .filter(|x| x.2 == pol)
+            .max_by(|a, b| {
+                let sa = a.1 / (1.0 + (a.0 / (search_r * 0.6)).powi(2));
+                let sb = b.1 / (1.0 + (b.0 / (search_r * 0.6)).powi(2));
+                sa.total_cmp(&sb)
+            });
+        if let Some(&(s_at, _, _)) = best {
+            let q = [p[0] + s_at * n[0], p[1] + s_at * n[1]];
+            snapped.push(q);
+            moves.push(s_at.abs());
+        } else {
+            snapped.push(*p);
+            moves.push(0.0);
+        }
+    }
+    let e_init = fit_ellipse(&snapped).unwrap_or(e0);
+    let e_ref = refine_ellipse_geometric(e_init, &snapped);
+    let arc_deg = arc_covered(&e_ref, &snapped);
+    moves.sort_by(|a, b| a.total_cmp(b));
+    let moved_median_px = moves.get(moves.len() / 2).copied().unwrap_or(0.0);
+    Ok(SnappedRim {
+        from: pts.to_vec(),
+        to: snapped,
+        ellipse: e_ref,
+        rms_px: e_ref.rms_px,
+        arc_deg,
+        moved_median_px,
+        polarity: pol as i8,
+    })
 }
 
 pub fn snap_point(img: &Img, from: [f64; 2], radius: f64) -> Snapped {
-    let none = |w: String| Snapped { from, to: from, moved: 0.0, sharpness: 0.0, sigma_px: f64::NAN, corner: false, alternatives: vec![], warning: Some(w) };
+    let none = |w: String| Snapped { from, to: from, moved: 0.0, sharpness: 0.0, sigma_px: f64::NAN, corner: false, kind: "none".into(), alternatives: vec![], warning: Some(w) };
     let pad = radius.ceil() as i64 + 11;
     let (fx, fy) = (from[0].round() as i64, from[1].round() as i64);
     let x0 = (fx - pad).max(0) as usize;
@@ -365,6 +815,10 @@ pub fn snap_point(img: &Img, from: [f64; 2], radius: f64) -> Snapped {
         }
     }
     if peaks.is_empty() {
+        let edge_try = snap_edge_intersect(img, from, radius);
+        if edge_try.corner {
+            return edge_try;
+        }
         return none(format!("no corner within {radius} px: the pick is on a plain surface or along a straight edge. Pick where two edges meet, or keep the pick with a larger --sigma"));
     }
     let strongest = peaks.iter().map(|p| p.2).fold(0.0, f64::max);
@@ -380,6 +834,10 @@ pub fn snap_point(img: &Img, from: [f64; 2], radius: f64) -> Snapped {
         })
         .collect();
     if refined.is_empty() {
+        let edge_try = snap_edge_intersect(img, from, radius);
+        if edge_try.corner {
+            return edge_try;
+        }
         return none(format!("the corners within {radius} px did not settle to a point: blurred or a curve. Keep the pick with a larger --sigma"));
     }
     refined.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -392,11 +850,13 @@ pub fn snap_point(img: &Img, from: [f64; 2], radius: f64) -> Snapped {
     let score = |p: &([f64; 2], f64, f64, f64)| p.1 / (1.0 + (p.2 / (radius / 3.0).max(2.0)).powi(2));
     distinct.sort_by(|a, b| score(b).total_cmp(&score(a)));
     let mut best = distinct[0];
+    let mut kind = "forstner";
     let local_best = [best.0[0] - x0 as f64, best.0[1] - y0 as f64];
-    if let Some((q, s)) = model_fit(&g, &f, local_best, win) {
+    if let Some((q, s, k)) = model_fit(&g, &f, local_best, win) {
         best.0 = [q[0] + x0 as f64, q[1] + y0 as f64];
         best.2 = ((best.0[0] - from[0]).powi(2) + (best.0[1] - from[1]).powi(2)).sqrt();
         best.3 = s;
+        kind = k;
     }
     let rest = &distinct[1..];
     let rival = rest.iter().map(score).fold(0.0, f64::max) / score(&best);
@@ -407,6 +867,7 @@ pub fn snap_point(img: &Img, from: [f64; 2], radius: f64) -> Snapped {
         sharpness: 1.0 - rival,
         sigma_px: best.3,
         corner: true,
+        kind: kind.into(),
         alternatives: rest.iter().take(4).map(|p| (p.0, p.1)).collect(),
         warning: (rival > 0.6).then(|| format!("another corner {:.1} px from the pick is nearly as good: look at the picture; if that one is meant, snap again from nearer to it with a smaller --r", rest[0].2)),
     }
@@ -498,7 +959,7 @@ pub fn auto(sc: &Scene, scene_path: &str) -> (Scene, Option<Value>) {
 }
 
 pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
-    let target = a.pos.get(1).ok_or("sight snap <scene|frame> [view] X,Y|point ... [--r PX] [--apply [names]]")?.clone();
+    let target = a.pos.get(1).ok_or("sight snap <scene|frame> [view] X,Y|point ... [--r PX] [--mode auto|edge|rim] [--circle NAME] [--apply [names]]")?.clone();
     let lower = target.to_lowercase();
     let is_img = [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e));
     let (mut sc, view, rest) = if is_img {
@@ -524,6 +985,47 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
     if !(1.5..=40.0).contains(&radius) {
         return Err("--r is 1.5 to 40 pixels".into());
     }
+    let mode = a.flags.get("mode").and_then(|v| v.as_deref()).unwrap_or("auto");
+    if let Some(cname) = a.flags.get("circle").and_then(|v| v.as_deref()) {
+        let circ = sc.circles.get(cname).ok_or_else(|| format!("no circle named \"{cname}\""))?;
+        let pts = circ.rim.get(&view).ok_or_else(|| format!("circle \"{cname}\" has no rim picks in view \"{view}\""))?.clone();
+        let sr = snap_rim(&img, &pts, radius)?;
+        if a.flags.contains_key("apply") {
+            if let Some(c) = sc.circles.get_mut(cname) {
+                c.rim.insert(view.clone(), sr.to.clone());
+            }
+            save(&target, &sc)?;
+        }
+        return Ok(json!({
+            "ok": true,
+            "mode": "rim",
+            "circle": cname,
+            "view": view,
+            "rmsPx": (sr.rms_px * 1000.0).round() / 1000.0,
+            "arcDeg": (sr.arc_deg * 10.0).round() / 10.0,
+            "medianMovePx": (sr.moved_median_px * 100.0).round() / 100.0,
+            "ellipse": { "center": r2(sr.ellipse.center), "a": (sr.ellipse.a * 100.0).round() / 100.0, "b": (sr.ellipse.b * 100.0).round() / 100.0 },
+            "points": sr.to.iter().map(|p| r2(*p)).collect::<Vec<_>>(),
+            "applied": a.flags.contains_key("apply"),
+        }));
+    }
+    if mode == "rim" {
+        let mut pts = vec![];
+        for t in &a.pos[rest..] {
+            let (x, y) = t.split_once(',').ok_or_else(|| format!("\"{t}\": give X,Y"))?;
+            pts.push([x.trim().parse::<f64>().map_err(|_| format!("\"{t}\""))?, y.trim().parse::<f64>().map_err(|_| format!("\"{t}\""))?]);
+        }
+        let sr = snap_rim(&img, &pts, radius)?;
+        return Ok(json!({
+            "ok": true,
+            "mode": "rim",
+            "rmsPx": (sr.rms_px * 1000.0).round() / 1000.0,
+            "arcDeg": (sr.arc_deg * 10.0).round() / 10.0,
+            "medianMovePx": (sr.moved_median_px * 100.0).round() / 100.0,
+            "ellipse": { "center": r2(sr.ellipse.center), "a": (sr.ellipse.a * 100.0).round() / 100.0, "b": (sr.ellipse.b * 100.0).round() / 100.0 },
+            "points": sr.to.iter().map(|p| r2(*p)).collect::<Vec<_>>(),
+        }));
+    }
     let mut picks: Vec<(Option<String>, [f64; 2])> = vec![];
     for t in &a.pos[rest..] {
         if let Some((x, y)) = t.split_once(',') {
@@ -543,7 +1045,13 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
         }
         picks = all;
     }
-    let snaps: Vec<Snapped> = picks.iter().map(|(_, q)| snap_point(&img, *q, radius)).collect();
+    let snaps: Vec<Snapped> = picks
+        .iter()
+        .map(|(_, q)| match mode {
+            "edge" | "edge-intersect" => snap_edge_intersect(&img, *q, radius),
+            _ => snap_point(&img, *q, radius),
+        })
+        .collect();
     let dir = Path::new(&target).parent().map(Path::to_path_buf).unwrap_or_default();
     let out = match a.flags.get("out").and_then(|v| v.as_deref()) {
         Some(p) => p.to_string(),
@@ -555,7 +1063,7 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
         .zip(&picks)
         .enumerate()
         .map(|(i, (s, (n, _)))| {
-            let mut o = json!({ "n": i + 1, "from": r2(s.from) });
+            let mut o = json!({ "n": i + 1, "from": r2(s.from), "kind": s.kind });
             if let Some(n) = n {
                 o["point"] = json!(n);
             }
@@ -616,8 +1124,9 @@ pub fn run(a: &Args, ctx: &Ctx) -> Result<Value, String> {
         "ok": true,
         "picture": out,
         "radius": radius,
+        "mode": mode,
         "snaps": list,
-        "read": "Magenta: your pick and the search radius. Green: the corner chosen. Cyan: other corners in reach.",
+        "read": "Magenta: your pick and the search radius. Green: the corner/intersection chosen. Cyan: other corners in reach.",
         "next": if unsure.is_empty() {
             if is_img { "look at the picture; if each green cross is on the feature, pick \"to\"".to_string() } else { format!("look at the picture; if each green cross is on the feature, write them: sight snap {target} {view} <same picks> --apply <names>") }
         } else {

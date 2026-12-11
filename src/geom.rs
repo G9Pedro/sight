@@ -69,6 +69,34 @@ pub fn rodrigues(w: &V3) -> M3 {
     ]
 }
 
+pub fn so3_left_jac(w: &V3) -> M3 {
+    let th2 = dot(w, w);
+    let (a, b) = if th2 < 1e-10 {
+        (0.5 - th2 / 24.0 + th2 * th2 / 720.0, 1.0 / 6.0 - th2 / 120.0 + th2 * th2 / 5040.0)
+    } else {
+        let th = th2.sqrt();
+        ((1.0 - th.cos()) / th2, (th - th.sin()) / (th2 * th))
+    };
+    let (wx, wy, wz) = (w[0], w[1], w[2]);
+    let w2_00 = -(wy * wy + wz * wz);
+    let w2_11 = -(wx * wx + wz * wz);
+    let w2_22 = -(wx * wx + wy * wy);
+    let w2_01 = wx * wy;
+    let w2_02 = wx * wz;
+    let w2_12 = wy * wz;
+    [
+        1.0 + b * w2_00,
+        -a * wz + b * w2_01,
+        a * wy + b * w2_02,
+        a * wz + b * w2_01,
+        1.0 + b * w2_11,
+        -a * wx + b * w2_12,
+        -a * wy + b * w2_02,
+        a * wx + b * w2_12,
+        1.0 + b * w2_22,
+    ]
+}
+
 pub fn rz(deg: f64) -> M3 {
     let (s, c) = (deg / RAD).sin_cos();
     [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0]
@@ -112,12 +140,69 @@ impl Camera {
         let hd = self.half_diag();
         let (dx, dy) = (q[0] - self.cx, q[1] - self.cy);
         let ri = dx.hypot(dy) / hd;
-        let mut r = ri;
-        for _ in 0..20 {
-            r = ri / (1.0 + self.k1 * r * r);
+        if !(ri > 1e-12) {
+            return *q;
         }
-        let k = if ri > 1e-12 { r / ri } else { 1.0 };
+        let mut r = ri;
+        for _ in 0..10 {
+            let f = r * (1.0 + self.k1 * r * r) - ri;
+            let df = 1.0 + 3.0 * self.k1 * r * r;
+            if df.abs() < 1e-6 {
+                break;
+            }
+            let nr = (r - f / df).max(0.0);
+            if (nr - r).abs() < 1e-14 {
+                r = nr;
+                break;
+            }
+            r = nr;
+        }
+        let k = r / ri;
         [self.cx + dx * k, self.cy + dy * k]
+    }
+    pub fn distort_with_jac(&self, q: &V2) -> (V2, [[f64; 2]; 2], V2) {
+        let hd = self.half_diag();
+        let (dx, dy) = (q[0] - self.cx, q[1] - self.cy);
+        let ri = dx.hypot(dy) / hd;
+        if !(ri > 1e-12) {
+            return (*q, [[1.0, 0.0], [0.0, 1.0]], [0.0, 0.0]);
+        }
+        if self.k1 == 0.0 {
+            let r2 = ri * ri;
+            return (*q, [[1.0, 0.0], [0.0, 1.0]], [-dx * r2, -dy * r2]);
+        }
+        let mut r = ri;
+        for _ in 0..10 {
+            let f = r * (1.0 + self.k1 * r * r) - ri;
+            let df = 1.0 + 3.0 * self.k1 * r * r;
+            if df.abs() < 1e-6 {
+                break;
+            }
+            let nr = (r - f / df).max(0.0);
+            if (nr - r).abs() < 1e-14 {
+                r = nr;
+                break;
+            }
+            r = nr;
+        }
+        let k = r / ri;
+        let g = 1.0 / (1.0 + 3.0 * self.k1 * r * r).max(1e-6);
+        let inv_r = 1.0 / (ri * hd);
+        let (nx, ny) = (dx * inv_r, dy * inv_r);
+        let gk = g - k;
+        let j = [[k + gk * nx * nx, gk * nx * ny], [gk * nx * ny, k + gk * ny * ny]];
+        let dk = [-dx * k * r * r * g, -dy * k * r * r * g];
+        ([self.cx + dx * k, self.cy + dy * k], j, dk)
+    }
+    pub fn horizon_line_ideal(&self, dip_rad: f64) -> Option<[f64; 3]> {
+        let a = self.r[2] / self.f;
+        let b = self.r[5] / self.f;
+        let c = self.r[8] - a * self.cx - b * self.cy + dip_rad.sin();
+        let n = a.hypot(b);
+        if n < 1e-12 {
+            return None;
+        }
+        Some([a / n, b / n, c / n])
     }
     pub fn undistort(&self, p: &V2) -> V2 {
         if self.k1 == 0.0 {
@@ -152,7 +237,8 @@ impl Camera {
     }
     pub fn look_at(eye: V3, target: V3, f: f64, cx: f64, cy: f64) -> Camera {
         let fwd = unit(&sub(&target, &eye));
-        let right = unit(&cross(&fwd, &[0.0, 0.0, 1.0]));
+        let up_ref = if fwd[2].abs() > 0.999 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let right = unit(&cross(&fwd, &up_ref));
         let down = cross(&fwd, &right);
         let r = [right[0], right[1], right[2], down[0], down[1], down[2], fwd[0], fwd[1], fwd[2]];
         let t = mv3(&r, &eye);

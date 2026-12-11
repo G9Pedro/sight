@@ -1,4 +1,3 @@
-
 use crate::geom::*;
 use crate::linalg::*;
 use crate::priors::Priors;
@@ -10,7 +9,6 @@ use serde_json::{json, Value};
 
 type R<T> = Result<T, String>;
 pub type Func<'a> = Box<dyn Fn(&[f64]) -> f64 + Sync + 'a>;
-
 
 pub fn jac_cols(f: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), p: &[f64], r0: &[f64], central: bool) -> Vec<Vec<f64>> {
     (0..p.len())
@@ -114,6 +112,57 @@ pub fn lm(f: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), start: &[f64], iters: usize) 
     (p, cost)
 }
 
+pub fn lm_sparse(c: &Compiled, prob: &Problem, start: &[f64], iters: usize) -> (Vec<f64>, f64) {
+    let mut p = start.to_vec();
+    let mut cost = cost_of(c, prob, &p);
+    if !cost.is_finite() {
+        return (p, f64::INFINITY);
+    }
+    let mut lambda = 1e-3;
+    let mut nu = 2.0;
+    for _ in 0..iters {
+        let (rows, _, _) = prob.linearize_sparse(c, &p, false);
+        let sys = SchurSystem::assemble(prob.partition.clone(), &rows);
+        let mut improved = false;
+        for _ in 0..14 {
+            let Some(d) = sys.solve_damped(lambda) else {
+                lambda = (lambda * 8.0).min(1e12);
+                continue;
+            };
+            let q: Vec<f64> = p.iter().zip(&d).map(|(a, b)| a + b).collect();
+            let cq = cost_of(c, prob, &q);
+            if cq.is_finite() && cq < cost {
+                let mut lin_gain = 0.0;
+                for row in &rows {
+                    let w2 = row.weight * row.weight;
+                    if !(w2 > 0.0) {
+                        continue;
+                    }
+                    let jd: f64 = row.entries.iter().map(|&(k, v)| v * d[k]).sum();
+                    lin_gain += w2 * (-2.0 * row.res * jd - jd * jd);
+                }
+                let rho = if lin_gain > 1e-18 { (cost - cq) / lin_gain } else { 0.5 };
+                let rel = (cost - cq) / cost.max(1e-300);
+                p = q;
+                cost = cq;
+                let factor = (1.0 - (2.0 * rho - 1.0).powi(3)).max(1.0 / 3.0);
+                lambda = (lambda * factor).clamp(1e-12, 1e10);
+                nu = 2.0;
+                improved = true;
+                if rel < 1e-13 {
+                    return (p, cost);
+                }
+                break;
+            }
+            lambda = (lambda * nu).min(1e12);
+            nu = (nu * 2.0).min(64.0);
+        }
+        if !improved {
+            break;
+        }
+    }
+    (p, cost)
+}
 
 pub struct Fit {
     pub c: Compiled,
@@ -124,6 +173,8 @@ pub struct Fit {
     pub dof: i64,
     pub vf: f64,
     pub cov: Option<Mat>,
+    pub scov: Option<SchurCov>,
+    pub rows: Vec<SparseRow>,
     pub cols: Vec<Vec<f64>>,
     pub labels: Vec<Label>,
     pub data_rows: usize,
@@ -291,16 +342,23 @@ fn reseed_circles(c: &Compiled, prob: &Problem, p: &[f64]) -> Vec<f64> {
     let mut q = p.to_vec();
     let cams: Vec<Camera> = (0..c.nv()).map(|v| prob.cam(c, p, v)).collect();
     for (i, ci) in c.circles.iter().enumerate() {
+        if ci.vertical {
+            continue;
+        }
         let z = p[prob.xo + 3 * ci.r + 2];
-        let hits: Vec<V3> = ci.rims.iter().flat_map(|rim| {
-            let cam = cams[rim.v];
-            let o = cam.center();
-            rim.pts.iter().filter_map(move |pt| {
-                let d = cam.ray(pt);
-                let t = (z - o[2]) / d[2];
-                (d[2].abs() > 1e-9 && t > 0.0).then(|| add(&o, &d, t))
+        let hits: Vec<V3> = ci
+            .rims
+            .iter()
+            .flat_map(|rim| {
+                let cam = cams[rim.v];
+                let o = cam.center();
+                rim.pts.iter().filter_map(move |pt| {
+                    let d = cam.ray(pt);
+                    let t = (z - o[2]) / d[2];
+                    (d[2].abs() > 1e-9 && t > 0.0).then(|| add(&o, &d, t))
+                })
             })
-        }).collect();
+            .collect();
         if hits.len() < 3 {
             continue;
         }
@@ -354,19 +412,23 @@ fn warm_start(c: &Compiled, state: &State, like: &Start) -> Option<Start> {
     }
     let mut radii: Vec<f64> = c.circles.iter().enumerate().map(|(i, ci)| state.radii.get(&ci.name).copied().unwrap_or(like.radii.get(i).copied().unwrap_or(1.0))).collect();
     for (i, ci) in c.circles.iter().enumerate() {
-        if state.radii.contains_key(&ci.name) || state.positions.contains_key(&c.refs[ci.r]) {
+        if ci.vertical || state.radii.contains_key(&ci.name) || state.positions.contains_key(&c.refs[ci.r]) {
             continue;
         }
         let z = x[ci.r][2];
-        let hits: Vec<V3> = ci.rims.iter().flat_map(|rim| {
-            let cam = cams[rim.v];
-            let o = cam.center();
-            rim.pts.iter().filter_map(move |q| {
-                let d = cam.ray(q);
-                let t = (z - o[2]) / d[2];
-                (d[2].abs() > 1e-9 && t > 0.0).then(|| add(&o, &d, t))
+        let hits: Vec<V3> = ci
+            .rims
+            .iter()
+            .flat_map(|rim| {
+                let cam = cams[rim.v];
+                let o = cam.center();
+                rim.pts.iter().filter_map(move |q| {
+                    let d = cam.ray(q);
+                    let t = (z - o[2]) / d[2];
+                    (d[2].abs() > 1e-9 && t > 0.0).then(|| add(&o, &d, t))
+                })
             })
-        }).collect();
+            .collect();
         if hits.len() < 3 {
             continue;
         }
@@ -378,6 +440,91 @@ fn warm_start(c: &Compiled, state: &State, like: &Start) -> Option<Start> {
         }
     }
     Some(Start { wps: vec![], x, radii, orphans: like.orphans.clone(), loose: like.loose.clone(), notes: like.notes.clone(), ranges: None, cams: Some(cams) })
+}
+
+fn irls_weights(c: &Compiled, prob: &Problem, p: &[f64], tukey: bool) -> (Vec<f64>, bool) {
+    let mut saved = prob.weights.clone();
+    let _ = &mut saved;
+    let r = {
+        let mut p_unw = Problem {
+            r0: prob.r0.clone(),
+            t0: prob.t0.clone(),
+            start: prob.start.clone(),
+            prior: prob.prior.iter().map(|x| ViewPrior { lr: x.lr, sigma: x.sigma, lf: x.lf, f_sigma: x.f_sigma }).collect(),
+            orphans: prob.orphans.clone(),
+            loose: prob.loose.clone(),
+            yaw_ref: prob.yaw_ref,
+            yaw0: prob.yaw0,
+            xo: prob.xo,
+            ro: prob.ro,
+            dto: prob.dto,
+            kidx: prob.kidx.clone(),
+            azidx: prob.azidx.clone(),
+            p: prob.p,
+            weights: vec![],
+            partition: prob.partition.clone(),
+        };
+        p_unw.weights.clear();
+        p_unw.residuals(c, p, None)
+    };
+    let mut w = vec![1.0; r.len()];
+    let mut any = false;
+    let mut pt_views = vec![0usize; c.n()];
+    let mut vw_pts = vec![0usize; c.nv()];
+    for o in &c.obs {
+        pt_views[o.r] += 1;
+        vw_pts[o.v] += 1;
+    }
+    let k_huber = 2.8;
+    let c_tukey = 4.685;
+    for (i, o) in c.obs.iter().enumerate() {
+        let e = r[2 * i].hypot(r[2 * i + 1]);
+        if !e.is_finite() {
+            w[2 * i] = 1e-3;
+            w[2 * i + 1] = 1e-3;
+            any = true;
+            continue;
+        }
+        let can_zero = tukey && pt_views[o.r] >= 3 && vw_pts[o.v] >= 6;
+        let wi = if can_zero {
+            if e >= c_tukey {
+                1e-3
+            } else if e > 1.5 {
+                let u = e / c_tukey;
+                (1.0 - u * u).max(1e-3)
+            } else {
+                1.0
+            }
+        } else if e > k_huber {
+            (k_huber / e).sqrt()
+        } else {
+            1.0
+        };
+        if wi < 1.0 {
+            w[2 * i] = wi;
+            w[2 * i + 1] = wi;
+            any = true;
+        }
+    }
+    let mut row_off = 2 * c.obs.len();
+    for circ in &c.circles {
+        for rim in &circ.rims {
+            for _ in &rim.pts {
+                let e = r[row_off].hypot(r[row_off + 1]);
+                if e > k_huber {
+                    let wi = if tukey && rim.pts.len() >= 10 && e >= c_tukey { 1e-3 } else { (k_huber / e).sqrt() };
+                    w[row_off] = wi;
+                    w[row_off + 1] = wi;
+                    any = true;
+                }
+                row_off += 2;
+            }
+            if rim.arc >= 200.0 {
+                row_off += 1;
+            }
+        }
+    }
+    (w, any)
 }
 
 pub fn fit(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, inner: bool, warm: Option<&State>) -> R<Fit> {
@@ -452,8 +599,7 @@ pub fn fit(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, inne
         let fits: Vec<(Start, Problem, Vec<f64>, f64)> = cands
             .into_par_iter()
             .map(|cd| {
-                let f = |p: &[f64]| cd.prob.residuals(&c, p, None);
-                let (p, cost) = lm(&f, &cd.prob.start, 200);
+                let (p, cost) = lm_sparse(&c, &cd.prob, &cd.prob.start, 160);
                 (cd.st, cd.prob, p, cost)
             })
             .collect();
@@ -462,8 +608,7 @@ pub fn fit(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, inne
     let mut best = run(cands).ok_or("no start converged: check the views and points")?;
     if !c.circles.is_empty() {
         let q = reseed_circles(&c, &best.1, &best.2);
-        let f = |p: &[f64]| best.1.residuals(&c, p, None);
-        let (q, cost) = lm(&f, &q, 200);
+        let (q, cost) = lm_sparse(&c, &best.1, &q, 160);
         if cost < best.3 {
             best.2 = q;
             best.3 = cost;
@@ -499,45 +644,49 @@ pub fn fit(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, inne
     }
     let (st, mut prob, mut p, _) = best;
     if c.robust && !c.obs.is_empty() {
-        for _ in 0..4 {
-            let saved = std::mem::take(&mut prob.weights);
-            let r = prob.residuals(&c, &p, None);
-            let k = 3.0;
-            let mut w = vec![1.0; r.len()];
-            let mut any = false;
-            for i in 0..c.obs.len() {
-                let e = r[2 * i].hypot(r[2 * i + 1]);
-                if e > k {
-                    let wi = (k / e).sqrt();
-                    w[2 * i] = wi;
-                    w[2 * i + 1] = wi;
-                    any = true;
-                }
-            }
-            let changed = saved.is_empty() != !any || saved.iter().zip(&w).any(|(a, b)| (a - b).abs() > 1e-3);
+        for _ in 0..5 {
+            let (w, any) = irls_weights(&c, &prob, &p, false);
+            let changed = prob.weights.is_empty() != !any || prob.weights.iter().zip(&w).any(|(a, b)| (a - b).abs() > 1e-3);
             prob.weights = if any { w } else { vec![] };
             if !changed {
                 break;
             }
-            let f = |q: &[f64]| prob.residuals(&c, q, None);
-            p = lm(&f, &p, 100).0;
+            p = lm_sparse(&c, &prob, &p, 80).0;
+        }
+        if matches!(c.robust_mode, RobustMode::Tukey | RobustMode::Auto) {
+            for _ in 0..4 {
+                let (w, any) = irls_weights(&c, &prob, &p, true);
+                let changed = prob.weights.is_empty() != !any || prob.weights.iter().zip(&w).any(|(a, b)| (a - b).abs() > 1e-3);
+                prob.weights = if any { w } else { vec![] };
+                if !changed {
+                    break;
+                }
+                p = lm_sparse(&c, &prob, &p, 80).0;
+            }
         }
     }
-    let mut labels = vec![];
-    let r0 = prob.residuals(&c, &p, Some(&mut labels));
-    let data_rows = labels.iter().filter(|l| l.class != Class::Gauge).count();
-    let gauge = r0.len() - data_rows;
-    let chi2: f64 = r0[..data_rows].iter().map(|x| x * x).sum();
+    let (rows, labels, data_rows) = prob.linearize_sparse(&c, &p, true);
+    let gauge = rows.len() - data_rows;
+    let chi2: f64 = rows[..data_rows].iter().map(|r| (r.res * r.weight).powi(2)).sum();
     let dof = data_rows as i64 - (prob.p as i64 - gauge as i64);
     let vf = if dof > 0 { (chi2 / dof as f64).max(1.0) } else { 1.0 };
-    let f = |q: &[f64]| prob.residuals(&c, q, None);
-    let cols = jac_cols(&f, &p, &r0, true);
-    let jtj = normal(&cols);
-    let cov = cholesky_ridged(&jtj).map(|(l, _)| chol_inverse(&l));
+    let sys = SchurSystem::assemble(prob.partition.clone(), &rows);
+    let scov = SchurCov::build(&sys, !inner);
+    let cov = if prob.p <= 400 { scov.as_ref().map(|sc| sc.to_dense()) } else { None };
+    let cols = if prob.p <= 400 {
+        let mut cs = vec![vec![0.0; rows.len()]; prob.p];
+        for (ri, row) in rows.iter().enumerate() {
+            for &(k, v) in &row.entries {
+                cs[k][ri] = v * row.weight;
+            }
+        }
+        cs
+    } else {
+        vec![]
+    };
     let ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    Ok(Fit { notes: st.notes.clone(), c, prob, p, chi2, dof, vf, cov, cols, labels, data_rows, ms })
+    Ok(Fit { notes: st.notes.clone(), c, prob, p, chi2, dof, vf, cov, scov, rows, cols, labels, data_rows, ms })
 }
-
 
 impl Fit {
     pub fn grad(&self, f: &dyn Fn(&[f64]) -> f64) -> Vec<f64> {
@@ -552,20 +701,81 @@ impl Fit {
                 let b = f(&q);
                 q[k] = v;
                 let d = (a - b) / (2.0 * h);
-                if d.is_finite() {
-                    d
-                } else {
-                    0.0
-                }
+                if d.is_finite() { d } else { 0.0 }
             })
             .collect()
     }
+
+    pub fn cov_mul(&self, g: &[f64]) -> Option<Vec<f64>> {
+        if let Some(sc) = &self.scov {
+            return Some(sc.mul_vec(g));
+        }
+        self.cov.as_ref().map(|m| m.mul_vec(g))
+    }
+
     pub fn error(&self, f: &dyn Fn(&[f64]) -> f64) -> f64 {
-        let Some(cov) = &self.cov else { return f64::NAN };
         let g = self.grad(f);
-        let cg = cov.mul_vec(&g);
+        let Some(cg) = self.cov_mul(&g) else { return f64::NAN };
         (self.vf * g.iter().zip(&cg).map(|(a, b)| a * b).sum::<f64>()).max(0.0).sqrt()
     }
+
+    pub fn reproj_sigma_px(&self, v: usize, r: usize) -> Option<[f64; 2]> {
+        let sc = self.scov.as_ref()?;
+        let cam = self.cam(v);
+        let x = self.at(r);
+        let dx = sub(&x, &self.prob.t0[v]);
+        let qv = mv3(&cam.r, &dx);
+        let range = self.p[7 * v + 6].exp();
+        let xc = qv[0] + self.p[7 * v + 3];
+        let yc = qv[1] + self.p[7 * v + 4];
+        let zc = qv[2] + range;
+        if !(zc > 1e-4) {
+            return None;
+        }
+        let ix = cam.f * xc / zc;
+        let iy = cam.f * yc / zc;
+        let ideal = [cam.cx + ix, cam.cy + iy];
+        let (_, jd, dk1) = cam.distort_with_jac(&ideal);
+        let j_xyz = [[cam.f / zc, 0.0, -ix / zc], [0.0, cam.f / zc, -iy / zc]];
+        let mut m = [[0.0; 3]; 2];
+        for row_i in 0..2 {
+            for col_j in 0..3 {
+                m[row_i][col_j] = jd[row_i][0] * j_xyz[0][col_j] + jd[row_i][1] * j_xyz[1][col_j];
+            }
+        }
+        let jl = so3_left_jac(&[self.p[7 * v], self.p[7 * v + 1], self.p[7 * v + 2]]);
+        let mut gx = vec![0.0; self.p.len()];
+        let mut gy = vec![0.0; self.p.len()];
+        for k in 0..3 {
+            let jk = [jl[k], jl[3 + k], jl[6 + k]];
+            let dqv = cross(&jk, &qv);
+            gx[7 * v + k] = m[0][0] * dqv[0] + m[0][1] * dqv[1] + m[0][2] * dqv[2];
+            gy[7 * v + k] = m[1][0] * dqv[0] + m[1][1] * dqv[1] + m[1][2] * dqv[2];
+        }
+        gx[7 * v + 3] = m[0][0];
+        gx[7 * v + 4] = m[0][1];
+        gy[7 * v + 3] = m[1][0];
+        gy[7 * v + 4] = m[1][1];
+        let d5x = jd[0][0] * ix + jd[0][1] * iy;
+        let d5y = jd[1][0] * ix + jd[1][1] * iy;
+        gx[7 * v + 5] = d5x;
+        gy[7 * v + 5] = d5y;
+        gx[7 * v + 6] = d5x + m[0][2] * range;
+        gy[7 * v + 6] = d5y + m[1][2] * range;
+        if let Some(ki) = self.prob.kidx[v] {
+            gx[ki] = dk1[0];
+            gy[ki] = dk1[1];
+        }
+        let xo = self.prob.xo;
+        for k in 0..3 {
+            gx[xo + 3 * r + k] = m[0][0] * cam.r[k] + m[0][1] * cam.r[3 + k] + m[0][2] * cam.r[6 + k];
+            gy[xo + 3 * r + k] = m[1][0] * cam.r[k] + m[1][1] * cam.r[3 + k] + m[1][2] * cam.r[6 + k];
+        }
+        let sx = (self.vf * sc.quad_form(&gx)).max(0.0).sqrt();
+        let sy = (self.vf * sc.quad_form(&gy)).max(0.0).sqrt();
+        (sx.is_finite() && sy.is_finite()).then_some([sx, sy])
+    }
+
     pub fn cam(&self, v: usize) -> Camera {
         self.prob.cam(&self.c, &self.p, v)
     }
@@ -618,29 +828,32 @@ impl Fit {
                 };
                 return Ok((Box::new(f), "deg", 1.0));
             }
-            k => return Err(format!("measure kind \"{k}\": use distance, plan, rise, z, x, y, diameter or angle")),
+            "angle3d" => {
+                let (a, b, cc) = (rf(&m.a)?, rf(&need(&m.b, "b")?)?, rf(&need(&m.c, "c (the angle is at b)")?)?);
+                let f = move |p: &[f64]| {
+                    let u = sub(&prob.at(p, a), &prob.at(p, b));
+                    let w = sub(&prob.at(p, cc), &prob.at(p, b));
+                    (dot(&u, &w) / (norm(&u) * norm(&w)).max(1e-9)).clamp(-1.0, 1.0).acos() * RAD
+                };
+                return Ok((Box::new(f), "deg", 1.0));
+            }
+            k => return Err(format!("measure kind \"{k}\": use distance, plan, rise, z, x, y, diameter, angle or angle3d")),
         };
         Ok((f, "m", 1.0))
     }
 
     pub fn contributions(&self, f: &dyn Fn(&[f64]) -> f64) -> Option<(f64, Vec<f64>)> {
-        let cov = self.cov.as_ref()?;
         let g = self.grad(f);
-        let u = cov.mul_vec(&g);
-        let m = self.labels.len();
-        let mut row = vec![0.0; m];
-        for (k, col) in self.cols.iter().enumerate() {
-            if u[k] == 0.0 {
-                continue;
-            }
-            for (i, v) in col.iter().enumerate() {
-                if *v != 0.0 {
-                    row[i] += v * u[k];
-                }
-            }
+        let u = self.cov_mul(&g)?;
+        let mut parts = Vec::with_capacity(self.rows.len());
+        let mut total = 0.0;
+        for row in &self.rows {
+            let s: f64 = row.entries.iter().map(|&(k, v)| v * u[k]).sum();
+            let v = (s * row.weight).powi(2) * self.vf;
+            total += v;
+            parts.push(v);
         }
-        let parts: Vec<f64> = row.iter().map(|x| x * x * self.vf).collect();
-        Some((parts.iter().sum(), parts))
+        Some((total, parts))
     }
 
     pub fn dominant(&self, f: &dyn Fn(&[f64]) -> f64, top: usize) -> Vec<(String, String, f64)> {
@@ -665,8 +878,144 @@ impl Fit {
     pub fn tilt_error(&self, v: usize) -> f64 {
         self.error(&|p: &[f64]| (-row(&self.prob.cam(&self.c, p, v).r, 2)[2]).clamp(-1.0, 1.0).acos() * RAD)
     }
-}
 
+    pub fn geometry_diagnostics(&self) -> (Vec<String>, Value) {
+        let mut msgs = vec![];
+        let mut rank_info = Value::Null;
+        if let Some(sc) = &self.scov {
+            if !sc.degenerate_blocks.is_empty() {
+                let names: Vec<String> = sc
+                    .degenerate_blocks
+                    .iter()
+                    .take(5)
+                    .map(|&b| {
+                        let k = sc.part.block_of[b][0];
+                        let r = (k - self.prob.xo) / 3;
+                        self.c.refs[r].clone()
+                    })
+                    .collect();
+                msgs.push(format!("RANK DEFICIENCY (points): {} has poorly constrained 3D depth (parallel rays or single view)", names.join(", ")));
+            }
+            if let Some(rd) = &sc.rank_diag {
+                let deficient = rd.rank < rd.dim;
+                let mut modes = vec![];
+                for (ev, vec) in rd.null_modes.iter().take(3) {
+                    let mut top: Vec<(usize, f64)> = vec.iter().enumerate().map(|(ia, v)| (sc.part.global_of[ia], v.abs())).collect();
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let names: Vec<String> = top.iter().take(3).filter(|x| x.1 > 0.15).map(|(k, _)| self.prob.param_label(&self.c, *k)).collect();
+                    modes.push(json!({ "relEig": *ev, "params": names }));
+                }
+                if deficient && !modes.is_empty() {
+                    let top_p: Vec<String> = modes[0]["params"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    if !top_p.is_empty() {
+                        msgs.push(format!("RANK DEFICIENCY: reduced system rank {}/{} (cond {:.2e}); weakly constrained mode involves {}", rd.rank, rd.dim, rd.cond_norm, top_p.join(", ")));
+                    }
+                }
+                rank_info = json!({
+                    "rank": rd.rank,
+                    "dim": rd.dim,
+                    "schurBlocks": sc.part.n_b,
+                    "condNorm": if rd.cond_norm.is_finite() { json!(rd.cond_norm) } else { Value::Null },
+                    "ridge": sc.ridge,
+                    "weakModes": modes,
+                });
+            }
+        }
+        let n = self.c.n();
+        if n >= 3 {
+            let pts: Vec<V3> = (0..n).map(|r| self.at(r)).collect();
+            let mu = pts.iter().fold([0.0; 3], |a, p| add(&a, p, 1.0 / n as f64));
+            let mut cov2 = vec![vec![0.0; 2]; 2];
+            let mut cov3 = vec![vec![0.0; 3]; 3];
+            for p in &pts {
+                let d = sub(p, &mu);
+                for i in 0..2 {
+                    for j in 0..2 {
+                        cov2[i][j] += d[i] * d[j];
+                    }
+                }
+                for i in 0..3 {
+                    for j in 0..3 {
+                        cov3[i][j] += d[i] * d[j];
+                    }
+                }
+            }
+            let (v2, _) = sym_eig(&cov2);
+            if v2[1] > 1e-6 && v2[0] / v2[1] < 1e-4 {
+                msgs.push("COLLINEARITY WARNING: scene points are nearly collinear in plan; cross-axis angles, tilt, and lateral scale may be poorly constrained".into());
+            }
+            let (v3, _) = sym_eig(&cov3);
+            if self.c.nv() >= 2 && n >= 6 && v3[2] > 1e-6 && v3[0] / v3[2] < 1e-5 && self.c.specs.iter().all(|s| s.firm_fov().is_none()) {
+                msgs.push("COPLANARITY NOTE: all 3D points are nearly coplanar with unfixed lenses; focal length may be coupled with range unless a known --fov, horizon, or out-of-plane point is added".into());
+            }
+        }
+        let cams: Vec<Camera> = (0..self.c.nv()).map(|v| self.cam(v)).collect();
+        let mut weak_pts = vec![];
+        for r in 0..n {
+            let vs: Vec<usize> = (0..self.c.nv()).filter(|&v| self.c.seen[v].contains_key(&r)).collect();
+            if vs.len() < 2 {
+                continue;
+            }
+            let x = self.at(r);
+            let mut max_ang = 0.0f64;
+            for i in 0..vs.len() {
+                let di = unit(&sub(&x, &cams[vs[i]].center()));
+                for j in i + 1..vs.len() {
+                    let dj = unit(&sub(&x, &cams[vs[j]].center()));
+                    let ang = dot(&di, &dj).clamp(-1.0, 1.0).acos() * RAD;
+                    max_ang = max_ang.max(ang);
+                }
+            }
+            if max_ang < 3.0 {
+                weak_pts.push(format!("{} ({:.1} deg)", self.c.refs[r], max_ang));
+            }
+        }
+        if !weak_pts.is_empty() {
+            let shown: Vec<String> = weak_pts.into_iter().take(4).collect();
+            msgs.push(format!("WEAK TRIANGULATION ANGLE: {} seen under < 3 deg parallax; add a wider-baseline view for sub-inch depth", shown.join(", ")));
+        }
+        (msgs, rank_info)
+    }
+
+    pub fn scale_fusion_json(&self) -> Value {
+        let mut anchors = vec![];
+        let mut chi2 = 0.0;
+        let mut w_rel_sum = 0.0;
+        for b in &self.c.bars {
+            let fitted = norm(&sub(&self.at(b.a), &self.at(b.b)));
+            let miss = fitted - b.l;
+            let z = miss / b.sigma;
+            chi2 += z * z;
+            let rel_s = b.sigma / b.l.max(1e-9);
+            w_rel_sum += 1.0 / (rel_s * rel_s);
+            anchors.push(json!({ "kind": "bar", "name": b.name, "knownM": r3(b.l), "fittedM": r3(fitted), "missM": r3(miss), "sigmaM": r3(b.sigma), "z": r3(z), "source": b.source }));
+        }
+        for rc in &self.c.rects {
+            let w_fit = 0.5 * (norm(&sub(&self.at(rc.pts[1]), &self.at(rc.pts[0]))) + norm(&sub(&self.at(rc.pts[2]), &self.at(rc.pts[3]))));
+            let h_fit = 0.5 * (norm(&sub(&self.at(rc.pts[2]), &self.at(rc.pts[1]))) + norm(&sub(&self.at(rc.pts[3]), &self.at(rc.pts[0]))));
+            let zw = (w_fit - rc.w) / rc.w_sigma;
+            let zh = (h_fit - rc.h) / rc.h_sigma;
+            chi2 += zw * zw + zh * zh;
+            let rel_w = rc.w_sigma / rc.w.max(1e-9);
+            let rel_h = rc.h_sigma / rc.h.max(1e-9);
+            w_rel_sum += 2.0 / (rel_w * rel_w) + 2.0 / (rel_h * rel_h);
+            anchors.push(json!({ "kind": "rect", "name": rc.name, "knownW": r3(rc.w), "fittedW": r3(w_fit), "knownH": r3(rc.h), "fittedH": r3(h_fit), "zW": r3(zw), "zH": r3(zh), "source": rc.source }));
+        }
+        for (i, ci) in self.c.circles.iter().enumerate() {
+            if let Some(d) = ci.diameter {
+                let fitted = 2.0 * self.p[self.prob.ro + i];
+                let miss = fitted - d;
+                let z = miss / ci.sigma;
+                chi2 += z * z;
+                let rel_s = ci.sigma / d.max(1e-9);
+                w_rel_sum += 1.0 / (rel_s * rel_s);
+                anchors.push(json!({ "kind": "circle", "name": ci.name, "knownM": r3(d), "fittedM": r3(fitted), "missM": r3(miss), "sigmaM": r3(ci.sigma), "z": r3(z), "source": ci.source }));
+            }
+        }
+        let fused_rel = if w_rel_sum > 0.0 { (1.0 / w_rel_sum).sqrt() } else { f64::NAN };
+        json!({ "anchors": anchors, "anchorCount": anchors.len(), "anchorChi2": r3(chi2), "fusedScaleRelSigma": r3(fused_rel) })
+    }
+}
 
 pub struct Report {
     pub json: Value,
@@ -682,28 +1031,36 @@ fn r3(x: f64) -> Value {
 }
 
 fn control_drops(fit: &Fit) -> Vec<(String, f64)> {
-    let Some(cov) = &fit.cov else { return vec![] };
-    let mut labels = vec![];
-    let r = fit.prob.residuals(&fit.c, &fit.p, Some(&mut labels));
+    let Some(sc) = &fit.scov else { return vec![] };
     let mut rows: IndexMap<&str, Vec<usize>> = IndexMap::new();
-    for (i, l) in labels.iter().enumerate() {
+    for (i, l) in fit.labels.iter().enumerate() {
         if l.class == Class::Control {
             rows.entry(l.item.as_str()).or_default().push(i);
         }
     }
-    let np = fit.cols.len();
+    let np = fit.prob.p;
     rows.into_iter()
         .map(|(name, ix)| {
             let m = ix.len();
-            let jr: Vec<Vec<f64>> = ix.iter().map(|&i| (0..np).map(|j| fit.cols[j][i]).collect()).collect();
-            let cj: Vec<Vec<f64>> = jr.iter().map(|row| cov.mul_vec(row)).collect();
+            let jr: Vec<Vec<f64>> = ix
+                .iter()
+                .map(|&i| {
+                    let mut v = vec![0.0; np];
+                    let w = fit.rows[i].weight;
+                    for &(k, val) in &fit.rows[i].entries {
+                        v[k] = val * w;
+                    }
+                    v
+                })
+                .collect();
+            let cj: Vec<Vec<f64>> = jr.iter().map(|row| sc.mul_vec(row)).collect();
             let mut a = Mat::zeros(m);
             for u in 0..m {
                 for v in 0..m {
                     a.add(u, v, if u == v { 1.0 + 1e-9 } else { 0.0 } - dot_n(&jr[u], &cj[v]));
                 }
             }
-            let rk: Vec<f64> = ix.iter().map(|&i| r[i]).collect();
+            let rk: Vec<f64> = ix.iter().map(|&i| fit.rows[i].res * fit.rows[i].weight).collect();
             let drop = match cholesky(&a) {
                 Some(l) => {
                     let ai = chol_inverse(&l);
@@ -732,6 +1089,22 @@ fn state_of(fit: &Fit) -> State {
     }
     for (i, ci) in c.circles.iter().enumerate() {
         st.radii.insert(ci.name.clone(), fit.p[fit.prob.ro + i]);
+        if let Some(ai) = fit.prob.azidx[i] {
+            st.circle_azimuths.insert(ci.name.clone(), fit.p[ai]);
+        }
+    }
+    if fit.scov.is_some() && c.n() <= 200 && c.nv() <= 40 {
+        for v in 0..c.nv() {
+            let mut per_pt = IndexMap::new();
+            for r in 0..c.n() {
+                if let Some(sig) = fit.reproj_sigma_px(v, r) {
+                    per_pt.insert(c.refs[r].clone(), sig);
+                }
+            }
+            if !per_pt.is_empty() {
+                st.reproj_sigma_px.insert(c.views[v].clone(), per_pt);
+            }
+        }
     }
     st
 }
@@ -769,20 +1142,24 @@ pub fn fit_rejecting(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Pr
 }
 
 pub fn report(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, full: bool) -> R<Report> {
+    let val_rep = crate::connect::validate_scene_correspondences(sc);
     let warm = sc.state.as_ref();
     let (fit, gone) = fit_rejecting(sc, sizes, priors, warm)?;
     let c = &fit.c;
     let nv = c.nv();
-    let mut warnings: Vec<String> = fit.notes.clone();
+    let mut warnings: Vec<String> = val_rep.issues.iter().map(|i| i.message.clone()).collect();
+    warnings.extend(fit.notes.clone());
     for (name, d) in &gone {
         warnings.push(format!("set aside the map position of \"{name}\": the rest disagree with it (chi-squared drops {d:.0} without it). It is probably matched to a look-alike corner, or the corner moved: zoom on it in the frame and on the map, fix its match, or give \"reject\": false to keep it"));
     }
     if fit.dof <= 0 {
         warnings.push("no redundancy (as many unknowns as readings): nothing checks the picks; errors come from the stated sigmas alone. Add points seen in more views, or more constraints".into());
     }
-    if fit.cov.is_none() {
+    if fit.scov.is_none() {
         warnings.push("the fit is not held in every direction (a camera, a point or a group has nothing fixing it): no errors could be worked out".into());
     }
+    let (diag_msgs, rank_info) = fit.geometry_diagnostics();
+    warnings.extend(diag_msgs);
     let cams: Vec<Camera> = (0..nv).map(|v| fit.cam(v)).collect();
     let sigma_limit = 3.0 * fit.vf.sqrt();
     let mut worst: Vec<(f64, String)> = vec![];
@@ -827,17 +1204,17 @@ pub fn report(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, f
     if nv == 1 {
         let sp = &c.specs[0];
         let barred = |a: usize, b: usize| c.bars.iter().any(|x| (x.a == a && x.b == b) || (x.a == b && x.b == a));
-        let rect = c.angles.iter().any(|[a, b, cc]| barred(*a, *b) && barred(*b, *cc));
-        let full_rim = c.circles.iter().any(|ci| ci.rims.iter().any(|r| r.arc >= 200.0));
+        let rect = c.angles.iter().any(|[a, b, cc]| barred(*a, *b) && barred(*b, *cc)) || !c.rects.is_empty();
+        let full_rim = c.circles.iter().any(|ci| !ci.vertical && ci.rims.iter().any(|r| r.arc >= 200.0));
         let upright = |x: &Bar| c.verticals.iter().any(|v| (v.0 == x.a && v.1 == x.b) || (v.0 == x.b && v.1 == x.a));
         let mast = c.bars.iter().any(|b| upright(b)) && c.bars.iter().any(|b| !upright(b));
         if !rect && !full_rim && !mast && c.horizons.is_empty() && sp.tilt_sigma_deg.is_none() {
-            warnings.push("TILT NOT FIXED: one view, and nothing says how steeply the camera looks down, so a length along the view can be off by tens of percent. Add one: a level circle picked round more than half (`sight circle`); a rectangle with both sides as bars and a right angle (`sight right`); a vertical pair of known height next to a level bar; the horizon (`sight horizon`); or `--tilt D --tilt-sigma S` on the view. `sight next` ranks them".into());
+            warnings.push("TILT NOT FIXED: one view, and nothing says how steeply the camera looks down, so a length along the view can be off by tens of percent. Add one: a level circle picked round more than half (`sight circle`); a known rectangle (`sight rect`); a rectangle with both sides as bars and a right angle (`sight right`); a vertical pair of known height next to a level bar; the horizon (`sight horizon`); or `--tilt D --tilt-sigma S` on the view. `sight next` ranks them".into());
         }
     } else {
         let loose: Vec<String> = (0..nv).filter(|v| tilt_err[*v] > 5.0).map(|v| format!("\"{}\" ({:.0} +- {:.0} deg)", c.views[v], cams[v].tilt_from_nadir_deg(), tilt_err[v])).collect();
         if !loose.is_empty() && c.has_up() {
-            warnings.push(format!("TILT NOT FIXED: view {}. Long-lens views from two directions leave the tilt open, and every height and length along a view with it. Add a view from a third direction, a vertical pair of known rise, a rectangle with both sides as bars and a right angle, or `--tilt 0 --tilt-sigma 2` on a straight-down frame", loose.join(", ")));
+            warnings.push(format!("TILT NOT FIXED: view {}. Long-lens views from two directions leave the tilt open, and every height and length along a view with it. Add a view from a third direction, a vertical pair of known rise, a known rectangle (`sight rect`), or `--tilt 0 --tilt-sigma 2` on a straight-down frame", loose.join(", ")));
         }
     }
     for b in &c.bars {
@@ -1006,8 +1383,12 @@ pub fn report(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, f
         "fit": { "chi2": r3(fit.chi2), "dof": fit.dof, "varianceFactor": r3(fit.vf) },
         "views": views,
         "worstPx": worst.iter().take(3).map(|(px, n)| json!([n, r3(*px)])).collect::<Vec<_>>(),
+        "scaleFusion": fit.scale_fusion_json(),
         "warnings": warnings,
     });
+    if !rank_info.is_null() {
+        out["diagnostics"] = rank_info;
+    }
     if !gone.is_empty() {
         out["rejected"] = json!(gone.iter().map(|(n, d)| json!({ "point": n, "chi2Drop": r3(*d) })).collect::<Vec<_>>());
     }
@@ -1034,14 +1415,13 @@ pub fn report(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, f
             .map(|(i, ci)| {
                 let w = if ci.diameter.is_none() { arc_widening(ci.rims.iter().map(|r| r.arc).fold(0.0, f64::max)) } else { 1.0 };
                 let ro = fit.prob.ro;
-                json!({ "name": ci.name, "diameterM": r3(2.0 * fit.p[ro + i]), "errorM": r3(2.0 * fit.error(&|p: &[f64]| p[ro + i]) * w) })
+                json!({ "name": ci.name, "orientation": if ci.vertical { "vertical" } else { "level" }, "diameterM": r3(2.0 * fit.p[ro + i]), "errorM": r3(2.0 * fit.error(&|p: &[f64]| p[ro + i]) * w) })
             })
             .collect::<Vec<_>>());
     }
     let state = State { solves, measures: mstate, journal: prev.map(|s| s.journal.clone()).unwrap_or_default(), ..state_of(&fit) };
     Ok(Report { json: out, state })
 }
-
 
 pub fn explain(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, which: Option<&str>) -> R<Value> {
     let fit = fit(sc, sizes, priors, false, sc.state.as_ref())?;
@@ -1052,6 +1432,7 @@ pub fn explain(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, 
             None => "no measures: add one with `sight measure <scene> distance A B`".into(),
         });
     }
+    let (diag_msgs, rank_info) = fit.geometry_diagnostics();
     let mut out = vec![];
     for m in list {
         let (f, unit, widen) = fit.measure_fn(m)?;
@@ -1084,12 +1465,20 @@ pub fn explain(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, 
                 json!({ "source": format!("{}: {}", cl.name(), it), "share": r3(v / total), "ifHalved": r3(halved) })
             })
             .collect();
-        let scale: Vec<Value> = fit.c.bars.iter().map(|b| json!(format!("{} = {} m +- {} ({})", b.name, b.l, b.sigma, b.source))).chain(fit.c.circles.iter().filter_map(|ci| ci.diameter.map(|d| json!(format!("{} diameter = {} m +- {} ({})", ci.name, d, ci.sigma, ci.source.clone().unwrap_or_default()))))).collect();
+        let scale: Vec<Value> = fit
+            .c
+            .bars
+            .iter()
+            .map(|b| json!(format!("{} = {} m +- {} ({})", b.name, b.l, b.sigma, b.source)))
+            .chain(fit.c.rects.iter().map(|rc| json!(format!("rect {} = {}x{} m +- {} ({})", rc.name, rc.w, rc.h, rc.w_sigma, rc.source))))
+            .chain(fit.c.circles.iter().filter_map(|ci| ci.diameter.map(|d| json!(format!("{} diameter = {} m +- {} ({})", ci.name, d, ci.sigma, ci.source.clone().unwrap_or_default())))))
+            .collect();
         let mut o = json!({
             "name": m.label(),
             "value": r3(value),
             "errorM": r3(err),
             "unit": unit,
+            "subInchReady": unit == "m" && err.is_finite() && err < 0.025,
             "byClass": classes.iter().filter(|(_, v)| *v / total > 0.005).map(|(c, v)| json!([c.name(), r3(v / total)])).collect::<Vec<_>>(),
             "chain": chain,
             "scaleFrom": scale,
@@ -1099,9 +1488,8 @@ pub fn explain(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, 
         }
         out.push(o);
     }
-    Ok(json!({ "ok": true, "explain": out, "varianceFactor": r3(fit.vf) }))
+    Ok(json!({ "ok": true, "explain": out, "varianceFactor": r3(fit.vf), "scaleFusion": fit.scale_fusion_json(), "diagnostics": rank_info, "warnings": diag_msgs }))
 }
-
 
 struct Action {
     what: String,
@@ -1110,19 +1498,17 @@ struct Action {
     extra: Option<Box<dyn Fn(&Fit, &[Vec<f64>]) -> Option<Vec<f64>> + Sync>>,
 }
 
-fn gain(cov: &Mat, vf: f64, us: &[Vec<f64>], rows: &[Vec<(usize, f64)>]) -> Vec<f64> {
+fn gain(scov: &SchurCov, vf: f64, us: &[Vec<f64>], rows: &[Vec<(usize, f64)>]) -> Vec<f64> {
     let k = rows.len();
-    let p = cov.n;
+    let p = scov.part.p;
     let ca: Vec<Vec<f64>> = rows
         .iter()
         .map(|r| {
-            let mut out = vec![0.0; p];
-            for &(j, v) in r {
-                for i in 0..p {
-                    out[i] += cov.a[i * p + j] * v;
-                }
+            let mut v = vec![0.0; p];
+            for &(j, val) in r {
+                v[j] = val;
             }
-            out
+            scov.mul_vec(&v)
         })
         .collect();
     let dot_sparse = |r: &Vec<(usize, f64)>, x: &[f64]| r.iter().map(|(j, v)| v * x[*j]).sum::<f64>();
@@ -1146,14 +1532,14 @@ fn gain(cov: &Mat, vf: f64, us: &[Vec<f64>], rows: &[Vec<(usize, f64)>]) -> Vec<
 pub fn next(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, which: Option<&str>, scene_path: &str, top: usize) -> R<Value> {
     let fit = fit(sc, sizes, priors, false, sc.state.as_ref())?;
     let c = &fit.c;
-    let Some(cov) = fit.cov.as_ref() else { return Err("no covariance: the fit is not held in every direction; read the warnings of `sight solve` first".into()) };
+    let Some(scov) = fit.scov.as_ref() else { return Err("no covariance: the fit is not held in every direction; read the warnings of `sight solve` first".into()) };
     let targets: Vec<&MeasureSpec> = sc.measures.iter().filter(|m| which.map_or(true, |w| m.label() == w || m.name.as_deref() == Some(w))).collect();
     if targets.is_empty() {
         return Err("no measures to improve: add one with `sight measure`".into());
     }
     let funcs: Vec<(Func, f64)> = targets.iter().map(|m| fit.measure_fn(m).map(|(f, _, w)| (f, w))).collect::<R<Vec<_>>>()?;
     let gs: Vec<Vec<f64>> = funcs.iter().map(|(f, _)| fit.grad(&**f)).collect();
-    let us: Vec<Vec<f64>> = gs.iter().map(|g| cov.mul_vec(g)).collect();
+    let us: Vec<Vec<f64>> = gs.iter().map(|g| scov.mul_vec(g)).collect();
     let var0: Vec<f64> = gs.iter().zip(&us).map(|(g, u)| fit.vf * g.iter().zip(u).map(|(a, b)| a * b).sum::<f64>()).collect();
     let cams: Vec<Camera> = (0..c.nv()).map(|v| fit.cam(v)).collect();
     let p = &fit.p;
@@ -1192,11 +1578,10 @@ pub fn next(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, whi
                     sparse_row(&idx, &f)
                 })
                 .collect();
-            let sx = (fit.vf * rows[0].iter().map(|(j, a)| rows[0].iter().map(|(k, b)| a * b * cov.at(*j, *k)).sum::<f64>()).sum::<f64>()).sqrt() * c.click;
-            let sy = (fit.vf * rows[1].iter().map(|(j, a)| rows[1].iter().map(|(k, b)| a * b * cov.at(*j, *k)).sum::<f64>()).sum::<f64>()).sqrt() * c.click;
+            let [sx, sy] = fit.reproj_sigma_px(v, r).unwrap_or([0.0, 0.0]);
             acts.push(Action {
-                what: format!("pick \"{}\" in view \"{}\": the fit puts it at ({:.0}, {:.0}) +- {:.0} px", c.refs[r], c.views[v], q[0], q[1], 2.0 * sx.hypot(sy)),
-                cmd: format!("sight pick {scene_path} {}@{}={:.0},{:.0}", c.refs[r], c.views[v], q[0], q[1]),
+                what: format!("pick \"{}\" in view \"{}\": the fit puts it at ({:.1}, {:.1}) +- {:.1} px", c.refs[r], c.views[v], q[0], q[1], 2.0 * sx.hypot(sy)),
+                cmd: format!("sight pick {scene_path} {}@{}={:.1},{:.1}", c.refs[r], c.views[v], q[0], q[1]),
                 rows,
                 extra: None,
             });
@@ -1208,6 +1593,20 @@ pub fn next(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, whi
         }
         let f = |pp: &[f64]| (pp[7 * v + 5] + pp[7 * v + 6]) / 0.01;
         acts.push(Action { what: format!("give the lens of view \"{}\" (horizontal field of view to 1%, from the camera model and zoom)", c.views[v]), cmd: format!("sight view {scene_path} {} --fov <deg>", c.views[v]), rows: vec![sparse_row(&[7 * v + 5, 7 * v + 6], &f)], extra: None });
+    }
+    for b in &c.bars {
+        if b.sigma / b.l > 0.005 {
+            let tight = (b.l * 0.002).max(0.005);
+            let idx: Vec<usize> = pt_idx(b.a).into_iter().chain(pt_idx(b.b)).collect();
+            let prob = &fit.prob;
+            let f = |pp: &[f64]| norm(&sub(&prob.at(pp, b.a), &prob.at(pp, b.b))) / tight;
+            acts.push(Action {
+                what: format!("tighten scale bar \"{}\" (currently +- {:.3} m) or add a tighter known object (ISO container, pallet, wheel rim, license plate)", b.name, b.sigma),
+                cmd: format!("sight bar {scene_path} {} {} <known> --sigma {:.3}", c.refs[b.a], c.refs[b.b], tight),
+                rows: vec![sparse_row(&idx, &f)],
+                extra: None,
+            });
+        }
     }
     for v in 0..c.nv() {
         if c.horizons.iter().any(|h| h.0 == v) {
@@ -1242,7 +1641,13 @@ pub fn next(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, whi
     let eye = base.center();
     let rel = sub(&eye, &mid);
     let horiz = rel[0].hypot(rel[1]);
-    for (label, turn, steeper) in [("45 degrees to the side", 45.0f64, 0.0f64), ("90 degrees to the side", 90.0, 0.0), ("30 degrees steeper", 0.0, 30.0)] {
+    for (label, turn, steeper) in [
+        ("45 degrees to the side", 45.0f64, 0.0f64),
+        ("90 degrees to the side", 90.0, 0.0),
+        ("45 degrees other side", -45.0, 0.0),
+        ("30 degrees steeper", 0.0, 30.0),
+        ("45 degrees aside and 25 degrees steeper", 45.0, 25.0),
+    ] {
         let az = rel[1].atan2(rel[0]) + turn / RAD;
         let elev = (rel[2].atan2(horiz) + steeper / RAD).min(89.0 / RAD);
         let dist = norm(&rel);
@@ -1251,7 +1656,7 @@ pub fn next(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, whi
         let label = label.to_string();
         acts.push(Action {
             what: format!("add a frame from {label} of view \"{}\", showing the same points", c.views[0]),
-            cmd: format!("sight view {scene_path} <name> --frame <png>, then pick the same points"),
+            cmd: format!("sight view {scene_path} <name> --frame <png>, then `sight connect {scene_path} --apply` or pick the same points"),
             rows: vec![],
             extra: Some(Box::new(move |fit: &Fit, gs: &[Vec<f64>]| new_view_variance(fit, &cam, gs))),
         });
@@ -1263,7 +1668,7 @@ pub fn next(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, whi
         .map(|(i, a)| {
             let new: Vec<f64> = match &a.extra {
                 Some(f) => f(&fit, &gs).unwrap_or_else(|| var0.clone()),
-                None => gain(cov, fit.vf, &us, &a.rows).iter().zip(&var0).map(|(g, v)| (v - g).max(0.0)).collect(),
+                None => gain(scov, fit.vf, &us, &a.rows).iter().zip(&var0).map(|(g, v)| (v - g).max(0.0)).collect(),
             };
             let score: f64 = new.iter().zip(&var0).map(|(n, v)| if *v > 0.0 { 1.0 - (n / v).sqrt() } else { 0.0 }).sum();
             (score, new, i)
@@ -1288,7 +1693,11 @@ fn new_view_variance(fit: &Fit, cam: &Camera, gs: &[Vec<f64>]) -> Option<Vec<f64
     let c = &fit.c;
     let p0 = fit.p.len();
     let pn = p0 + 7;
-    let info = normal(&fit.cols);
+    if pn > 420 {
+        return None;
+    }
+    let sys0 = SchurSystem::assemble(fit.prob.partition.clone(), &fit.rows);
+    let info = sys0.to_dense_normal();
     let mut big = Mat::zeros(pn);
     for i in 0..p0 {
         for j in 0..p0 {
