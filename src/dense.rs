@@ -6,8 +6,7 @@ use crate::image::{load, Img};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
-const WIDTHS: [usize; 3] = [160, 320, 480];
-const LEVELS: usize = WIDTHS.len();
+const LEVELS: usize = 3;
 const MAX_SOURCES: usize = 6;
 const MAX_COST: f32 = 2.0;
 const PATCH: [(i32, i32); 21] = [
@@ -35,6 +34,118 @@ const PATCH: [(i32, i32); 21] = [
 ];
 
 type F3 = [f32; 3];
+
+/// Detail presets for the dense stage. Each one sets a depth-map width and a view count from the
+/// source image size, the registered view count and the available cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseQuality {
+    Draft,
+    Standard,
+    High,
+    Ultra,
+}
+
+impl DenseQuality {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "draft" => Self::Draft,
+            "standard" => Self::Standard,
+            "high" => Self::High,
+            "ultra" => Self::Ultra,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Standard => "standard",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    /// (share of the source width, widest depth map, most views, megapixel-views per core).
+    fn limits(self) -> (f64, usize, usize, f64) {
+        match self {
+            Self::Draft => (0.25, 480, 24, 0.3),
+            Self::Standard => (0.5, 960, 48, 1.1),
+            Self::High => (0.75, 1440, 72, 3.6),
+            Self::Ultra => (1.0, 2560, 120, f64::INFINITY),
+        }
+    }
+}
+
+/// What the caller asks of the dense stage. `None` everywhere is the adaptive default: `standard`
+/// for open scenes, `draft` for masked specimens, where the visual hull carries the shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DenseOptions {
+    pub quality: Option<DenseQuality>,
+    pub width: Option<usize>,
+    pub views: Option<usize>,
+}
+
+pub const MIN_DENSE_WIDTH: usize = 96;
+
+impl DenseOptions {
+    /// Depth-map width (long side, pixels) and view count for a source of `source` pixels on its
+    /// long side and `aspect` = short / long, with `registered` usable views on `cores` threads.
+    pub fn plan(&self, source: usize, aspect: f64, registered: usize, cores: usize, masked: bool) -> (DenseQuality, usize, usize) {
+        let quality = self.quality.unwrap_or(if masked { DenseQuality::Draft } else { DenseQuality::Standard });
+        let (share, widest, most, budget) = quality.limits();
+        let source = source.max(480);
+        let mut width = ((source as f64 * share).round() as usize).clamp(480, widest.min(source));
+        let mut views = registered.min(most);
+        let megapixels = |width: usize, views: usize| (width * width) as f64 * aspect.clamp(0.2, 1.0) * views as f64 / 1e6;
+        let budget = budget * cores.max(1) as f64;
+        if megapixels(width, views) > budget {
+            let floor = views.min(24);
+            views = ((budget / megapixels(width, 1)) as usize).clamp(floor, views);
+            if megapixels(width, views) > budget {
+                let scale = (budget / megapixels(width, views)).sqrt();
+                width = ((width as f64 * scale) as usize).max(480);
+            }
+        }
+        (
+            quality,
+            self.width.map_or(width, |w| w.clamp(MIN_DENSE_WIDTH, source)),
+            self.views.map_or(views, |v| v.clamp(2, registered.max(2))),
+        )
+    }
+}
+
+/// What the dense stage did, for the run report.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DenseStats {
+    pub quality: String,
+    pub width: usize,
+    pub views: usize,
+    pub registered: usize,
+    /// Depth-map pixels inside the image (and mask) over all reference views.
+    pub pixels: usize,
+    /// Of those, pixels with a photometric depth below the matching cost limit.
+    pub matched: usize,
+    /// Of those, pixels confirmed by other views and emitted before merging.
+    pub consistent: usize,
+    pub points: usize,
+    /// Wall seconds per phase: image pyramids, each PatchMatch level, filtering, consistency, merging.
+    pub seconds: Vec<(&'static str, f64)>,
+}
+
+impl DenseStats {
+    /// Fraction of depth-map pixels that became multi-view-consistent points.
+    pub fn coverage(&self) -> f64 {
+        self.consistent as f64 / self.pixels.max(1) as f64
+    }
+}
+
+fn level_widths(top: usize) -> [usize; LEVELS] {
+    if top <= 480 {
+        [top / 3, top * 2 / 3, top]
+    } else {
+        [top / 4, top / 2, top]
+    }
+}
 
 struct Level {
     width: usize,
@@ -1070,6 +1181,14 @@ pub fn reconstruct_dense(
     packet: &IngestedPacket,
     model: &SparseModel,
 ) -> Result<DenseCloud, String> {
+    reconstruct_dense_with(packet, model, &DenseOptions::default()).map(|(cloud, _)| cloud)
+}
+
+pub fn reconstruct_dense_with(
+    packet: &IngestedPacket,
+    model: &SparseModel,
+    options: &DenseOptions,
+) -> Result<(DenseCloud, DenseStats), String> {
     let last_level = LEVELS - 1;
     let registered: Vec<_> = model
         .poses
@@ -1085,7 +1204,26 @@ pub fn reconstruct_dense(
     if registered.len() < 2 {
         return Err("dense: need at least two usable registered views".into());
     }
-    let count = registered.len().min(24);
+    let (long, short) = registered
+        .iter()
+        .map(|p| &packet.frames[p.frame_idx])
+        .map(|f| (f.width.max(f.height) as usize, f.width.min(f.height) as usize))
+        .max()
+        .unwrap_or((0, 0));
+    let (quality, width, count) = options.plan(
+        if long == 0 { 1 << 20 } else { long },
+        if long == 0 { 0.75 } else { short as f64 / long as f64 },
+        registered.len(),
+        rayon::current_num_threads(),
+        packet.has_masks,
+    );
+    let widths = level_widths(width);
+    let mut clock = std::time::Instant::now();
+    let mut seconds = Vec::new();
+    let mut lap = |name: &'static str| {
+        seconds.push((name, clock.elapsed().as_secs_f64()));
+        clock = std::time::Instant::now();
+    };
     let mask_for = |pose: &CameraPose| packet.masks.get(pose.frame_idx).and_then(Option::as_ref);
     let masks: Vec<_> = registered
         .iter()
@@ -1098,7 +1236,7 @@ pub fn reconstruct_dense(
             let img = load(packet.frames[pose.frame_idx].path.to_str()?).ok()?;
             let mask = mask_for(pose);
             let bounds = image_bounds(&img, mask, pose)?;
-            let levels = WIDTHS.map(|width| Level::new(&img, mask, pose, bounds, width));
+            let levels = widths.map(|width| Level::new(&img, mask, pose, bounds, width));
             Some(View {
                 pose,
                 img,
@@ -1111,6 +1249,7 @@ pub fn reconstruct_dense(
     if views.len() < 2 {
         return Err("dense: fewer than two registered images could be decoded".into());
     }
+    lap("pyramids");
     let ranges: Vec<_> = views
         .iter()
         .map(|v| depth_range(v, &views, model, packet.has_masks))
@@ -1132,6 +1271,7 @@ pub fn reconstruct_dense(
                 })
                 .collect::<Vec<_>>(),
         );
+        lap(["level 0", "level 1", "level 2"][level]);
     }
     let maps: Vec<_> = maps
         .unwrap()
@@ -1139,10 +1279,23 @@ pub fn reconstruct_dense(
         .enumerate()
         .map(|(i, map)| median_filter(&views[i].levels[last_level], &map))
         .collect();
+    lap("filter");
     let per_view: Vec<_> = (0..views.len())
         .into_par_iter()
         .map(|i| consistent_points(&views, &sources[i], &maps, last_level, i, &masks))
         .collect();
+    let mut stats = DenseStats {
+        quality: quality.as_str().into(),
+        width: views.iter().map(|v| v.levels[last_level].width.max(v.levels[last_level].height)).max().unwrap_or(0),
+        views: views.len(),
+        registered: registered.len(),
+        pixels: views.iter().map(|v| v.levels[last_level].valid.iter().filter(|&&v| v).count()).sum(),
+        matched: maps.iter().map(|m| m.iter().filter(|p| p.cost <= 0.35).count()).sum(),
+        consistent: per_view.iter().map(Vec::len).sum(),
+        points: 0,
+        seconds: Vec::new(),
+    };
+    lap("consistency");
     let mut pitches: Vec<_> = per_view
         .iter()
         .filter_map(|p| p.get(p.len() / 2).map(|t| t.1))
@@ -1161,9 +1314,15 @@ pub fn reconstruct_dense(
             points[i] = point;
         }
     }
-    Ok(DenseCloud {
-        points,
-        faces: Vec::new(),
-        kind: "dense MVS".into(),
-    })
+    stats.points = points.len();
+    lap("merge");
+    stats.seconds = seconds;
+    Ok((
+        DenseCloud {
+            points,
+            faces: Vec::new(),
+            kind: "dense MVS".into(),
+        },
+        stats,
+    ))
 }
