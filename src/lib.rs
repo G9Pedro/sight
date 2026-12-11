@@ -14,6 +14,7 @@ pub mod ingest;
 pub mod linalg;
 pub mod look;
 pub mod measure;
+pub mod orient;
 pub mod points;
 pub mod priors;
 pub mod problem;
