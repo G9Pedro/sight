@@ -1898,7 +1898,7 @@ fn surface_cloud(
     DenseCloud {
         points,
         faces,
-        kind: "dense MVS".into(),
+        kind: "visual hull".into(),
     }
 }
 
@@ -1923,6 +1923,9 @@ fn fuse(dense: &DenseCloud, hull: &mut DenseCloud, carver: &Carver<'_>) {
         if occupied.insert(key) {
             hull.points.push(*point);
         }
+    }
+    if !occupied.is_empty() {
+        hull.kind = "dense MVS".into();
     }
 }
 

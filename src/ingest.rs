@@ -471,6 +471,29 @@ pub fn select_keyframes(sharp: &[f64], thumbs: &[Thumb], target: f64) -> Vec<usi
     keys
 }
 
+struct CandidateDir(PathBuf);
+
+impl CandidateDir {
+    fn create(parent: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        for attempt in 0..100 {
+            let dir = parent.join(format!(".candidates-{}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        Err(format!("could not allocate video scratch space in {}", parent.display()))
+    }
+}
+
+impl Drop for CandidateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn video_frames(video: &Path, out: &Path, max_frames: Option<usize>, warnings: &mut Vec<String>) -> Result<Vec<(PathBuf, FrameMeta, Loaded)>, String> {
     if !video.is_file() {
         return Err(format!("ingest: video {} not found", video.display()));
@@ -480,15 +503,14 @@ fn video_frames(video: &Path, out: &Path, max_frames: Option<usize>, warnings: &
     }
     let max_frames = max_frames.unwrap_or(60).max(2);
     let duration = probe_duration(video);
-    let candidates = (max_frames * 5).clamp(40, 400) as f64;
+    let candidates = max_frames.saturating_mul(5).clamp(40, 400) as f64;
     let fps = match duration {
         Some(d) => (candidates / d).clamp(0.5, 30.0),
         None => 4.0,
     };
     let frames_dir = out.join("frames");
-    let cand_dir = frames_dir.join("candidates");
-    let _ = std::fs::remove_dir_all(&cand_dir);
-    std::fs::create_dir_all(&cand_dir).map_err(|e| format!("{}: {e}", cand_dir.display()))?;
+    let scratch = CandidateDir::create(&frames_dir)?;
+    let cand_dir = &scratch.0;
     let filter = format!("fps={fps:.6},scale='min(1920,iw)':-2,showinfo");
     let o = Command::new("ffmpeg")
         .args(["-hide_banner", "-nostdin", "-y", "-i"])
@@ -508,7 +530,7 @@ fn video_frames(video: &Path, out: &Path, max_frames: Option<usize>, warnings: &
         .filter_map(|l| l.split("pts_time:").nth(1)?.split_whitespace().next()?.parse::<f64>().ok())
         .collect();
     let mut files = vec![];
-    walk_images(&cand_dir, &mut files);
+    walk_images(cand_dir, &mut files);
     if files.is_empty() {
         return Err(format!("ingest: ffmpeg produced no frames from {}", video.display()));
     }
@@ -555,8 +577,21 @@ fn video_frames(video: &Path, out: &Path, max_frames: Option<usize>, warnings: &
         let ts = pts.get(fi).copied();
         out_frames.push((dst, FrameMeta { id: Some(id), timestamp_s: ts, take: Some(stem.clone()) }, l));
     }
-    let _ = std::fs::remove_dir_all(&cand_dir);
     Ok(out_frames)
+}
+
+#[test]
+fn video_scratch_only_cleans_up_its_own_directory() {
+    let root = CandidateDir::create(&std::env::temp_dir()).unwrap();
+    let existing = root.0.join("candidates");
+    std::fs::create_dir(&existing).unwrap();
+    let first = CandidateDir::create(&root.0).unwrap();
+    let second = CandidateDir::create(&root.0).unwrap();
+    let path = second.0.clone();
+    std::fs::write(path.join("test.png"), b"test").unwrap();
+    drop(second);
+    assert!(!path.exists());
+    assert!(first.0.is_dir() && existing.is_dir());
 }
 
 pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
@@ -571,6 +606,7 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
         Some(r) => read_json(&r.join("inputs.json"))?,
         None => None,
     };
+    let mut complete = true;
     let raw: Vec<(PathBuf, FrameMeta, Loaded)> = if let Some(video) = &args.video {
         video_frames(video, &args.out, args.max_frames, &mut warnings)?
     } else {
@@ -578,6 +614,7 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
         let mut found = discover_frames(r, &frame_metadata(meta.as_ref()));
         if let Some(m) = args.max_frames {
             if found.len() > m {
+                complete = false;
                 warnings.push(format!("--max-frames {m}: using an even subset of {} frames", found.len()));
                 found = subsample(&found, m);
             }
@@ -587,7 +624,10 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
         for ((p, m), l) in found.into_iter().zip(loaded) {
             match l {
                 Ok(l) => out.push((p, m, l)),
-                Err(e) => warnings.push(format!("skipped unreadable frame: {e}")),
+                Err(e) => {
+                    complete = false;
+                    warnings.push(format!("skipped unreadable frame: {e}"));
+                }
             }
         }
         out
@@ -701,6 +741,6 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
             warnings.push(format!("frames come in {} different sizes", sizes.len()));
         }
     }
-    let full_optical = n > 0 && intrinsics.is_some() && masks.iter().all(|m| m.is_some());
+    let full_optical = complete && n > 0 && intrinsics.is_some() && masks.iter().all(|m| m.is_some());
     Ok(IngestedPacket { frames, masks, intrinsics, location, footprints, requests, scale_hints, full_optical, has_masks, gsd_floor_m: None, warnings })
 }

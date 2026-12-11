@@ -451,8 +451,11 @@ fn specimen_hull_guided_mvs_falls_back_on_textureless_object() {
         .unwrap()
         .unwrap();
     let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull).unwrap();
-    assert!(!note.is_empty());
+    assert_eq!(parse_specimen_fallback(&note), hull.cloud.points.len());
+    assert_eq!(hull.cloud.kind, "visual hull");
+    assert_eq!(cloud.kind, "visual hull");
     assert_eq!(cloud.points.len(), hull.cloud.points.len());
+    assert_eq!(cloud.faces, hull.cloud.faces);
 }
 
 fn rgb_texture([x, y, z]: V3) -> [u8; 3] {

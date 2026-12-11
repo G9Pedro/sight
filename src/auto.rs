@@ -136,7 +136,7 @@ fn unavailable(st: &Stages, reason: String) -> Value {
 }
 
 pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
-    packet.has_masks && packet.intrinsics.is_some() && matches!(model.frame, FrameKind::ArbitraryScale)
+    packet.full_optical && matches!(model.frame, FrameKind::ArbitraryScale)
 }
 
 fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
@@ -197,12 +197,18 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
     if cams.is_empty() {
         return Err(format!("no camera registered from {} frames", packet.frames.len()));
     }
-    let (cloud, hull_iou) = match (hull, dense) {
-        (Some(h), Some(d)) => (d, Some(h.silhouette_iou)),
-        (Some(h), None) => (h.cloud, Some(h.silhouette_iou)),
-        (None, Some(d)) => (d, None),
-        (None, None) => (sparse_cloud(&model), None),
+    let (cloud, hull_iou, source) = match (hull, dense) {
+        (Some(h), Some(d)) => {
+            let source = if d.kind == "visual hull" { "visual hull" } else { "stereo with visual hull" };
+            (d, Some(h.silhouette_iou), source)
+        }
+        (Some(h), None) => (h.cloud, Some(h.silhouette_iou), "visual hull"),
+        (None, Some(d)) => (d, None, "stereo"),
+        (None, None) => (sparse_cloud(&model), None, "sparse SfM"),
     };
+    if source == "visual hull" {
+        st.warnings.push("No stereo points retained. The visual hull cannot resolve hidden concavities.".into());
+    }
     let geometry_kind = if cloud.kind == "sparse SfM" { "sparse SfM" } else { "dense MVS" };
     let specimen = is_specimen(&packet, &model);
     let measured = if cloud.points.is_empty() {
@@ -232,7 +238,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         measurement_protocol: (specimen && geometry.is_some()).then(|| "specimen-envelope".to_string()),
         geometry,
         cost: Some(st.cost()),
-        full_optical: Some(packet.full_optical || specimen),
+        full_optical: Some(packet.full_optical),
         binary_sha256: None,
         warnings: (!warnings.is_empty()).then_some(warnings),
         runtime: Some(json!({
@@ -243,6 +249,8 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
             "inlierTracks": model.inlier_tracks,
             "meanReprojPx": if model.mean_reproj_px.is_finite() && !model.tracks.is_empty() { json!(model.mean_reproj_px) } else { Value::Null },
             "geometryPoints": cloud.points.len(),
+            "geometrySource": source,
+            "silhouetteIouSource": hull_iou.map(|_| "visual hull before stereo fusion"),
             "silhouetteIou": hull_iou.filter(|v| v.is_finite()),
             "stageSeconds": st.timings,
             "notes": model.notes,

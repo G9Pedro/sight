@@ -411,6 +411,16 @@ fn ingest_reads_frames_metadata_masks_and_intrinsics() {
     assert_eq!(p.requests.len(), 1);
     assert_eq!(p.requests[0].id, "height");
     assert!(p.warnings.iter().any(|w| w.contains("masks")));
+    let model = SparseModel::default();
+    assert!(!sight::auto::is_specimen(&p, &model));
+    for name in ["b.png.png", "c.png.png"] {
+        sight::image::save_png(&mask, &dir.join("masks").join(name).to_string_lossy()).unwrap();
+    }
+    let full = sight::ingest::ingest_packet(&args).unwrap();
+    assert!(sight::auto::is_specimen(&full, &model));
+    let subset = sight::ingest::ingest_packet(&AutoArgs { max_frames: Some(2), ..args }).unwrap();
+    assert!(!subset.full_optical);
+    assert!(!sight::auto::is_specimen(&subset, &model));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

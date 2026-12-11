@@ -2520,9 +2520,40 @@ struct FusedTrack {
     pitch: f64,
     conf: f64,
     support: u32,
-    seed_view: u32,
-    seed_px: u32,
-    seed_z: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DepthVote {
+    z: f32,
+    owner: u32,
+}
+
+fn retain_depth_votes(maps: &mut [Vec<DepthVote>], keep: &[bool]) {
+    maps.par_iter_mut().for_each(|map| {
+        for vote in map {
+            if vote.z > 0.0 && !keep[vote.owner as usize] {
+                vote.z = 0.0;
+            }
+        }
+    });
+}
+
+#[test]
+fn rejected_tracks_lose_seed_and_peer_carving_votes() {
+    let a = DepthVote { z: 2.0, owner: 0 };
+    let b = DepthVote { z: 3.0, owner: 1 };
+    let c = DepthVote { z: 4.0, owner: 2 };
+    let mut maps = vec![vec![a, b], vec![c, a], vec![b, c, a]];
+    retain_depth_votes(&mut maps, &[false, true, true]);
+    assert_eq!(maps[0][0].z, 0.0);
+    assert_eq!(maps[1][1].z, 0.0);
+    assert_eq!(maps[2][2].z, 0.0);
+    assert_eq!(maps[2][1].z, 4.0);
+    retain_depth_votes(&mut maps, &[false, true, false]);
+    assert_eq!(maps[1][0].z, 0.0);
+    assert_eq!(maps[2][1].z, 0.0);
+    assert_eq!(maps[0][1].z, 3.0);
+    assert_eq!(maps[2][0].z, 3.0);
 }
 
 fn stereo_fuse(
@@ -2533,7 +2564,7 @@ fn stereo_fuse(
     masks: &[(&CameraPose, &MaskImage)],
     specimen_pre_masks: Option<&[DilatedMask]>,
     config: MvsConfig,
-) -> (Vec<FusedTrack>, Vec<Vec<f32>>) {
+) -> (Vec<FusedTrack>, Vec<Vec<DepthVote>>) {
     let mut view_order: Vec<(f64, usize)> = (0..views.len())
         .map(|vi| {
             let img = &views[vi].levels[level];
@@ -2554,9 +2585,9 @@ fn stereo_fuse(
         .iter()
         .map(|v| vec![0u8; v.levels[level].valid.len()])
         .collect();
-    let mut verified_depths: Vec<Vec<f32>> = views
+    let mut verified_depths: Vec<Vec<DepthVote>> = views
         .iter()
-        .map(|v| vec![0.0_f32; v.levels[level].valid.len()])
+        .map(|v| vec![DepthVote::default(); v.levels[level].valid.len()])
         .collect();
     let mut tracks = Vec::new();
     let mut obs: Vec<(usize, usize, V3, V3, f64, f64)> = Vec::with_capacity(32);
@@ -2721,8 +2752,9 @@ fn stereo_fuse(
                 + fc0.r[8] * xyz_f32[2]
                 + fc0.t[2];
             visited[vi][i] = 1;
+            let owner = tracks.len() as u32;
             if z0 > 0.0 && z0.is_finite() {
-                verified_depths[vi][i] = z0;
+                verified_depths[vi][i] = DepthVote { z: z0, owner };
             }
             let mut min_pitch = pitch0;
             for &(vk, px_k, _, _, pitch_k, _) in &obs {
@@ -2734,8 +2766,8 @@ fn stereo_fuse(
                     + fck.r[7] * xyz_f32[1]
                     + fck.r[8] * xyz_f32[2]
                     + fck.t[2];
-                if zk > 0.0 && zk.is_finite() && verified_depths[vk][px_k] == 0.0 {
-                    verified_depths[vk][px_k] = zk;
+                if zk > 0.0 && zk.is_finite() && verified_depths[vk][px_k].z == 0.0 {
+                    verified_depths[vk][px_k] = DepthVote { z: zk, owner };
                 }
                 if pitch_k >= 0.72 * pitch0 {
                     visited[vk][px_k] = 1;
@@ -2754,9 +2786,6 @@ fn stereo_fuse(
                 pitch: min_pitch,
                 conf,
                 support: (support + 1) as u32,
-                seed_view: vi as u32,
-                seed_px: i as u32,
-                seed_z: z0,
             });
         }
     }
@@ -3666,7 +3695,7 @@ fn select_specimen_views<'a>(
 
 fn fuse_specimen_cloud(
     dense_points: Vec<DensePoint>,
-    verified_depths: &[Vec<f32>],
+    verified_depths: &[Vec<DepthVote>],
     views: &[View<'_>],
     hull: &VisualHull,
     cell: f64,
@@ -3674,8 +3703,14 @@ fn fuse_specimen_cloud(
     let dense_count = dense_points.len();
     if dense_count < 200 {
         return (
-            hull.cloud.clone(),
-            format!("specimen dense: only {dense_count} dense points, kept visual hull"),
+            DenseCloud {
+                kind: "visual hull".into(),
+                ..hull.cloud.clone()
+            },
+            format!(
+                "specimen dense: 0 dense + {} hull fallback (only {dense_count} stereo points, kept visual hull)",
+                hull.cloud.points.len()
+            ),
         );
     }
     let cover_radius = (hull.voxel_size_m * 4.2).max(cell * 3.2);
@@ -3733,7 +3768,7 @@ fn fuse_specimen_cloud(
                 for dy in -1..=1 {
                     let row_off = (vy + dy) as usize * w;
                     for dx in -1..=1 {
-                        let zd = depth_map[row_off + (ux + dx) as usize];
+                        let zd = depth_map[row_off + (ux + dx) as usize].z;
                         if zd > 0.0 {
                             valid_n += 1;
                             if zd < min_zd {
@@ -3907,6 +3942,7 @@ pub fn reconstruct_dense_with_hull(
             }
         })
         .collect();
+    drop(pass1);
     let maps: Vec<_> = gc_maps
         .into_par_iter()
         .enumerate()
@@ -3927,31 +3963,34 @@ pub fn reconstruct_dense_with_hull(
         Some(&dilated_masks),
         config,
     );
-    let kept_flags: Vec<bool> = raw_tracks
+    drop(maps);
+    let mut kept_flags: Vec<bool> = raw_tracks
         .par_iter()
         .map(|tr| {
             dilated_silhouette_ok(tr.point.xyz, &dilated_masks)
                 && hull_enclosure_ok(tr.point.xyz, &views, &hull_bounds, last_level, hull_tol)
         })
         .collect();
-    let mut accepted = Vec::with_capacity(raw_tracks.len());
-    for (tr, ok) in raw_tracks.into_iter().zip(kept_flags) {
-        if ok {
-            accepted.push(tr);
-        } else if tr.seed_z > 0.0 {
-            verified_depths[tr.seed_view as usize][tr.seed_px as usize] = 0.0;
-        }
-    }
-    let mut pitches: Vec<f64> = accepted.iter().map(|t| t.pitch).collect();
+    drop(hull_bounds);
+    retain_depth_votes(&mut verified_depths, &kept_flags);
+    let mut pitches: Vec<f64> = raw_tracks
+        .iter()
+        .zip(&kept_flags)
+        .filter_map(|(tr, &keep)| keep.then_some(tr.pitch))
+        .collect();
     pitches.sort_unstable_by(f64::total_cmp);
     let cell = (pitches.get(pitches.len() / 2).copied().unwrap_or(hull.voxel_size_m) * 0.72)
         .max(hull.voxel_size_m * 0.55)
         .max(1e-9);
     let ghost_margin = ((hull.voxel_size_m * 3.8).max(cell * 3.0)) as f32;
     let view_stride = if views.len() > 48 { 2 } else { 1 };
-    let uncarved: Vec<FusedTrack> = accepted
+    let uncarved: Vec<FusedTrack> = raw_tracks
         .into_par_iter()
-        .filter_map(|mut tr| {
+        .zip(kept_flags.par_iter_mut())
+        .filter_map(|(mut tr, keep)| {
+            if !*keep {
+                return None;
+            }
             let p_xyz = tr.point.xyz;
             let mut behind = 0usize;
             let limit = ((tr.support as usize).max(2) + view_stride - 1) / view_stride;
@@ -3967,7 +4006,7 @@ pub fn reconstruct_dense_with_hull(
                 for dy in -1..=1 {
                     let row_off = (vy + dy) as usize * w;
                     for dx in -1..=1 {
-                        let zd = depth_map[row_off + (ux + dx) as usize];
+                        let zd = depth_map[row_off + (ux + dx) as usize].z;
                         if zd > 0.0 {
                             valid_n += 1;
                             if zd < min_zd {
@@ -3979,6 +4018,7 @@ pub fn reconstruct_dense_with_hull(
                 if valid_n >= 5 && cz < min_zd - ghost_margin {
                     behind += 1;
                     if behind > limit {
+                        *keep = false;
                         return None;
                     }
                 }
@@ -3987,6 +4027,7 @@ pub fn reconstruct_dense_with_hull(
             Some(tr)
         })
         .collect();
+    retain_depth_votes(&mut verified_depths, &kept_flags);
     let dense_points = consolidate_surfels_adaptive(
         uncarved,
         3.6,
@@ -4086,6 +4127,7 @@ pub fn reconstruct_dense(
             _ => vec![Plane::INVALID; views[i].levels[last_level].valid.len()],
         })
         .collect();
+    drop(pass1);
     let maps: Vec<_> = gc_maps
         .into_par_iter()
         .enumerate()
@@ -4097,6 +4139,7 @@ pub fn reconstruct_dense(
         .collect();
     let (tracks, verified_depths) =
         stereo_fuse(&views, &peers, &maps, last_level, &masks, None, config);
+    drop(maps);
     let uncarved: Vec<FusedTrack> = tracks
         .into_par_iter()
         .filter_map(|tr| {
@@ -4115,7 +4158,7 @@ pub fn reconstruct_dense(
                 for dy in -1..=1 {
                     let row_off = (vy + dy) as usize * w;
                     for dx in -1..=1 {
-                        let zd = depth_map[row_off + (ux + dx) as usize];
+                        let zd = depth_map[row_off + (ux + dx) as usize].z;
                         if zd > 0.0 {
                             valid_n += 1;
                             if zd < min_zd {
@@ -4135,6 +4178,7 @@ pub fn reconstruct_dense(
             Some(tr)
         })
         .collect();
+    drop(verified_depths);
     let points = consolidate_surfels_adaptive(uncarved, 4.0, 3.6, 0.65, 1.05, &masks, None);
     Ok(DenseCloud {
         points,
