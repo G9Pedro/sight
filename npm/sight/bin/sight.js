@@ -21,7 +21,7 @@ function resolveBinary() {
     const supported = Object.keys(PLATFORMS).join(", ");
     console.error(
       `sight: unsupported platform "${key}". Supported prebuilt targets: ${supported}.\n` +
-        "Install from source with `cargo install --git https://github.com/sight-cli/sight` or set SIGHT_BIN."
+        "Install from source with `cargo install --git https://github.com/G9Pedro/sight` or set SIGHT_BIN."
     );
     process.exit(1);
   }

@@ -2,7 +2,7 @@
 name = "sight"
 version = "0.1.0"
 edition = "2021"
-description = "Standalone Rust spatial geometry and sub-inch 3D reconstruction CLI for agents and developers"
+description = "Rust CLI for 3D reconstruction and measurement from images and video"
 license = "MIT"
 repository = "https://github.com/G9Pedro/sight"
 

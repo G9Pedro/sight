@@ -33,30 +33,26 @@ jobs:
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           python3 - <<'PY'
-          import os, re, sys, tomllib
+          import os, sys, tomllib
 
           with open("Cargo.toml", "rb") as f:
               cargo = tomllib.load(f)
           version = cargo["package"]["version"]
           event = os.environ["EVENT_NAME"]
-          ref_name = os.environ["REF_NAME"]
-          input_tag = os.environ.get("INPUT_TAG", "").strip()
-          dry_run = "true" if (event == "workflow_dispatch" and os.environ.get("INPUT_DRY_RUN", "true") == "true") else "false"
-
-          if event == "push":
-              tag = ref_name
-              expected = f"v{version}"
-              if tag != expected:
-                  sys.exit(f"Tag {tag} does not match Cargo.toml version {expected}")
-          else:
-              tag = input_tag or f"v{version}"
-              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?", tag):
-                  sys.exit(f"Invalid release tag: {tag}")
+          tag = os.environ.get("INPUT_TAG", "").strip() or f"v{version}"
+          dry_run = "true" if event == "workflow_dispatch" and os.environ.get("INPUT_DRY_RUN") != "false" else "false"
+          if tag != f"v{version}":
+              sys.exit(f"Tag {tag} does not match Cargo.toml version v{version}")
+          if dry_run == "false":
+              if os.environ["GITHUB_REF"] != f"refs/tags/{tag}":
+                  sys.exit(f"Publish from the matching tag {tag}")
+              repository = "https://github.com/" + os.environ["GITHUB_REPOSITORY"]
+              if repository.lower() != cargo["package"]["repository"].lower():
+                  sys.exit("Release repository does not match Cargo.toml")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={version}\n")
@@ -64,6 +60,9 @@ jobs:
               out.write(f"dry_run={dry_run}\n")
           print(f"Prepared release version={version} tag={tag} dry_run={dry_run}")
           PY
+
+      - name: Verify package metadata
+        run: node npm/scripts/stage-release.mjs --check
 
   build:
     needs: prepare
@@ -175,8 +174,31 @@ jobs:
           path: target/${{ matrix.target }}/release/${{ matrix.bin }}
           if-no-files-found: error
 
-  release:
+  pack-npm:
     needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: false
+          path: artifacts
+      - name: Pack all targets and verify an offline native install
+        run: |
+          node npm/scripts/stage-release.mjs --artifacts artifacts
+          bash npm/scripts/pack-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: npm/dist/*.tgz
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build, pack-npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -198,65 +220,17 @@ jobs:
           sha256sum sight-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Render Formula/sight.rb with release checksums
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          python3 - <<'PY'
-          import os, pathlib, re, sys
+      - name: Render Homebrew and WinGet manifests with archive checksums
+        run: python3 packaging/render-release.py
 
-          version = os.environ["VERSION"]
-          tag = os.environ["TAG"]
-          sums = {}
-          for line in pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
-              parts = line.split()
-              if len(parts) == 2:
-                  sums[parts[1]] = parts[0]
-
-          targets = [
-              "aarch64-apple-darwin",
-              "x86_64-apple-darwin",
-              "aarch64-unknown-linux-gnu",
-              "x86_64-unknown-linux-gnu",
-          ]
-          formula = pathlib.Path("Formula/sight.rb").read_text(encoding="utf-8")
-          formula, n_ver = re.subn(
-              r'^(\s*version\s+)"[^"]+"',
-              rf'\1"{version}"',
-              formula,
-              count=1,
-              flags=re.MULTILINE,
-          )
-          if n_ver != 1:
-              sys.exit("Failed to substitute version in Formula/sight.rb")
-
-          for target in targets:
-              archive = f"sight-{tag}-{target}.tar.gz"
-              digest = sums.get(archive)
-              if not digest:
-                  sys.exit(f"Missing checksum for {archive} in SHA256SUMS.txt")
-              pattern = rf'(sha256\s+)"[0-9a-f]{{64}}"(\s+#\s*{re.escape(target)}\b)'
-              formula, count = re.subn(pattern, rf'\1"{digest}"\2', formula, count=1)
-              if count != 1:
-                  sys.exit(f"Failed to substitute sha256 for {target} in Formula/sight.rb")
-
-          if "0" * 64 in formula:
-              sys.exit("Placeholder sha256 still present in rendered Formula/sight.rb")
-
-          out_dir = pathlib.Path("rendered")
-          out_dir.mkdir(exist_ok=True)
-          (out_dir / "sight.rb").write_text(formula, encoding="utf-8")
-          print("Rendered Formula/sight.rb successfully.")
-          PY
-
-      - name: Upload release metadata (checksums and rendered formula)
+      - name: Upload release metadata
         uses: actions/upload-artifact@v4
         with:
           name: release-metadata
           path: |
             release-assets/SHA256SUMS.txt
             rendered/sight.rb
+            rendered/sight.yaml
           if-no-files-found: error
 
       - name: Create GitHub Release
@@ -270,54 +244,31 @@ jobs:
             release-assets/SHA256SUMS.txt
 
   publish-npm:
-    needs: [prepare, build, release]
+    needs: [prepare, release]
+    if: needs.prepare.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
-
-      - name: Download built binaries
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          pattern: bin-*
-          merge-multiple: false
-          path: artifacts
-
-      - name: Stage npm packages
-        run: |
-          node npm/scripts/stage-release.mjs --artifacts artifacts
-          node npm/scripts/stage-release.mjs --check --npm-only
-
-      - name: Smoke-test staged wrapper and pack dry-run
-        run: |
-          SIGHT_BIN="$(pwd)/npm/platforms/linux-x64/bin/sight" node npm/sight/bin/sight.js --version
-          npm pack --dry-run ./npm/platforms/linux-x64
-          npm pack --dry-run ./npm/sight
+          name: npm-packages
+          path: packages
 
       - name: Publish npm packages
-        if: needs.prepare.outputs.dry_run != 'true'
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${NPM_TOKEN}" ]; then
-            echo "::notice::NPM_TOKEN is not set; skipping npm publish."
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::notice::NPM_TOKEN is not set. Skipping npm publish."
             exit 0
           fi
-          for dir in \
-            npm/platforms/darwin-arm64 \
-            npm/platforms/darwin-x64 \
-            npm/platforms/linux-x64 \
-            npm/platforms/linux-arm64 \
-            npm/platforms/win32-x64; do
-            npm publish "${dir}" --access public
+          for archive in ./packages/sight-cli-{darwin-*,linux-*,win32-*,sight-*}.tgz; do
+            npm publish "$archive" --access public
           done
-          npm publish npm/sight --access public
 
   publish-homebrew:
     needs: [prepare, release]
@@ -333,7 +284,7 @@ jobs:
         if: needs.prepare.outputs.dry_run != 'true'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'sight-cli/homebrew-tap' }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || format('{0}/homebrew-tap', github.repository_owner) }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail

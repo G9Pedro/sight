@@ -122,9 +122,19 @@ function resolveBinaryArtifact(artifactsDir, target) {
 function runCheck(version, npmOnly) {
   const errors = [];
   const checked = [];
+  const repo = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8")
+    .match(/^repository\s*=\s*"([^"]+)"/m)?.[1];
+  if (!repo) throw new Error("Missing Cargo.toml repository");
+
+  function checkRepository(pkg, file) {
+    if (pkg.repository?.url !== `git+${repo}.git`) {
+      errors.push(`${file}: repository must match ${repo}`);
+    }
+  }
 
   const wrapperPath = path.join(ROOT, "npm", "sight", "package.json");
   const wrapper = readJson(wrapperPath);
+  checkRepository(wrapper, "npm/sight/package.json");
   if (wrapper.version !== version) {
     errors.push(
       `npm/sight/package.json: version is "${wrapper.version}", expected "${version}"`
@@ -151,6 +161,7 @@ function runCheck(version, npmOnly) {
     const relPath = `npm/platforms/${target.platform}/package.json`;
     const pkgPath = path.join(ROOT, relPath);
     const pkg = readJson(pkgPath);
+    checkRepository(pkg, relPath);
     if (pkg.name !== target.pkg) {
       errors.push(`${relPath}: name is "${pkg.name}", expected "${target.pkg}"`);
     }
@@ -163,29 +174,20 @@ function runCheck(version, npmOnly) {
   }
 
   if (!npmOnly) {
-    const formulaPath = path.join(ROOT, "Formula", "sight.rb");
-    if (fs.existsSync(formulaPath)) {
-      const text = fs.readFileSync(formulaPath, "utf8");
-      const m = text.match(/^\s*version\s+"([^"]+)"/m);
-      if (!m || m[1] !== version) {
-        errors.push(
-          `Formula/sight.rb: version is "${m ? m[1] : "<missing>"}", expected "${version}"`
-        );
-      }
-      checked.push("Formula/sight.rb");
+    const formula = fs.readFileSync(path.join(ROOT, "Formula/sight.rb"), "utf8");
+    if (formula.match(/^\s*version\s+"([^"]+)"/m)?.[1] !== version) {
+      errors.push(`Formula/sight.rb: expected version "${version}"`);
     }
+    checked.push("Formula/sight.rb");
 
-    const wingetPath = path.join(ROOT, "packaging", "winget", "sight.yaml");
-    if (fs.existsSync(wingetPath)) {
-      const text = fs.readFileSync(wingetPath, "utf8");
-      const m = text.match(/^PackageVersion:\s*(\S+)/m);
-      if (!m || m[1] !== version) {
-        errors.push(
-          `packaging/winget/sight.yaml: PackageVersion is "${m ? m[1] : "<missing>"}", expected "${version}"`
-        );
-      }
-      checked.push("packaging/winget/sight.yaml");
+    const winget = fs.readFileSync(path.join(ROOT, "packaging/winget/sight.yaml"), "utf8");
+    if (winget.match(/^PackageVersion:\s*(\S+)/m)?.[1] !== version) {
+      errors.push(`packaging/winget/sight.yaml: expected PackageVersion "${version}"`);
     }
+    if (winget.match(/^ReleaseNotesUrl:\s*(\S+)/m)?.[1] !== `${repo}/releases/tag/v${version}`) {
+      errors.push("packaging/winget/sight.yaml: incorrect ReleaseNotesUrl");
+    }
+    checked.push("packaging/winget/sight.yaml");
   }
 
   if (errors.length > 0) {
