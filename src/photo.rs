@@ -1403,6 +1403,8 @@ fn build_clean_tracks(
             .then_with(|| a.obs[0].0.cmp(&b.obs[0].0))
             .then_with(|| a.obs[0].2[0].total_cmp(&b.obs[0].2[0]))
             .then_with(|| a.obs[0].2[1].total_cmp(&b.obs[0].2[1]))
+            .then_with(|| a.src.cmp(&b.src))
+            .then_with(|| a.obs[0].1.cmp(&b.obs[0].1))
     });
 
     if tracks.len() > max_tracks {

@@ -1,4 +1,5 @@
-use sight::auto_types::{CameraPose, FrameEntry, IngestedPacket, MaskImage};
+use sight::auto_types::{CameraPose, FeatureSet, FrameEntry, IngestedPacket, MaskImage};
+use sight::features::{detect, load_gray};
 use sight::geom::{cross, dot, mul3, mv3, norm, rodrigues, sub, tr3, unit, M3, V3};
 use sight::image::{save_png, Img};
 use sight::photo::refine_silhouette_poses;
@@ -220,11 +221,20 @@ fn median_and_max(vals: &[f64]) -> (f64, f64) {
     (s[s.len() / 2], *s.last().unwrap_or(&0.0))
 }
 
-#[test]
-fn synthetic_symmetric_ellipsoid_recovers_azimuth_and_elevation() {
+const ELLIPSOID_RADII: V3 = [0.28, 0.28, 0.16];
+
+struct EllipsoidTrial {
+    dir: PathBuf,
+    packet: IngestedPacket,
+    surface: Vec<(V3, V3)>,
+    gt: Vec<CameraPose>,
+    poses: Vec<CameraPose>,
+}
+
+fn ellipsoid_trial(tag: &str) -> EllipsoidTrial {
     let (w, h) = (320, 240);
     let (f, cx, cy) = (440.0, 160.0, 120.0);
-    let radii = [0.28, 0.28, 0.16];
+    let radii = ELLIPSOID_RADII;
     let dist = 2.0;
 
     let mut gt = Vec::new();
@@ -256,9 +266,9 @@ fn synthetic_symmetric_ellipsoid_recovers_azimuth_and_elevation() {
         surface.push((p, n));
     }
 
-    let (dir, packet) = render_scene("ellipsoid", &gt, w, h, |o, d| ellipsoid_hit(o, d, radii));
+    let (dir, packet) = render_scene(tag, &gt, w, h, |o, d| ellipsoid_hit(o, d, radii));
 
-    let mut poses: Vec<CameraPose> = gt
+    let poses: Vec<CameraPose> = gt
         .iter()
         .enumerate()
         .map(|(i, p)| {
@@ -274,6 +284,86 @@ fn synthetic_symmetric_ellipsoid_recovers_azimuth_and_elevation() {
         })
         .collect();
 
+    EllipsoidTrial { dir, packet, surface, gt, poses }
+}
+
+fn anchored_scores(
+    poses: &[CameraPose],
+    gt: &[CameraPose],
+    locked: &[bool],
+    packet: &IngestedPacket,
+) -> (f64, f64, f64) {
+    let mut angles = Vec::new();
+    let mut center_sq = 0.0;
+    let mut intersection = 0;
+    let mut union = 0;
+    for (i, p) in poses.iter().enumerate() {
+        if locked[i] {
+            assert_eq!(p.r_w2c, gt[i].r_w2c);
+            assert_eq!(p.t_w2c, gt[i].t_w2c);
+            continue;
+        }
+        let c = p.center();
+        center_sq += norm(&sub(&c, &gt[i].center())).powi(2);
+        let r = mul3(&p.r_w2c, &tr3(&gt[i].r_w2c));
+        angles.push(((r[0] + r[4] + r[8] - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees());
+        let mask = packet.masks[i].as_ref().unwrap();
+        let inv = tr3(&p.r_w2c);
+        for (k, &fg) in mask.foreground.iter().enumerate() {
+            let x = (k % mask.width as usize) as f64;
+            let y = (k / mask.width as usize) as f64;
+            let ray = mv3(&inv, &[(x - p.cx) / p.focal, (y - p.cy) / p.focal, 1.0]);
+            let hit = ellipsoid_hit(c, ray, ELLIPSOID_RADII).is_some();
+            intersection += usize::from(hit && fg != 0);
+            union += usize::from(hit || fg != 0);
+        }
+    }
+    angles.sort_unstable_by(f64::total_cmp);
+    let n = angles.len();
+    let median = (angles[(n - 1) / 2] + angles[n / 2]) / 2.0;
+    (median, (center_sq / n as f64).sqrt(), intersection as f64 / union as f64)
+}
+
+#[test]
+fn anchored_ellipsoid_converges_with_reordered_features() {
+    let EllipsoidTrial { dir, packet, surface, gt, mut poses } = ellipsoid_trial("anchored");
+    let locked: Vec<_> = (0..gt.len()).map(|i| i % 6 == 0).collect();
+    for (i, &fixed) in locked.iter().enumerate() {
+        if fixed {
+            poses[i] = gt[i].clone();
+        }
+    }
+    let mut features: Vec<_> = packet.frames.iter().enumerate().map(|(frame_idx, frame)| {
+        let (_, gray) = load_gray(&frame.path).unwrap();
+        let keypoints = detect(&gray, packet.masks[frame_idx].as_ref(), 1200);
+        assert!(!keypoints.is_empty());
+        FeatureSet { frame_idx, keypoints }
+    }).collect();
+    let before = anchored_scores(&poses, &gt, &locked, &packet);
+    let mut ordered = poses.clone();
+    for (i, trial) in [&mut ordered, &mut poses].into_iter().enumerate() {
+        if i == 1 {
+            features.reverse();
+        }
+        assert!(refine_silhouette_poses(
+            &packet, trial, &locked, &surface, Some(&features), &mut Vec::new(),
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let after = anchored_scores(&poses, &gt, &locked, &packet);
+    eprintln!("anchored 20 free views (median deg, center RMS, IoU): {before:?} -> {after:?}");
+    for (a, b) in ordered.iter().zip(&poses) {
+        assert!(norm(&sub(&a.center(), &b.center())) < 1e-8);
+        assert!(a.r_w2c.iter().zip(b.r_w2c).all(|(x, y)| (x - y).abs() < 1e-8));
+    }
+    assert!(after.0 < before.0 && after.0 < 0.25);
+    assert!(after.1 < before.1 && after.1 < 0.01);
+    assert!(after.2 > before.2 && after.2 >= 0.99);
+}
+
+#[test]
+fn synthetic_symmetric_ellipsoid_recovers_azimuth_and_elevation() {
+    let EllipsoidTrial { dir, packet, surface, gt, mut poses } = ellipsoid_trial("ellipsoid");
     let (init_med, init_max) = median_and_max(&aligned_rotation_errors_deg(&poses, &gt));
     let locked = vec![false; poses.len()];
     let mut notes = Vec::new();
