@@ -48,7 +48,8 @@ JSON is already a scene.
   sight auto --input <dir> --out <dir>                 automatic reconstruction: frames (and masks, intrinsics,
         [--requests <file>] [--footprints <file>]      footprints, measurement requests) in, result.json with
         [--masks <dir>] [--intrinsics <file>]          cameras, elements, dimensions with errorM and geometry out
-        [--video <file>] [--max-frames N]
+        [--video <file|dir|URL>]... [--max-frames N]   video in: each file is a take, a URL is fetched with yt-dlp;
+        [--video-height PX]                            --max-frames is the keyframe budget (72), PX caps resolution (1080)
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
@@ -138,6 +139,8 @@ pub struct Args {
     pub flags: IndexMap<String, Option<String>>,
 }
 const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry"];
+// Flags that may be given more than once: their values are kept, joined by newlines.
+const REPEATABLE: &[&str] = &["video"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
     let mut flags = IndexMap::new();
@@ -150,7 +153,11 @@ pub fn parse(args: &[String]) -> Args {
             } else if SWITCHES.contains(&k) || i + 1 >= args.len() {
                 flags.insert(k.to_string(), None);
             } else {
-                flags.insert(k.to_string(), Some(args[i + 1].clone()));
+                let v = match flags.get(k) {
+                    Some(Some(prev)) if REPEATABLE.contains(&k) => format!("{prev}\n{}", args[i + 1]),
+                    _ => args[i + 1].clone(),
+                };
+                flags.insert(k.to_string(), Some(v));
                 i += 1;
             }
         } else {
