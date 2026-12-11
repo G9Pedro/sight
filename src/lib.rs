@@ -1,6 +1,7 @@
 pub mod auto;
 pub mod auto_types;
 pub mod ba;
+pub mod cad;
 pub mod cli;
 pub mod dense;
 pub mod eval;

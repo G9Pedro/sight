@@ -1,0 +1,245 @@
+# cad.json (`sight.cad/1`)
+
+`sight cad` turns a point cloud into parametric geometry: planes with outlines, cylinders, spheres
+and boxes, the relationships between them, dimensions and section cuts. `cad.json` is the complete
+result; `cad.step` and `cad.dxf` are derived from it.
+
+```
+sight cad <cloud.ply | auto-output-dir> --out <dir>
+          [--step] [--dxf] [--ply]
+          [--section axis=value ...]
+          [--min-inliers N] [--tolerance M]
+          [--voxel M] [--max-points N] [--units m|arbitrary]
+
+sight auto <input> --out <dir> --cad      # run it at the end of the pipeline
+```
+
+| flag | meaning |
+| --- | --- |
+| `--out <dir>` | output directory (created); `cad.json` is always written |
+| `--step` | also write `cad.step` (ISO 10303-21, AP214 B-rep) |
+| `--dxf` | also write `cad.dxf` (ASCII R12) and one 2D `section-<n>-<label>.dxf` per section |
+| `--ply` | also write `cad-segments.ply`, the working cloud coloured by primitive |
+| `--section axis=value` | repeatable. `x=1.5`, `y=..`, `z=..` cut on a frame axis; `up=H` cuts `H` above the dominant plane, along its normal; `n=nx,ny,nz,d` cuts on the plane `n.x = d` |
+| `--tolerance M` | inlier distance, in cloud units. Default: 3 x the measured noise, clamped to 0.1 .. 1.5 voxels |
+| `--min-inliers N` | smallest accepted primitive, in working points. Default: max(50, working points / 400) |
+| `--voxel M` | working voxel size. Default: chosen so the working cloud has about `--max-points` points |
+| `--max-points N` | working cloud size target, default 300000. Raise it to resolve smaller features, at a cost in time |
+| `--units` | override the unit label. Default: `m` when the cloud's frame is metric, else `arbitrary` |
+
+Given an `auto` output directory, the cloud and its frame come from `result.json`. Given a PLY, a
+`result.json` (or `<name>-result.json` for `<name>-dense.ply`) beside it supplies the frame.
+
+`sight auto --cad` writes `cad.json`, `cad.step` and `cad.dxf` into the run's output directory and
+adds a `cad` object to `result.json`: `{ path, schema, step, dxf, units, counts, relationships,
+dimensions, rejected }`. A CAD failure does not fail the run.
+
+## Conventions
+
+- All coordinates are in the cloud's own frame, right-handed, in `units`. Nothing is re-oriented:
+  a three.js viewer can draw the cloud and this file in the same space.
+- `units` is `"m"` or `"arbitrary"`. A photo-only reconstruction has no scale, so its lengths are
+  only meaningful as ratios.
+- Vectors are arrays: `[x, y, z]` in 3D, `[u, v]` in a plane's or section's own 2D frame.
+  Directions are unit length.
+- Every `sigma` is a 1-sigma standard uncertainty in the same unit as the value it belongs to
+  (angles in degrees, named `...Deg`).
+- Numbers are rounded to 9 significant digits. Keys are camelCase.
+- Ids (`plane-3`, `cylinder-1`, `box-1`, `dim-4`, `section-1`) are unique in the file and are how
+  objects refer to each other.
+
+## Top level
+
+| key | type | meaning |
+| --- | --- | --- |
+| `schema` | string | `"sight.cad/1"` |
+| `generator` | string | e.g. `"sight 0.1.0"` |
+| `units` | string | `"m"` or `"arbitrary"` |
+| `frame` | object | `kind`: the cloud's frame as `sight auto` reported it (`local` and `reference` are metric), or `unknown` when no result.json was found. `up`: unit vector used for `up=` sections. `upSource`: where it came from, e.g. `"normal of plane-1"` |
+| `source` | object | `path`, `points` (in the file), `workingPoints` (after voxel averaging), `voxelSize`, `noiseSigma` (median local surface roughness), `orientedNormals` (whether the cloud carried usable normals), `bounds` `{min, max}` |
+| `tolerances` | object | `distance` (inlier distance used), `minInliers`, `angleDeg` (base tolerance for parallel/perpendicular) |
+| `primitives` | array | see below |
+| `relationships` | array | see below |
+| `dimensions` | array | see below |
+| `sections` | array | one per `--section` |
+| `rejected` | array | the 40 largest candidate fits that were refused, `{kind, reason, inliers, rms}` |
+| `rejectedCount` | number | how many were refused in all |
+| `unassignedFraction` | number | share of working points that belong to no primitive |
+| `exports` | object | files written beside this one (see Exports) |
+| `timings` | object | seconds per stage: `loadSeconds`, `voxelSeconds`, `detectSeconds`, `modelSeconds`, `sectionSeconds`, `exportSeconds` |
+
+## Primitives
+
+Each entry has a `type` of `plane`, `cylinder`, `sphere` or `box`. Common fields:
+
+| key | meaning |
+| --- | --- |
+| `id` | unique id |
+| `inliers` | working points (voxels) supporting the fit |
+| `sourcePoints` | points of the input cloud those voxels stand for |
+| `rms` | RMS distance of the inliers to the fitted surface |
+| `residualCorrelation` | lag-1 correlation of neighbouring residuals. Reconstruction noise is spatially correlated; the reported sigmas are the least-squares sigmas inflated by `sqrt((1+r)/(1-r))` to account for it. Not on boxes |
+| `contrast` | of the points within 3 tolerances of the surface, the share that lie within 1. Low values mean the surface is drawn through clutter. Not on boxes |
+| `normalSpreadDeg` | RMS angle between local normals and the fitted surface normal. Not on boxes |
+| `color` | `[r, g, b]`, 0-255, mean colour of the inliers |
+
+### plane
+
+| key | meaning |
+| --- | --- |
+| `point` | centroid of the inliers, on the plane |
+| `normal` | unit normal; points towards the observer when the cloud has oriented normals |
+| `offset` | `normal . x = offset` for every x on the plane |
+| `u`, `v` | in-plane unit axes; `u x v = normal`. A 2D point `[a, b]` is `point + a*u + b*v` |
+| `area` | outline area, holes removed |
+| `size` | `[long, short]` of the minimum-area bounding rectangle |
+| `outline` | `{ outer, holes }` in the plane's 2D frame. `outer` is counter-clockwise, each hole clockwise; polygons are implicitly closed (the first point is not repeated) |
+| `outline3d` | the same polygons as 3D points, ready to draw |
+| `partOf` | id of the box this plane is a face of, when it is one |
+| `sigma.offset` | of `offset` |
+| `sigma.normalDeg` | of the normal direction |
+| `sigma.outline` | of outline vertex positions in the plane: half the outline raster cell. The outline is traced from occupancy, so it is far less certain than the plane itself |
+
+### cylinder
+
+| key | meaning |
+| --- | --- |
+| `center` | midpoint of the axis segment |
+| `axis` | unit direction from `base` to `top` |
+| `base`, `top` | ends of the axis segment (the observed extent) |
+| `radius`, `height` | |
+| `arcDeg` | angular extent that was observed, 360 for a full round |
+| `solid` | true when at least 270 degrees were seen: exported as a closed solid. Otherwise only the observed patch is exported |
+| `sigma.radius`, `sigma.axisDeg` | |
+| `sigma.position` | of the axis position, perpendicular to the axis |
+| `sigma.height` | from the working resolution: the ends are where the data stops, not fitted surfaces |
+
+### sphere
+
+`center`, `radius`, `coverage` (share of the sphere's surface that was observed, 0..1),
+`sigma.center`, `sigma.radius`.
+
+### box
+
+Built from three mutually perpendicular planes that meet at a convex corner; opposite faces are
+taken from fitted planes where they exist, otherwise from the extent of the data.
+
+| key | meaning |
+| --- | --- |
+| `center` | |
+| `axes` | three orthonormal directions, ordered to match `size` |
+| `size` | `[length, width, height]`, largest first |
+| `faces` | ids of the planes that are faces of this box (each has `partOf` set) |
+| `bounds` | per axis `[low, high]`: what fixed each face. A plane id; `"support:<id>"` when the box stands on a larger plane that is not one of its faces; or `"extent"` when that side was not observed and the data's extent was used |
+| `squarenessDeg` | largest deviation from 90 degrees between the measured face normals |
+| `sigma.size` | per axis. An axis bounded by `"extent"` is only good to about a voxel |
+| `sigma.center`, `sigma.axesDeg` | |
+| `inliers`, `sourcePoints`, `rms` | pooled over the faces |
+
+## Relationships
+
+`{ kind, a, b, deviation, tolerance, unit }`. `a` and `b` are primitive ids. `deviation` is the
+measured departure from the ideal relation and `tolerance` the limit it was accepted under, both
+in `unit` (`"deg"` or `"length"`).
+
+| kind | between | deviation |
+| --- | --- | --- |
+| `parallel` | plane/plane (normals), cylinder/cylinder (axes), plane/cylinder (axis lies in the plane's direction) | angle |
+| `perpendicular` | plane/plane, cylinder/cylinder, plane/cylinder (axis along the normal) | departure from 90 degrees |
+| `coplanar` | parallel planes closer than `tolerances.distance`; replaces `parallel` | gap |
+| `coaxial` | parallel cylinders whose axes are closer than `tolerances.distance`; replaces `parallel` | axis gap |
+| `equalRadius` | cylinders and spheres | radius difference |
+
+The angular tolerance is `tolerances.angleDeg`, widened to twice the pair's combined sigma when
+that is larger, and never more than `2 * angleDeg`. The radius tolerance is the larger of
+`tolerances.distance` and twice the combined radius sigma.
+
+## Dimensions
+
+`{ id, kind, value, sigma, refs, line }`. `refs` are the primitive ids measured; `line` is a 3D
+segment `[from, to]` of length `value`, placed for drawing a dimension line.
+
+| kind | refs | value |
+| --- | --- | --- |
+| `planeDistance` | two parallel planes | distance between them |
+| `cylinderDiameter`, `cylinderHeight` | one cylinder | |
+| `sphereDiameter` | one sphere | |
+| `boxLength`, `boxWidth`, `boxHeight` | one box | `size[0..2]` |
+
+## Sections
+
+One per `--section`, in order.
+
+| key | meaning |
+| --- | --- |
+| `id`, `label` | `section-1`, and the spec as given (`"up=1.0"`) |
+| `point`, `normal` | the cutting plane |
+| `u`, `v` | in-plane axes; `uv` coordinates are relative to `point` |
+| `thickness` | thickness of the slab of cloud that was projected onto the plane |
+| `polylines` | `{ source, primitive?, closed, points, uv }` |
+
+`source` is `"cloud"` for outlines traced from the points themselves, or `"model"` for the exact
+intersection of the plane with a fitted primitive (`primitive` holds its id). `points` are 3D,
+`uv` the same vertices in the section's 2D frame. When `closed` is true the first point is not
+repeated. Model polylines are exact (a circle is sampled densely); cloud polylines are simplified
+to about the working resolution.
+
+## Exports
+
+`exports` lists what was written, with paths relative to `cad.json`:
+
+```json
+{
+  "json": "cad.json",
+  "step": { "path": "cad.step", "schema": "AP214 (AUTOMOTIVE_DESIGN)", "entities": 909, "solids": 3, "openShells": 1, "faces": 11 },
+  "dxf": { "path": "cad.dxf", "version": "R12 (AC1009)", "polylines": 28 },
+  "sectionDxf": [{ "section": "section-1", "path": "section-1-up_0.2.dxf", "polylines": 4 }],
+  "segments": "cad-segments.ply"
+}
+```
+
+- **STEP**: boxes, full cylinders and spheres are `MANIFOLD_SOLID_BREP`s. Free planes (with their
+  holes) and partial cylinders are open shells in a `SHELL_BASED_SURFACE_MODEL`. Planes that are
+  box faces are not exported twice. Lengths are declared as metres whatever `units` says.
+- **cad.dxf** is 3D: one `POLYLINE` per plane outline and hole on a layer named after the
+  primitive (`PLANE-1`), and section polylines on `SECTION-<n>-CLOUD` and `SECTION-<n>-MODEL`.
+- **section-`<n>`-`<label>`.dxf** is the same section flattened to its own `u, v` plane, on layers
+  `CLOUD` and `MODEL`, for direct use as a 2D drawing.
+
+## What gets rejected
+
+A candidate is dropped, and listed under `rejected` with its reason, when any of these holds:
+
+- fewer than `minInliers` connected inliers;
+- RMS residual over 0.5 x the tolerance (planes) or 0.42 x (cylinders, spheres): the points
+  spread across the whole inlier band instead of concentrating on the surface;
+- local normals scatter more than 18 degrees about the surface;
+- contrast under 0.6;
+- plane: a sliver, or a facet of a surface that a quadric fits markedly better;
+- cylinder: under 100 degrees of arc, too shallow to tell from a plane, shorter than 3 voxels,
+  radius sigma over 2% of the radius, or axis sigma over 1.5 degrees;
+- sphere: under 12% coverage or radius sigma over 2% of the radius.
+
+On rough natural scenes this is most of what is found: expect a high `unassignedFraction` and a
+long `rejected` list rather than invented geometry.
+
+## Minimal reader
+
+```js
+const cad = await (await fetch("cad.json")).json();
+for (const p of cad.primitives) {
+  if (p.type === "plane" && !p.partOf) {
+    const shape = new THREE.Shape(p.outline.outer.map(([a, b]) => new THREE.Vector2(a, b)));
+    for (const h of p.outline.holes) shape.holes.push(new THREE.Path(h.map(([a, b]) => new THREE.Vector2(a, b))));
+    const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape));
+    mesh.matrixAutoUpdate = false;
+    mesh.matrix.makeBasis(new THREE.Vector3(...p.u), new THREE.Vector3(...p.v), new THREE.Vector3(...p.normal)).setPosition(...p.point);
+  } else if (p.type === "cylinder") {
+    // CylinderGeometry(p.radius, p.radius, p.height) at p.center, its Y axis rotated onto p.axis
+  } else if (p.type === "sphere") {
+    // SphereGeometry(p.radius) at p.center
+  } else if (p.type === "box") {
+    // BoxGeometry(...p.size) at p.center, basis p.axes
+  }
+}
+```

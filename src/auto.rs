@@ -18,7 +18,7 @@ pub fn parse_args(flags: &indexmap::IndexMap<String, Option<String>>) -> Result<
         Some(s) => Some(s.parse::<usize>().map_err(|_| format!("--max-frames \"{s}\" is not a count"))?),
         None => None,
     };
-    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames })
+    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames, cad: flags.contains_key("cad") })
 }
 
 struct Stages {
@@ -199,6 +199,13 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         let r = st.time("write", || write_ply(&args.out.join(name), &cloud.points, &cloud.faces));
         st.soft("geometry", r).map(|_| AutoGeometry { path: name.into(), kind: geometry_kind.into() })
     };
+    let cad = match &geometry {
+        Some(g) if args.cad => {
+            let r = st.time("cad", || crate::cad::run_for_auto(&cloud.points, &args.out, model.frame.as_str(), &g.path));
+            st.soft("cad", r)
+        }
+        _ => None,
+    };
     let (elements, dimensions) = measured.unwrap_or_default();
     let elements = clean_elements(elements);
     let dimensions = if specimen { vec![] } else { clean_dimensions(dimensions) };
@@ -215,6 +222,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         cost: Some(st.cost()),
         full_optical: Some(packet.full_optical || specimen),
         binary_sha256: None,
+        cad,
         warnings: (!warnings.is_empty()).then_some(warnings),
         runtime: Some(json!({
             "version": env!("CARGO_PKG_VERSION"),

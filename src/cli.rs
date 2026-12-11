@@ -48,7 +48,11 @@ JSON is already a scene.
   sight auto --input <dir> --out <dir>                 automatic reconstruction: frames (and masks, intrinsics,
         [--requests <file>] [--footprints <file>]      footprints, measurement requests) in, result.json with
         [--masks <dir>] [--intrinsics <file>]          cameras, elements, dimensions with errorM and geometry out
-        [--video <file>] [--max-frames N]
+        [--video <file>] [--max-frames N] [--cad]      --cad also fits CAD primitives and writes cad.json, cad.step, cad.dxf
+  sight cad <cloud.ply | auto-output-dir> --out <dir>  scan to CAD: planes, cylinders, spheres and boxes with 1-sigma
+        [--step] [--dxf] [--ply]                       uncertainties, relationships and dimensions in cad.json
+        [--section axis=value ...]                     (docs/cad-json.md); B-rep STEP, DXF outlines and section cuts
+        [--min-inliers N] [--tolerance M]              (x=, y=, z=, up=H above the main plane, or n=nx,ny,nz,d)
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
@@ -137,7 +141,7 @@ pub struct Args {
     pub pos: Vec<String>,
     pub flags: IndexMap<String, Option<String>>,
 }
-const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry"];
+const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "cad", "step", "dxf", "ply"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
     let mut flags = IndexMap::new();
@@ -544,6 +548,7 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             solve_and_save(&ctx, &path, &mut sc, Some(format!("batch of {n}")))?
         }
         "auto" => crate::auto::run(&crate::auto::parse_args(&a.flags)?)?,
+        "cad" => crate::cad::run(&crate::cad::parse_args(&a.pos, &a.flags, &argv)?)?,
         "eval" => crate::eval::run(&a.pos[1..], &ctx.priors)?,
         "eval-points" => crate::eval::points_case(a.need(1, "case file")?, &ctx.priors)?,
         "import" => {
