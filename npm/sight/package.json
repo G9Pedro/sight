@@ -1,0 +1,43 @@
+{
+  "name": "@sight-cli/sight",
+  "version": "0.1.0",
+  "description": "Standalone Rust spatial geometry and sub-inch 3D reconstruction CLI for agents and developers",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sight-cli/sight.git",
+    "directory": "npm/sight"
+  },
+  "homepage": "https://github.com/sight-cli/sight#readme",
+  "bugs": {
+    "url": "https://github.com/sight-cli/sight/issues"
+  },
+  "keywords": [
+    "sight",
+    "metrology",
+    "photogrammetry",
+    "3d",
+    "reconstruction",
+    "cli",
+    "rust"
+  ],
+  "bin": {
+    "sight": "bin/sight.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@sight-cli/darwin-arm64": "0.1.0",
+    "@sight-cli/darwin-x64": "0.1.0",
+    "@sight-cli/linux-x64": "0.1.0",
+    "@sight-cli/linux-arm64": "0.1.0",
+    "@sight-cli/win32-x64": "0.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

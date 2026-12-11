@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+# Winget portable manifest template for sight.
+# Before submitting to microsoft/winget-pkgs, update PackageVersion, ReleaseNotesUrl,
+# InstallerUrl, and InstallerSha256 (from the release SHA256SUMS.txt).
+
+PackageIdentifier: SightCLI.Sight
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: sight-cli
+PublisherUrl: https://github.com/sight-cli/sight
+PublisherSupportUrl: https://github.com/sight-cli/sight/issues
+PackageName: sight
+PackageUrl: https://github.com/sight-cli/sight
+License: MIT
+LicenseUrl: https://github.com/sight-cli/sight/blob/main/LICENSE
+ShortDescription: Standalone Rust spatial geometry and sub-inch 3D reconstruction CLI
+Description: Standalone pure-Rust spatial geometry and sub-inch 3D reconstruction CLI for agents and developers.
+Moniker: sight
+Tags:
+  - metrology
+  - photogrammetry
+  - 3d
+  - reconstruction
+  - cli
+  - rust
+ReleaseNotesUrl: https://github.com/sight-cli/sight/releases/tag/v0.1.0
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: sight.exe
+        PortableCommandAlias: sight
+    Commands:
+      - sight
+    InstallerUrl: https://github.com/sight-cli/sight/releases/download/v0.1.0/sight-v0.1.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.6.0
