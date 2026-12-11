@@ -192,6 +192,96 @@ fn project_cylinder_limbs(cam: &Camera, axis_xy: [f64; 2], radius_m: f64, z: f64
 }
 
 #[test]
+fn long_low_contrast_pairs_use_the_full_image_resolution() {
+    let mut errors = [0.0; 2];
+    let mut z2 = 0.0;
+    let trials = 32;
+    for seed in 0..trials {
+        let mut rng = Rng::new(701 + seed);
+        let width = rng.range(18.0, 22.0);
+        let center = rng.range(31.5, 32.5);
+        let mut img = Img::new(64, 1040, [0; 3]);
+        for y in 0..1040 {
+            for x in 0..64 {
+                let coverage = (0.5 + width * 0.5 - (x as f64 - center).abs()).clamp(0.0, 1.0);
+                let v = (80.0 + coverage * 20.0 + 16.0 * rng.gauss()).round().clamp(0.0, 255.0) as u8;
+                img.set(x, y, [v; 3]);
+            }
+        }
+        let a = [22.0, 520.0];
+        let b = [42.0, 520.0];
+        let sparse = EdgePairQuery::from_bar(a, b, 1024.0, 5.0, 256, EdgePolarity::Opposite);
+        let reference = fit_edge_pair(&img, &sparse).unwrap();
+        let full = edge_pair_from_bar(&img, a, b, 1024.0, 5.0, EdgePolarity::Opposite).unwrap();
+        errors[0] += (reference.separation_px - width).powi(2);
+        errors[1] += (full.separation_px - width).powi(2);
+        z2 += ((full.separation_px - width) / full.sigma_px).powi(2);
+    }
+    let [reference, full] = errors.map(|sum| (sum / trials as f64).sqrt());
+    let rms_z = (z2 / trials as f64).sqrt();
+    println!("low contrast, {trials} trials: 256 samples {reference:.4} px RMS, native {full:.4} px RMS, normalized {rms_z:.2}");
+    assert!(full < reference && full < 0.10);
+    assert!((0.6..1.4).contains(&rms_z));
+}
+
+#[test]
+fn require_two_supported_signed_edges_even_in_noise() {
+    for seed in 1..=5 {
+        let mut rng = Rng::new(seed);
+        let mut noise = Img::new(240, 240, [0; 3]);
+        let mut single = noise.clone();
+        let mut bar = noise.clone();
+        for y in 0..240 {
+            for x in 0..240 {
+                let e = 16.0 * rng.gauss();
+                let paint = |img: &mut Img, level: f64| {
+                    let v = (level + e).round().clamp(0.0, 255.0) as u8;
+                    img.set(x, y, [v; 3]);
+                };
+                paint(&mut noise, 128.0);
+                paint(&mut single, if x >= 110 { 200.0 } else { 50.0 });
+                paint(&mut bar, if (110..130).contains(&x) { 200.0 } else { 50.0 });
+            }
+        }
+        let fit = |img, pol| edge_pair_from_bar(img, [110.0, 120.0], [130.0, 120.0], 160.0, 5.0, pol);
+        assert!(fit(&noise, EdgePolarity::Auto).is_err());
+        assert!(fit(&single, EdgePolarity::Auto).is_err());
+        assert!(fit(&bar, EdgePolarity::Same).is_err());
+        let valid = fit(&bar, EdgePolarity::Auto).unwrap();
+        assert!((valid.separation_px - 20.0).abs() <= 3.0 * valid.sigma_px);
+        assert!(measure_cylinder_limbs(
+            &single, [110.0, 40.0], [130.0, 40.0], [110.0, 200.0], [130.0, 200.0], 5.0
+        ).is_err());
+    }
+}
+
+#[test]
+fn unrelated_edges_without_shared_support_do_not_measure_a_width() {
+    let mut img = Img::new(240, 240, [50; 3]);
+    for y in 0..240 {
+        for x in 0..240 {
+            if (y < 110 && x >= 110) || (y > 130 && x < 130) {
+                img.set(x, y, [200; 3]);
+            }
+        }
+    }
+    assert!(edge_pair_from_bar(
+        &img, [110.0, 120.0], [130.0, 120.0], 160.0, 5.0, EdgePolarity::Auto
+    ).is_err());
+}
+
+#[test]
+fn oversized_search_is_rejected_before_allocating() {
+    let img = Img::new(64, 64, [120; 3]);
+    for (radius, samples) in [(f64::MAX, 64), (3.0, usize::MAX)] {
+        let query = EdgePairQuery::from_bar(
+            [20.0, 32.0], [40.0, 32.0], 32.0, radius, samples, EdgePolarity::Auto,
+        );
+        assert!(fit_edge_pair(&img, &query).is_err());
+    }
+}
+
+#[test]
 fn rotated_twin_rail_sub_003_px_and_calibrated_sigma() {
     let true_sep = 14.84;
     let angle_deg = 23.7;
@@ -400,6 +490,17 @@ fn cylinder_known_diameter_range_and_tilted_camera_taper() {
     .unwrap();
     let range_err = (sol.range_m - true_range_m).abs();
     let tilt_err = (sol.tilt_deg - true_tilt_deg).abs();
+    let restored = serde_json::from_str(&serde_json::to_string(&obs).unwrap()).unwrap();
+    let post = solve_vertical_cylinder_limbs(
+        &restored,
+        f_px,
+        Some([cx, cy]),
+        CylinderConstraint::KnownDiameter { diameter_m: true_diam_m, diameter_sigma_m: 0.0 },
+    )
+    .unwrap();
+    assert!(post.tilt_sigma_deg > 0.0);
+    assert!((sol.tilt_sigma_deg - post.tilt_sigma_deg).abs() < 1e-7);
+    assert!((sol.range_sigma_m - post.range_sigma_m).abs() < 1e-7);
     println!(
         "tilted_cylinder: range={:.4}m (err={range_err:.4}m sigma={:.4}m) tilt={:.3}deg (err={tilt_err:.3}deg sigma={:.3}deg) topW={:.2}px botW={:.2}px taper={:.5}",
         sol.range_m, sol.range_sigma_m, sol.tilt_deg, sol.tilt_sigma_deg, obs.top_width_px, obs.bot_width_px, obs.taper_px_per_px

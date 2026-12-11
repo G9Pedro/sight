@@ -149,17 +149,11 @@ pub struct CylinderLimbObservation {
     pub rms_px: f64,
     pub polarity: EdgePolarity,
     pub parallel_fit: EdgePairFit,
-    #[serde(skip)]
     cov_left: [f64; 3],
-    #[serde(skip)]
     cov_right: [f64; 3],
-    #[serde(skip)]
     mu_left: [f64; 2],
-    #[serde(skip)]
     mu_right: [f64; 2],
-    #[serde(skip)]
     n_left: [f64; 2],
-    #[serde(skip)]
     n_right: [f64; 2],
 }
 
@@ -340,6 +334,9 @@ fn scan_edge_peaks(
     search_px: f64,
     n_samples: usize,
 ) -> (Vec<Peak>, usize) {
+    if search_px > (img.w as f64).hypot(img.h as f64) || n_samples > img.w.max(img.h).max(256).saturating_mul(4) {
+        return (Vec::new(), 0);
+    }
     let ds = 0.5;
     let nh = ((search_px + 1.0) / ds).ceil().max(4.0) as isize;
     let m = (2 * nh + 1) as usize;
@@ -426,6 +423,58 @@ fn scan_edge_peaks(
         peaks.extend(neg_cands.into_iter().take(3));
     }
     (peaks, valid_t)
+}
+
+fn edge_support_sigma(
+    img: &Img,
+    a: [[f64; 2]; 2],
+    b: [[f64; 2]; 2],
+    n: [f64; 2],
+    sa: i8,
+    sb: i8,
+) -> Option<f64> {
+    let len = (a[1][0] - a[0][0]).hypot(a[1][1] - a[0][1]);
+    let samples = ((len / 3.0).ceil() as usize).clamp(4, 512);
+    let mut count = 0;
+    let mut both = 0;
+    let mut sum = [0.0; 2];
+    let mut sq = [0.0; 2];
+    let mut mean = [0.0; 2];
+    let mut scatter = [0.0; 2];
+    for i in 0..samples {
+        let u = (i as f64 + 0.5) / samples as f64;
+        let gradient = |edge: [[f64; 2]; 2], sign: i8| {
+            let x = edge[0][0] + u * (edge[1][0] - edge[0][0]);
+            let y = edge[0][1] + u * (edge[1][1] - edge[0][1]);
+            dir_grad(img, x, y, n).map(|(g, _)| (g * sign as f64, img.gray(x, y)))
+        };
+        let (Some(ga), Some(gb)) = (gradient(a, sa), gradient(b, sb)) else { continue };
+        count += 1;
+        if ga.0 > 1.5 && gb.0 > 1.5 {
+            both += 1;
+        }
+        for (j, (g, intensity)) in [ga, gb].into_iter().enumerate() {
+            sum[j] += g;
+            sq[j] += g * g;
+            let delta = intensity - mean[j];
+            mean[j] += delta / count as f64;
+            scatter[j] += delta * (intensity - mean[j]);
+        }
+    }
+    if count < 4 || both * 8 < count {
+        return None;
+    }
+    let count = count as f64;
+    let mut variance = 0.0;
+    for j in 0..2 {
+        let residual = (sq[j] - sum[j] * sum[j] / count).max(0.0);
+        if sum[j] <= 4.0 * residual.sqrt() {
+            return None;
+        }
+        let slope = sum[j] / count;
+        variance += scatter[j] / ((count - 1.0) * slope * slope * count);
+    }
+    Some(variance.sqrt())
 }
 
 fn median_f64(xs: &mut [f64]) -> f64 {
@@ -1072,7 +1121,8 @@ fn sign_pairs(pol: EdgePolarity) -> &'static [(i8, i8)] {
 pub fn fit_edge_pair(img: &Img, query: &EdgePairQuery) -> Result<EdgePairFit, String> {
     let (a0, a1, b0, b1, c0, c1, o, len, seed_da, seed_db) = orient_query(query)?;
     let n_samples = if query.samples == 0 {
-        (len.round() as usize).clamp(64, 256)
+        let span = len.min((img.w as f64).hypot(img.h as f64));
+        (span.round() as usize).clamp(64, 2048)
     } else {
         query.samples.max(8)
     };
@@ -1091,7 +1141,7 @@ pub fn fit_edge_pair(img: &Img, query: &EdgePairQuery) -> Result<EdgePairFit, St
     }
     let mut best: Option<(EdgePairFit, f64, i8, i8)> = None;
     for &(sa, sb) in sign_pairs(query.polarity) {
-        if let Some((fit, sc)) = fit_parallel_for_signs(
+        if let Some((mut fit, sc)) = fit_parallel_for_signs(
             &peaks_a,
             &peaks_b,
             sa,
@@ -1109,6 +1159,8 @@ pub fn fit_edge_pair(img: &Img, query: &EdgePairQuery) -> Result<EdgePairFit, St
             query.search_px,
         ) {
             if best.map_or(true, |b| sc > b.1) {
+                let Some(floor) = edge_support_sigma(img, fit.edge_a, fit.edge_b, fit.normal, sa, sb) else { continue };
+                fit.sigma_px = fit.sigma_px.max(floor);
                 best = Some((fit, sc, sa, sb));
             }
         }
@@ -1125,7 +1177,7 @@ pub fn fit_edge_pair(img: &Img, query: &EdgePairQuery) -> Result<EdgePairFit, St
         let o2 = fit1.midpoint;
         let len2 = (c1_2[0] - c0_2[0]).hypot(c1_2[1] - c0_2[1]).max(1.0);
         let half_sep = 0.5 * fit1.separation_px;
-        if let Some((fit2, _)) = fit_parallel_for_signs(
+        if let Some((mut fit2, _)) = fit_parallel_for_signs(
             &pa2,
             &pb2,
             sa,
@@ -1142,7 +1194,10 @@ pub fn fit_edge_pair(img: &Img, query: &EdgePairQuery) -> Result<EdgePairFit, St
             vt2,
             refine_search,
         ) {
-            return Ok(fit2);
+            if let Some(floor) = edge_support_sigma(img, fit2.edge_a, fit2.edge_b, fit2.normal, sa, sb) {
+                fit2.sigma_px = fit2.sigma_px.max(floor);
+                return Ok(fit2);
+            }
         }
     }
     Ok(fit1)
@@ -1156,8 +1211,7 @@ pub fn edge_pair_from_bar(
     search_px: f64,
     polarity: EdgePolarity,
 ) -> Result<EdgePairFit, String> {
-    let samples = (along_px.abs().round() as usize).clamp(64, 256);
-    let query = EdgePairQuery::from_bar(p0, p1, along_px, search_px, samples, polarity);
+    let query = EdgePairQuery::from_bar(p0, p1, along_px, search_px, 0, polarity);
     fit_edge_pair(img, &query)
 }
 
@@ -1281,15 +1335,17 @@ pub fn measure_cylinder_limbs(
     if !(top_width_px > 1.0 && mid_width_px > 1.0 && bot_width_px > 1.0) {
         return Err("fitted cylinder limbs crossed or collapsed".into());
     }
+    let floor = edge_support_sigma(img, [tl, bl], [tr, br], n_right, sl, sr)
+        .ok_or("insufficient shared support for cylinder limbs")?;
     let midpoint = [0.5 * (ml[0] + mr[0]), 0.5 * (ml[1] + mr[1])];
     let taper_px_per_px = (bot_width_px - top_width_px) / axis_len;
     let sec_l = (fl.n[0] * n_right[0] + fl.n[1] * n_right[1]).abs().max(0.2);
     let sec_r = (fr.n[0] * n_right[0] + fr.n[1] * n_right[1]).abs().max(0.2);
     let u_ml = (ml[0] - fl.mu[0]) * fl.t[0] + (ml[1] - fl.mu[1]) * fl.t[1];
     let u_mr = (mr[0] - fr.mu[0]) * fr.t[0] + (mr[1] - fr.mu[1]) * fr.t[1];
-    let var_l = (fl.cov[0] + 2.0 * u_ml * fl.cov[1] + u_ml * u_ml * fl.cov[2]) / (sec_l * sec_l);
-    let var_r = (fr.cov[0] + 2.0 * u_mr * fr.cov[1] + u_mr * u_mr * fr.cov[2]) / (sec_r * sec_r);
-    let sigma_px = (var_l.max(0.0) + var_r.max(0.0)).sqrt();
+    let var_l = quad_cov2([1.0, -u_ml], fl.cov) / (sec_l * sec_l);
+    let var_r = quad_cov2([1.0, -u_mr], fr.cov) / (sec_r * sec_r);
+    let sigma_px = (var_l.max(0.0) + var_r.max(0.0)).sqrt().max(floor);
     let taper_sigma = ((fl.cov[2] / sec_l.powi(4)) + (fr.cov[2] / sec_r.powi(4))).max(0.0).sqrt();
 
     let pol = if sl * sr < 0 { EdgePolarity::Opposite } else { EdgePolarity::Same };

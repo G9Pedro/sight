@@ -12,7 +12,17 @@ pub struct Obs {
     pub v: usize,
     pub r: usize,
     pub q: V2,
-    pub s: f64,
+    whitening: [V2; 2],
+}
+
+impl Obs {
+    pub fn whiten(&self, d: V2) -> V2 {
+        self.whitening.map(|row| row[0] * d[0] + row[1] * d[1])
+    }
+
+    pub fn residual(&self, q: V2) -> V2 {
+        self.whiten([q[0] - self.q[0], q[1] - self.q[1]])
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Rim {
@@ -420,9 +430,23 @@ impl Compiled {
                     continue;
                 }
                 let v = *vi.get(k.as_str()).ok_or_else(|| format!("point \"{name}\": no view named \"{k}\" (views: {})", views.join(", ")))?;
-                let a = val.as_array().filter(|a| a.len() == 2).and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?]));
-                let q = a.ok_or_else(|| format!("point \"{name}\" in view \"{k}\": give [x, y]"))?;
-                obs.push(Obs { v, r, q, s: sg });
+                if !sg.is_finite() || sg <= 0.0 {
+                    return Err(format!("point \"{name}\": pick uncertainty must be positive"));
+                }
+                let (q, whitening) = if val.is_object() {
+                    let edge: EdgePick = serde_json::from_value(val.clone())
+                        .map_err(|e| format!("point \"{name}\" in view \"{k}\": invalid edge pick: {e}"))?;
+                    let [nx, ny] = edge.normal;
+                    let sn = edge.sigma_normal_px;
+                    if sn <= 0.0 || (nx.hypot(ny) - 1.0).abs() > 1e-6 {
+                        return Err(format!("point \"{name}\" in view \"{k}\": expected a unit normal and positive sigmaNormalPx"));
+                    }
+                    (edge.xy, [[nx / sn, ny / sn], [-ny / sg, nx / sg]])
+                } else {
+                    let q = sc.point_pixel(name, k).ok_or_else(|| format!("point \"{name}\" in view \"{k}\": give [x, y]"))?;
+                    (q, [[1.0 / sg, 0.0], [0.0, 1.0 / sg]])
+                };
+                obs.push(Obs { v, r, q, whitening });
             }
         }
         let mut circles = vec![];
@@ -2794,8 +2818,7 @@ impl Problem {
                 out.push(pen);
                 out.push(pen);
             } else {
-                out.push((q[0] - o.q[0]) / o.s);
-                out.push((q[1] - o.q[1]) / o.s);
+                out.extend(o.residual(q));
             }
             lab(&mut labels, 2, Class::Click, &|| format!("{}@{}", c.refs[o.r], c.views[o.v]));
         }
@@ -3136,7 +3159,9 @@ impl Problem {
             let iy = cam.f * yc / zc;
             let ideal = [cam.cx + ix, cam.cy + iy];
             let (dist_pt, jd, dk1) = cam.distort_with_jac(&ideal);
-            let inv_s = 1.0 / o.s;
+            let [jx, jy] = o.whiten([jd[0][0], jd[1][0]]);
+            let [kx, ky] = o.whiten([jd[0][1], jd[1][1]]);
+            let jd = [[jx, kx], [jy, ky]];
             let j_xyz = [
                 [cam.f / zc, 0.0, -ix / zc],
                 [0.0, cam.f / zc, -iy / zc],
@@ -3144,7 +3169,7 @@ impl Problem {
             let mut m = [[0.0; 3]; 2];
             for row_i in 0..2 {
                 for col_j in 0..3 {
-                    m[row_i][col_j] = inv_s * (jd[row_i][0] * j_xyz[0][col_j] + jd[row_i][1] * j_xyz[1][col_j]);
+                    m[row_i][col_j] = jd[row_i][0] * j_xyz[0][col_j] + jd[row_i][1] * j_xyz[1][col_j];
                 }
             }
             let jl = &jl_cams[v];
@@ -3160,15 +3185,16 @@ impl Problem {
             ex.push((7 * v + 4, m[0][1]));
             ey.push((7 * v + 3, m[1][0]));
             ey.push((7 * v + 4, m[1][1]));
-            let d5x = inv_s * (jd[0][0] * ix + jd[0][1] * iy);
-            let d5y = inv_s * (jd[1][0] * ix + jd[1][1] * iy);
+            let d5x = jd[0][0] * ix + jd[0][1] * iy;
+            let d5y = jd[1][0] * ix + jd[1][1] * iy;
             ex.push((7 * v + 5, d5x));
             ey.push((7 * v + 5, d5y));
             ex.push((7 * v + 6, d5x + m[0][2] * range));
             ey.push((7 * v + 6, d5y + m[1][2] * range));
             if let Some(ki) = self.kidx[v] {
-                ex.push((ki, inv_s * dk1[0]));
-                ey.push((ki, inv_s * dk1[1]));
+                let dk = o.whiten(dk1);
+                ex.push((ki, dk[0]));
+                ey.push((ki, dk[1]));
             }
             for k in 0..3 {
                 let rx_k = m[0][0] * cam.r[k] + m[0][1] * cam.r[3 + k] + m[0][2] * cam.r[6 + k];
@@ -3176,8 +3202,9 @@ impl Problem {
                 ex.push((xo + 3 * o.r + k, rx_k));
                 ey.push((xo + 3 * o.r + k, ry_k));
             }
-            push_row((dist_pt[0] - o.q[0]) * inv_s, ex, Class::Click, &|| format!("{}@{}", c.refs[o.r], c.views[v]));
-            push_row((dist_pt[1] - o.q[1]) * inv_s, ey, Class::Click, &|| format!("{}@{}", c.refs[o.r], c.views[v]));
+            let [rx, ry] = o.residual(dist_pt);
+            push_row(rx, ex, Class::Click, &|| format!("{}@{}", c.refs[o.r], c.views[v]));
+            push_row(ry, ey, Class::Click, &|| format!("{}@{}", c.refs[o.r], c.views[v]));
         }
 
         for (ci, circ) in c.circles.iter().enumerate() {

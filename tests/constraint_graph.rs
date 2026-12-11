@@ -982,7 +982,14 @@ fn new_constraints_jacobian_matches_central_finite_differences() {
     sc.cylinders.insert("cyl_free".into(), CylinderSpec { limbs: limbs_free, diameter: Some(json!(5.0)), sigma: Some(0.02), axis_point: None });
     sc.cylinders.insert("cyl_tied".into(), CylinderSpec { limbs: limbs_tied, diameter: Some(json!(3.6)), sigma: Some(0.02), axis_point: Some("ax0".into()) });
 
+    let xy = sc.point_pixel("g0", "a").unwrap();
+    sc.points["g0"]["a"] = json!({ "xy": xy, "normal": [0.6, 0.8], "sigmaNormalPx": 0.04 });
     let c = Compiled::new(&sc, &szs, &priors).unwrap();
+    let edge = c.obs.iter().find(|o| o.r == c.ref_index["g0"] && o.v == 0).unwrap();
+    let other = c.obs.iter().find(|o| o.r == c.ref_index["g0"] && o.v == 1).unwrap();
+    assert!((edge.whiten([0.6, 0.8])[0] - 25.0).abs() < 1e-10);
+    assert!((edge.whiten([-0.8, 0.6])[1] - 2.0).abs() < 1e-10);
+    assert_eq!(other.whiten([1.0, 1.0]), [2.0, 2.0]);
     let mut x_init = vec![[0.0; 3]; c.n()];
     for (nm, p3) in &pts3 {
         x_init[c.ref_index[nm]] = *p3;

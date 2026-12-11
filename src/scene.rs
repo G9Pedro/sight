@@ -4,6 +4,22 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgePick {
+    pub xy: V2,
+    pub normal: V2,
+    pub sigma_normal_px: f64,
+}
+
+impl EdgePick {
+    pub fn from_fit(pick: V2, midpoint: V2, normal: V2, sigma_normal_px: f64) -> Self {
+        let d = (midpoint[0] - pick[0]) * normal[0] + (midpoint[1] - pick[1]) * normal[1];
+        let xy = [pick[0] + d * normal[0], pick[1] + d * normal[1]];
+        Self { xy, normal, sigma_normal_px }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewSpec {
@@ -366,8 +382,10 @@ impl Scene {
     }
     pub fn point_pixel(&self, name: &str, view: &str) -> Option<V2> {
         let v = self.points.get(name)?.get(view)?;
-        let a = v.as_array()?;
-        Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
+        if v.is_object() {
+            return serde_json::from_value::<EdgePick>(v.clone()).ok().map(|p| p.xy);
+        }
+        serde_json::from_value(v.clone()).ok()
     }
     pub fn has_ref(&self, n: &str) -> bool {
         self.points.contains_key(n)

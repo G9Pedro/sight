@@ -25,7 +25,7 @@ JSON is already a scene.
         [--diameter M|OBJECT.dim] [--sigma M] [--vertical]
   sight cylinder <scene> <name> <view> L0 L1 R0 R1     vertical cylinder tangent limbs (X,Y pairs)
         [--diameter M|OBJECT.dim] [--sigma M] [--axis PT]
-  sight edge-pair <scene|frame> [view] A B             sub-0.05 px parallel-edge separation (rails/bars)
+  sight edge-pair <scene|frame> [view] A B             fit parallel edges and estimate separation in pixels
         [--along PX] [--r PX] [--polarity auto|same|opposite] [--apply]
   sight bar <scene> A B <M|OBJECT.DIM> [--sigma M]     a known length (scale). OBJECT from `sight priors`
   sight rect <scene> P0 P1 P2 P3 <W> <H>              a known-size rectangular facet (locks scale+pose)
@@ -55,7 +55,7 @@ JSON is already a scene.
         [--ppm N] [--pad M] [--units m|in|both] [--out path]
   sight ortho <scene> [view]                           ground-plane metric orthophoto with ruler grid
         [--ppm N] [--z M] [--level G] [--pad M] [--units m|in|both] [--out path]
-  sight snap <scene|frame> [view] [X,Y|pt...]          sub-0.1 px corner, saddle, edge-intersection,
+  sight snap <scene|frame> [view] [X,Y|pt...]          refine corner, saddle or edge-intersection picks
         [--r PX] [--mode off|corner|edge|rim|edge-pair] [--circle N] [--along PX] [--polarity auto|same|opposite]
   sight connect <scene> [viewA viewB]                  wide-baseline affine cross-media tie stitching
         [--wide] [--max-ties N] [--prefix tie] [--apply]
@@ -785,16 +785,16 @@ pub fn run(argv: Vec<String>) -> R<Value> {
                 "inliersA": fit.inliers_a,
                 "inliersB": fit.inliers_b,
             });
-            if a.flags.contains_key("apply") && !is_img {
+            if a.flags.contains_key("apply") {
                 let (Some(na), Some(nb)) = (name_a, name_b) else {
                     return Err("--apply requires two named scene points (not raw X,Y)".into());
                 };
                 let sigma_each = (fit.sigma_px / std::f64::consts::SQRT_2).max(0.01);
-                for (nm, q) in [(&na, mid_a), (&nb, mid_b)] {
+                for (nm, original, mid, key) in [(&na, p0, mid_a, "pointA"), (&nb, p1, mid_b, "pointB")] {
+                    let pick = EdgePick::from_fit(original, mid, fit.normal, sigma_each);
                     let e = sc.points.entry(nm.clone()).or_default();
-                    e.insert(view.clone(), json!([(q[0] * 1000.0).round() / 1000.0, (q[1] * 1000.0).round() / 1000.0]));
-                    e.insert("sigmaPx".into(), json!(r3(sigma_each)));
-                    e.insert("snap".into(), json!(false));
+                    e.insert(view.clone(), json!(pick));
+                    out[key] = json!(r2p(pick.xy));
                 }
                 out["applied"] = json!([format!("{na}@{view}"), format!("{nb}@{view}")]);
                 out["solve"] = solve_and_save(&ctx, &target, &mut sc, Some(format!("edge-pair {na}-{nb}")))?;

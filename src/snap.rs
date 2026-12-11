@@ -1021,6 +1021,7 @@ pub fn auto_with_mode(sc: &Scene, scene_path: &str, mode: SnapMode) -> (Scene, O
             .points
             .iter()
             .filter(|(_, e)| e.get("snap").and_then(|x| x.as_bool()) != Some(false))
+            .filter(|(_, e)| e.get(v).is_some_and(Value::is_array))
             .filter_map(|(n, _)| sc.point_pixel(n, v).map(|q| (n.clone(), q)))
             .collect();
         let snaps: Vec<Snapped> = picks.par_iter().map(|(_, q)| snap_with_mode(&img, *q, 6.0, mode)).collect();

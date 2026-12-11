@@ -1188,7 +1188,8 @@ pub fn report(sc: &Scene, sizes: &IndexMap<String, [f64; 2]>, priors: &Priors, f
         let q = cams[o.v].project(&fit.at(o.r)).0;
         let px = dist2(&q, &o.q);
         worst.push((px, format!("{}@{}", c.refs[o.r], c.views[o.v])));
-        if px / o.s > sigma_limit.max(3.5) && px > 3.0 {
+        let [rx, ry] = o.residual(q);
+        if rx.hypot(ry) > sigma_limit.max(3.5) && px > 3.0 {
             warnings.push(format!("\"{}\" in view \"{}\" is {:.1} px from where the fit puts it ({:.0}, {:.0}): re-pick it, or it is not the same feature as in the other views", c.refs[o.r], c.views[o.v], px, q[0], q[1]));
         }
     }
