@@ -1,0 +1,25 @@
+{
+  "name": "@sight-cli/win32-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt sight native binary for Windows x64",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sight-cli/sight.git",
+    "directory": "npm/platforms/win32-x64"
+  },
+  "homepage": "https://github.com/sight-cli/sight#readme",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}

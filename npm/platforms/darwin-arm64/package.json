@@ -1,0 +1,25 @@
+{
+  "name": "@sight-cli/darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt sight native binary for macOS arm64",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sight-cli/sight.git",
+    "directory": "npm/platforms/darwin-arm64"
+  },
+  "homepage": "https://github.com/sight-cli/sight#readme",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}

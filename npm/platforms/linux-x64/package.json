@@ -1,0 +1,28 @@
+{
+  "name": "@sight-cli/linux-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt sight native binary for Linux x64 (glibc)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sight-cli/sight.git",
+    "directory": "npm/platforms/linux-x64"
+  },
+  "homepage": "https://github.com/sight-cli/sight#readme",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}

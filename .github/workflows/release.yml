@@ -1,0 +1,356 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0); defaults to v<Cargo.toml version>"
+        required: false
+        type: string
+      dry_run:
+        description: "Build, package, and verify without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          version = cargo["package"]["version"]
+          event = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          dry_run = "true" if (event == "workflow_dispatch" and os.environ.get("INPUT_DRY_RUN", "true") == "true") else "false"
+
+          if event == "push":
+              tag = ref_name
+              expected = f"v{version}"
+              if tag != expected:
+                  sys.exit(f"Tag {tag} does not match Cargo.toml version {expected}")
+          else:
+              tag = input_tag or f"v{version}"
+              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?", tag):
+                  sys.exit(f"Invalid release tag: {tag}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"dry_run={dry_run}\n")
+          print(f"Prepared release version={version} tag={tag} dry_run={dry_run}")
+          PY
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: sight.exe
+            native: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: sight
+            native: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: sight
+            native: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: sight
+            native: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: sight
+            native: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Run release tests
+        if: matrix.native
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Strip POSIX binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: strip "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
+      - name: Smoke-test native binary
+        if: matrix.native
+        shell: bash
+        run: |
+          "./target/${{ matrix.target }}/release/${{ matrix.bin }}" --version
+
+      - name: Package tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          NAME="sight-${TAG}-${TARGET}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}"
+          cp "target/${TARGET}/release/${BIN}" "${STAGE}/${BIN}"
+          chmod 0755 "${STAGE}/${BIN}"
+          [ -f LICENSE ] && cp LICENSE "${STAGE}/"
+          [ -f README.md ] && cp README.md "${STAGE}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+
+      - name: Package zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "sight-$($env:TAG)-$($env:TARGET)"
+          $stage = "dist/stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/$($env:BIN)" "$stage/$($env:BIN)"
+          if (Test-Path LICENSE) { Copy-Item LICENSE $stage }
+          if (Test-Path README.md) { Copy-Item README.md $stage }
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/sight-*.${{ matrix.archive }}
+          if-no-files-found: error
+
+      - name: Upload raw binary for npm staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum sight-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Render Formula/sight.rb with release checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          sums = {}
+          for line in pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.split()
+              if len(parts) == 2:
+                  sums[parts[1]] = parts[0]
+
+          targets = [
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+              "aarch64-unknown-linux-gnu",
+              "x86_64-unknown-linux-gnu",
+          ]
+          formula = pathlib.Path("Formula/sight.rb").read_text(encoding="utf-8")
+          formula, n_ver = re.subn(
+              r'^(\s*version\s+)"[^"]+"',
+              rf'\1"{version}"',
+              formula,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if n_ver != 1:
+              sys.exit("Failed to substitute version in Formula/sight.rb")
+
+          for target in targets:
+              archive = f"sight-{tag}-{target}.tar.gz"
+              digest = sums.get(archive)
+              if not digest:
+                  sys.exit(f"Missing checksum for {archive} in SHA256SUMS.txt")
+              pattern = rf'(sha256\s+)"[0-9a-f]{{64}}"(\s+#\s*{re.escape(target)}\b)'
+              formula, count = re.subn(pattern, rf'\1"{digest}"\2', formula, count=1)
+              if count != 1:
+                  sys.exit(f"Failed to substitute sha256 for {target} in Formula/sight.rb")
+
+          if "0" * 64 in formula:
+              sys.exit("Placeholder sha256 still present in rendered Formula/sight.rb")
+
+          out_dir = pathlib.Path("rendered")
+          out_dir.mkdir(exist_ok=True)
+          (out_dir / "sight.rb").write_text(formula, encoding="utf-8")
+          print("Rendered Formula/sight.rb successfully.")
+          PY
+
+      - name: Upload release metadata (checksums and rendered formula)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: |
+            release-assets/SHA256SUMS.txt
+            rendered/sight.rb
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: needs.prepare.outputs.dry_run != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/sight-*
+            release-assets/SHA256SUMS.txt
+
+  publish-npm:
+    needs: [prepare, build, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: false
+          path: artifacts
+
+      - name: Stage npm packages
+        run: |
+          node npm/scripts/stage-release.mjs --artifacts artifacts
+          node npm/scripts/stage-release.mjs --check --npm-only
+
+      - name: Smoke-test staged wrapper and pack dry-run
+        run: |
+          SIGHT_BIN="$(pwd)/npm/platforms/linux-x64/bin/sight" node npm/sight/bin/sight.js --version
+          npm pack --dry-run ./npm/platforms/linux-x64
+          npm pack --dry-run ./npm/sight
+
+      - name: Publish npm packages
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NPM_TOKEN}" ]; then
+            echo "::notice::NPM_TOKEN is not set; skipping npm publish."
+            exit 0
+          fi
+          for dir in \
+            npm/platforms/darwin-arm64 \
+            npm/platforms/darwin-x64 \
+            npm/platforms/linux-x64 \
+            npm/platforms/linux-arm64 \
+            npm/platforms/win32-x64; do
+            npm publish "${dir}" --access public
+          done
+          npm publish npm/sight --access public
+
+  publish-homebrew:
+    needs: [prepare, release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download rendered Homebrew formula
+        uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: metadata
+
+      - name: Update Homebrew tap formula
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'sight-cli/homebrew-tap' }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap push (see release-metadata artifact)."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cp metadata/rendered/sight.rb tap/Formula/sight.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/sight.rb
+          if git diff --cached --quiet Formula/sight.rb; then
+            echo "Homebrew formula already up to date."
+            exit 0
+          fi
+          git commit -m "sight ${VERSION}"
+          git push
