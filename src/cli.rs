@@ -1,4 +1,3 @@
-
 use crate::imgsize::image_size;
 use crate::priors::Priors;
 use crate::scene::*;
@@ -22,44 +21,49 @@ JSON is already a scene.
         [--tilt DEG --tilt-sigma DEG] [--lens <other view>] [--up X1,Y1,X2,Y2] [--video URL --t S]
   sight pick <scene> <point>@<view>=X,Y ...           pick points (X,Y in frame pixels); =- removes
         [--sigma PX]                                   pick precision (default 1.5 px, clickPx)
-        every solve snaps picks within 6 px of a clear corner onto it; the scene keeps them as picked.
-        "snap": false on a point, or on the scene, solves them as picked
-  sight circle <scene> <name> <view> X,Y X,Y ...       a level circle's rim (6+ points, round >180 deg)
-        [--diameter M|OBJECT.diameter] [--sigma M]
+  sight circle <scene> <name> <view> X,Y X,Y ...       a circle's rim (6+ points, round >180 deg)
+        [--diameter M|OBJECT.dim] [--sigma M] [--vertical]
   sight bar <scene> A B <M|OBJECT.DIM> [--sigma M]     a known length (scale). OBJECT from `sight priors`
+  sight rect <scene> P0 P1 P2 P3 <W> <H>              a known-size rectangular facet (locks scale+pose)
+        [--orientation horizontal|vertical|any] [--sigma M] [--name N]
+  sight coplanar <scene> P0 P1 P2 P3 [P...]           3D coplanar constraint (sloped roof, ramp, slab)
   sight level <scene> <group> P... [--z M --z-sigma M] points at one height (first group is the datum)
   sight vertical <scene> A B                           B straight above A
-  sight right <scene> A B C                            right angle at B, in plan
+  sight right <scene> A B C [--3d]                     right angle at B (plan or --3d)
   sight parallel <scene> A B C D [--sigma DEG]         AB parallel to CD, in plan
   sight equal <scene> A B C D [--sigma M]              |AB| = |CD|
   sight plane <scene> <through> <along1> <along2> P... vertical plane (a wall) through points
   sight horizon <scene> <view> X,Y X,Y ...             the sea-level or flat horizon
   sight measure <scene> <kind> A [B [C]] [--name N] [--truth M]
-        kinds: distance, plan, rise, z, x, y, diameter, angle
-  sight rm <scene> <point|pick|view|circle|bar|level|measure> <name>   (pick: point@view)
+        kinds: distance, plan, rise, z, x, y, diameter, angle, angle3d
+  sight rm <scene> <point|pick|view|circle|bar|rect|coplanar|level|measure> <name>
+  sight look <scene|frame> [view] [X,Y|pt...]          pixel grid, residuals, or --plate zoom tiles
+        [--r PX] [--plate] [--out path]
+  sight overlay <scene> [view] [--out path]            reprojection crosses, error vectors, circles,
+        [--vec-scale N]                                horizon line, tilt HUD, and metric calipers
+  sight rectify <scene> <view> <plane>                 metric 1:1 orthographic plane unwarping
+        [--ppm N] [--pad M] [--units m|in|both] [--out path]
+  sight ortho <scene> [view]                           ground-plane metric orthophoto with ruler grid
+        [--ppm N] [--z M] [--level G] [--pad M] [--units m|in|both] [--out path]
+  sight snap <scene|frame> [view] [X,Y|pt...]          sub-0.1 px corner, saddle, edge-intersection,
+        [--r PX] [--mode auto|edge|rim] [--circle N]   or ellipse-rim sub-pixel localization
+  sight connect <scene> [viewA viewB]                  wide-baseline affine cross-media tie stitching
+        [--wide] [--max-ties N] [--prefix tie] [--apply]
+  sight validate <scene>                               handedness, mirror-order & epipolar tie audit
+  sight predict <scene> [view] [--apply]               epipolar & 3D correspondence transfer
   sight solve <scene> [--full]                         solve and print (--full adds points, bars)
   sight explain <scene> [measure]                      what sets each error, share by share
   sight next <scene> [measure] [--top N]               actions ranked by predicted error drop
-  sight batch <scene> <file|->                         many commands (one per line, without
-                                                       "sight <scene>"), one solve at the end
-  sight priors [query]                                 objects of published size
+  sight batch <scene> <file|->                         many commands (one per line), one solve
+  sight priors [query]                                 objects of published physical size
   sight eval <case.json>...                            check measures against known truth
-  sight eval-points <case.json>                        measure a points file case blind: checks in order, value or lngLat, errorM
-  sight auto --input <dir> --out <dir>                 automatic reconstruction: frames (and masks, intrinsics,
-        [--requests <file>] [--footprints <file>]      footprints, measurement requests) in, result.json with
-        [--masks <dir>] [--intrinsics <file>]          cameras, elements, dimensions with errorM and geometry out
+  sight eval-points <case.json>                        measure a points file case blind
+  sight auto --input <dir> --out <dir>                 automatic reconstruction pipeline
+        [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
         [--video <file>] [--max-frames N]
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
-
-Getting a good number:
-  1. Scale: a bar on an object of published size, both ends at one height, across the view.
-  2. Tilt and lens: a level circle (tank top, ring) picked round >180 deg, the horizon, a rectangle
-     with both sides as bars plus `right`, or a known --fov / --tilt. Warnings TILT NOT FIXED and
-     LENS NOT FIXED say what is missing.
-  3. More views from 15+ degrees aside fix depth and heights. Picks need the same feature in each.
-  4. Read errorM as given. `explain` names the dominant source; `next` says what to add.
 "#;
 
 pub struct Ctx {
@@ -137,7 +141,7 @@ pub struct Args {
     pub pos: Vec<String>,
     pub flags: IndexMap<String, Option<String>>,
 }
-const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry"];
+const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
     let mut flags = IndexMap::new();
@@ -147,7 +151,7 @@ pub fn parse(args: &[String]) -> Args {
         if let Some(k) = a.strip_prefix("--") {
             if let Some((k, v)) = k.split_once('=') {
                 flags.insert(k.to_string(), Some(v.to_string()));
-            } else if SWITCHES.contains(&k) || i + 1 >= args.len() {
+            } else if SWITCHES.contains(&k) || i + 1 >= args.len() || args[i + 1].starts_with("--") {
                 flags.insert(k.to_string(), None);
             } else {
                 flags.insert(k.to_string(), Some(args[i + 1].clone()));
@@ -263,7 +267,7 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
             let name = a.need(1, "circle name")?.to_string();
             let view = a.need(2, "view")?.to_string();
             let pts: Vec<[f64; 2]> = a.pos[3..].iter().map(|s| xy(s)).collect::<R<_>>()?;
-            let c = sc.circles.entry(name.clone()).or_insert(CircleSpec { rim: IndexMap::new(), diameter: None, sigma: None });
+            let c = sc.circles.entry(name.clone()).or_insert(CircleSpec { rim: IndexMap::new(), diameter: None, sigma: None, orientation: None });
             if !pts.is_empty() {
                 c.rim.insert(view, pts);
             }
@@ -273,6 +277,11 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
             if let Some(s) = a.f("sigma")? {
                 c.sigma = Some(s);
             }
+            if a.flags.contains_key("vertical") {
+                c.orientation = Some("vertical".into());
+            } else if let Some(o) = a.get("orientation") {
+                c.orientation = Some(o.to_string());
+            }
             Ok(format!("circle {name}"))
         }
         "bar" => {
@@ -280,6 +289,31 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
             sc.bars.retain(|b| !((b.a == x && b.b == y) || (b.a == y && b.b == x)));
             sc.bars.push(BarSpec { name: a.get("name").map(String::from), a: x.into(), b: y.into(), length: length_value(l), sigma: a.f("sigma")? });
             Ok(format!("bar {x}-{y}"))
+        }
+        "rect" => {
+            let pts = [
+                a.need(1, "P0")?.into(),
+                a.need(2, "P1")?.into(),
+                a.need(3, "P2")?.into(),
+                a.need(4, "P3")?.into(),
+            ];
+            let w = length_value(a.need(5, "width")?);
+            let h = length_value(a.need(6, "height")?);
+            let orient = if a.flags.contains_key("vertical") {
+                Some("vertical".into())
+            } else {
+                a.get("orientation").map(String::from)
+            };
+            sc.rects.push(RectSpec { name: a.get("name").map(String::from), points: pts, width: w, height: h, orientation: orient, sigma: a.f("sigma")? });
+            Ok("rect".into())
+        }
+        "coplanar" => {
+            let pts: Vec<String> = a.pos[1..].to_vec();
+            if pts.len() < 4 {
+                return Err("coplanar needs 4 or more point names".into());
+            }
+            sc.coplanar.push(CoplanarSpec { name: a.get("name").map(String::from), points: pts, sigma: a.f("sigma")? });
+            Ok("coplanar".into())
         }
         "level" => {
             let g = a.need(1, "group")?.to_string();
@@ -310,8 +344,14 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
             Ok(format!("vertical {x}-{y}"))
         }
         "right" => {
-            sc.right_angles.push([a.need(1, "A")?.into(), a.need(2, "B")?.into(), a.need(3, "C")?.into()]);
-            Ok("right angle".into())
+            let tri = [a.need(1, "A")?.into(), a.need(2, "B")?.into(), a.need(3, "C")?.into()];
+            if a.flags.contains_key("3d") {
+                sc.right_angles_3d.push(tri);
+                Ok("right angle 3d".into())
+            } else {
+                sc.right_angles.push(tri);
+                Ok("right angle".into())
+            }
         }
         "parallel" | "equal" => {
             let p = PairSpec { name: a.get("name").map(String::from), a: [a.need(1, "A")?.into(), a.need(2, "B")?.into()], b: [a.need(3, "C")?.into(), a.need(4, "D")?.into()], sigma: a.f("sigma")? };
@@ -369,8 +409,10 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
                     sc.level.shift_remove(name);
                 }
                 "bar" => sc.bars.retain(|b| b.name.as_deref() != Some(name) && format!("{}-{}", b.a, b.b) != name && format!("{} to {}", b.a, b.b) != name),
+                "rect" => sc.rects.retain(|r| r.name.as_deref() != Some(name)),
+                "coplanar" => sc.coplanar.retain(|c| c.name.as_deref() != Some(name)),
                 "measure" => sc.measures.retain(|m| m.label() != name),
-                _ => return Err("rm kinds: point, pick, view, circle, level, bar, measure".into()),
+                _ => return Err("rm kinds: point, pick, view, circle, level, bar, rect, coplanar, measure".into()),
             }
             Ok(format!("removed {kind} {name}"))
         }
@@ -428,7 +470,7 @@ pub fn next_step(ctx: &Ctx, sc: &Scene, path: &str, sizes: Option<&IndexMap<Stri
     if picked == 0 {
         return format!("see the frame with a pixel grid, then pick: sight look {path} {v0}");
     }
-    let scaled = !sc.bars.is_empty() || sc.circles.values().any(|c| c.diameter.is_some()) || !sc.control.is_empty();
+    let scaled = !sc.bars.is_empty() || !sc.rects.is_empty() || sc.circles.values().any(|c| c.diameter.is_some()) || !sc.control.is_empty();
     if !scaled {
         return format!("give a scale, a known length between two picked points: sight bar {path} A B <meters|object.dim> (sight priors lists objects of published size)");
     }
@@ -469,18 +511,16 @@ pub fn run(argv: Vec<String>) -> R<Value> {
                 .priors
                 .objects
                 .iter()
-                .filter(|(id, o)| q.as_ref().map_or(true, |q| id.contains(q.as_str()) || o.name.as_deref().unwrap_or("").to_lowercase().contains(q.as_str())))
-                .map(|(id, o)| {
-                    let mut dims = serde_json::Map::new();
-                    for (k, v) in [("length", o.length), ("width", o.width), ("height", o.height), ("diameter", o.diameter)] {
-                        if let Some(v) = v {
-                            dims.insert(k.into(), json!(v));
-                        }
-                    }
-                    json!({ "id": id, "name": o.name, "dims": dims, "sigma": o.sigma, "basis": o.basis, "source": o.source })
+                .filter(|(id, o)| {
+                    q.as_ref().map_or(true, |q| {
+                        id.contains(q.as_str())
+                            || o.name.as_deref().unwrap_or("").to_lowercase().contains(q.as_str())
+                            || o.category.as_deref().unwrap_or("").to_lowercase().contains(q.as_str())
+                    })
                 })
+                .map(|(id, o)| json!({ "id": id, "category": o.category, "name": o.name, "dims": o.all_dims(), "sigma": o.sigma, "basis": o.basis, "source": o.source }))
                 .collect();
-            json!({ "ok": true, "priors": list, "use": "bar A B <id>.<dim>, e.g. bar a b trailer-53.length" })
+            json!({ "ok": true, "count": list.len(), "priors": list, "use": "bar A B <id>.<dim>, e.g. bar a b container-20.length or pickup-f150-supercrew-55.wheelbase" })
         }
         "init" => {
             let path = a.need(1, "scene path")?;
@@ -576,8 +616,116 @@ pub fn run(argv: Vec<String>) -> R<Value> {
                 let v = a.pos.get(2).cloned().or_else(|| sc.views.keys().next().cloned()).ok_or("the scene has no views: sight view <scene> a --frame <png|jpg>")?;
                 (sc, target.clone(), v, 3)
             };
-            let at = a.pos.get(rest).map(|s| xy(s)).transpose()?;
-            crate::look::look(&sc, &path, &view, at, a.f("r")?, a.get("out"))?
+            let want_plate = a.flags.contains_key("plate") || a.pos.len() > rest + 1;
+            if want_plate {
+                let mut targets: Vec<(String, [f64; 2])> = vec![];
+                for tok in &a.pos[rest..] {
+                    if let Ok(q) = xy(tok) {
+                        targets.push((format!("{:.0},{:.0}", q[0], q[1]), q));
+                    } else if let Some(q) = sc.point_pixel(tok, &view) {
+                        targets.push((tok.clone(), q));
+                    } else {
+                        return Err(format!("\"{tok}\" is neither X,Y nor a point picked in view \"{view}\""));
+                    }
+                }
+                if targets.is_empty() {
+                    for nm in sc.points.keys() {
+                        if let Some(q) = sc.point_pixel(nm, &view) {
+                            targets.push((nm.clone(), q));
+                        }
+                    }
+                }
+                crate::look::look_plate(&sc, &path, &view, &targets, a.f("r")?.unwrap_or(28.0), a.get("out"))?
+            } else {
+                let at = match a.pos.get(rest) {
+                    None => None,
+                    Some(tok) => match xy(tok) {
+                        Ok(q) => Some(q),
+                        Err(_) => Some(sc.point_pixel(tok, &view).ok_or_else(|| format!("\"{tok}\" is neither X,Y nor a point in view \"{view}\""))?),
+                    },
+                };
+                crate::look::look(&sc, &path, &view, at, a.f("r")?, a.get("out"))?
+            }
+        }
+        "overlay" => {
+            let path = a.need(1, "scene path")?;
+            let sc = load(path)?;
+            let view = a.pos.get(2).cloned().or_else(|| sc.views.keys().next().cloned()).ok_or("scene has no views")?;
+            crate::look::overlay(&sc, path, &view, &ctx.priors, a.get("out"), a.f("vec-scale")?)?
+        }
+        "rectify" => {
+            let path = a.need(1, "scene path")?;
+            let view = a.need(2, "view")?;
+            let plane = a.need(3, "plane name or A,B,C")?;
+            let sc = load(path)?;
+            let units = a.get("units").unwrap_or("both");
+            crate::look::rectify(&sc, path, view, plane, &ctx.priors, a.f("ppm")?, a.f("pad")?, units, a.get("out"))?
+        }
+        "ortho" => {
+            let path = a.need(1, "scene path")?;
+            let sc = load(path)?;
+            let view = a.pos.get(2).cloned().or_else(|| sc.views.keys().next().cloned()).ok_or("scene has no views")?;
+            let units = a.get("units").unwrap_or("both");
+            crate::look::ortho(&sc, path, &view, &ctx.priors, a.f("z")?, a.get("level"), a.f("ppm")?, a.f("pad")?, units, a.get("out"))?
+        }
+        "connect" => {
+            let path = a.need(1, "scene path")?.to_string();
+            let mut sc = load(&path)?;
+            let pair = match (a.pos.get(2), a.pos.get(3)) {
+                (Some(va), Some(vb)) => Some((va.as_str(), vb.as_str())),
+                _ => None,
+            };
+            let wide = a.flags.contains_key("wide");
+            let max_ties = a.f("max-ties")?.unwrap_or(24.0) as usize;
+            let prefix = a.get("prefix").unwrap_or("tie");
+            let apply_flag = a.flags.contains_key("apply");
+            let mut res = crate::connect::connect_scene(&mut sc, &path, pair, wide, max_ties, prefix, apply_flag)?;
+            if apply_flag {
+                let srep = solve_and_save(&ctx, &path, &mut sc, Some("connect".into()))?;
+                res["solve"] = srep;
+            }
+            res
+        }
+        "validate" => {
+            let path = a.need(1, "scene path")?;
+            let sc = load(path)?;
+            crate::connect::validate_scene_correspondences(&sc).to_json()
+        }
+        "predict" => {
+            let path = a.need(1, "scene path")?.to_string();
+            let mut sc = load(&path)?;
+            let target_v = a.pos.get(2).map(|s| s.as_str());
+            let preds = crate::connect::predict_correspondences(&sc, &path, target_v)?;
+            let apply_flag = a.flags.contains_key("apply");
+            let mut added = vec![];
+            if apply_flag {
+                for p in &preds {
+                    if p.confident {
+                        let e = sc.points.entry(p.point.clone()).or_default();
+                        e.insert(p.view.clone(), json!([(p.at[0] * 100.0).round() / 100.0, (p.at[1] * 100.0).round() / 100.0]));
+                        added.push(format!("{}@{}", p.point, p.view));
+                    }
+                }
+            }
+            let mut out = json!({
+                "ok": true,
+                "count": preds.len(),
+                "applied": added,
+                "predictions": preds.iter().map(|p| json!({
+                    "point": p.point,
+                    "view": p.view,
+                    "at": [(p.at[0] * 100.0).round() / 100.0, (p.at[1] * 100.0).round() / 100.0],
+                    "initial": [(p.initial[0] * 100.0).round() / 100.0, (p.initial[1] * 100.0).round() / 100.0],
+                    "method": p.method,
+                    "zncc": p.zncc.map(|z| (z * 1000.0).round() / 1000.0),
+                    "sigmaPx": p.sigma_px.map(|s| (s * 100.0).round() / 100.0),
+                    "confident": p.confident,
+                })).collect::<Vec<_>>(),
+            });
+            if apply_flag && !added.is_empty() {
+                out["solve"] = solve_and_save(&ctx, &path, &mut sc, Some(format!("predicted {}", added.len())))?;
+            }
+            out
         }
         _ => {
             let path = a.need(1, "scene path")?.to_string();

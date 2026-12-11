@@ -90,7 +90,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> Result<Vec<Check>, String> {
                 let rim: Vec<[f64; 2]> = ch["rim"].as_array().ok_or_else(|| format!("{name}: rim"))?.iter().filter_map(v2).collect();
                 let mut r = IndexMap::new();
                 r.insert("a".to_string(), rim);
-                sc.circles.insert(id.clone(), CircleSpec { rim: r, diameter: None, sigma: None });
+                sc.circles.insert(id.clone(), CircleSpec { rim: r, diameter: None, sigma: None, orientation: None });
                 on_level(sc, &id, ch["z"].as_f64().unwrap_or(0.0), &[format!("{id}.center")]);
                 sc.measures.push(MeasureSpec { name: Some(name.clone()), kind: "diameter".into(), a: id.clone(), b: None, c: None, truth: None });
                 out.push(Check { name, kind, truth: ch["truth"].as_f64().unwrap_or(f64::NAN), truth_xy: None, truth_sigma: ts });
