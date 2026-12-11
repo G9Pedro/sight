@@ -1,5 +1,6 @@
 use crate::auto_types::{
-    CameraPose, DenseCloud, DensePoint, IngestedPacket, MaskImage, SparseModel, VisualHull,
+    CameraPose, DenseCloud, DensePoint, FeatureSet, IngestedPacket, MaskImage, SparseModel,
+    VisualHull,
 };
 use crate::geom::{
     add, cross, dot, lm_small, mul3, mv3, norm, rodrigues, row, sub, tr3, unit, M3, V2, V3,
@@ -1990,6 +1991,15 @@ pub fn solve_silhouette_poses_and_hull(
     model: &mut SparseModel,
     dense: Option<&DenseCloud>,
 ) -> Result<Option<VisualHull>, String> {
+    solve_silhouette_poses_and_hull_with_features(packet, model, dense, None)
+}
+
+pub fn solve_silhouette_poses_and_hull_with_features(
+    packet: &IngestedPacket,
+    model: &mut SparseModel,
+    dense: Option<&DenseCloud>,
+    pre_features: Option<&[FeatureSet]>,
+) -> Result<Option<VisualHull>, String> {
     let (outlines, bases): (Vec<_>, Vec<_>) = (0..packet.frames.len())
         .into_par_iter()
         .filter_map(|frame| {
@@ -2079,6 +2089,32 @@ pub fn solve_silhouette_poses_and_hull(
             })
             .collect();
         if refine_rims(&mut views, &locked, &carved.2) {
+            carved = carve(&views, center, radius, votes);
+        }
+        let surface_pts: Vec<(V3, V3)> = carved.2.iter().map(|c| (c.xyz, c.normal)).collect();
+        let mut pose_vec: Vec<CameraPose> = views.iter().map(|v| v.pose.clone()).collect();
+        let mut recarve_fn = |updated: &[CameraPose]| -> Vec<(V3, V3)> {
+            for (v, p) in views.iter_mut().zip(updated) {
+                v.pose = p.clone();
+            }
+            carve(&views, center, radius, votes)
+                .2
+                .iter()
+                .map(|c| (c.xyz, c.normal))
+                .collect()
+        };
+        if crate::photo::refine_silhouette_poses_with_recarve(
+            packet,
+            &mut pose_vec,
+            &locked,
+            &surface_pts,
+            pre_features,
+            Some(&mut recarve_fn),
+            &mut model.notes,
+        ) {
+            for (v, p) in views.iter_mut().zip(pose_vec) {
+                v.pose = p;
+            }
             carved = carve(&views, center, radius, votes);
         }
     }

@@ -170,7 +170,8 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         None
     };
     let hull = if packet.has_masks {
-        let r = st.time("hull", || crate::hull::solve_silhouette_poses_and_hull(&packet, &mut model, dense.as_ref()));
+        let pre_feats = fm.as_ref().map(|(f, _)| f.as_slice());
+        let r = st.time("hull", || crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, dense.as_ref(), pre_feats));
         st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty())
     } else {
         None
