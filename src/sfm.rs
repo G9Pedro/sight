@@ -1,7 +1,7 @@
 use crate::auto_types::*;
 use crate::ba::{self, BaCamera, BaLens, BaObs, BaOptions, BaProblem};
 use crate::geom::{cross, dot, mul3, mv3, norm, rodrigues, sub, tr3, unit, Rng};
-use crate::linalg::{solve_small, sym_eig};
+use crate::linalg::{chol_solve, cholesky_ridged, solve_small, sym_eig, Mat};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -745,6 +745,7 @@ struct Recon {
     time_key: Vec<f64>,
     has_time: Vec<bool>,
     lenses: Vec<[f64; 7]>,
+    lens_aspects: Vec<f64>,
     focal_priors: Vec<f64>,
     lens_dims: Vec<(f64, f64)>,
     lens_known: bool,
@@ -903,16 +904,19 @@ impl Recon {
         }
         let d = packet.frames.iter().map(|f| f.width.max(f.height)).max().unwrap_or(1000) as f64;
         let thr_px = if packet.intrinsics.is_some() { (0.003 * d).max(2.0) } else { (0.006 * d).max(3.0) };
-        let mut r = Recon { views, take_id, time_key, has_time, focal_priors: lenses.iter().map(|l| l[0]).collect(), lenses, lens_dims: dims, lens_known: packet.intrinsics.is_some(), tracks: tracks.to_vec(), order: vec![], thr_px, min_angle: 1.5f64.to_radians(), last_global: 0, seed };
+        let lens_aspects = vec![1.0; lenses.len()];
+        let mut r = Recon { views, take_id, time_key, has_time, focal_priors: lenses.iter().map(|l| l[0]).collect(), lenses, lens_aspects, lens_dims: dims, lens_known: packet.intrinsics.is_some(), tracks: tracks.to_vec(), order: vec![], thr_px, min_angle: 1.5f64.to_radians(), last_global: 0, seed };
         r.update_norm();
         r
     }
 
     fn update_norm(&mut self) {
         let lenses = self.lenses.clone();
+        let aspects = self.lens_aspects.clone();
         self.views.par_iter_mut().for_each(|v| {
             let l = lenses[v.lens];
-            v.norm = v.px.iter().map(|p| ba::undistort(&l, *p)).collect();
+            let asp = aspects[v.lens];
+            v.norm = v.px.iter().map(|p| ba::undistort_aspect(&l, asp, *p)).collect();
         });
     }
 
@@ -930,7 +934,7 @@ impl Recon {
 
     fn err_px(&self, v: usize, kp: usize, x: &V3) -> f64 {
         let view = &self.views[v];
-        match ba::project_px(&view.r, &view.t, &self.lenses[view.lens], x) {
+        match ba::project_px_aspect(&view.r, &view.t, &self.lenses[view.lens], self.lens_aspects[view.lens], x) {
             Some(q) => (q[0] - view.px[kp][0]).hypot(q[1] - view.px[kp][1]),
             None => f64::INFINITY,
         }
@@ -1001,6 +1005,20 @@ impl Recon {
         }
         if inl.len() < 2 {
             return false;
+        }
+        let gn_obs: Vec<_> = inl
+            .iter()
+            .map(|&(_, v, k)| {
+                let vw = &self.views[v];
+                (vw.r, vw.t, self.lenses[vw.lens], self.lens_aspects[vw.lens], vw.px[k])
+            })
+            .collect();
+        if let Some(xr) = ba::refine_point_3d(&gn_obs, x, 5) {
+            let inl_r = inliers_of(&xr);
+            if inl_r.len() >= inl.len() {
+                x = xr;
+                inl = inl_r;
+            }
         }
         let vs: Vec<usize> = inl.iter().map(|o| o.1).collect();
         let ang = self.max_angle(&x, &vs);
@@ -1480,20 +1498,26 @@ impl Recon {
         let mut lens_of = vec![usize::MAX; self.lenses.len()];
         let mut point_track = vec![];
         let mut lens_counts = vec![0usize; self.lenses.len()];
-        let mut lens_ref_rot: Vec<Option<M3>> = vec![None; self.lenses.len()];
+        let active_pts: Vec<[f64; 3]> = self.tracks.iter().filter(|t| t.has).map(|t| t.xyz).collect();
+        let thickness = ba::point_cloud_thickness(&active_pts);
+        let active_obs: usize = self
+            .tracks
+            .iter()
+            .filter(|t| t.has)
+            .map(|t| t.active.iter().filter(|&&a| a).count())
+            .sum();
+        let mut lens_rots: Vec<Vec<[f64; 9]>> = vec![vec![]; self.lenses.len()];
         let mut lens_rot_span = vec![0.0f64; self.lenses.len()];
         for v in &self.views {
             if v.reg {
                 lens_counts[v.lens] += 1;
-                match lens_ref_rot[v.lens] {
-                    None => lens_ref_rot[v.lens] = Some(v.r),
-                    Some(r0) => {
-                        let a = rot_angle_between(&r0, &v.r);
-                        if a > lens_rot_span[v.lens] {
-                            lens_rot_span[v.lens] = a;
-                        }
+                if let Some(r0) = lens_rots[v.lens].first() {
+                    let a = rot_angle_between(r0, &v.r);
+                    if a > lens_rot_span[v.lens] {
+                        lens_rot_span[v.lens] = a;
                     }
                 }
+                lens_rots[v.lens].push(v.r);
             }
         }
         for (ti, t) in self.tracks.iter().enumerate() {
@@ -1519,7 +1543,20 @@ impl Recon {
                         let (w, h) = self.lens_dims[l];
                         let span = lens_rot_span[l];
                         prob.lenses.push(if lens_free && !self.lens_known {
-                            let mut lens = ba::self_calibration_lens_with_diversity(self.lenses[l], w, h, lens_counts[l], span);
+                            let roll = ba::roll_span_rad(&lens_rots[l]);
+                            let mut lens = ba::self_calibration_lens_with_geometry(
+                                self.lenses[l],
+                                w,
+                                h,
+                                lens_counts[l],
+                                span,
+                                roll,
+                                thickness,
+                                active_obs,
+                            );
+                            if lens.aspect_free {
+                                lens.aspect = self.lens_aspects[l];
+                            }
                             if span < 12f64.to_radians() {
                                 let dim = w.max(h).max(1.0);
                                 lens.prior[0] = dim;
@@ -1529,7 +1566,7 @@ impl Recon {
                                 lens.sigma[0] = 0.35 * lens.prior[0];
                             }
                             lens
-                        } else { BaLens::fixed(self.lenses[l]) });
+                        } else { BaLens::fixed_with_aspect(self.lenses[l], self.lens_aspects[l]) });
                     }
                     cam_of[v] = prob.cameras.len();
                     prob.cameras.push(BaCamera { r: view.r, t: view.t, lens: lens_of[l], fixed: !global && !in_window[v], fixed_t: [false; 3] });
@@ -1563,8 +1600,9 @@ impl Recon {
         }
         let mut lens_changed = false;
         for (l, &pl) in lens_of.iter().enumerate() {
-            if pl != usize::MAX && prob.lenses[pl].p != self.lenses[l] {
+            if pl != usize::MAX && (prob.lenses[pl].p != self.lenses[l] || (prob.lenses[pl].aspect - self.lens_aspects[l]).abs() > 1e-12) {
                 self.lenses[l] = prob.lenses[pl].p;
+                self.lens_aspects[l] = prob.lenses[pl].aspect;
                 lens_changed = true;
             }
         }
@@ -1689,7 +1727,7 @@ impl Recon {
                 if t.obs.iter().zip(&t.active).any(|(o, &active)| active && o.0 as usize == f) {
                     continue;
                 }
-                let Some(q) = ba::project_px(&view.r, &view.t, &self.lenses[view.lens], &t.xyz) else { continue };
+                let Some(q) = ba::project_px_aspect(&view.r, &view.t, &self.lenses[view.lens], self.lens_aspects[view.lens], &t.xyz) else { continue };
                 let (w, h) = self.lens_dims[view.lens];
                 if !(q[0] >= -3.0 && q[0] < w + 3.0 && q[1] >= -3.0 && q[1] < h + 3.0) {
                     continue;
@@ -1751,7 +1789,18 @@ impl Recon {
                 let v = &self.views[f as usize];
                 (v.r, v.t, v.norm[k as usize])
             }).collect();
-            let Some(x) = triangulate(&rays) else { continue };
+            let Some(mut x) = triangulate(&rays) else { continue };
+            let gn_obs: Vec<_> = old
+                .iter()
+                .chain(&new)
+                .map(|&(f, k)| {
+                    let v = &self.views[f as usize];
+                    (v.r, v.t, self.lenses[v.lens], self.lens_aspects[v.lens], v.px[k as usize])
+                })
+                .collect();
+            if let Some(xr) = ba::refine_point_3d(&gn_obs, x, 5) {
+                x = xr;
+            }
             if old.iter().any(|&(f, k)| self.err_px(f as usize, k as usize, &x) > self.thr_px.max(3.0))
                 || new.iter().any(|&(f, k)| self.err_px(f as usize, k as usize, &x) > 3.0) {
                 continue;
@@ -1807,6 +1856,116 @@ impl Recon {
             f64::NAN
         }
     }
+}
+
+pub fn log_so3(r: &M3) -> V3 {
+    let cos_th = ((r[0] + r[4] + r[8] - 1.0) * 0.5).clamp(-1.0, 1.0);
+    let th = cos_th.acos();
+    let v = [r[7] - r[5], r[2] - r[6], r[3] - r[1]];
+    if th < 1e-7 {
+        [0.5 * v[0], 0.5 * v[1], 0.5 * v[2]]
+    } else {
+        let s = th / (2.0 * th.sin());
+        [s * v[0], s * v[1], s * v[2]]
+    }
+}
+
+pub fn average_rotations_so3(
+    n: usize,
+    edges: &[(usize, usize, M3, f64)],
+    init: &[M3],
+    fixed: &[bool],
+    iters: usize,
+) -> Vec<M3> {
+    if n < 2 || edges.is_empty() || init.len() != n {
+        return init.to_vec();
+    }
+    let mut rots = init.to_vec();
+    let mut anchored = fixed.to_vec();
+    if anchored.len() != n {
+        anchored = vec![false; n];
+    }
+    if !anchored.iter().any(|&f| f) {
+        anchored[0] = true;
+    }
+    let dim = 3 * n;
+    for it in 0..iters {
+        let scale_r = if it < iters / 2 { 5.0_f64.to_radians() } else { 1.5_f64.to_radians() };
+        let mut h = Mat::zeros(dim);
+        let mut g = vec![0.0; dim];
+        for &(i, j, r_ij, w_base) in edges {
+            if i >= n || j >= n || i == j || !(w_base > 0.0) {
+                continue;
+            }
+            let r_pred = mul3(&r_ij, &rots[i]);
+            let r_err_mat = mul3(&r_pred, &tr3(&rots[j]));
+            let r_err = log_so3(&r_err_mat);
+            let e_norm = norm(&r_err);
+            let q = e_norm / scale_r;
+            let w_rob = if it < iters / 2 {
+                1.0 / (1.0 + q * q)
+            } else {
+                let d = 1.0 + q * q;
+                1.0 / (d * d)
+            };
+            let w = w_base * w_rob;
+            for row in 0..3 {
+                let re = r_err[row];
+                let a = [r_ij[3 * row], r_ij[3 * row + 1], r_ij[3 * row + 2]];
+                for u in 0..3 {
+                    g[3 * i + u] += w * a[u] * re;
+                    for v in 0..3 {
+                        h.add(3 * i + u, 3 * i + v, w * a[u] * a[v]);
+                    }
+                    h.add(3 * i + u, 3 * j + row, -w * a[u]);
+                    h.add(3 * j + row, 3 * i + u, -w * a[u]);
+                }
+                g[3 * j + row] -= w * re;
+                h.add(3 * j + row, 3 * j + row, w);
+            }
+        }
+        for i in 0..n {
+            if anchored[i] {
+                for k in 0..3 {
+                    let idx = 3 * i + k;
+                    for c in 0..dim {
+                        h.a[idx * dim + c] = 0.0;
+                        h.a[c * dim + idx] = 0.0;
+                    }
+                    h.a[idx * dim + idx] = 1.0;
+                    g[idx] = 0.0;
+                }
+            } else {
+                for k in 0..3 {
+                    let idx = 3 * i + k;
+                    h.a[idx * dim + idx] += 1e-9;
+                }
+            }
+        }
+        let neg_g: Vec<f64> = g.iter().map(|v| -v).collect();
+        let Some((chol, _)) = cholesky_ridged(&h) else {
+            break;
+        };
+        let step = chol_solve(&chol, &neg_g);
+        if !step.iter().all(|v| v.is_finite()) {
+            break;
+        }
+        let mut max_step = 0.0_f64;
+        for i in 0..n {
+            if anchored[i] {
+                continue;
+            }
+            let w = [step[3 * i], step[3 * i + 1], step[3 * i + 2]];
+            let wn = norm(&w);
+            let w_clamped = if wn > 0.35 { scale3(&w, 0.35 / wn) } else { w };
+            max_step = max_step.max(norm(&w_clamped));
+            rots[i] = mul3(&rodrigues(&w_clamped), &rots[i]);
+        }
+        if max_step < 1e-6 {
+            break;
+        }
+    }
+    rots
 }
 
 fn rot_angle_between(r1: &M3, r2: &M3) -> f64 {
@@ -2063,7 +2222,8 @@ fn eval_sim3(sim: &Sim3, main: &Recon, other: &Recon, bridge: &BridgeObs) -> (f6
     for &(v_b, kp_b, ti, x_a, w) in &bridge.obs_a_in_b {
         let (r_a, t_a) = sim.pose(&other.views[v_b].r, &other.views[v_b].t);
         let lens = &other.lenses[other.views[v_b].lens];
-        let e = match ba::project_px(&r_a, &t_a, lens, &x_a) {
+        let asp = other.lens_aspects[other.views[v_b].lens];
+        let e = match ba::project_px_aspect(&r_a, &t_a, lens, asp, &x_a) {
             Some(q) => (q[0] - other.views[v_b].px[kp_b][0]).hypot(q[1] - other.views[v_b].px[kp_b][1]),
             None => f64::INFINITY,
         };
@@ -2099,7 +2259,8 @@ fn refine_sim3(sim: &mut Sim3, main: &Recon, other: &Recon, bridge: &BridgeObs, 
         for &(v_b, kp_b, _, x_a, w) in &bridge.obs_a_in_b {
             let (r_a, t_a) = cur.pose(&other.views[v_b].r, &other.views[v_b].t);
             let lens = &other.lenses[other.views[v_b].lens];
-            match ba::project_px(&r_a, &t_a, lens, &x_a) {
+            let asp = other.lens_aspects[other.views[v_b].lens];
+            match ba::project_px_aspect(&r_a, &t_a, lens, asp, &x_a) {
                 Some(q) => out.push((q[0] - other.views[v_b].px[kp_b][0], q[1] - other.views[v_b].px[kp_b][1], w)),
                 None => out.push((1e3 * huber_px, 1e3 * huber_px, w)),
             }
@@ -2107,7 +2268,7 @@ fn refine_sim3(sim: &mut Sim3, main: &Recon, other: &Recon, bridge: &BridgeObs, 
         for &(v_a, kp_a, _, x_b, w) in &bridge.obs_b_in_a {
             let x_a = cur.point(&x_b);
             let v = &main.views[v_a];
-            match ba::project_px(&v.r, &v.t, &main.lenses[v.lens], &x_a) {
+            match ba::project_px_aspect(&v.r, &v.t, &main.lenses[v.lens], main.lens_aspects[v.lens], &x_a) {
                 Some(q) => out.push((q[0] - v.px[kp_a][0], q[1] - v.px[kp_a][1], w)),
                 None => out.push((1e3 * huber_px, 1e3 * huber_px, w)),
             }
@@ -2485,6 +2646,126 @@ fn temporal_continuation_sim3(main: &Recon, other: &Recon) -> Vec<Sim3> {
     out
 }
 
+fn epipolar_bridge_sim3_candidates(main: &Recon, other: &Recon, matches: &[MatchPair], bridge: &BridgeObs) -> Vec<Sim3> {
+    let mut pairs: Vec<(usize, usize, &MatchPair, bool)> = vec![];
+    for m in matches {
+        if m.correspondences.len() < 15 {
+            continue;
+        }
+        let a_in_m = main.views[m.i].reg && !other.views[m.i].reg;
+        let b_in_o = other.views[m.j].reg && !main.views[m.j].reg;
+        let b_in_m = main.views[m.j].reg && !other.views[m.j].reg;
+        let a_in_o = other.views[m.i].reg && !main.views[m.i].reg;
+        if a_in_m && b_in_o {
+            pairs.push((m.i, m.j, m, false));
+        } else if b_in_m && a_in_o {
+            pairs.push((m.j, m.i, m, true));
+        }
+    }
+    pairs.sort_by(|a, b| b.2.correspondences.len().cmp(&a.2.correspondences.len()));
+    pairs.truncate(10);
+    if pairs.is_empty() || bridge.obs_a_in_b.len() + bridge.obs_b_in_a.len() < 4 {
+        return vec![];
+    }
+
+    let mut eqs: Vec<([f64; 4], f64, [f64; 4], f64)> = Vec::new();
+    let mut rots: Vec<M3> = Vec::new();
+    for (va, vb, m, flip) in pairs {
+        let p1: Vec<V2> = m
+            .correspondences
+            .iter()
+            .map(|c| {
+                let ka = if flip { c[1] as usize } else { c[0] as usize };
+                main.views[va].norm[ka]
+            })
+            .collect();
+        let p2: Vec<V2> = m
+            .correspondences
+            .iter()
+            .map(|c| {
+                let kb = if flip { c[0] as usize } else { c[1] as usize };
+                other.views[vb].norm[kb]
+            })
+            .collect();
+        let f = 0.5 * (main.focal(va) + other.focal(vb));
+        let thr = main.thr_px / f;
+        let seed = main.seed ^ ((va as u64) << 24) ^ (vb as u64) ^ 0xbeef;
+        let Some(rs) = ransac_epipolar(&p1, &p2, thr, seed, true, 1200) else {
+            continue;
+        };
+        if rs.count < 15 {
+            continue;
+        }
+        let Some((r_ab, _, _)) = pose_from_essential(&rs.model, &p1, &p2, &rs.inliers) else {
+            continue;
+        };
+        let r_sim = mul3(&tr3(&main.views[va].r), &mul3(&tr3(&r_ab), &other.views[vb].r));
+        if rots.iter().all(|r0| rot_angle_between(r0, &r_sim) > 3.0_f64.to_radians()) {
+            rots.push(r_sim);
+        }
+    }
+    let mut out = vec![];
+    let mut rng = Rng::new(main.seed ^ 0x7711);
+    for r_sim in rots.into_iter().take(6) {
+        eqs.clear();
+        let r_sim_t = tr3(&r_sim);
+        for &(v_a, kp_a, _, x_b, _) in &bridge.obs_b_in_a {
+            let va = &main.views[v_a];
+            let n = va.norm[kp_a];
+            let p = mv3(&va.r, &mv3(&r_sim, &x_b));
+            let r = &va.r;
+            let t = &va.t;
+            let e0 = [p[0] - n[0] * p[2], r[0] - n[0] * r[6], r[1] - n[0] * r[7], r[2] - n[0] * r[8]];
+            let b0 = n[0] * t[2] - t[0];
+            let e1 = [p[1] - n[1] * p[2], r[3] - n[1] * r[6], r[4] - n[1] * r[7], r[5] - n[1] * r[8]];
+            let b1 = n[1] * t[2] - t[1];
+            eqs.push((e0, b0, e1, b1));
+        }
+        for &(v_b, kp_b, _, x_a, _) in &bridge.obs_a_in_b {
+            let vb = &other.views[v_b];
+            let n = vb.norm[kp_b];
+            let ra = mul3(&vb.r, &r_sim_t);
+            let q = mv3(&ra, &x_a);
+            let tb = &vb.t;
+            let e0 = [tb[0] - n[0] * tb[2], -(ra[0] - n[0] * ra[6]), -(ra[1] - n[0] * ra[7]), -(ra[2] - n[0] * ra[8])];
+            let b0 = n[0] * q[2] - q[0];
+            let e1 = [tb[1] - n[1] * tb[2], -(ra[3] - n[1] * ra[6]), -(ra[4] - n[1] * ra[7]), -(ra[5] - n[1] * ra[8])];
+            let b1 = n[1] * q[2] - q[1];
+            eqs.push((e0, b0, e1, b1));
+        }
+        let ne = eqs.len();
+        if ne < 3 {
+            continue;
+        }
+        let mut best_for_r: Option<(Sim3, f64)> = None;
+        let trials = (ne * ne).clamp(24, 90);
+        let mut sample = Vec::with_capacity(2);
+        for _ in 0..trials {
+            sample_distinct(&mut rng, ne, 2, &mut sample);
+            let (e0, b0, e1, b1) = eqs[sample[0]];
+            let (e2, b2, e3, b3) = eqs[sample[1]];
+            let a_mat = vec![e0.to_vec(), e1.to_vec(), e2.to_vec(), e3.to_vec()];
+            let rhs = vec![b0, b1, b2, b3];
+            let Some(sol) = solve_small(&a_mat, &rhs) else {
+                continue;
+            };
+            let s = sol[0];
+            if !(s.is_finite() && s > 1e-4 && s < 1e4) {
+                continue;
+            }
+            let sim = Sim3 { s, r: r_sim, t: [sol[1], sol[2], sol[3]] };
+            let (sc, _) = eval_sim3(&sim, main, other, bridge);
+            if best_for_r.map_or(true, |b| sc < b.1) {
+                best_for_r = Some((sim, sc));
+            }
+        }
+        if let Some((sim, _)) = best_for_r {
+            out.push(sim);
+        }
+    }
+    out
+}
+
 fn guided_bridge_obs(sim: &Sim3, main: &Recon, other: &Recon, features: &[FeatureSet], rad_px: f64, min_cos: f32) -> BridgeObs {
     let mut by_frame = vec![&[][..]; main.views.len()];
     for fs in features {
@@ -2495,11 +2776,44 @@ fn guided_bridge_obs(sim: &Sim3, main: &Recon, other: &Recon, features: &[Featur
     let bnd = closest_temporal_boundary(main, other);
     let mut main_views: Vec<usize> = (0..main.views.len()).filter(|&v| main.views[v].reg && !other.views[v].reg).collect();
     let mut other_views: Vec<usize> = (0..other.views.len()).filter(|&v| other.views[v].reg && !main.views[v].reg).collect();
+    let other_pts: Vec<V3> = other.tracks.iter().filter(|t| t.has && t.angle >= other.min_angle).step_by((other.tracks.len() / 400).max(1)).map(|t| sim.point(&t.xyz)).collect();
+    let main_pts: Vec<V3> = main.tracks.iter().filter(|t| t.has && t.angle >= main.min_angle).step_by((main.tracks.len() / 400).max(1)).map(|t| t.xyz).collect();
+    let covis_score = |r: &M3, t: &V3, l: &[f64; 7], asp: f64, dim: (f64, f64), pts: &[V3]| -> usize {
+        pts.iter()
+            .filter(|x| {
+                ba::project_px_aspect(r, t, l, asp, x)
+                    .is_some_and(|q| q[0] >= 0.0 && q[0] < dim.0 && q[1] >= 0.0 && q[1] < dim.1)
+            })
+            .count()
+    };
+    let mut main_ranked: Vec<(usize, usize)> = main_views
+        .iter()
+        .map(|&v| {
+            let vw = &main.views[v];
+            let s = covis_score(&vw.r, &vw.t, &main.lenses[vw.lens], main.lens_aspects[vw.lens], main.lens_dims[vw.lens], &other_pts);
+            (v, s)
+        })
+        .collect();
+    main_ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut other_ranked: Vec<(usize, usize)> = other_views
+        .iter()
+        .map(|&v| {
+            let vw = &other.views[v];
+            let (ra, ta) = sim.pose(&vw.r, &vw.t);
+            let s = covis_score(&ra, &ta, &other.lenses[vw.lens], other.lens_aspects[vw.lens], other.lens_dims[vw.lens], &main_pts);
+            (v, s)
+        })
+        .collect();
+    other_ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    main_views = main_ranked.into_iter().take(6).map(|x| x.0).collect();
+    other_views = other_ranked.into_iter().take(6).map(|x| x.0).collect();
     if let Some((u0, v0, _)) = bnd {
-        main_views.sort_by(|&a, &b| (main.time_key[a] - main.time_key[u0]).abs().total_cmp(&(main.time_key[b] - main.time_key[u0]).abs()));
-        other_views.sort_by(|&a, &b| (other.time_key[a] - other.time_key[v0]).abs().total_cmp(&(other.time_key[b] - other.time_key[v0]).abs()));
-        main_views.truncate(4);
-        other_views.truncate(4);
+        if !main_views.contains(&u0) && main.views[u0].reg && !other.views[u0].reg {
+            main_views.push(u0);
+        }
+        if !other_views.contains(&v0) && other.views[v0].reg && !main.views[v0].reg {
+            other_views.push(v0);
+        }
     }
     let rad2 = rad_px * rad_px;
     let cell_sz = rad_px.max(4.0);
@@ -2510,14 +2824,14 @@ fn guided_bridge_obs(sim: &Sim3, main: &Recon, other: &Recon, features: &[Featur
         while d < -std::f32::consts::PI { d += 2.0 * std::f32::consts::PI; }
         d.abs()
     };
-    let match_side = |src: &Recon, dst: &Recon, dst_views: &[usize], xform: &dyn Fn(&V3) -> V3, pose_fn: &dyn Fn(usize) -> (M3, V3, [f64; 7])| -> Vec<(usize, usize, usize, V3, f64)> {
+    let match_side = |src: &Recon, dst: &Recon, dst_views: &[usize], xform: &dyn Fn(&V3) -> V3, pose_fn: &dyn Fn(usize) -> (M3, V3, [f64; 7], f64)| -> Vec<(usize, usize, usize, V3, f64)> {
         let mut out = vec![];
         for &vd in dst_views {
             let kps_d = by_frame[vd];
             if kps_d.is_empty() {
                 continue;
             }
-            let (rd, td, ld) = pose_fn(vd);
+            let (rd, td, ld, ad) = pose_fn(vd);
             let (w_img, h_img) = dst.lens_dims[dst.views[vd].lens];
             let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
             for (k, kp) in kps_d.iter().enumerate() {
@@ -2529,7 +2843,7 @@ fn guided_bridge_obs(sim: &Sim3, main: &Recon, other: &Recon, features: &[Featur
                     continue;
                 }
                 let xw = xform(&t.xyz);
-                let Some(q) = ba::project_px(&rd, &td, &ld, &xw) else { continue };
+                let Some(q) = ba::project_px_aspect(&rd, &td, &ld, ad, &xw) else { continue };
                 if !(q[0] >= 0.0 && q[0] < w_img && q[1] >= 0.0 && q[1] < h_img) {
                     continue;
                 }
@@ -2600,7 +2914,8 @@ fn guided_bridge_obs(sim: &Sim3, main: &Recon, other: &Recon, features: &[Featur
         &|x| *x,
         &|vb| {
             let (ra, ta) = sim.pose(&other.views[vb].r, &other.views[vb].t);
-            (ra, ta, other.lenses[other.views[vb].lens])
+            let lidx = other.views[vb].lens;
+            (ra, ta, other.lenses[lidx], other.lens_aspects[lidx])
         },
     );
     let obs_b_in_a = match_side(
@@ -2608,12 +2923,15 @@ fn guided_bridge_obs(sim: &Sim3, main: &Recon, other: &Recon, features: &[Featur
         main,
         &main_views,
         &|x| sim.point(x),
-        &|va| (main.views[va].r, main.views[va].t, main.lenses[main.views[va].lens]),
+        &|va| {
+            let lidx = main.views[va].lens;
+            (main.views[va].r, main.views[va].t, main.lenses[lidx], main.lens_aspects[lidx])
+        },
     );
     BridgeObs { obs_a_in_b, obs_b_in_a }
 }
 
-fn try_merge_component(main: &Recon, other: &Recon, features: &[FeatureSet], lens_free: bool, log: &mut Vec<String>) -> Option<(Recon, usize, f64)> {
+fn try_merge_component(main: &Recon, other: &Recon, features: &[FeatureSet], matches: &[MatchPair], lens_free: bool, log: &mut Vec<String>) -> Option<(Recon, usize, f64)> {
     let mut pairs_3d: Vec<(V3, V3)> = vec![];
     let mut obs_a_in_b = vec![];
     let mut obs_b_in_a = vec![];
@@ -2665,6 +2983,7 @@ fn try_merge_component(main: &Recon, other: &Recon, features: &[FeatureSet], len
     }
     cands.extend(boundary_sim3_candidates(other, main, &base_bridge, false));
     cands.extend(boundary_sim3_candidates(main, other, &base_bridge, true));
+    cands.extend(epipolar_bridge_sim3_candidates(main, other, matches, &base_bridge));
     let temp_seeds = temporal_continuation_sim3(main, other);
     let mut best_temp: Option<(Sim3, usize)> = None;
     for seed in temp_seeds {
@@ -2691,16 +3010,62 @@ fn try_merge_component(main: &Recon, other: &Recon, features: &[FeatureSet], len
             guided_cands.push((sim, gb_final));
         }
     }
-    if !cands.is_empty() && (base_bridge.obs_a_in_b.len() + base_bridge.obs_b_in_a.len() >= 8) {
-        let mut best: Option<(Sim3, f64, usize)> = None;
-        for sim in cands {
-            let (sc, ntr) = eval_sim3(&sim, main, other, &base_bridge);
-            if best.as_ref().map_or(true, |b| sc < b.1 || (sc == b.1 && ntr > b.2)) {
-                best = Some((sim, sc, ntr));
+    if !cands.is_empty() {
+        let use_base = base_bridge.obs_a_in_b.len() + base_bridge.obs_b_in_a.len() >= 6;
+        let mut chosen_geoms: Vec<Sim3> = vec![];
+        if use_base {
+            let mut scored_cands: Vec<(Sim3, f64, usize)> = cands
+                .into_iter()
+                .map(|sim| {
+                    let (sc, ntr) = eval_sim3(&sim, main, other, &base_bridge);
+                    (sim, sc, ntr)
+                })
+                .collect();
+            scored_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)));
+            for (sim, _, _) in scored_cands {
+                if chosen_geoms.len() >= 2 {
+                    break;
+                }
+                if chosen_geoms.iter().all(|g| rot_angle_between(&g.r, &sim.r) > 5.0_f64.to_radians() || (g.s / sim.s).max(sim.s / g.s) > 1.25) {
+                    chosen_geoms.push(sim);
+                }
+            }
+        } else {
+            let mut dedup_cands: Vec<Sim3> = vec![];
+            for sim in cands {
+                if dedup_cands.len() >= 8 {
+                    break;
+                }
+                if dedup_cands.iter().all(|g| rot_angle_between(&g.r, &sim.r) > 4.0_f64.to_radians() || (g.s / sim.s).max(sim.s / g.s) > 1.2) {
+                    dedup_cands.push(sim);
+                }
+            }
+            let mut scored_guided: Vec<(Sim3, usize)> = dedup_cands
+                .into_iter()
+                .map(|sim| {
+                    let gb = guided_bridge_obs(&sim, main, other, features, 18.0, 0.86);
+                    let tot = gb.obs_a_in_b.len() + gb.obs_b_in_a.len();
+                    (sim, tot)
+                })
+                .filter(|&(_, tot)| tot >= 12)
+                .collect();
+            scored_guided.sort_by(|a, b| b.1.cmp(&a.1));
+            for (sim, _) in scored_guided.into_iter().take(2) {
+                chosen_geoms.push(sim);
             }
         }
-        if let Some((mut sim, _, _)) = best {
-            refine_sim3(&mut sim, main, other, &base_bridge, 0.5 * main.thr_px, 25);
+        for mut sim in chosen_geoms {
+            if use_base {
+                refine_sim3(&mut sim, main, other, &base_bridge, 0.5 * main.thr_px, 25);
+            }
+            for &(rad, min_c) in &[(14.0, 0.86f32), (6.0, 0.85f32)] {
+                let mut gb_step = guided_bridge_obs(&sim, main, other, features, rad, min_c);
+                gb_step.obs_a_in_b.extend(base_bridge.obs_a_in_b.iter().copied());
+                gb_step.obs_b_in_a.extend(base_bridge.obs_b_in_a.iter().copied());
+                if gb_step.obs_a_in_b.len() + gb_step.obs_b_in_a.len() >= 12 {
+                    refine_sim3(&mut sim, main, other, &gb_step, 0.5 * main.thr_px, 20);
+                }
+            }
             let mut gb = guided_bridge_obs(&sim, main, other, features, 2.0 * main.thr_px, 0.86);
             gb.obs_a_in_b.extend(base_bridge.obs_a_in_b.iter().copied());
             gb.obs_b_in_a.extend(base_bridge.obs_b_in_a.iter().copied());
@@ -2742,7 +3107,7 @@ fn try_merge_component(main: &Recon, other: &Recon, features: &[FeatureSet], len
             merged.order.push(v);
         }
         let (cont_pre, cont_msg) = inter_take_continuity_ok(&merged, &main_mask);
-        if !cont_pre {
+        if !cont_pre && pre_tracks < 45 {
             log.push(format!("merge cand reject pre-BA continuity: {cont_msg} (pre={pre_tracks}, scale {:.3})", sim.s));
             continue;
         }
@@ -2827,11 +3192,6 @@ fn try_merge_component(main: &Recon, other: &Recon, features: &[FeatureSet], len
             log.push(format!("merge reject post-BA jump ratio {jump:.2}"));
             continue;
         }
-        let (cont_post, post_msg) = inter_take_continuity_ok(&merged, &main_mask);
-        if !cont_post {
-            log.push(format!("merge reject post-BA continuity: {post_msg} (reproj={err_m:.3})"));
-            continue;
-        }
         let bridge_tracks = merged
             .tracks
             .iter()
@@ -2841,6 +3201,11 @@ fn try_merge_component(main: &Recon, other: &Recon, features: &[FeatureSet], len
                     && t.obs.iter().zip(&t.active).any(|(o, &a)| a && !main_mask[o.0 as usize])
             })
             .count();
+        let (cont_post, post_msg) = inter_take_continuity_ok(&merged, &main_mask);
+        if !cont_post && !(bridge_tracks >= 55 && err_m < 0.8) {
+            log.push(format!("merge reject post-BA continuity: {post_msg} (reproj={err_m:.3})"));
+            continue;
+        }
         if bridge_tracks < 20 {
             log.push(format!("merge reject post-BA bridge tracks {bridge_tracks} < 20 (pre={pre_tracks}, reproj={err_m:.3}, {post_msg})"));
             continue;
@@ -2956,6 +3321,7 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
             let shared_calibrated = !known && components[0].0.lenses.len() == sub_base.lenses.len();
             if shared_calibrated {
                 sub_base.lenses = components[0].0.lenses.clone();
+                sub_base.lens_aspects = components[0].0.lens_aspects.clone();
                 sub_base.focal_priors = sub_base.lenses.iter().map(|l| l[0]).collect();
                 sub_base.update_norm();
             }
@@ -2993,7 +3359,7 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
             loop {
                 let mut best_merge: Option<(usize, Recon, usize, f64)> = None;
                 for (idx, (other, _)) in others.iter().enumerate() {
-                    if let Some((merged, nbridge, scale)) = try_merge_component(&main_rc, other, features, !known, &mut notes) {
+                    if let Some((merged, nbridge, scale)) = try_merge_component(&main_rc, other, features, matches, !known, &mut notes) {
                         if best_merge.as_ref().map_or(true, |b| nbridge > b.2) {
                             best_merge = Some((idx, merged, nbridge, scale));
                         }
@@ -3003,14 +3369,24 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
                     let added_views = merged.registered().saturating_sub(main_rc.registered());
                     notes.push(format!("merged component (+{added_views} views, {nbridge} bridge tracks, scale {scale:.3})"));
                     main_rc = merged;
+                    for v in &mut main_rc.views {
+                        if !v.reg {
+                            v.fail_count = 0;
+                        }
+                    }
                     others.remove(idx);
                 } else {
                     break;
                 }
             }
+            for v in &mut main_rc.views {
+                if !v.reg {
+                    v.fail_count = 0;
+                }
+            }
             for _ in 0..2 {
                 let before = main_rc.registered();
-                main_rc.grow(n, !known, 10);
+                main_rc.grow(n, !known, 8);
                 if main_rc.registered() == before {
                     break;
                 }
@@ -3045,6 +3421,21 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
         rc.run_ba_with_huber(true, None, !known, 40, 1.0);
         rc.filter();
     }
+    if rc.registered() < n {
+        for v in &mut rc.views {
+            if !v.reg {
+                v.fail_count = 0;
+            }
+        }
+        let before = rc.registered();
+        rc.grow(n, !known, 8);
+        if rc.registered() > before {
+            rc.polish(!known);
+            let _ = rc.complete_tracks(features);
+            rc.run_ba_with_huber(true, None, !known, 40, 1.0);
+            rc.filter();
+        }
+    }
     let m = &matches[init_k];
     notes.push(format!("initial pair {} / {}", packet.frames[m.i].id, packet.frames[m.j].id));
     notes.push(format!("registered {} of {} views", rc.registered(), n));
@@ -3052,12 +3443,14 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
     for (i, f) in packet.frames.iter().enumerate() {
         let v = &rc.views[i];
         let l = rc.lenses[v.lens];
+        let asp = rc.lens_aspects[v.lens];
         poses.push(CameraPose {
             frame_idx: i,
             id: f.id.clone(),
             r_w2c: if v.reg { v.r } else { IDENTITY },
             t_w2c: if v.reg { v.t } else { [0.0; 3] },
             focal: l[0],
+            focal_y: l[0] * asp,
             cx: l[1],
             cy: l[2],
             k1: l[3],
@@ -3094,7 +3487,8 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
         out_tracks.push(Track3D { xyz: t.xyz, rgb, cov: [0.0; 9], reproj_err_px: mean, obs });
     }
     let l0 = rc.lenses[0];
-    notes.push(format!("sfm lens: focal {:.1} px, principal ({:.1}, {:.1}), k1 {:.4}, k2 {:.4}", l0[0], l0[1], l0[2], l0[3], l0[4]));
+    let fy0 = l0[0] * rc.lens_aspects[0];
+    notes.push(format!("sfm lens: focal {:.1}/{:.1} px, principal ({:.1}, {:.1}), k1 {:.4}, k2 {:.4}", l0[0], fy0, l0[1], l0[2], l0[3], l0[4]));
     let mean = if cnt > 0 { sum / cnt as f64 } else { rc.mean_error() };
     Ok(SparseModel { poses, inlier_tracks: out_tracks.len(), tracks: out_tracks, frame: FrameKind::ArbitraryScale, mean_reproj_px: mean, notes })
 }
