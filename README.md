@@ -36,3 +36,23 @@ The result estimates separation in pixels. Choose edges that correspond to the p
 ## Interpret accuracy
 
 Geometry in an `arbitrary_scale` frame has no fixed conversion to meters. A known length or other metric constraint is needed for physical measurements. Where reported, `errorM` estimates one standard deviation under the model assumptions. Pixel residuals, point density and silhouette overlap alone cannot establish sub-inch accuracy. Verify against independent dimensions at the working distance and resolution.
+
+## Benchmark against known geometry
+
+The [reference benchmark](bench/reference.py) renders twelve 512 × 384 views of four textured rectangular panels. It runs the release CLI twice per seed, with light sensor noise and then with stronger noise, blur and exposure changes. Each input contains only PNG images, fixed lens intrinsics and a known 760 mm camera baseline. The scorer keeps the geometry and camera poses separately.
+
+Run from the repository root in a Python 3.12 virtual environment. On Windows use `target/release/sight.exe`.
+
+```sh
+cargo build --release --locked
+python -m pip install --only-binary=:all: -r bench/requirements.txt
+python -m unittest discover -s bench
+python bench/reference.py target/release/sight --check
+```
+
+For a CPU camera-pose comparison on the same images, install `pycolmap==4.2.1` and add `--colmap`. Use `--seed 311` or another integer to vary texture and noise. Each run prints one JSON record per condition.
+
+- Four camera centers determine a rigid alignment. The other eight determine position RMSE and median rotation error. Sight must supply metric coordinates. COLMAP receives the same scale through the baseline during scoring. Its CPU SIFT and incremental mapper use fixed intrinsics.
+- Surface precision counts exported vertices close to the exact finite panels. Recall counts points on an approximately 5 mm reference grid close to an exported vertex. F1 combines both at 5, 12.7 and 25.4 mm. No surface alignment or trimming is applied.
+- The scorer estimates the 12.7 mm step from the difference in median depths inside the two left panels, excluding a 20 mm rim. This tests the exported PLY with known regions. Automatic discovery of the panels and individual point accuracy are separate problems.
+- The CI check requires all twelve poses, center RMSE at most 5 mm, median rotation error at most 0.5°, 90th-percentile surface error at most 25.4 mm, F1 of at least 90% at 25.4 mm and step error at most 6.35 mm. These limits apply to this synthetic target only.
