@@ -425,7 +425,7 @@ fn main() {
             write_ply(&out.join("dense.ply"), &cloud.points, &cloud.faces).unwrap();
         }
         let report = json!({
-            "denseSeconds": seconds, "quality": stats.quality, "width": stats.width, "views": stats.views,
+            "denseSeconds": seconds, "cpuSeconds": stats.cpu_seconds, "peakMemoryMb": stats.peak_memory.map(|b| b / (1 << 20)), "quality": stats.quality, "width": stats.width, "views": stats.views,
             "points": cloud.points.len(), "coverage": stats.coverage(),
             "matched": stats.matched as f64 / stats.pixels.max(1) as f64,
             "truth": truth_report(&cloud, &model), "stats": format!("{stats:?}"),
@@ -451,6 +451,8 @@ fn main() {
         "registered": registered.len(),
         "heldOut": held.len(),
         "denseSeconds": seconds,
+        "cpuSeconds": stats.cpu_seconds,
+        "peakMemoryMb": stats.peak_memory.map(|b| b / (1 << 20)),
         "quality": stats.quality,
         "width": stats.width,
         "views": stats.views,
