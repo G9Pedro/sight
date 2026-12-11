@@ -698,21 +698,64 @@ pub fn lens_params(pose: &crate::auto_types::CameraPose) -> [f64; 7] {
     [pose.focal, pose.cx, pose.cy, pose.k1, pose.k2, pose.p1, pose.p2]
 }
 
-pub fn self_calibration_lens(p: [f64; 7], width: f64, height: f64, registered: usize) -> BaLens {
+pub fn self_calibration_lens_with_diversity(mut p: [f64; 7], width: f64, height: f64, registered: usize, rot_span: f64) -> BaLens {
     let d = width.max(height).max(1.0);
-    let mut l = BaLens { p, free: [false; 7], prior: [p[0], (width - 1.0) / 2.0, (height - 1.0) / 2.0, 0.0, 0.0, 0.0, 0.0], sigma: [0.35 * p[0], 0.03 * d, 0.03 * d, 0.4, 0.8, 0.005, 0.005] };
+    let high_rot = rot_span >= 12f64.to_radians();
+    if !high_rot {
+        p[1] = (width - 1.0) / 2.0;
+        p[2] = (height - 1.0) / 2.0;
+        p[4] = 0.0;
+        p[5] = 0.0;
+        p[6] = 0.0;
+    }
+    let mut l = BaLens {
+        p,
+        free: [false; 7],
+        prior: [p[0], (width - 1.0) / 2.0, (height - 1.0) / 2.0, 0.0, 0.0, 0.0, 0.0],
+        sigma: [
+            0.35 * p[0],
+            0.03 * d,
+            0.03 * d,
+            if high_rot { 0.4 } else { 0.15 },
+            0.8,
+            0.005,
+            0.005,
+        ],
+    };
     if registered >= 3 {
         l.free[0] = true;
         l.free[3] = true;
-        l.free[4] = true;
+        l.free[4] = high_rot;
     }
-    if registered >= 6 {
+    if registered >= 6 && high_rot {
         l.free[1] = true;
         l.free[2] = true;
         l.free[5] = true;
         l.free[6] = true;
     }
     l
+}
+
+pub fn self_calibration_lens(p: [f64; 7], width: f64, height: f64, registered: usize) -> BaLens {
+    self_calibration_lens_with_diversity(p, width, height, registered, 1.0)
+}
+
+fn rot_span_rad(rots: &[[f64; 9]]) -> f64 {
+    if rots.len() < 2 {
+        return 0.0;
+    }
+    let r0 = rots[0];
+    let mut best = 0.0f64;
+    for r in &rots[1..] {
+        let tr = r[0] * r0[0] + r[1] * r0[1] + r[2] * r0[2]
+            + r[3] * r0[3] + r[4] * r0[4] + r[5] * r0[5]
+            + r[6] * r0[6] + r[7] * r0[7] + r[8] * r0[8];
+        let a = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0).acos();
+        if a > best {
+            best = a;
+        }
+    }
+    best
 }
 
 pub fn bundle_adjust(packet: &IngestedPacket, model: &mut SparseModel) -> Result<(), String> {
@@ -731,10 +774,23 @@ pub fn bundle_adjust(packet: &IngestedPacket, model: &mut SparseModel) -> Result
             Some((_, li)) => *li,
             None => {
                 let f = &packet.frames.get(pose.frame_idx).cloned().unwrap_or_default();
-                let count = reg.iter().filter(|&&j| lens_ids.get(model.poses[j].frame_idx).copied().unwrap_or(0) == g).count();
+                let rots: Vec<[f64; 9]> = reg
+                    .iter()
+                    .filter(|&&j| lens_ids.get(model.poses[j].frame_idx).copied().unwrap_or(0) == g)
+                    .map(|&j| model.poses[j].r_w2c)
+                    .collect();
+                let span = rot_span_rad(&rots);
                 let lens = match &packet.intrinsics {
                     Some(k) if k.fixed => BaLens::fixed(lens_params(pose)),
-                    _ => self_calibration_lens(lens_params(pose), f.width.max(1) as f64, f.height.max(1) as f64, count),
+                    _ => {
+                        let mut l = self_calibration_lens_with_diversity(lens_params(pose), f.width.max(1) as f64, f.height.max(1) as f64, rots.len(), span);
+                        if span < 12f64.to_radians() {
+                            let d = f.width.max(f.height).max(1) as f64;
+                            l.prior[0] = d;
+                            l.sigma[0] = 0.30 * d;
+                        }
+                        l
+                    }
                 };
                 prob.lenses.push(lens);
                 lens_of_group.push((g, prob.lenses.len() - 1));
@@ -772,7 +828,7 @@ pub fn bundle_adjust(packet: &IngestedPacket, model: &mut SparseModel) -> Result
     let anchor = (0..prob.cameras.len()).min_by_key(|&c| reg[c]).unwrap_or(0);
     fix_gauge(&mut prob, anchor);
     let huber = 1.0;
-    let first = solve(&mut prob, &BaOptions { max_iters: 40, huber_px: huber, rel_tol: 1e-8 });
+    let first = solve(&mut prob, &BaOptions { max_iters: 60, huber_px: huber, rel_tol: 1e-8 });
     let errs = obs_errors(&prob);
     let mut sorted: Vec<f64> = errs.iter().copied().filter(|e| e.is_finite()).collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -798,7 +854,7 @@ pub fn bundle_adjust(packet: &IngestedPacket, model: &mut SparseModel) -> Result
     prob.obs = prob.obs.iter().zip(&keep).filter(|(o, k)| **k && remap[o.point] != usize::MAX).map(|(o, _)| BaObs { point: remap[o.point], ..*o }).collect();
     prob.points = new_points;
     let track_of_point = new_tracks;
-    let second = solve(&mut prob, &BaOptions { max_iters: 40, huber_px: huber, rel_tol: 1e-9 });
+    let second = solve(&mut prob, &BaOptions { max_iters: 60, huber_px: huber, rel_tol: 1e-9 });
     let cov = covariances(&prob, huber);
     let errs = obs_errors(&prob);
     for (&i, cam) in reg.iter().zip(&prob.cameras) {
