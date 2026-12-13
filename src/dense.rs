@@ -7,11 +7,13 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
-const WIDTHS: [usize; 3] = [160, 320, 480];
-const SPECIMEN_WIDTHS: [usize; 3] = [128, 224, 480];
+const WIDTHS: [usize; 3] = [160, 320, 720];
+const SPECIMEN_WIDTHS: [usize; 3] = [128, 240, 512];
 const LEVELS: usize = WIDTHS.len();
 const MAX_SOURCES: usize = 8;
 const STANDARD_SOURCES: usize = 6;
+const STANDARD_VERIFY_SOURCES: usize = 12;
+const SPECIMEN_VERIFY_SOURCES: usize = 14;
 const MAX_SPECIMEN_VIEWS: usize = 84;
 const MAX_COST: f32 = 2.0;
 
@@ -100,9 +102,113 @@ struct Level {
     focal: f32,
     cx: f32,
     cy: f32,
-    gray: Vec<f32>,
+    pix: Vec<[f32; 5]>,
     valid: Vec<bool>,
     bilinear: Vec<bool>,
+}
+
+fn sample_rgb_norm(img: &Img, x: f64, y: f64) -> [f64; 3] {
+    let x = x.clamp(0.0, (img.w - 1) as f64);
+    let y = y.clamp(0.0, (img.h - 1) as f64);
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(img.w - 1), (y0 + 1).min(img.h - 1));
+    let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    let a = img.get(x0, y0);
+    let b = img.get(x1, y0);
+    let c = img.get(x0, y1);
+    let d = img.get(x1, y1);
+    std::array::from_fn(|k| {
+        (a[k] as f64 * w00 + b[k] as f64 * w10 + c[k] as f64 * w01 + d[k] as f64 * w11) / 255.0
+    })
+}
+
+fn repair_mask_holes(mask: &MaskImage, max_hole_px: usize) -> MaskImage {
+    let w = mask.width as usize;
+    let h = mask.height as usize;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+    for y in 0..h {
+        let row = &mask.foreground[y * w..(y + 1) * w];
+        if let Some(lx) = row.iter().position(|&m| m != 0) {
+            min_x = min_x.min(lx);
+            min_y = min_y.min(y);
+            max_x = max_x.max(row.iter().rposition(|&m| m != 0).unwrap());
+            max_y = y;
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return mask.clone();
+    }
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let mut fg = mask.foreground.clone();
+    let mut seen = vec![false; bw * bh];
+    let mut comp = Vec::new();
+    for ly in 0..bh {
+        for lx in 0..bw {
+            let li = ly * bw + lx;
+            if seen[li] || fg[(min_y + ly) * w + (min_x + lx)] != 0 {
+                continue;
+            }
+            comp.clear();
+            comp.push(li);
+            seen[li] = true;
+            let mut touches_border = false;
+            let mut head = 0;
+            while head < comp.len() {
+                let p = comp[head];
+                head += 1;
+                let cx = p % bw;
+                let cy = p / bw;
+                if cx == 0 || cy == 0 || cx + 1 == bw || cy + 1 == bh {
+                    touches_border = true;
+                }
+                if cx > 0 {
+                    let q = p - 1;
+                    if !seen[q] && fg[(min_y + cy) * w + (min_x + cx - 1)] == 0 {
+                        seen[q] = true;
+                        comp.push(q);
+                    }
+                }
+                if cx + 1 < bw {
+                    let q = p + 1;
+                    if !seen[q] && fg[(min_y + cy) * w + (min_x + cx + 1)] == 0 {
+                        seen[q] = true;
+                        comp.push(q);
+                    }
+                }
+                if cy > 0 {
+                    let q = p - bw;
+                    if !seen[q] && fg[(min_y + cy - 1) * w + (min_x + cx)] == 0 {
+                        seen[q] = true;
+                        comp.push(q);
+                    }
+                }
+                if cy + 1 < bh {
+                    let q = p + bw;
+                    if !seen[q] && fg[(min_y + cy + 1) * w + (min_x + cx)] == 0 {
+                        seen[q] = true;
+                        comp.push(q);
+                    }
+                }
+            }
+            if !touches_border && comp.len() <= max_hole_px {
+                for &p in &comp {
+                    let cx = p % bw;
+                    let cy = p / bw;
+                    fg[(min_y + cy) * w + (min_x + cx)] = 1;
+                }
+            }
+        }
+    }
+    MaskImage {
+        width: mask.width,
+        height: mask.height,
+        foreground: fg,
+    }
 }
 
 fn image_bounds(img: &Img, mask: Option<&MaskImage>, pose: &CameraPose) -> Option<[f64; 4]> {
@@ -172,7 +278,7 @@ impl Level {
         let shrink = ((right - left).max(bottom - top) / (limit - 1) as f64).max(1.0);
         let width = ((right - left) / shrink).floor() as usize + 1;
         let height = ((bottom - top) / shrink).floor() as usize + 1;
-        let mut gray = Vec::with_capacity(width * height);
+        let mut pix = Vec::with_capacity(width * height);
         let mut valid = Vec::with_capacity(width * height);
         let blur = (shrink - 1.0) * 0.36;
         for y in 0..height {
@@ -188,11 +294,11 @@ impl Level {
                     && py < img.h as f64
                     && mask.is_none_or(|m| m.is_foreground(px.round() as i64, py.round() as i64));
                 valid.push(inside);
-                let mut value = 0.0;
+                let mut rgb = [0.0_f64; 3];
                 if inside {
-                    value = img.gray(px, py);
+                    rgb = sample_rgb_norm(img, px, py);
                     if blur > 0.0 {
-                        let mut sum = value;
+                        let mut sum = rgb;
                         let mut count = 1;
                         for (dx, dy) in [(-blur, -blur), (blur, -blur), (-blur, blur), (blur, blur)]
                         {
@@ -200,17 +306,90 @@ impl Level {
                             if mask.is_none_or(|m| {
                                 m.is_foreground(sx.round() as i64, sy.round() as i64)
                             }) {
-                                sum += img.gray(sx, sy);
+                                let s = sample_rgb_norm(img, sx, sy);
+                                for k in 0..3 {
+                                    sum[k] += s[k];
+                                }
                                 count += 1;
                             }
                         }
-                        value = sum / f64::from(count);
+                        let inv_c = 1.0 / f64::from(count);
+                        for k in 0..3 {
+                            rgb[k] = sum[k] * inv_c;
+                        }
                     }
                 }
-                gray.push((value / 255.0) as f32);
+                pix.push([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, 0.0, 0.0]);
             }
         }
-        let mut bilinear = vec![false; gray.len()];
+        let luma: Vec<f32> = pix
+            .iter()
+            .map(|p| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2])
+            .collect();
+        let mut smooth = vec![0.0_f32; luma.len()];
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x;
+                if !valid[i] {
+                    continue;
+                }
+                let mut sum = 4.0 * luma[i];
+                let mut wsum = 4.0_f32;
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(height - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(width - 1);
+                for yy in y0..=y1 {
+                    let wy = if yy == y { 2.0_f32 } else { 1.0_f32 };
+                    let row_off = yy * width;
+                    for xx in x0..=x1 {
+                        if xx == x && yy == y {
+                            continue;
+                        }
+                        let j = row_off + xx;
+                        if valid[j] {
+                            let w = wy * if xx == x { 2.0 } else { 1.0 };
+                            sum += w * luma[j];
+                            wsum += w;
+                        }
+                    }
+                }
+                smooth[i] = sum / wsum;
+            }
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x;
+                if !valid[i] {
+                    continue;
+                }
+                let has_l = x > 0 && valid[i - 1];
+                let has_r = x + 1 < width && valid[i + 1];
+                let gx = if has_l && has_r {
+                    0.5 * (smooth[i + 1] - smooth[i - 1])
+                } else if has_r {
+                    smooth[i + 1] - smooth[i]
+                } else if has_l {
+                    smooth[i] - smooth[i - 1]
+                } else {
+                    0.0
+                };
+                let has_t = y > 0 && valid[i - width];
+                let has_b = y + 1 < height && valid[i + width];
+                let gy = if has_t && has_b {
+                    0.5 * (smooth[i + width] - smooth[i - width])
+                } else if has_b {
+                    smooth[i + width] - smooth[i]
+                } else if has_t {
+                    smooth[i] - smooth[i - width]
+                } else {
+                    0.0
+                };
+                pix[i][3] = gx;
+                pix[i][4] = gy;
+            }
+        }
+        let mut bilinear = vec![false; pix.len()];
         for y in 0..height - 1 {
             for x in 0..width - 1 {
                 let i = y * width + x;
@@ -223,7 +402,7 @@ impl Level {
             focal: (pose.focal / shrink) as f32,
             cx: ((pose.cx - left) / shrink) as f32,
             cy: ((pose.cy - top) / shrink) as f32,
-            gray,
+            pix,
             valid,
             bilinear,
         }
@@ -251,17 +430,67 @@ impl Level {
     }
 
     #[inline]
-    fn sample(&self, u: f32, v: f32) -> Option<f32> {
-        let i = self.index(u, v)?;
+    fn sample_rgb(&self, u: f32, v: f32) -> Option<[f32; 3]> {
+        if !(u >= 0.0 && v >= 0.0 && u < (self.width - 1) as f32 && v < (self.height - 1) as f32) {
+            return None;
+        }
+        let iu = u as usize;
+        let iv = v as usize;
+        let i = iv * self.width + iu;
         if !self.bilinear[i] {
             return None;
         }
         let j = i + self.width;
-        let x = u - u.trunc();
-        let y = v - v.trunc();
-        let a = self.gray[i] + x * (self.gray[i + 1] - self.gray[i]);
-        let b = self.gray[j] + x * (self.gray[j + 1] - self.gray[j]);
-        Some(a + y * (b - a))
+        let x = u - iu as f32;
+        let y = v - iv as f32;
+        let ox = 1.0 - x;
+        let oy = 1.0 - y;
+        let w00 = ox * oy;
+        let w10 = x * oy;
+        let w01 = ox * y;
+        let w11 = x * y;
+        let p00 = self.pix[i];
+        let p10 = self.pix[i + 1];
+        let p01 = self.pix[j];
+        let p11 = self.pix[j + 1];
+        Some([
+            p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+            p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+            p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+        ])
+    }
+
+    #[inline]
+    fn sample_pix(&self, u: f32, v: f32) -> Option<[f32; 5]> {
+        if !(u >= 0.0 && v >= 0.0 && u < (self.width - 1) as f32 && v < (self.height - 1) as f32) {
+            return None;
+        }
+        let iu = u as usize;
+        let iv = v as usize;
+        let i = iv * self.width + iu;
+        if !self.bilinear[i] {
+            return None;
+        }
+        let j = i + self.width;
+        let x = u - iu as f32;
+        let y = v - iv as f32;
+        let ox = 1.0 - x;
+        let oy = 1.0 - y;
+        let w00 = ox * oy;
+        let w10 = x * oy;
+        let w01 = ox * y;
+        let w11 = x * y;
+        let p00 = self.pix[i];
+        let p10 = self.pix[i + 1];
+        let p01 = self.pix[j];
+        let p11 = self.pix[j + 1];
+        Some([
+            p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+            p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+            p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+            p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+            p00[4] * w00 + p10[4] * w10 + p01[4] * w01 + p11[4] * w11,
+        ])
     }
 }
 
@@ -314,8 +543,24 @@ impl Plane {
 struct Sample {
     dx: f32,
     dy: f32,
-    value: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    gx: f32,
+    gy: f32,
     weight: f32,
+}
+
+struct PatchData {
+    samples: [Sample; PATCH.len()],
+    count: usize,
+    w_sum: f32,
+    a_r: f32,
+    a_g: f32,
+    a_b: f32,
+    aa_rgb: f32,
+    ga2: f32,
+    max_var_bound: f32,
 }
 
 fn dot32(a: F3, b: F3) -> f32 {
@@ -334,11 +579,19 @@ fn rotate(m: &[f32; 9], v: F3) -> F3 {
     ]
 }
 
-fn patch(level: &Level, x: usize, y: usize, dilation: i32) -> ([Sample; PATCH.len()], usize) {
+fn patch(level: &Level, x: usize, y: usize, dilation: i32) -> PatchData {
     let mut samples = [Sample::default(); PATCH.len()];
     let mut count = 0;
-    let center = level.gray[y * level.width + x];
+    let center = level.pix[y * level.width + x];
     let pitch = dilation as f32 / level.focal;
+    let mut w_sum = 0.0_f32;
+    let mut a_r = 0.0_f32;
+    let mut a_g = 0.0_f32;
+    let mut a_b = 0.0_f32;
+    let mut aa_rgb = 0.0_f32;
+    let mut ga2 = 0.0_f32;
+    let mut min_c = [f32::INFINITY; 3];
+    let mut max_c = [f32::NEG_INFINITY; 3];
     for (dx, dy) in PATCH {
         let u = x as i32 + dx * dilation;
         let v = y as i32 + dy * dilation;
@@ -349,72 +602,197 @@ fn patch(level: &Level, x: usize, y: usize, dilation: i32) -> ([Sample; PATCH.le
         if !level.valid[i] {
             continue;
         }
-        let value = level.gray[i];
-        let contrast = (value - center) * 3.0;
+        let p = level.pix[i];
+        let dr = p[0] - center[0];
+        let dg = p[1] - center[1];
+        let db = p[2] - center[2];
+        let color_d2 = (dr * dr + dg * dg + db * db) * 3.0;
+        let weight = 1.0 / (1.0 + (dx * dx + dy * dy) as f32 * 0.16 + color_d2);
         samples[count] = Sample {
             dx: dx as f32 * pitch,
             dy: dy as f32 * pitch,
-            value,
-            weight: 1.0 / (1.0 + (dx * dx + dy * dy) as f32 * 0.16 + contrast * contrast),
+            r: p[0],
+            g: p[1],
+            b: p[2],
+            gx: p[3],
+            gy: p[4],
+            weight,
         };
+        w_sum += weight;
+        a_r += weight * p[0];
+        a_g += weight * p[1];
+        a_b += weight * p[2];
+        aa_rgb += weight * (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+        ga2 += weight * (p[3] * p[3] + p[4] * p[4]);
+        for k in 0..3 {
+            min_c[k] = min_c[k].min(p[k]);
+            max_c[k] = max_c[k].max(p[k]);
+        }
         count += 1;
     }
-    (samples, count)
+    let max_var_bound = if count > 1 {
+        let s0 = max_c[0] - min_c[0];
+        let s1 = max_c[1] - min_c[1];
+        let s2 = max_c[2] - min_c[2];
+        (s0 * s0 + s1 * s1 + s2 * s2) * (1.0 / 10.0)
+    } else {
+        0.0
+    };
+    PatchData {
+        samples,
+        count,
+        w_sum,
+        a_r,
+        a_g,
+        a_b,
+        aa_rgb,
+        ga2,
+        max_var_bound,
+    }
 }
 
 #[inline]
-fn photo_cost(
+fn photo_cost<const USE_GRAD: bool>(
     image: &Level,
     source: &Source,
     center: F3,
     plane: Plane,
     plane_scale: f32,
-    patch: &[Sample],
+    pd: &PatchData,
     min_variance: f32,
 ) -> f32 {
     if center[2] <= 0.0 {
         return MAX_COST;
     }
-    let [u, v] = image.pixel(center);
-    if !image.index(u, v).is_some_and(|i| image.bilinear[i]) {
+    let inv_cz = 1.0 / center[2];
+    let cx_n = center[0] * inv_cz;
+    let cy_n = center[1] * inv_cz;
+    let cu_px = image.cx + image.focal * cx_n;
+    let cv_px = image.cy + image.focal * cy_n;
+    if !(cu_px >= 0.0
+        && cv_px >= 0.0
+        && cu_px < (image.width - 1) as f32
+        && cv_px < (image.height - 1) as f32)
+    {
+        return MAX_COST;
+    }
+    if !image.bilinear[cv_px as usize * image.width + cu_px as usize] {
         return MAX_COST;
     }
     let scale_x = plane.normal[0] * plane_scale;
     let scale_y = plane.normal[1] * plane_scale;
-    let dx: F3 = std::array::from_fn(|k| source.rotation[k * 3] + source.translation[k] * scale_x);
-    let dy: F3 =
-        std::array::from_fn(|k| source.rotation[k * 3 + 1] + source.translation[k] * scale_y);
-    let [mut w, mut a, mut b, mut aa, mut bb, mut ab] = [0.0; 6];
-    let mut support = 0;
-    for sample in patch {
-        let q: F3 = std::array::from_fn(|k| center[k] + dx[k] * sample.dx + dy[k] * sample.dy);
-        if q[2] <= 0.0 {
-            continue;
+    let dx: F3 = [
+        source.rotation[0] + source.translation[0] * scale_x,
+        source.rotation[3] + source.translation[1] * scale_x,
+        source.rotation[6] + source.translation[2] * scale_x,
+    ];
+    let dy: F3 = [
+        source.rotation[1] + source.translation[0] * scale_y,
+        source.rotation[4] + source.translation[1] * scale_y,
+        source.rotation[7] + source.translation[2] * scale_y,
+    ];
+    let j_ux = dx[0] - cx_n * dx[2];
+    let j_vx = dx[1] - cy_n * dx[2];
+    let j_uy = dy[0] - cx_n * dy[2];
+    let j_vy = dy[1] - cy_n * dy[2];
+    let cu = image.focal * center[0] + image.cx * center[2];
+    let cv = image.focal * center[1] + image.cy * center[2];
+    let cw = center[2];
+    let dux = image.focal * dx[0] + image.cx * dx[2];
+    let dvx = image.focal * dx[1] + image.cy * dx[2];
+    let dwx = dx[2];
+    let duy = image.focal * dy[0] + image.cx * dy[2];
+    let dvy = image.focal * dy[1] + image.cy * dy[2];
+    let dwy = dy[2];
+
+    let mut w = pd.w_sum;
+    let mut ar = pd.a_r;
+    let mut ag = pd.a_g;
+    let mut ab = pd.a_b;
+    let mut aa = pd.aa_rgb;
+    let mut ga2 = pd.ga2;
+
+    let mut br = 0.0_f32;
+    let mut bg = 0.0_f32;
+    let mut bb = 0.0_f32;
+    let mut bb_rgb = 0.0_f32;
+    let mut cross_rgb = 0.0_f32;
+    let mut gb2 = 0.0_f32;
+    let mut cross_g = 0.0_f32;
+    let mut support = 0usize;
+
+    for s in &pd.samples[..pd.count] {
+        let qw = cw + dwx * s.dx + dwy * s.dy;
+        if qw > 0.0 {
+            let inv_qw = 1.0 / qw;
+            let u = (cu + dux * s.dx + duy * s.dy) * inv_qw;
+            let v = (cv + dvx * s.dx + dvy * s.dy) * inv_qw;
+            if USE_GRAD {
+                if let Some(p) = image.sample_pix(u, v) {
+                    let sw = s.weight;
+                    br += sw * p[0];
+                    bg += sw * p[1];
+                    bb += sw * p[2];
+                    bb_rgb += sw * (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+                    cross_rgb += sw * (s.r * p[0] + s.g * p[1] + s.b * p[2]);
+                    let wgx = j_ux * p[3] + j_vx * p[4];
+                    let wgy = j_uy * p[3] + j_vy * p[4];
+                    gb2 += sw * (wgx * wgx + wgy * wgy);
+                    cross_g += sw * (s.gx * wgx + s.gy * wgy);
+                    support += 1;
+                    continue;
+                }
+            } else if let Some(p) = image.sample_rgb(u, v) {
+                let sw = s.weight;
+                br += sw * p[0];
+                bg += sw * p[1];
+                bb += sw * p[2];
+                bb_rgb += sw * (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+                cross_rgb += sw * (s.r * p[0] + s.g * p[1] + s.b * p[2]);
+                support += 1;
+                continue;
+            }
         }
-        let [u, v] = image.pixel(q);
-        let Some(value) = image.sample(u, v) else {
-            continue;
-        };
-        let wa = sample.weight * sample.value;
-        let wb = sample.weight * value;
-        w += sample.weight;
-        a += wa;
-        b += wb;
-        aa += wa * sample.value;
-        bb += wb * value;
-        ab += wa * value;
-        support += 1;
+        let sw = s.weight;
+        w -= sw;
+        ar -= sw * s.r;
+        ag -= sw * s.g;
+        ab -= sw * s.b;
+        aa -= sw * (s.r * s.r + s.g * s.g + s.b * s.b);
+        if USE_GRAD {
+            ga2 -= sw * (s.gx * s.gx + s.gy * s.gy);
+        }
     }
-    if support < 8 || support * 3 < patch.len() * 2 {
+    if support < 8 || support * 3 < pd.count * 2 || w <= 0.0 {
         return MAX_COST;
     }
-    let va = aa - a * a / w;
-    let vb = bb - b * b / w;
-    if va.min(vb) < min_variance * w {
+    let inv_w = 1.0 / w;
+    let va = (aa - (ar * ar + ag * ag + ab * ab) * inv_w).max(0.0);
+    let vb = (bb_rgb - (br * br + bg * bg + bb * bb) * inv_w).max(0.0);
+    if va.min(vb) < 2.5 * min_variance * w {
         return MAX_COST;
     }
-    let zncc = ((ab - a * b / w) / (va * vb).sqrt()).clamp(-1.0, 1.0);
-    1.0 - zncc + 0.16 * (1.0 - support as f32 / patch.len() as f32)
+    let cov = cross_rgb - (ar * br + ag * bg + ab * bb) * inv_w;
+    let zncc = (cov / (va * vb).sqrt()).clamp(-1.0, 1.0);
+    let cost_rgb = 1.0 - zncc;
+    let cost = if USE_GRAD {
+        let ga2 = ga2.max(0.0);
+        let g_weight = 0.09 * (ga2 / (ga2 + 6.0 * min_variance * w));
+        if g_weight > 1e-4 {
+            let g_den = (ga2 * gb2).sqrt();
+            let ncc_g = if g_den > 1e-9 {
+                (cross_g / g_den).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            (1.0 - g_weight) * cost_rgb + g_weight * (1.0 - ncc_g)
+        } else {
+            cost_rgb
+        }
+    } else {
+        cost_rgb
+    };
+    cost + 0.16 * (1.0 - support as f32 / pd.count as f32)
 }
 
 struct Evidence {
@@ -480,7 +858,7 @@ struct Pixel<'a> {
     x: usize,
     y: usize,
     ray: F3,
-    samples: &'a [Sample],
+    patch: &'a PatchData,
     sources: &'a [usize],
 }
 
@@ -530,15 +908,27 @@ impl Matcher<'_, '_> {
             let source = &self.sources[i];
             let image = &self.views[source.index].levels[self.level];
             let q = source.to_source(pixel.ray, plane.inverse_depth);
-            let mut cost = photo_cost(
-                image,
-                source,
-                q,
-                plane,
-                plane_scale,
-                pixel.samples,
-                self.config.min_variance,
-            );
+            let mut cost = if self.level == 0 {
+                photo_cost::<false>(
+                    image,
+                    source,
+                    q,
+                    plane,
+                    plane_scale,
+                    pixel.patch,
+                    self.config.min_variance,
+                )
+            } else {
+                photo_cost::<true>(
+                    image,
+                    source,
+                    q,
+                    plane,
+                    plane_scale,
+                    pixel.patch,
+                    self.config.min_variance,
+                )
+            };
             if cost >= MAX_COST {
                 continue;
             }
@@ -630,7 +1020,7 @@ fn solve_level(
         .sum::<f32>()
         / sources.len() as f32;
     let disparity_step = 1.0 / (image.focal * baseline);
-    let sweeps = [5, 2, 1][level];
+    let sweeps = [5, 2, 2][level];
     for sweep in 0..=sweeps {
         let reverse = sweep % 2 == 0;
         let dilation = if level > 0 && image.width.max(image.height) >= 220 {
@@ -657,8 +1047,14 @@ fn solve_level(
                     (global_range, global_seed, None)
                 };
                 let span = (range[1] - range[0]).max(disparity_step * 0.25);
-                let (samples, count) = patch(image, x, y, dilation);
-                if count < 8 {
+                let mut pd = patch(image, x, y, dilation);
+                if dilation > 1 && pd.count < 14 {
+                    let compact = patch(image, x, y, 1);
+                    if compact.count > pd.count {
+                        pd = compact;
+                    }
+                }
+                if pd.count < 8 || pd.max_var_bound < config.min_variance {
                     continue;
                 }
                 let ray = image.ray(x as f32, y as f32);
@@ -690,11 +1086,11 @@ fn solve_level(
                     x,
                     y,
                     ray,
-                    samples: &samples[..count],
+                    patch: &pd,
                     sources: &selected_sources[..*count_sources],
                 };
                 let mut best = planes[i];
-                let mut try_plane = |depth: f32, normal: F3| {
+                let eval_plane = |best: &mut Plane, depth: f32, normal: F3| -> f32 {
                     if depth >= range[0] && depth <= range[1] {
                         let mut p = Plane {
                             inverse_depth: depth,
@@ -703,13 +1099,14 @@ fn solve_level(
                         };
                         p.cost = matcher.score(p, &pixel);
                         if p.cost < best.cost {
-                            best = p;
+                            *best = p;
                         }
+                        p.cost
+                    } else {
+                        MAX_COST
                     }
-                    best
                 };
                 if sweep == 0 {
-                    let mut current = Plane::INVALID;
                     let mut last = Plane::INVALID;
                     for p in candidates.into_iter().take(if level == 1 { 4 } else { 2 }) {
                         if p.inverse_depth > 0.0
@@ -717,19 +1114,20 @@ fn solve_level(
                                 > disparity_step * 0.15
                                 || normal_cos(p.normal, last.normal) < 0.98)
                         {
-                            current = try_plane(p.inverse_depth, p.normal);
+                            eval_plane(&mut best, p.inverse_depth, p.normal);
                             last = p;
                         }
                     }
-                    if current.cost > 0.32 || level == 0 {
+                    if best.cost > 0.32 || level == 0 {
                         if let Some((hi, n)) = front_seed {
-                            try_plane(hi, n);
+                            eval_plane(&mut best, hi, n);
                         }
-                        try_plane(seed, Plane::INVALID.normal);
+                        eval_plane(&mut best, seed, Plane::INVALID.normal);
                         let steps = if level == 0 { config.init_steps_l0 } else { 2 };
                         for step in 0..steps {
                             let t = (step as f32 + rng.next_f64() as f32) / steps as f32;
-                            try_plane(
+                            eval_plane(
+                                &mut best,
                                 range[0] + (range[1] - range[0]) * t,
                                 Plane::INVALID.normal,
                             );
@@ -737,40 +1135,95 @@ fn solve_level(
                     }
                 } else {
                     let delta = if reverse { 1.0 } else { -1.0 };
-                    let mut current = planes[i];
                     for (u, v) in [(x as f32 + delta, y as f32), (x as f32, y as f32 + delta)] {
                         if let Some(j) = image.index(u, v) {
                             let p = planes[j];
                             let depth = p.at(image.ray(u, v), ray);
-                            if (depth - current.inverse_depth).abs() > disparity_step * 0.09
-                                || normal_cos(p.normal, current.normal) < 0.99
+                            if (depth - best.inverse_depth).abs() > disparity_step * 0.10
+                                || normal_cos(p.normal, best.normal) < 0.992
                             {
-                                current = try_plane(depth, p.normal);
+                                eval_plane(&mut best, depth, p.normal);
                             }
                         }
                     }
-                    if current.inverse_depth > 0.0 {
+                    if best.inverse_depth > 0.0 {
                         let perturb = |rng: &mut Rng| rng.range(-1.0, 1.0) as f32;
-                        let radius = if level == 0 {
-                            span * 0.40_f32.powi(sweep) + 0.5 * disparity_step
-                        } else {
-                            disparity_step * 0.7_f32.powi(sweep - 1)
-                        };
-                        let d = current.inverse_depth;
-                        let n = current.normal;
-                        let slope = [0.5, 0.22, 0.10][level] * 0.73_f32.powi(sweep - 1);
-                        let tilted = [
-                            (n[0] + slope * perturb(&mut rng)).clamp(-2.5, 2.5),
-                            (n[1] + slope * perturb(&mut rng)).clamp(-2.5, 2.5),
-                            1.0,
-                        ];
-                        try_plane(d - radius, n);
-                        let current = try_plane(d + radius, n);
+                        let d = best.inverse_depth;
+                        let n = best.normal;
                         if level < 2 {
-                            try_plane(
-                                current.inverse_depth + radius * 0.45 * perturb(&mut rng),
+                            let radius = if level == 0 {
+                                span * 0.40_f32.powi(sweep) + 0.5 * disparity_step
+                            } else {
+                                disparity_step * 0.7_f32.powi(sweep - 1)
+                            };
+                            let slope = [0.5, 0.22][level] * 0.73_f32.powi(sweep - 1);
+                            let tilted = [
+                                (n[0] + slope * perturb(&mut rng)).clamp(-2.5, 2.5),
+                                (n[1] + slope * perturb(&mut rng)).clamp(-2.5, 2.5),
+                                1.0,
+                            ];
+                            let c0 = best.cost;
+                            let cm = eval_plane(&mut best, d - radius, n);
+                            let cp = eval_plane(&mut best, d + radius, n);
+                            if level == 1 && sweep == sweeps && c0 < cm && c0 < cp {
+                                let denom = cm - 2.0 * c0 + cp;
+                                if denom > 1e-6 {
+                                    let shift = (0.5 * radius * (cm - cp) / denom)
+                                        .clamp(-0.85 * radius, 0.85 * radius);
+                                    if shift.abs() > 0.04 * disparity_step {
+                                        eval_plane(&mut best, d + shift, n);
+                                    }
+                                }
+                            }
+                            let d_now = best.inverse_depth;
+                            eval_plane(
+                                &mut best,
+                                d_now + radius * 0.45 * perturb(&mut rng),
                                 tilted,
                             );
+                        } else if sweep == 1 {
+                            let slope = 0.14;
+                            let tilted = [
+                                (n[0] + slope * perturb(&mut rng)).clamp(-2.5, 2.5),
+                                (n[1] + slope * perturb(&mut rng)).clamp(-2.5, 2.5),
+                                1.0,
+                            ];
+                            eval_plane(
+                                &mut best,
+                                d + 0.50 * disparity_step * perturb(&mut rng),
+                                tilted,
+                            );
+                        } else if best.cost <= config.max_plane_cost + 0.06 {
+                            let h = 0.45 * disparity_step;
+                            let c0 = best.cost;
+                            let d0 = best.inverse_depth;
+                            let n0 = best.normal;
+                            let cm = eval_plane(&mut best, d0 - h, n0);
+                            let cp = eval_plane(&mut best, d0 + h, n0);
+                            let denom = cm - 2.0 * c0 + cp;
+                            if c0 < cm && c0 < cp && denom > 1e-6 {
+                                let shift = (0.5 * h * (cm - cp) / denom)
+                                    .clamp(-0.85 * h, 0.85 * h);
+                                if shift.abs() > 0.025 * disparity_step {
+                                    eval_plane(&mut best, d0 + shift, n0);
+                                }
+                            } else if best.inverse_depth != d0 {
+                                let d_win = best.inverse_depth;
+                                let c_win = best.cost;
+                                let d_mid = 0.5 * (d0 + d_win);
+                                let c_mid = eval_plane(&mut best, d_mid, n0);
+                                if c_mid < c0 && c_mid < c_win {
+                                    let denom2 = c0 - 2.0 * c_mid + c_win;
+                                    if denom2 > 1e-6 {
+                                        let h2 = 0.5 * (d_win - d0);
+                                        let shift = (0.5 * h2 * (c0 - c_win) / denom2)
+                                            .clamp(-0.85 * h2.abs(), 0.85 * h2.abs());
+                                        if shift.abs() > 0.02 * disparity_step {
+                                            eval_plane(&mut best, d_mid + shift, n0);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -925,6 +1378,7 @@ fn neighbours(
     index: usize,
     inverse_depth: f32,
     shared: &[Vec<usize>],
+    limit: usize,
 ) -> Vec<Source> {
     let view = &views[index];
     let z = 1.0 / inverse_depth as f64;
@@ -958,7 +1412,7 @@ fn neighbours(
     ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     ranked
         .into_iter()
-        .take(STANDARD_SOURCES)
+        .take(limit)
         .map(|(_, j, delta)| {
             let other = views[j].pose;
             let rotation = mul3(&other.r_w2c, &view.inverse);
@@ -972,7 +1426,12 @@ fn neighbours(
         .collect()
 }
 
-fn specimen_neighbours(views: &[View<'_>], index: usize, hull_center: V3) -> Vec<Source> {
+fn specimen_neighbours(
+    views: &[View<'_>],
+    index: usize,
+    hull_center: V3,
+    limit: usize,
+) -> Vec<Source> {
     let view = &views[index];
     let v_dir = unit(&sub(&view.center, &hull_center));
     let z = view.pose.to_camera(&hull_center)[2].max(1e-4);
@@ -988,7 +1447,7 @@ fn specimen_neighbours(views: &[View<'_>], index: usize, hull_center: V3) -> Vec
         }
         let o_dir = unit(&sub(&other.center, &hull_center));
         let deg = dot(&v_dir, &o_dir).clamp(-1.0, 1.0).acos().to_degrees();
-        if !(4.0..=42.0).contains(&deg) {
+        if !(4.0..=45.0).contains(&deg) {
             continue;
         }
         let (overlap, _) = frustum_overlap(view, other, z);
@@ -1004,7 +1463,7 @@ fn specimen_neighbours(views: &[View<'_>], index: usize, hull_center: V3) -> Vec
         candidates.push((merit, az, j, delta));
     }
     let mut picked: Vec<(f64, usize, V3)> = Vec::new();
-    while picked.len() < MAX_SOURCES && !candidates.is_empty() {
+    while picked.len() < limit && !candidates.is_empty() {
         let best_idx = candidates
             .iter()
             .enumerate()
@@ -1071,8 +1530,28 @@ fn shared_tracks(views: &[View<'_>], model: &SparseModel) -> Vec<Vec<usize>> {
     counts
 }
 
-fn median_filter(image: &Level, map: &[Plane], cost_cap: f32) -> Vec<Plane> {
-    map.iter()
+fn filter_depth_map(
+    image: &Level,
+    sources: &[Source],
+    map: &[Plane],
+    cost_cap: f32,
+) -> Vec<Plane> {
+    let baseline = if sources.is_empty() {
+        1.0
+    } else {
+        sources
+            .iter()
+            .map(|s| dot32(s.translation, s.translation).sqrt())
+            .sum::<f32>()
+            / sources.len() as f32
+    };
+    let disparity_step = if baseline > 1e-8 {
+        1.0 / (image.focal * baseline)
+    } else {
+        0.0
+    };
+    let cleaned: Vec<Plane> = map
+        .iter()
         .enumerate()
         .map(|(i, &p)| {
             if p.cost > cost_cap {
@@ -1105,10 +1584,14 @@ fn median_filter(image: &Level, map: &[Plane], cost_cap: f32) -> Vec<Plane> {
                 a.inverse_depth.total_cmp(&b.inverse_depth)
             });
             let median = *median;
-            if (p.inverse_depth - median.inverse_depth).abs() > 0.025 * median.inverse_depth {
+            let diff_tol = (0.020 * median.inverse_depth).max(2.0 * disparity_step);
+            if (p.inverse_depth - median.inverse_depth).abs() > diff_tol {
                 if local[..count]
                     .iter()
-                    .filter(|q| (p.inverse_depth - q.inverse_depth).abs() < 0.012 * p.inverse_depth)
+                    .filter(|q| {
+                        (p.inverse_depth - q.inverse_depth).abs()
+                            < (0.010 * p.inverse_depth).max(1.2 * disparity_step)
+                    })
                     .count()
                     < 3
                 {
@@ -1120,6 +1603,83 @@ fn median_filter(image: &Level, map: &[Plane], cost_cap: f32) -> Vec<Plane> {
                 median
             } else {
                 p
+            }
+        })
+        .collect();
+
+    cleaned
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            if p.cost > cost_cap {
+                return Plane::INVALID;
+            }
+            let (x, y) = (i % image.width, i / image.width);
+            let ray = image.ray_at(i);
+            let d0 = p.inverse_depth;
+            let n0 = p.normal;
+            let sigma_d = (0.0075 * d0).max(0.85 * disparity_step).max(1e-7);
+            let max_diff = 2.4 * sigma_d;
+            let inv_2sd2 = 0.5 / (sigma_d * sigma_d);
+            let inv_2ss2 = 0.5 / (1.35_f32 * 1.35_f32);
+            let mut w_sum = 0.0_f32;
+            let mut d_sum = 0.0_f32;
+            let mut nx_sum = 0.0_f32;
+            let mut ny_sum = 0.0_f32;
+            let mut nz_sum = 0.0_f32;
+            let mut inliers = 0usize;
+            for v in y.saturating_sub(2)..=(y + 2).min(image.height - 1) {
+                let dy = v as i32 - y as i32;
+                let row_off = v * image.width;
+                for u in x.saturating_sub(2)..=(x + 2).min(image.width - 1) {
+                    let j = row_off + u;
+                    let q = cleaned[j];
+                    if q.cost > cost_cap {
+                        continue;
+                    }
+                    let dq = q.at(image.ray_at(j), ray);
+                    if dq <= 0.0 {
+                        continue;
+                    }
+                    let dd = (dq - d0).abs();
+                    if dd > max_diff {
+                        continue;
+                    }
+                    let ncos = normal_cos(q.normal, n0);
+                    if ncos < 0.80 {
+                        continue;
+                    }
+                    let dx = u as i32 - x as i32;
+                    let r2 = (dx * dx + dy * dy) as f32;
+                    let ws = (-r2 * inv_2ss2).exp();
+                    let wd = (-(dd * dd) * inv_2sd2).exp();
+                    let wc = 1.0 / ((0.04 + q.cost) * (0.04 + q.cost));
+                    let w = ws * wd * (ncos * ncos) * wc;
+                    let nlen = dot32(q.normal, q.normal).sqrt().max(1e-6);
+                    w_sum += w;
+                    d_sum += w * dq;
+                    nx_sum += w * (q.normal[0] / nlen);
+                    ny_sum += w * (q.normal[1] / nlen);
+                    nz_sum += w * (q.normal[2] / nlen);
+                    inliers += 1;
+                }
+            }
+            if inliers < 4 || w_sum <= 0.0 || nz_sum <= 1e-6 {
+                return p;
+            }
+            let new_d = d_sum / w_sum;
+            let new_n = [
+                (nx_sum / nz_sum).clamp(-2.5, 2.5),
+                (ny_sum / nz_sum).clamp(-2.5, 2.5),
+                1.0,
+            ];
+            if dot32(new_n, ray) < 0.15 {
+                return p;
+            }
+            Plane {
+                inverse_depth: new_d,
+                normal: new_n,
+                cost: p.cost,
             }
         })
         .collect()
@@ -1293,13 +1853,17 @@ fn consistent_points(
         let world = world_point(view, ray, depth);
         let reference_normal = mv3(&view.inverse, &unit(&plane.normal.map(f64::from)));
         let direction = unit(&sub(&world, &view.center));
+        let ref_view_cos = dot(&reference_normal, &direction).clamp(0.18, 1.0);
         let reference_variance = center_variance(view.pose, &direction);
         let pitch = depth / f64::from(image.focal);
         let mut weight_sum = 0.0;
         let mut position = [0.0; 3];
         let mut normal = [0.0; 3];
         let mut uncertainty = 0.0;
-        let mut support = 0;
+        let mut support = 0usize;
+        let mut obs_off = [[0.0_f64; 3]; 16];
+        let mut obs_nrm = [[0.0_f64; 3]; 16];
+        let mut obs_w = [0.0_f64; 16];
         for source in sources {
             let other = &views[source.index];
             let q = source.to_source(ray, plane.inverse_depth);
@@ -1327,10 +1891,13 @@ fn consistent_points(
                 1.0 / f64::from(found.inverse_depth),
             );
             let offset = sub(&other_point, &world);
-            let cosine = dot(&direction, &unit(&sub(&world, &other.center))).clamp(-1.0, 1.0);
+            let other_dir = unit(&sub(&world, &other.center));
+            let cosine = dot(&direction, &other_dir).clamp(-1.0, 1.0);
             let sine_squared = (1.0 - cosine * cosine).max(1e-5);
-            let variance = (pitch * (0.15 + f64::from(plane.cost + found.cost))).powi(2)
-                / sine_squared
+            let other_view_cos = dot(&other_normal, &other_dir).clamp(0.18, 1.0);
+            let cos_factor = (ref_view_cos * other_view_cos).max(0.04);
+            let variance = (pitch * (0.12 + f64::from(plane.cost + found.cost))).powi(2)
+                / (sine_squared * cos_factor)
                 + reference_variance
                 + center_variance(other.pose, &direction);
             let weight = 1.0 / variance.max(1e-18);
@@ -1340,6 +1907,11 @@ fn consistent_points(
             }
             uncertainty += weight * dot(&offset, &offset);
             weight_sum += weight;
+            if support < obs_off.len() {
+                obs_off[support] = offset;
+                obs_nrm[support] = other_normal;
+                obs_w[support] = weight;
+            }
             support += 1;
         }
         let enough = if config.specimen {
@@ -1353,20 +1925,52 @@ fn consistent_points(
         let covariance = f64::from(support as u32) / weight_sum;
         let reference_weight = weight_sum / f64::from(support as u32);
         weight_sum += reference_weight;
-        let mean_offset = position.map(|v| v / weight_sum);
+        let mut mean_offset = position.map(|v| v / weight_sum);
+        let mut final_wsum = weight_sum;
+        let mut final_normal = std::array::from_fn(|k| normal[k] + reference_weight * reference_normal[k]);
+        let mut final_unc = uncertainty;
+        let stored_n = support.min(obs_off.len());
+        if stored_n >= 4 {
+            let mut r2s = [0.0_f64; 16];
+            for idx_o in 0..stored_n {
+                let d = sub(&obs_off[idx_o], &mean_offset);
+                r2s[idx_o] = dot(&d, &d);
+            }
+            let mut sorted = r2s;
+            sorted[..stored_n].sort_unstable_by(f64::total_cmp);
+            let scale2 = sorted[stored_n / 2].max((0.4 * pitch).powi(2));
+            let ref_r2 = dot(&mean_offset, &mean_offset);
+            let mut rw_sum = reference_weight / (1.0 + ref_r2 / (2.5 * scale2));
+            let mut r_pos = [0.0_f64; 3];
+            let mut r_nrm = reference_normal.map(|v| v * rw_sum);
+            let mut r_unc = 0.0_f64;
+            for idx_o in 0..stored_n {
+                let rw = obs_w[idx_o] / (1.0 + r2s[idx_o] / (2.5 * scale2));
+                for k in 0..3 {
+                    r_pos[k] += rw * obs_off[idx_o][k];
+                    r_nrm[k] += rw * obs_nrm[idx_o][k];
+                }
+                r_unc += rw * dot(&obs_off[idx_o], &obs_off[idx_o]);
+                rw_sum += rw;
+            }
+            if rw_sum > 0.0 {
+                mean_offset = r_pos.map(|v| v / rw_sum);
+                final_wsum = rw_sum;
+                final_normal = r_nrm;
+                final_unc = r_unc;
+            }
+        }
         let xyz = std::array::from_fn(|k| (world[k] + mean_offset[k]) as f32);
         let stored = xyz.map(f64::from);
         if !config.specimen && !foreground_visible(&stored, masks) {
             continue;
         }
-        let normal = unit(&std::array::from_fn(|k| {
-            normal[k] + reference_weight * reference_normal[k]
-        }));
+        let normal = unit(&final_normal);
         let Some([u, v]) = view.pose.project(&stored) else {
             continue;
         };
-        let spread = (uncertainty / weight_sum - dot(&mean_offset, &mean_offset)).max(0.0);
-        let sigma_m = (spread + covariance + (0.35 * pitch).powi(2)).sqrt() as f32;
+        let spread = (final_unc / final_wsum - dot(&mean_offset, &mean_offset)).max(0.0);
+        let sigma_m = (spread + covariance + (0.30 * pitch / ref_view_cos).powi(2)).sqrt() as f32;
         let z_fused = view.pose.to_camera(&stored)[2] as f32;
         points.push((
             DensePoint {
@@ -1652,6 +2256,115 @@ fn select_specimen_views<'a>(
     chosen.into_iter().map(|i| registered[i]).collect()
 }
 
+fn consolidate_surface(
+    mut points: Vec<DensePoint>,
+    cell: f64,
+    passes: usize,
+    validate: impl Fn(&V3) -> bool + Sync,
+) -> Vec<DensePoint> {
+    if points.len() < 16 || !(cell > 0.0 && cell.is_finite()) {
+        return points;
+    }
+    let sigma_floor2 = (0.25 * cell) * (0.25 * cell);
+    for pass in 0..passes {
+        let r_s = if pass == 0 { 3.2 * cell } else { 2.5 * cell };
+        let r_s2 = r_s * r_s;
+        let sigma_t = if pass == 0 { 1.6 * cell } else { 1.3 * cell };
+        let sigma_n = if pass == 0 { 1.6 * cell } else { 0.9 * cell };
+        let max_n = if pass == 0 { 2.6 * cell } else { 1.8 * cell };
+        let inv_2st2 = 0.5 / (sigma_t * sigma_t);
+        let inv_2sn2 = 0.5 / (sigma_n * sigma_n);
+        let inv_r = 1.0 / r_s;
+        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::with_capacity(points.len() / 6);
+        for (idx, p) in points.iter().enumerate() {
+            let key = p.xyz.map(|v| (f64::from(v) * inv_r).floor() as i64);
+            grid.entry(key).or_default().push(idx as u32);
+        }
+        let next: Vec<DensePoint> = points
+            .par_iter()
+            .filter_map(|&p| {
+                let xi = p.xyz.map(f64::from);
+                let ni = unit(&p.normal.map(f64::from));
+                let key = xi.map(|v| (v * inv_r).floor() as i64);
+                let mut w_sum = 0.0_f64;
+                let mut shift_sum = 0.0_f64;
+                let mut n_sum = [0.0_f64; 3];
+                let mut inliers = 0usize;
+                for dz in -1..=1 {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let Some(bucket) = grid.get(&[key[0] + dx, key[1] + dy, key[2] + dz])
+                            else {
+                                continue;
+                            };
+                            for &j in bucket {
+                                let q = &points[j as usize];
+                                let d0 = f64::from(q.xyz[0]) - xi[0];
+                                let d1 = f64::from(q.xyz[1]) - xi[1];
+                                let d2 = f64::from(q.xyz[2]) - xi[2];
+                                let dist2 = d0 * d0 + d1 * d1 + d2 * d2;
+                                if dist2 > r_s2 {
+                                    continue;
+                                }
+                                let nj = q.normal.map(f64::from);
+                                let ncos = ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2];
+                                if ncos < 0.74 {
+                                    continue;
+                                }
+                                let delta_n = (d0 * (ni[0] + nj[0])
+                                    + d1 * (ni[1] + nj[1])
+                                    + d2 * (ni[2] + nj[2]))
+                                    / (1.0 + ncos);
+                                if delta_n.abs() > max_n {
+                                    continue;
+                                }
+                                let dt2 = (dist2 - delta_n * delta_n).max(0.0);
+                                let wt = (-dt2 * inv_2st2).exp();
+                                let wn = (-(delta_n * delta_n) * inv_2sn2).exp();
+                                let sq = f64::from(q.sigma_m);
+                                let wc = 1.0 / (sq * sq + sigma_floor2);
+                                let w = wt * wn * (ncos * ncos) * wc;
+                                w_sum += w;
+                                shift_sum += w * delta_n;
+                                n_sum[0] += w * nj[0];
+                                n_sum[1] += w * nj[1];
+                                n_sum[2] += w * nj[2];
+                                inliers += 1;
+                            }
+                        }
+                    }
+                }
+                if pass == 0 && f64::from(p.sigma_m) < 1.5 * cell && inliers < 3 {
+                    return None;
+                }
+                if inliers >= 4 && w_sum > 0.0 {
+                    let shift = (shift_sum / w_sum).clamp(-max_n, max_n);
+                    let new_xyz = [
+                        xi[0] + shift * ni[0],
+                        xi[1] + shift * ni[1],
+                        xi[2] + shift * ni[2],
+                    ];
+                    let new_n = if norm(&n_sum) > 1e-9 {
+                        unit(&n_sum).map(|v| v as f32)
+                    } else {
+                        p.normal
+                    };
+                    if validate(&new_xyz) {
+                        return Some(DensePoint {
+                            xyz: new_xyz.map(|v| v as f32),
+                            normal: new_n,
+                            ..p
+                        });
+                    }
+                }
+                Some(p)
+            })
+            .collect();
+        points = next;
+    }
+    points
+}
+
 fn fuse_specimen_cloud(
     dense_points: Vec<DensePoint>,
     verified_depths: &[Vec<f32>],
@@ -1809,7 +2522,12 @@ pub fn reconstruct_dense_with_hull(
         }
         std::array::from_fn(|k| 0.5 * (lo[k] + hi[k]))
     };
-    let mask_for = |pose: &CameraPose| packet.masks.get(pose.frame_idx).and_then(Option::as_ref);
+    let repaired_masks: Vec<Option<MaskImage>> = packet
+        .masks
+        .par_iter()
+        .map(|m| m.as_ref().map(|mask| repair_mask_holes(mask, 36)))
+        .collect();
+    let mask_for = |pose: &CameraPose| repaired_masks.get(pose.frame_idx).and_then(Option::as_ref);
     let dilated_masks: Vec<_> = registered
         .par_iter()
         .filter_map(|&pose| mask_for(pose).map(|mask| DilatedMask::new(pose, mask, 2)))
@@ -1840,7 +2558,11 @@ pub fn reconstruct_dense_with_hull(
         .collect();
     let sources: Vec<_> = (0..views.len())
         .into_par_iter()
-        .map(|i| specimen_neighbours(&views, i, hull_center))
+        .map(|i| specimen_neighbours(&views, i, hull_center, MAX_SOURCES))
+        .collect();
+    let verify_sources: Vec<_> = (0..views.len())
+        .into_par_iter()
+        .map(|i| specimen_neighbours(&views, i, hull_center, SPECIMEN_VERIFY_SOURCES))
         .collect();
     let mut maps = None;
     for level in 0..=last_level {
@@ -1870,21 +2592,38 @@ pub fn reconstruct_dense_with_hull(
         .unwrap()
         .into_par_iter()
         .enumerate()
-        .map(|(i, map)| median_filter(&views[i].levels[last_level], &map, config.median_cost_cap))
+        .map(|(i, map)| {
+            filter_depth_map(
+                &views[i].levels[last_level],
+                &sources[i],
+                &map,
+                config.median_cost_cap,
+            )
+        })
         .collect();
     let hull_tol = (hull.voxel_size_m * 2.5).max(1e-4) as f32;
     let empty_masks: [(&CameraPose, &MaskImage); 0] = [];
     let per_view: Vec<_> = (0..views.len())
         .into_par_iter()
-        .map(|i| consistent_points(&views, &sources[i], &maps, last_level, i, &empty_masks, config))
+        .map(|i| {
+            consistent_points(
+                &views,
+                &verify_sources[i],
+                &maps,
+                last_level,
+                i,
+                &empty_masks,
+                config,
+            )
+        })
         .collect();
     let mut pitches: Vec<_> = per_view
         .iter()
         .filter_map(|p| p.get(p.len() / 2).map(|t| t.1))
         .collect();
     pitches.sort_unstable_by(f64::total_cmp);
-    let cell = (pitches.get(pitches.len() / 2).copied().unwrap_or(hull.voxel_size_m) * 0.75)
-        .max(hull.voxel_size_m * 0.75)
+    let cell = (pitches.get(pitches.len() / 2).copied().unwrap_or(hull.voxel_size_m) * 0.55)
+        .max(hull.voxel_size_m * 0.42)
         .max(1e-9);
     struct VoxelAcc {
         xyz: [f64; 3],
@@ -1911,6 +2650,19 @@ pub fn reconstruct_dense_with_hull(
                 hits: 0,
                 best_cost: MAX_COST,
             });
+            if entry.hits > 0 && dot32(point.normal, entry.best_normal) < 0.35 {
+                if point.sigma_m < entry.best_sigma * 0.65 {
+                    entry.xyz = point.xyz.map(|v| w * f64::from(v));
+                    entry.normal = point.normal.map(|v| w * f64::from(v));
+                    entry.rgb = point.rgb.map(|v| w * f64::from(v));
+                    entry.best_normal = point.normal;
+                    entry.best_sigma = point.sigma_m;
+                    entry.w_sum = w;
+                    entry.hits = 1;
+                    entry.best_cost = cost;
+                }
+                continue;
+            }
             for k in 0..3 {
                 entry.xyz[k] += w * f64::from(point.xyz[k]);
                 entry.normal[k] += w * f64::from(point.normal[k]);
@@ -1930,7 +2682,7 @@ pub fn reconstruct_dense_with_hull(
     let voxel_entries: Vec<_> = voxels
         .iter()
         .filter_map(|(&key, acc)| {
-            if acc.hits < 2 && acc.best_cost > 0.24 {
+            if acc.hits < 2 && acc.best_cost > 0.28 {
                 return None;
             }
             let inv_w = 1.0 / acc.w_sum;
@@ -2033,6 +2785,9 @@ pub fn reconstruct_dense_with_hull(
             Some(point)
         })
         .collect();
+    let dense_points = consolidate_surface(dense_points, cell, 2, |xyz| {
+        dilated_silhouette_ok(xyz, &dilated_masks)
+    });
     Ok(fuse_specimen_cloud(
         dense_points,
         &verified_depths,
@@ -2094,7 +2849,18 @@ pub fn reconstruct_dense(
         .collect();
     let shared = shared_tracks(&views, model);
     let sources: Vec<_> = (0..views.len())
-        .map(|i| ranges[i].map_or_else(Vec::new, |(_, seed)| neighbours(&views, i, seed, &shared)))
+        .map(|i| {
+            ranges[i].map_or_else(Vec::new, |(_, seed)| {
+                neighbours(&views, i, seed, &shared, STANDARD_SOURCES)
+            })
+        })
+        .collect();
+    let verify_sources: Vec<_> = (0..views.len())
+        .map(|i| {
+            ranges[i].map_or_else(Vec::new, |(_, seed)| {
+                neighbours(&views, i, seed, &shared, STANDARD_VERIFY_SOURCES)
+            })
+        })
         .collect();
     let mut maps = None;
     for level in 0..=last_level {
@@ -2121,30 +2887,103 @@ pub fn reconstruct_dense(
         .unwrap()
         .into_par_iter()
         .enumerate()
-        .map(|(i, map)| median_filter(&views[i].levels[last_level], &map, config.median_cost_cap))
+        .map(|(i, map)| {
+            filter_depth_map(
+                &views[i].levels[last_level],
+                &sources[i],
+                &map,
+                config.median_cost_cap,
+            )
+        })
         .collect();
     let per_view: Vec<_> = (0..views.len())
         .into_par_iter()
-        .map(|i| consistent_points(&views, &sources[i], &maps, last_level, i, &masks, config))
+        .map(|i| {
+            consistent_points(
+                &views,
+                &verify_sources[i],
+                &maps,
+                last_level,
+                i,
+                &masks,
+                config,
+            )
+        })
         .collect();
     let mut pitches: Vec<_> = per_view
         .iter()
         .filter_map(|p| p.get(p.len() / 2).map(|t| t.1))
         .collect();
     pitches.sort_unstable_by(f64::total_cmp);
-    let cell = (pitches.get(pitches.len() / 2).copied().unwrap_or(1.0) * 0.8).max(1e-9);
-    let mut voxels = HashMap::new();
-    let mut points: Vec<DensePoint> = Vec::new();
+    let cell = (pitches.get(pitches.len() / 2).copied().unwrap_or(1.0) * 0.60).max(1e-9);
+    struct StdVoxelAcc {
+        xyz: [f64; 3],
+        normal: [f64; 3],
+        rgb: [f64; 3],
+        best_point: DensePoint,
+        w_sum: f64,
+        hits: u32,
+    }
+    let mut voxels: HashMap<[i64; 3], StdVoxelAcc> = HashMap::new();
     for (point, _, _, _, _) in per_view.into_iter().flatten() {
         let key = point.xyz.map(|v| (f64::from(v) / cell).floor() as i64);
-        let i = *voxels.entry(key).or_insert_with(|| {
-            points.push(point);
-            points.len() - 1
+        let w = 1.0 / (f64::from(point.sigma_m) * f64::from(point.sigma_m)).max(1e-12);
+        let entry = voxels.entry(key).or_insert_with(|| StdVoxelAcc {
+            xyz: [0.0; 3],
+            normal: [0.0; 3],
+            rgb: [0.0; 3],
+            best_point: point,
+            w_sum: 0.0,
+            hits: 0,
         });
-        if point.sigma_m < points[i].sigma_m {
-            points[i] = point;
+        if entry.hits > 0 && dot32(point.normal, entry.best_point.normal) < 0.35 {
+            if point.sigma_m < entry.best_point.sigma_m * 0.65 {
+                entry.xyz = point.xyz.map(|v| w * f64::from(v));
+                entry.normal = point.normal.map(|v| w * f64::from(v));
+                entry.rgb = point.rgb.map(|v| w * f64::from(v));
+                entry.best_point = point;
+                entry.w_sum = w;
+                entry.hits = 1;
+            }
+            continue;
         }
+        for k in 0..3 {
+            entry.xyz[k] += w * f64::from(point.xyz[k]);
+            entry.normal[k] += w * f64::from(point.normal[k]);
+            entry.rgb[k] += w * f64::from(point.rgb[k]);
+        }
+        if point.sigma_m < entry.best_point.sigma_m {
+            entry.best_point = point;
+        }
+        entry.w_sum += w;
+        entry.hits += 1;
     }
+    let points: Vec<DensePoint> = voxels
+        .into_values()
+        .map(|acc| {
+            let inv_w = 1.0 / acc.w_sum;
+            let xyz = acc.xyz.map(|v| (v * inv_w) as f32);
+            if !masks.is_empty() && !foreground_visible(&xyz.map(f64::from), &masks) {
+                return acc.best_point;
+            }
+            let normal = if norm(&acc.normal) > 0.3 * acc.w_sum {
+                unit(&acc.normal).map(|v| v as f32)
+            } else {
+                acc.best_point.normal
+            };
+            let rgb = acc.rgb.map(|v| (v * inv_w).round().clamp(0.0, 255.0) as u8);
+            let sigma_m = (1.0 / acc.w_sum).sqrt() as f32;
+            DensePoint {
+                xyz,
+                normal,
+                rgb,
+                sigma_m,
+            }
+        })
+        .collect();
+    let points = consolidate_surface(points, cell, 2, |xyz| {
+        masks.is_empty() || foreground_visible(xyz, &masks)
+    });
     Ok(DenseCloud {
         points,
         faces: Vec::new(),
