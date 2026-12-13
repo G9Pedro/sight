@@ -138,7 +138,6 @@ fn unavailable(st: &Stages, reason: String) -> Value {
 
 pub const MESH_FILE: &str = "mesh.glb";
 
-/// `--mesh`: a surface mesh of the output geometry, written next to it as binary glTF.
 fn surface_mesh(cloud: &DenseCloud, path: &Path) -> Result<AutoMesh, String> {
     let (mesh, kind) = if !cloud.faces.is_empty() {
         (crate::mesh::from_faces(cloud), "visual hull mesh")

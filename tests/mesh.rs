@@ -20,7 +20,6 @@ fn point(p: [f64; 3], n: [f64; 3], rgb: [u8; 3]) -> DensePoint {
     DensePoint { xyz: p.map(|v| v as f32), normal: n.map(|v| v as f32), rgb, sigma_m: 0.0 }
 }
 
-/// Noisy samples of the unit sphere, red where x > 0 and blue elsewhere.
 fn sphere_cloud(count: usize, noise: f64, seed: u64) -> Vec<DensePoint> {
     let mut rng = Rng(seed);
     (0..count)
@@ -37,7 +36,6 @@ fn sphere_cloud(count: usize, noise: f64, seed: u64) -> Vec<DensePoint> {
 
 const BOX_HALF: [f64; 3] = [1.0, 0.6, 0.4];
 
-/// A fixed rotation, so the box faces are not parallel to the reconstruction grid.
 fn box_to_world(p: [f64; 3]) -> [f64; 3] {
     let (a, b) = (0.6f64, 0.35f64);
     let q = [p[0] * a.cos() - p[1] * a.sin(), p[0] * a.sin() + p[1] * a.cos(), p[2]];
@@ -80,7 +78,6 @@ fn box_distance(p: [f32; 3]) -> f64 {
     (outside + inside).abs()
 }
 
-/// How many triangles use each undirected edge, and whether every directed edge is unique.
 fn edge_use(mesh: &Mesh) -> (HashMap<(u32, u32), u32>, bool) {
     let mut undirected: HashMap<(u32, u32), u32> = HashMap::new();
     let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
@@ -156,8 +153,6 @@ fn noisy_sphere_becomes_a_closed_outward_mesh() {
     assert_well_formed(&mesh);
     assert_closed(&mesh);
 
-    // Mesh to surface: every vertex is near the sphere. Surface to mesh: every sample has a
-    // vertex nearby. Together a Hausdorff-style bound of about one voxel.
     let errors: Vec<f64> = mesh.positions.iter().map(|p| ((p[0] as f64).powi(2) + (p[1] as f64).powi(2) + (p[2] as f64).powi(2)).sqrt() - 1.0).collect();
     let worst = errors.iter().fold(0.0f64, |m, e| m.max(e.abs()));
     let mean = errors.iter().map(|e| e.abs()).sum::<f64>() / errors.len() as f64;
@@ -193,7 +188,6 @@ fn noisy_box_is_closed_and_close_to_the_faces() {
     assert_well_formed(&mesh);
     assert_closed(&mesh);
     let worst = mesh.positions.iter().map(|p| box_distance(*p)).fold(0.0f64, f64::max);
-    // Edges and corners are rounded by the kernel; faces are much closer than that.
     assert!(worst < 1.2 * h, "worst vertex distance {worst} at voxel {h}");
     let mean = mesh.positions.iter().map(|p| box_distance(*p)).sum::<f64>() / mesh.positions.len() as f64;
     assert!(mean < 0.15 * h, "mean vertex distance {mean} at voxel {h}");
@@ -218,7 +212,6 @@ fn noisy_plane_stays_open_and_faces_its_normals() {
     assert!(edges.values().all(|&c| c <= 2), "non-manifold edge");
     let border = edges.values().filter(|&&c| c == 1).count();
     assert!(border > 20, "a sampled square must keep its border, found {border} border edges");
-    // The surface is not extended past the samples and no back side is invented.
     for p in &mesh.positions {
         assert!((p[2] as f64).abs() < 0.5 * h, "vertex {p:?} off the plane at voxel {h}");
         assert!((0..2).all(|k| (p[k] as f64) > -2.5 * h && (p[k] as f64) < 1.0 + 2.5 * h), "vertex {p:?} outside the samples");
@@ -236,7 +229,6 @@ fn noisy_plane_stays_open_and_faces_its_normals() {
 fn floaters_are_removed_and_voxel_and_depth_set_the_resolution() {
     let mut cloud = sphere_cloud(60_000, 0.003, 5);
     let mut rng = Rng(9);
-    // A speck of 200 points far from the object.
     for _ in 0..200 {
         let n = [0.0, 0.0, 1.0];
         cloud.push(point([3.0 + 0.05 * rng.unit(), 0.05 * rng.unit(), 0.001 * rng.gauss()], n, [255, 255, 255]));
@@ -280,13 +272,11 @@ fn decimation_reaches_the_target_and_keeps_the_shape() {
     }
     assert!(mesh.positions.iter().zip(&mesh.colors).filter(|(p, _)| p[0] > 0.3).all(|(_, c)| c[0] > c[2]));
 
-    // Through the options, as the CLI does it.
     let (via_options, stats) = reconstruct(&cloud, &MeshOptions { target_triangles: Some(target), ..Default::default() }).unwrap();
     assert_eq!(stats.decimated_from, Some(full.triangles.len()));
     assert_eq!(stats.triangles, via_options.triangles.len());
     assert!(via_options.triangles.len() <= target + target / 20);
 
-    // An open sheet keeps its outline.
     let mut rng = Rng(4);
     let plane: Vec<DensePoint> = (0..40_000).map(|_| point([rng.unit(), rng.unit(), 0.0], [0.0, 0.0, 1.0], [128; 3])).collect();
     let (mut sheet, _) = reconstruct(&plane, &MeshOptions::default()).unwrap();
@@ -310,7 +300,6 @@ fn f32_at(b: &[u8], at: usize) -> f32 {
     f32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-/// A minimal GLB reader: container, JSON chunk, then accessors resolved through bufferViews.
 fn parse_glb(bytes: &[u8]) -> (serde_json::Value, Vec<u8>) {
     assert_eq!(&bytes[0..4], b"glTF");
     assert_eq!(u32_at(bytes, 4), 2);
@@ -400,7 +389,6 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// A minimal binary PLY reader for the layout a mesh file must have.
 fn parse_ply_mesh(bytes: &[u8]) -> Mesh {
     let end = bytes.windows(11).position(|w| w == b"end_header\n").unwrap() + 11;
     let header = std::str::from_utf8(&bytes[..end]).unwrap();
@@ -441,7 +429,6 @@ fn ply_stl_and_obj_exports_hold_the_mesh() {
     assert_eq!(back.colors, mesh.colors);
     assert_eq!(back.triangles, mesh.triangles);
     assert!(back.normals.iter().flatten().zip(mesh.normals.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5));
-    // And through sight's own reader, the one `sight mesh` uses for its input.
     let cloud = parse_ply(&bytes).unwrap();
     assert_eq!(cloud.faces, mesh.triangles);
     assert_eq!(cloud.points.len(), mesh.positions.len());

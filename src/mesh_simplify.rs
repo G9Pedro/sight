@@ -1,9 +1,3 @@
-//! Quadric-error-metric mesh decimation (Garland-Heckbert quadrics, collapsed in threshold passes).
-//!
-//! Edges are collapsed in rounds of rising error threshold rather than from a global heap, which
-//! keeps the work linear in the triangle count. Open boundaries are held by constraint quadrics
-//! and only collapse along themselves; collapses that would flip a face or pinch the surface into
-//! a non-manifold edge are refused.
 
 use crate::mesh::Mesh;
 
@@ -83,7 +77,6 @@ struct Simplifier {
 }
 
 impl Simplifier {
-    /// Error of collapsing edge (i0, i1) and the position that attains it.
     fn edge_error(&self, i0: u32, i1: u32) -> (f64, [f64; 3]) {
         let (a, b) = (&self.verts[i0 as usize], &self.verts[i1 as usize]);
         let q = add(&a.q, &b.q);
@@ -112,8 +105,6 @@ impl Simplifier {
         unit(&cross(&sub(&p[1], &p[0]), &sub(&p[2], &p[0])))
     }
 
-    /// Would moving vertex `i0` to `p` (when collapsing it with `i1`) fold a neighbouring face?
-    /// Marks in `deleted` the faces of `i0` that the collapse removes.
     fn flipped(&self, p: &[f64; 3], i0: u32, i1: u32, deleted: &mut Vec<bool>) -> bool {
         let v0 = &self.verts[i0 as usize];
         deleted.clear();
@@ -143,8 +134,6 @@ impl Simplifier {
         false
     }
 
-    /// Number of vertices adjacent to both ends of the edge. A collapse keeps the surface
-    /// manifold only when these are exactly the apexes of the faces on the edge.
     fn common_neighbours(&mut self, i0: u32, i1: u32) -> usize {
         self.epoch += 2;
         let e = self.epoch;
@@ -204,7 +193,6 @@ impl Simplifier {
         }
     }
 
-    /// Drop deleted faces and rebuild the vertex -> face references.
     fn rebuild(&mut self) {
         self.tris.retain(|t| !t.deleted);
         for v in &mut self.verts {
@@ -245,8 +233,6 @@ impl Simplifier {
             }
         }
         self.rebuild();
-        // An edge seen from one face only is on the open boundary: flag its ends and pin them to
-        // the plane through the edge, perpendicular to that face.
         let mut seen: Vec<(u32, u32, u32)> = vec![];
         for i in 0..self.verts.len() {
             let (tstart, tcount) = (self.verts[i].tstart, self.verts[i].tcount);
@@ -358,8 +344,6 @@ impl Simplifier {
                     break;
                 }
             }
-            // Past the point where thresholds stop mattering, a pass that removes nothing means
-            // every remaining collapse is refused: stop instead of spinning.
             if removed == before && threshold > 1e3 {
                 break;
             }
@@ -368,14 +352,10 @@ impl Simplifier {
     }
 }
 
-/// Reduce `mesh` to about `target_triangles` faces by quadric-error edge collapses. Vertex colours
-/// and normals are interpolated along each collapsed edge; a mesh without normals gets smooth
-/// face-averaged ones.
 pub fn decimate(mesh: &mut Mesh, target_triangles: usize) {
     if mesh.triangles.len() <= target_triangles || mesh.positions.is_empty() {
         return;
     }
-    // Work in a centred frame with the mean edge as unit, so error thresholds are scale-free.
     let n = mesh.positions.len() as f64;
     let mut centre = [0.0f64; 3];
     for p in &mesh.positions {
@@ -418,7 +398,6 @@ pub fn decimate(mesh: &mut Mesh, target_triangles: usize) {
     mesh.triangles = s.tris.iter().map(|t| t.v).collect();
     crate::mesh::compact(mesh);
     if had_normals {
-        // Interpolated normals are renormalised; where they cancelled, fall back to the faces.
         let mut faces = Mesh { positions: mesh.positions.clone(), triangles: mesh.triangles.clone(), ..Default::default() };
         crate::mesh::compute_normals(&mut faces);
         for (n, f) in mesh.normals.iter_mut().zip(&faces.normals) {

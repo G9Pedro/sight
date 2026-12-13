@@ -1,4 +1,3 @@
-//! Mesh and point cloud files: PLY reader, and hand-written PLY, GLB, STL and OBJ mesh writers.
 
 use crate::auto_types::{write_ply, DenseCloud, DensePoint};
 use crate::mesh::Mesh;
@@ -83,8 +82,6 @@ fn color_byte(v: f64, float: bool) -> u8 {
     (if float { v * 255.0 } else { v }).round().clamp(0.0, 255.0) as u8
 }
 
-/// Read the vertices (and triangular faces, if any) of a binary little-endian or ASCII PLY.
-/// Positions are required; normals and colours are read when present (`nx ny nz`, `red green blue`).
 pub fn read_ply(path: &Path) -> Result<DenseCloud, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse_ply(&bytes).map_err(|e| format!("{}: {e}", path.display()))
@@ -238,9 +235,6 @@ fn srgb_to_linear_u16(c: u8) -> u16 {
     (l * 65535.0).round() as u16
 }
 
-/// Binary glTF 2.0: one mesh primitive with POSITION, NORMAL, COLOR_0 and 32-bit indices.
-/// COLOR_0 is linear RGBA as the specification requires (normalized unsigned short, so the
-/// sRGB source colours survive the conversion); coordinates are written as they are in the cloud.
 pub fn glb_bytes(mesh: &Mesh) -> Result<Vec<u8>, String> {
     let nv = mesh.positions.len();
     let ni = mesh.triangles.len() * 3;
@@ -328,7 +322,6 @@ pub fn write_glb(path: &Path, mesh: &Mesh) -> Result<(), String> {
     f.write_all(&bytes).and_then(|_| f.flush()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Binary STL: per-facet normal and three vertices; STL carries no colour.
 pub fn stl_bytes(mesh: &Mesh) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(84 + mesh.triangles.len() * 50);
     let mut header = [b' '; 80];
@@ -361,7 +354,6 @@ pub fn write_stl(path: &Path, mesh: &Mesh) -> Result<(), String> {
     f.write_all(&stl_bytes(mesh)).and_then(|_| f.flush()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Wavefront OBJ with per-vertex normals and the common `v x y z r g b` colour extension.
 pub fn write_obj(path: &Path, mesh: &Mesh) -> Result<(), String> {
     let mut f = create(path)?;
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -380,7 +372,6 @@ pub fn write_obj(path: &Path, mesh: &Mesh) -> Result<(), String> {
     f.flush().map_err(io)
 }
 
-/// Binary PLY mesh in the same vertex layout as `dense.ply`, with a face element.
 pub fn write_ply_mesh(path: &Path, mesh: &Mesh) -> Result<(), String> {
     let points: Vec<DensePoint> = (0..mesh.positions.len()).map(|i| DensePoint { xyz: mesh.positions[i], normal: normal_of(mesh, i), rgb: mesh.colors.get(i).copied().unwrap_or([200; 3]), sigma_m: 0.0 }).collect();
     write_ply(path, &points, &mesh.triangles)
@@ -396,7 +387,6 @@ pub fn format_of(path: &Path) -> Result<&'static str, String> {
     }
 }
 
-/// Write `mesh` in the format its extension names; returns that format.
 pub fn write_mesh(path: &Path, mesh: &Mesh) -> Result<&'static str, String> {
     let format = format_of(path)?;
     match format {

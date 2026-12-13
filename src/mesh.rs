@@ -1,17 +1,3 @@
-//! Surface reconstruction: oriented coloured point cloud -> coloured triangle mesh.
-//!
-//! Method: an implicit signed distance `f(x) = sum w_i n_i.(x - p_i) / sum w_i` (compactly
-//! supported moving least squares over the oriented points) is sampled on a sparse voxel grid.
-//! The grid is never held in memory: space is cut into 16^3 blocks, each block gathers the points
-//! of its 27-neighbourhood, evaluates its corners and is contoured at once with surface nets
-//! (one vertex per sign-changing cell, one quad per sign-changing edge). Only cells whose eight
-//! corners are all within reach of points are contoured, so unobserved regions stay open, and
-//! faces whose point support is too thin for the voxel size are trimmed.
-//!
-//! Resolution adapts to the cloud: the finest voxel is set from the density of the densest part,
-//! and the same contouring is repeated at 2x, 4x, ... the voxel. Each coarser level only fills in
-//! where no finer level had the density to hold a surface, so a dense subject keeps its detail
-//! while sparse surroundings become a coarse surface instead of speckle.
 
 use crate::auto_types::{DenseCloud, DensePoint};
 use rayon::prelude::*;
@@ -32,20 +18,12 @@ pub struct Mesh {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshOptions {
-    /// Finest voxel edge in cloud units. Wins over `depth`.
     pub voxel: Option<f64>,
-    /// Finest voxel edge = longest side of the robust bounding box / 2^depth.
     pub depth: Option<u32>,
-    /// Automatic resolution: the finest voxel is the one at which the densest quarter of the
-    /// points share their voxel with at least this many points.
     pub points_per_voxel: f64,
-    /// Resolution levels: level k contours at voxel * 2^k where finer levels lack density.
     pub levels: u32,
-    /// A face needs this many points per voxel-sized patch of surface, or it is trimmed.
     pub min_density: f64,
-    /// Connected components with fewer triangles than this are removed as floaters.
     pub min_component: usize,
-    /// Quadric decimation target; `None` keeps the contoured mesh.
     pub target_triangles: Option<usize>,
 }
 
@@ -112,22 +90,13 @@ const MARGIN_CELLS: f32 = 32.0;
 const MAX_GRID: f64 = 1_000_000.0;
 const KERNEL_R2: f32 = 4.0;
 const MIN_WEIGHT: f32 = 1e-6;
-/// Kernel mass a vertex collects per unit of surface density (points per voxel^2): the integral
-/// of the kernel over the surface, less the usual offset of the nearest corner from the surface.
 const SUPPORT_PER_DENSITY: f32 = 3.77;
-/// A coarse vertex this close (in its own voxels) to a finer level's surface is already covered.
 const COVER_RADIUS: f32 = 0.6;
-/// Hysteresis of the support trim: weak faces reach down to this fraction of the floor, and a
-/// connected patch of them survives up to `WEAK_PATCH` faces.
 const WEAK_SUPPORT: f32 = 0.2;
 const WEAK_PATCH: u32 = 96;
-/// Border loops up to this many edges are closed as pinholes.
 const PINHOLE_EDGES: usize = 12;
-/// A vertex further than this (in voxels, along the surface) from the centroid of the samples
-/// under its kernel lies beyond the edge of the data and is trimmed.
 const EDGE_REACH: f32 = 1.0;
 
-/// An oriented, coloured, weighted sample. `p` is in finest-voxel units from the cloud minimum.
 #[derive(Clone, Copy)]
 struct Splat {
     p: [f32; 3],
@@ -149,7 +118,6 @@ fn percentile(values: &mut [f32], q: f64) -> f32 {
     *values.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
 }
 
-/// Robust box (0.5 .. 99.5 percentile per axis) of the cloud; far speckle does not stretch it.
 fn robust_box(points: &[DensePoint], valid: &[u32]) -> ([f64; 3], [f64; 3]) {
     let step = (valid.len() / 400_000).max(1);
     let mut lo = [0.0; 3];
@@ -162,7 +130,6 @@ fn robust_box(points: &[DensePoint], valid: &[u32]) -> ([f64; 3], [f64; 3]) {
     (lo, hi)
 }
 
-/// For voxel edge `h`: how many points share a voxel with the point at quantile `q` of that count.
 fn voxel_occupancy(rel: &[[f32; 3]], h: f64, q: f64) -> f64 {
     let inv = 1.0 / h;
     let mut keys: Vec<u64> = rel.par_iter().map(|p| pack((p[0] as f64 * inv) as i32, (p[1] as f64 * inv) as i32, (p[2] as f64 * inv) as i32)).collect();
@@ -187,7 +154,6 @@ fn voxel_occupancy(rel: &[[f32; 3]], h: f64, q: f64) -> f64 {
     1.0
 }
 
-/// The voxel at which the densest quarter of the points reach `target` points per voxel.
 fn auto_voxel(rel: &[[f32; 3]], longest: f64, target: f64) -> f64 {
     let mut h = longest / 256.0;
     for _ in 0..8 {
@@ -200,8 +166,6 @@ fn auto_voxel(rel: &[[f32; 3]], longest: f64, target: f64) -> f64 {
     h
 }
 
-/// Merge samples that fall in the same cell of edge `cell` and face the same way (dominant
-/// normal axis and sign), so the two faces of a thin wall are never averaged together.
 fn aggregate(samples: &[Splat], cell: f32) -> Vec<Splat> {
     let inv = 1.0 / cell;
     let mut order: Vec<(u64, u32)> = samples
@@ -302,9 +266,6 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
-/// Splat the points around one block onto its corner lattice, then contour it with surface nets.
-/// Every sum runs over the same points in the same order whichever block evaluates a corner, so
-/// values on shared corners, and therefore vertices of shared cells, agree bit for bit.
 fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch) -> BlockOut {
     let mut out = BlockOut::default();
     let org = [(block[0] * B) as f32, (block[1] * B) as f32, (block[2] * B) as f32];
@@ -413,13 +374,10 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
                     n += 1.0;
                 }
                 let local = [cx as f32 - 1.0, cy as f32 - 1.0, cz as f32 - 1.0];
-                // Outward normal: the gradient of the signed distance across the cell.
                 let g = [f[1] - f[0] + f[3] - f[2] + f[5] - f[4] + f[7] - f[6], f[2] - f[0] + f[3] - f[1] + f[6] - f[4] + f[7] - f[5], f[4] - f[0] + f[5] - f[1] + f[6] - f[2] + f[7] - f[3]];
                 let gl = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
                 let normal = if gl > 0.0 { [g[0] / gl, g[1] / gl, g[2] / gl] } else { [0.0, 0.0, 1.0] };
                 s.vnrm.push(normal);
-                // Where the samples that carry this vertex all lie to one side of it, the surface
-                // is being extrapolated past the edge of the data: no support.
                 let mut lean = [-pos[0] / n, -pos[1] / n, -pos[2] / n];
                 for (k, &o) in corner_offsets.iter().enumerate() {
                     let w = s.w[base + o];
@@ -453,8 +411,6 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
             }
         }
     }
-    // Owned edges start at corners 0..B-1 (array index 1..=B); the four cells round an edge along
-    // axis `a` are offset by 0 or -1 along the two other axes `u`, `v` with a = u x v.
     for z in 1..=B as usize {
         for y in 1..=B as usize {
             for x in 1..=B as usize {
@@ -519,8 +475,6 @@ fn find_root(parent: &mut [u32], mut i: u32) -> u32 {
     i
 }
 
-/// Drop connected components with fewer than `min_triangles` faces; the largest always stays.
-/// Returns the number of triangles removed.
 pub fn remove_small_components(triangles: &mut Vec<[u32; 3]>, vertex_count: usize, min_triangles: usize) -> usize {
     let mut parent: Vec<u32> = (0..vertex_count as u32).collect();
     for t in triangles.iter() {
@@ -544,7 +498,6 @@ pub fn remove_small_components(triangles: &mut Vec<[u32; 3]>, vertex_count: usiz
     before - triangles.len()
 }
 
-/// Remove vertices no triangle uses and renumber.
 pub fn compact(mesh: &mut Mesh) {
     let mut remap = vec![u32::MAX; mesh.positions.len()];
     let mut next = 0u32;
@@ -579,8 +532,6 @@ pub fn compact(mesh: &mut Mesh) {
     }
 }
 
-/// Smooth per-vertex normals: face normals weighted by face area, pointing out of the
-/// counter-clockwise side.
 pub fn compute_normals(mesh: &mut Mesh) {
     let mut acc = vec![[0.0f64; 3]; mesh.positions.len()];
     for t in &mesh.triangles {
@@ -607,22 +558,15 @@ pub fn compute_normals(mesh: &mut Mesh) {
         .collect();
 }
 
-/// Reconstruct a triangle mesh from oriented points. Points without a finite position or a usable
-/// normal are skipped; `sigma_m`, when present, down-weights uncertain points.
 struct LevelSurface {
-    /// Vertex positions in finest-voxel units from the cloud minimum.
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     colors: Vec<[u8; 3]>,
     triangles: Vec<[u32; 3]>,
 }
 
-/// Contour `samples` at a voxel of `scale` finest voxels: bucket them into blocks, drop the ones
-/// too isolated to hold a surface at this scale, contour every block, weld, trim and clean.
 fn contour_level(samples: &[Splat], scale: f32, opt: &MeshOptions, stats: &mut LevelStats) -> LevelSurface {
     let inv = 1.0 / scale;
-    // Sort by block, then by the 4-voxel cell inside the block; the weight of a 4-voxel cell
-    // tells whether its samples are part of a surface this level can resolve.
     let mut order: Vec<(u64, u8, u32)> = samples
         .par_iter()
         .enumerate()
@@ -686,8 +630,6 @@ fn contour_level(samples: &[Splat], scale: f32, opt: &MeshOptions, stats: &mut L
     verts.par_sort_unstable_by_key(|v| v.key);
     let keys: Vec<u64> = verts.iter().map(|v| v.key).collect();
     let floor = opt.min_density as f32 * SUPPORT_PER_DENSITY;
-    // Trim with hysteresis: faces on well-supported vertices stay; a patch of weakly supported
-    // faces stays only when it is small, i.e. a pinhole in a surface rather than a sparse region.
     let low = floor * WEAK_SUPPORT;
     let index = |key: u64| keys.binary_search(&key).ok().filter(|&i| verts[i].support >= low);
     let mut triangles: Vec<[u32; 3]> = tri_keys.par_iter().filter_map(|t| Some([index(t[0])? as u32, index(t[1])? as u32, index(t[2])? as u32])).collect();
@@ -717,16 +659,11 @@ fn contour_level(samples: &[Splat], scale: f32, opt: &MeshOptions, stats: &mut L
     surface
 }
 
-/// Close border loops of at most `PINHOLE_EDGES` edges with a fan around their centroid: a cell
-/// the contouring skipped at a sharp corner, or one the trim took out of an otherwise sound
-/// surface. Larger openings are unobserved surface and stay open. Returns the loops closed.
 fn fill_pinholes(surface: &mut LevelSurface) -> usize {
     let mut edges: Vec<u64> = surface.triangles.par_iter().flat_map_iter(|t| (0..3).map(move |k| ((t[k] as u64) << 32) | t[(k + 1) % 3] as u64)).collect();
     edges.par_sort_unstable();
     let border: Vec<u64> = edges.par_iter().copied().filter(|&e| edges.binary_search(&((e << 32) | (e >> 32))).is_err()).collect();
     drop(edges);
-    // Follow each border edge to the one leaving its end vertex; a vertex with two ways out is
-    // a pinch, and loops through it are left alone.
     let mut next: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(border.len());
     let mut pinched: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for &e in &border {
@@ -770,7 +707,6 @@ fn fill_pinholes(surface: &mut LevelSurface) -> usize {
         surface.positions.push(pos);
         surface.normals.push(if l > 1e-6 { [nrm[0] / l, nrm[1] / l, nrm[2] / l] } else { surface.normals[ring[0] as usize] });
         surface.colors.push(rgb.map(|c| c.round() as u8));
-        // The border runs with its triangles, so the fan runs against it.
         for i in 0..ring.len() {
             surface.triangles.push([ring[(i + 1) % ring.len()], ring[i], centre]);
         }
@@ -779,8 +715,6 @@ fn fill_pinholes(surface: &mut LevelSurface) -> usize {
     filled
 }
 
-/// Remove from `surface` the faces whose three vertices all lie within `radius` of a vertex in
-/// `finer`: that part of space already has a surface at a better resolution.
 fn remove_covered(surface: &mut LevelSurface, finer: &[[f32; 3]], scale: f32) -> usize {
     if finer.is_empty() || surface.triangles.is_empty() {
         return 0;
@@ -820,8 +754,6 @@ fn remove_covered(surface: &mut LevelSurface, finer: &[[f32; 3]], scale: f32) ->
             false
         })
         .collect();
-    // Erode by one ring: a face goes only when its vertices and all their neighbours are covered,
-    // so this level laps under the edge of the finer one instead of leaving a crack.
     let mut deep = covered.clone();
     for t in &surface.triangles {
         if !t.iter().all(|&v| covered[v as usize]) {
@@ -835,8 +767,6 @@ fn remove_covered(surface: &mut LevelSurface, finer: &[[f32; 3]], scale: f32) ->
     before - surface.triangles.len()
 }
 
-/// Reconstruct a triangle mesh from oriented points. Points without a finite position or a usable
-/// normal are skipped; `sigma_m`, when present, down-weights uncertain points.
 pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, MeshStats), String> {
     let t0 = Instant::now();
     let mut stats = MeshStats { points: points.len(), ..Default::default() };
@@ -856,7 +786,6 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
     if !(longest > 0.0) || !longest.is_finite() {
         return Err("surface reconstruction: the cloud has no extent".into());
     }
-    // Points far outside the robust box are distant speckle; they could only become floaters.
     let reach = 2.0 * longest;
     let inside: Vec<u32> = valid.into_par_iter().filter(|&i| (0..3).all(|k| (points[i as usize].xyz[k] as f64) >= lo[k] - reach && (points[i as usize].xyz[k] as f64) <= hi[k] + reach)).collect();
     let mut min = [f64::INFINITY; 3];
@@ -904,7 +833,6 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
     let mut scale = 1.0f32;
     for level in 0..opt.levels.clamp(1, 12) {
         if level > 0 {
-            // Coarser levels see the cloud averaged to half their voxel.
             samples = aggregate(&samples, scale * 0.5);
         }
         let mut ls = LevelStats { voxel: h * scale as f64, ..Default::default() };
@@ -943,7 +871,6 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
     Ok((mesh, stats))
 }
 
-/// The mesh of a cloud that already carries faces (the visual hull), with smooth normals.
 pub fn from_faces(cloud: &DenseCloud) -> Mesh {
     let n = cloud.points.len() as u32;
     let mut mesh = Mesh {
@@ -983,7 +910,6 @@ pub fn options_from_flags(flags: &indexmap::IndexMap<String, Option<String>>) ->
     Ok(opt)
 }
 
-/// `sight mesh <cloud.ply> --out <mesh.glb|.ply|.stl|.obj>`
 pub fn run_cli(input: &str, flags: &indexmap::IndexMap<String, Option<String>>) -> Result<Value, String> {
     let out = flags.get("out").and_then(|v| v.as_deref()).ok_or("sight mesh: give --out <mesh.glb|.ply|.stl|.obj>")?;
     let opt = options_from_flags(flags)?;
