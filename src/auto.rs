@@ -159,6 +159,8 @@ fn surface_mesh(cloud: &DenseCloud, path: &Path) -> Result<AutoMesh, String> {
     Ok(AutoMesh { path: MESH_FILE.into(), kind: kind.into(), vertices: mesh.positions.len(), triangles: mesh.triangles.len() })
 }
 
+const OUTLINE_WARNING: &str = "Too little photo overlap to solve the cameras from surface detail, so they were estimated from the object's outline first. They can be badly wrong even when silhouetteIou is high. Add overlapping photos, or check a known dimension.";
+
 pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
     packet.full_optical && matches!(model.frame, FrameKind::ArbitraryScale)
 }
@@ -177,6 +179,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         }
         None => None,
     };
+    let outline_start = sparse.is_none();
     let mut model = match sparse {
         Some(mut m) => {
             let r = st.time("ba", || crate::ba::bundle_adjust(&packet, &mut m));
@@ -217,6 +220,9 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         };
         (None, dense)
     };
+    if outline_start && hull.is_some() {
+        st.warnings.push(OUTLINE_WARNING.into());
+    }
     let cams = cameras(&model);
     if cams.is_empty() {
         return Err(format!("no camera registered from {} frames", packet.frames.len()));
