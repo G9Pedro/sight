@@ -5,7 +5,7 @@ use crate::geom::{add, cross, dot, lm_small, mul3, mv3, norm, rodrigues, sub, tr
 use crate::hull::MaskField;
 use crate::linalg::{chol_solve, chol_solve_lower, cholesky_lower_inplace, cholesky_ridged, solve_small, Mat};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -692,7 +692,7 @@ fn pair_msac_score(
 
 fn feature_reproj_stats(
     poses: &[CameraPose],
-    raw_pairs: &HashMap<(usize, usize), Vec<(V2, V2)>>,
+    raw_pairs: &BTreeMap<(usize, usize), Vec<(V2, V2)>>,
     obj_center: &V3,
     hull_radius: f64,
     min_depth: f64,
@@ -859,7 +859,7 @@ fn pairwise_zncc_zbuf(
     let (w, h) = (gray_a.w, gray_a.h);
     let gw = w.div_ceil(2);
     let gh = h.div_ceil(2);
-    let mut zb: HashMap<usize, (f64, usize, f64, f64)> = HashMap::new();
+    let mut zb: BTreeMap<usize, (f64, usize, f64, f64)> = BTreeMap::new();
     for (idx, (p, n)) in surf_pts.iter().enumerate() {
         let vd = unit(&sub(center_a, p));
         if dot(n, &vd) <= 0.12 {
@@ -1335,7 +1335,7 @@ fn build_clean_tracks(
         }
     }
 
-    let mut groups: HashMap<usize, Vec<(usize, u8, u32)>> = HashMap::new();
+    let mut groups: BTreeMap<usize, Vec<(usize, u8, u32)>> = BTreeMap::new();
     for id in 0..id_to_key.len() {
         let r = uf_find_id(&mut parent, id);
         groups.entry(r).or_default().push(id_to_key[id]);
@@ -1729,29 +1729,28 @@ fn eval_ba_cost(
     let feat_cost: Option<f64> = tracks
         .par_iter()
         .enumerate()
-        .try_fold(
-            || 0.0_f64,
-            |mut acc, (j, tr)| {
-                let x = &xs[j];
-                for (oi, &(v, _, uv)) in tr.obs.iter().enumerate() {
-                    let ow = tr.weights.get(oi).copied().unwrap_or(1.0);
-                    let p0 = &poses0[v];
-                    let rx = mv3(&rs[v], x);
-                    let xc = [rx[0] + ts[v][0], rx[1] + ts[v][1], rx[2] + ts[v][2]];
-                    if !(xc[2] > 1e-4) {
-                        return None;
-                    }
-                    let xn = xc[0] / xc[2];
-                    let yn = xc[1] / xc[2];
-                    let d = p0.distort_normalized(xn, yn);
-                    let du = p0.focal * d[0] + p0.cx - uv[0];
-                    let dv = p0.fy() * d[1] + p0.cy - uv[1];
-                    acc += ow * loss.cost_w(du * du + dv * dv).0;
+        .map(|(j, tr)| {
+            let mut acc = 0.0_f64;
+            let x = &xs[j];
+            for (oi, &(v, _, uv)) in tr.obs.iter().enumerate() {
+                let ow = tr.weights.get(oi).copied().unwrap_or(1.0);
+                let p0 = &poses0[v];
+                let rx = mv3(&rs[v], x);
+                let xc = [rx[0] + ts[v][0], rx[1] + ts[v][1], rx[2] + ts[v][2]];
+                if !(xc[2] > 1e-4) {
+                    return None;
                 }
-                Some(acc)
-            },
-        )
-        .try_reduce(|| 0.0_f64, |a, b| Some(a + b));
+                let xn = xc[0] / xc[2];
+                let yn = xc[1] / xc[2];
+                let d = p0.distort_normalized(xn, yn);
+                let du = p0.focal * d[0] + p0.cx - uv[0];
+                let dv = p0.fy() * d[1] + p0.cy - uv[1];
+                acc += ow * loss.cost_w(du * du + dv * dv).0;
+            }
+            Some(acc)
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|costs| costs.into_iter().sum());
     let mut cost = feat_cost?;
     let deg1 = 1.0_f64.to_radians();
     let sil_loss = LossKind::Huber(2.0);
@@ -2526,7 +2525,7 @@ pub fn refine_silhouette_poses_with_recarve(
         })
         .collect();
 
-    let mut raw_pairs: HashMap<(usize, usize), Vec<(V2, V2)>> = HashMap::with_capacity(matched_all.len());
+    let mut raw_pairs: BTreeMap<(usize, usize), Vec<(V2, V2)>> = BTreeMap::new();
     let mut idx_pairs: Vec<(usize, usize, Vec<(u8, u32, u32)>)> = Vec::with_capacity(matched_all.len());
     for ((a, b), coords, idxs) in matched_all {
         raw_pairs.insert((a, b), coords);

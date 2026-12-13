@@ -211,7 +211,9 @@ pub fn laplacian_variance(gray: &[f32], w: usize, h: usize) -> f64 {
             }
             (s, s2, (w - 2) as f64)
         })
-        .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        .collect::<Vec<_>>()
+        .into_iter()
+        .fold((0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
     if n <= 0.0 {
         return 0.0;
     }

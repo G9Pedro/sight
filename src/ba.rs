@@ -6,6 +6,7 @@ use rayon::prelude::*;
 pub const LENS_PARAMS: usize = 7;
 const LENS_FULL: usize = 8;
 const BEHIND_PENALTY: f64 = 1e4;
+const BA_CHUNKS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct BaCamera {
@@ -478,7 +479,9 @@ fn total_cost_weighted(p: &BaProblem, loss: RobustLoss, weights: Option<&[f64]>)
                 None => (ow * BEHIND_PENALTY * s2, 0.0, 0.0),
             }
         })
-        .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        .collect::<Vec<_>>()
+        .into_iter()
+        .fold((0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
     (c + prior_cost(p), if n > 0.0 { (sq / n).sqrt() } else { 0.0 })
 }
 
@@ -623,8 +626,7 @@ fn linearize_system(
     let nl = p.lenses.len();
     let np = p.points.len();
     let nf = lay.n_free;
-    let threads = rayon::current_num_threads().max(1);
-    let chunk = np.div_ceil(threads).max(1);
+    let chunk = np.div_ceil(BA_CHUNKS).max(1);
 
     struct ChunkOut {
         start: usize,
@@ -832,8 +834,7 @@ fn linearize_system(
 fn build_dense_schur(p: &BaProblem, lay: &CompactLayout, lin: &LinearizedSystem, lambda: f64) -> (Vec<f64>, Vec<f64>) {
     let nf = lay.n_free;
     let np = lin.points.len();
-    let threads = rayon::current_num_threads().max(1);
-    let chunk = np.div_ceil(threads).max(1);
+    let chunk = np.div_ceil(BA_CHUNKS).max(1);
 
     let parts: Vec<(Vec<f64>, Vec<f64>)> = lin
         .points

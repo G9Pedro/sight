@@ -1,5 +1,5 @@
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub struct Mat {
@@ -166,7 +166,7 @@ pub struct SparseBlockSym {
     pub block_off: Vec<usize>,
     pub block_dim: Vec<usize>,
     pub n: usize,
-    pub blocks: HashMap<(usize, usize), Vec<f64>>,
+    pub blocks: BTreeMap<(usize, usize), Vec<f64>>,
 }
 
 impl SparseBlockSym {
@@ -181,7 +181,7 @@ impl SparseBlockSym {
             block_off,
             block_dim: dims.to_vec(),
             n: off,
-            blocks: HashMap::new(),
+            blocks: BTreeMap::new(),
         }
     }
 

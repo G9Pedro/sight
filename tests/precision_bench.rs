@@ -256,6 +256,44 @@ fn sparse_schur_ba_recovers_full_8param_brown_conrady_lens_and_poses() {
 }
 
 #[test]
+fn bundle_adjustment_is_bit_identical_across_thread_counts() {
+    let mut rng = Rng::new(877);
+    let lens = [520.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0];
+    let mut prob = BaProblem::default();
+    prob.lenses.push(ba::self_calibration_lens_with_diversity(lens, 640.0, 480.0, 10, 1.5));
+    for i in 0..10 {
+        let a = i as f64 * 0.2 - 0.9;
+        let (r, t) = look_at([4.0 * a.sin(), -4.0 * a.cos(), 0.4 * a], [0.0; 3]);
+        prob.cameras.push(BaCamera { r, t, lens: 0, fixed: false, fixed_t: [false; 3] });
+    }
+    for _ in 0..600 {
+        let x = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
+        for cam in 0..prob.cameras.len() {
+            let pose = &prob.cameras[cam];
+            let Some(q) = ba::project_px(&pose.r, &pose.t, &lens, &x) else { continue };
+            prob.obs.push(BaObs { cam, point: prob.points.len(), px: [q[0] + 0.4 * rng.gauss(), q[1] + 0.4 * rng.gauss()] });
+        }
+        prob.points.push(x.map(|v| v + rng.range(-0.03, 0.03)));
+    }
+    ba::fix_gauge(&mut prob, 0);
+    let solve = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut p = prob.clone();
+            let summary = ba::solve_robust(&mut p, &BaOptions { max_iters: 12, huber_px: 0.8, rel_tol: 1e-12 }, RobustLoss::Huber(0.8));
+            let mut bits = vec![summary.final_cost.to_bits(), summary.final_rms_px.to_bits()];
+            bits.extend(p.points.iter().flatten().map(|v| v.to_bits()));
+            bits.extend(p.cameras.iter().flat_map(|c| c.r.iter().chain(&c.t)).map(|v| v.to_bits()));
+            bits
+        })
+    };
+    let single = solve(1);
+    for threads in [2, 7, 8, 8, 8] {
+        assert!(solve(threads) == single, "{threads} threads changed the result");
+    }
+}
+
+#[test]
 fn so3_rotation_averaging_recovers_loop_consistent_rotations() {
     let mut rng = Rng::new(901);
     let n = 12usize;
