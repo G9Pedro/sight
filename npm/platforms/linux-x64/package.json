@@ -1,6 +1,6 @@
 {
-  "name": "@sight-cli/linux-x64",
-  "version": "0.1.0",
+  "name": "sight-cli-linux-x64",
+  "version": "0.1.1",
   "description": "Prebuilt sight native binary for Linux x64 (glibc)",
   "license": "MIT",
   "repository": {

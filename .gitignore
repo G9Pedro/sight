@@ -1,4 +1,7 @@
 target/
+/artifacts/
+/release-assets/
+/rendered/
 bin/native/
 *.tgz
 .DS_Store

@@ -3,7 +3,7 @@
 # Submit the rendered copy from the release-metadata artifact.
 
 PackageIdentifier: SightCLI.Sight
-PackageVersion: 0.1.0
+PackageVersion: 0.1.1
 PackageLocale: en-US
 Publisher: sight-cli
 PublisherUrl: https://github.com/G9Pedro/sight
@@ -22,7 +22,7 @@ Tags:
   - reconstruction
   - cli
   - rust
-ReleaseNotesUrl: https://github.com/G9Pedro/sight/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/G9Pedro/sight/releases/tag/v0.1.1
 Installers:
   - Architecture: x64
     InstallerType: zip
@@ -32,7 +32,7 @@ Installers:
         PortableCommandAlias: sight
     Commands:
       - sight
-    InstallerUrl: https://github.com/G9Pedro/sight/releases/download/v0.1.0/sight-v0.1.0-x86_64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/G9Pedro/sight/releases/download/v0.1.1/sight-v0.1.1-x86_64-pc-windows-msvc.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: singleton
 ManifestVersion: 1.6.0
