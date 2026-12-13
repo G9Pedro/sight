@@ -70,7 +70,13 @@ JSON is already a scene.
   sight eval-points <case.json>                        measure a points file case blind
   sight auto --input <dir> --out <dir>                 automatic reconstruction pipeline
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
-        [--video <file>] [--max-frames N]
+        [--video <file>] [--max-frames N] [--mesh]
+  sight mesh <cloud.ply> --out <mesh.glb|.ply|.stl|.obj>   surface mesh from an oriented coloured point cloud
+        [--voxel SIZE | --depth N] [--target-tris N]   (x y z nx ny nz + rgb, as dense.ply): resolution from point
+        [--density N] [--trim N] [--levels N]          density unless given (--density points per voxel); faces
+        [--min-component N]                            under --trim points per voxel go, so unobserved regions stay
+                                                       open; --levels coarser passes cover sparse areas; components
+                                                       under --min-component triangles are dropped as floaters
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
@@ -152,7 +158,7 @@ pub struct Args {
     pub pos: Vec<String>,
     pub flags: IndexMap<String, Option<String>>,
 }
-const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d", "embed-image"];
+const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d", "embed-image", "mesh"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
     let mut flags = IndexMap::new();
@@ -708,6 +714,7 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             solve_and_save(&ctx, &path, &mut sc, Some(format!("batch of {n}")))?
         }
         "auto" => crate::auto::run(&crate::auto::parse_args(&a.flags)?)?,
+        "mesh" => crate::mesh::run_cli(a.need(1, "cloud .ply")?, &a.flags)?,
         "eval" => crate::eval::run(&a.pos[1..], &ctx.priors)?,
         "eval-points" => crate::eval::points_case(a.need(1, "case file")?, &ctx.priors)?,
         "import" => {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const RESULT_FILE: &str = "result.json";
+const MESH_TARGET_TRIANGLES: usize = 1_000_000;
 
 pub fn parse_args(flags: &indexmap::IndexMap<String, Option<String>>) -> Result<AutoArgs, String> {
     let path = |k: &str| flags.get(k).and_then(|v| v.as_deref()).map(PathBuf::from);
@@ -18,7 +19,7 @@ pub fn parse_args(flags: &indexmap::IndexMap<String, Option<String>>) -> Result<
         Some(s) => Some(s.parse::<usize>().map_err(|_| format!("--max-frames \"{s}\" is not a count"))?),
         None => None,
     };
-    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames })
+    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames, mesh: flags.contains_key("mesh") })
 }
 
 struct Stages {
@@ -135,6 +136,20 @@ fn unavailable(st: &Stages, reason: String) -> Value {
     serde_json::to_value(u).unwrap_or_else(|_| json!({ "status": "unavailable", "reason": "serialization failed" }))
 }
 
+pub const MESH_FILE: &str = "mesh.glb";
+
+/// `--mesh`: a surface mesh of the output geometry, written next to it as binary glTF.
+fn surface_mesh(cloud: &DenseCloud, path: &Path) -> Result<AutoMesh, String> {
+    let (mesh, kind) = if !cloud.faces.is_empty() {
+        (crate::mesh::from_faces(cloud), "visual hull mesh")
+    } else {
+        let opt = crate::mesh::MeshOptions { target_triangles: Some(MESH_TARGET_TRIANGLES), ..Default::default() };
+        (crate::mesh::reconstruct(&cloud.points, &opt)?.0, "surface mesh")
+    };
+    crate::mesh::write_glb(path, &mesh)?;
+    Ok(AutoMesh { path: MESH_FILE.into(), kind: kind.into(), vertices: mesh.positions.len(), triangles: mesh.triangles.len() })
+}
+
 pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
     packet.full_optical && matches!(model.frame, FrameKind::ArbitraryScale)
 }
@@ -224,6 +239,12 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         let r = st.time("write", || write_ply(&args.out.join(name), &cloud.points, &cloud.faces));
         st.soft("geometry", r).map(|_| AutoGeometry { path: name.into(), kind: geometry_kind.into() })
     };
+    let mesh = if args.mesh && geometry.is_some() {
+        let r = st.time("mesh", || surface_mesh(&cloud, &args.out.join(MESH_FILE)));
+        st.soft("mesh", r)
+    } else {
+        None
+    };
     let (elements, dimensions) = measured.unwrap_or_default();
     let elements = clean_elements(elements);
     let dimensions = if specimen { vec![] } else { clean_dimensions(dimensions) };
@@ -237,6 +258,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         elements: (!elements.is_empty()).then_some(elements),
         measurement_protocol: (specimen && geometry.is_some()).then(|| "specimen-envelope".to_string()),
         geometry,
+        mesh,
         cost: Some(st.cost()),
         full_optical: Some(packet.full_optical),
         binary_sha256: None,
@@ -276,6 +298,7 @@ pub fn run(args: &AutoArgs) -> Result<Value, String> {
         "frame": out.get("frame"),
         "cameras": out.get("cameras").and_then(Value::as_array).map(|a| a.len()),
         "geometry": out.get("geometry"),
+        "mesh": out.get("mesh"),
         "status": out.get("status"),
         "reason": out.get("reason"),
         "wallSeconds": out["cost"]["wallSeconds"],

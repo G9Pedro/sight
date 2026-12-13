@@ -13,6 +13,7 @@ pub struct AutoArgs {
     pub intrinsics: Option<PathBuf>,
     pub video: Option<PathBuf>,
     pub max_frames: Option<usize>,
+    pub mesh: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -335,6 +336,15 @@ pub struct AutoGeometry {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AutoMesh {
+    pub path: String,
+    pub kind: String,
+    pub vertices: usize,
+    pub triangles: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AutoCost {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wall_seconds: Option<f64>,
@@ -360,6 +370,8 @@ pub struct AutoResult {
     pub elements: Option<Vec<AutoElement>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry: Option<AutoGeometry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<AutoMesh>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<AutoCost>,
     #[serde(skip_serializing_if = "Option::is_none")]
