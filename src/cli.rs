@@ -72,6 +72,7 @@ JSON is already a scene.
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
         [--video <file|dir|url> ...] [--max-frames N] [--video-height PX] [--mesh] [--cad]
         [--quality draft|standard|high|ultra]          dense width and view count (standard)
+        [--tiles]                                      also write <out>/tiles, a streamable tile set
   sight mesh <cloud.ply> --out <mesh.glb|.ply|.stl|.obj>   surface mesh from an oriented coloured point cloud
         [--voxel SIZE | --depth N] [--target-tris N]   (x y z nx ny nz + rgb, as dense.ply): resolution from point
         [--density N] [--trim N] [--levels N]          density unless given (--density points per voxel); faces
@@ -82,6 +83,8 @@ JSON is already a scene.
         [--step] [--dxf] [--ply]                       uncertainties, relationships and dimensions in cad.json
         [--section axis=value ...]                     (docs/cad-json.md); B-rep STEP, DXF outlines and section cuts
         [--min-inliers N] [--tolerance M]              (x=, y=, z=, up=H above the main plane, or n=nx,ny,nz,d)
+  sight tile --input <cloud.ply> --out <dir>           point cloud to a streaming level-of-detail tile set
+        [--normals] [--node-points N] [--memory-mb N]  (docs/tiles.md; view it with web/tiles-demo.html)
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
@@ -163,7 +166,7 @@ pub struct Args {
     pub pos: Vec<String>,
     pub flags: IndexMap<String, Option<String>>,
 }
-const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d", "embed-image", "mesh", "cad", "step", "dxf", "ply"];
+const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d", "embed-image", "mesh", "cad", "step", "dxf", "ply", "tiles", "normals"];
 const REPEATABLE: &[&str] = &["video"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
@@ -723,9 +726,17 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             let n = done.len();
             solve_and_save(&ctx, &path, &mut sc, Some(format!("batch of {n}")))?
         }
-        "auto" => crate::auto::run(&crate::auto::parse_args(&a.flags)?)?,
+        "auto" => {
+            let args = crate::auto::parse_args(&a.flags)?;
+            let mut out = crate::auto::run(&args)?;
+            if a.flags.contains_key("tiles") {
+                crate::auto::write_tiles(&args.out, &mut out);
+            }
+            out
+        }
         "mesh" => crate::mesh::run_cli(a.need(1, "cloud .ply")?, &a.flags)?,
         "cad" => crate::cad::run(&crate::cad::parse_args(&a.pos, &a.flags, &argv)?)?,
+        "tile" => crate::tiles::tile(&crate::tiles::parse_args(&a.flags)?)?,
         "eval" => crate::eval::run(&a.pos[1..], &ctx.priors)?,
         "eval-points" => crate::eval::points_case(a.need(1, "case file")?, &ctx.priors)?,
         "import" => {

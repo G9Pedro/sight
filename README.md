@@ -101,3 +101,12 @@ sight auto --video https://example.com/watch?v=ID --out scene  # fetched with yt
 | `groundHeight`, `groundConfidence` | Suggested ground plane `dot(x, up) = groundHeight`, the lowest well-populated level of the sparse points; confidence falls when points continue below it (a slope or hill) |
 | `toUpright` | `rotation` (row-major 3x3) and `translation` with `x' = rotation * x + translation`: +Y is up, `focus` is the origin, the first camera sits over +Z |
 | `notes` | Why a fallback was taken |
+
+## Stream a point cloud in the browser
+
+```bash
+sight auto --input capture --out reconstruction --tiles
+sight tile --input reconstruction/dense.ply --out tiles
+```
+
+Both write a level-of-detail tile set, so a viewer loads a coarse cloud first and fetches detail where the camera needs it. The [tile guide](docs/tiles.md) covers the format, the three.js module in `web/` and the demo viewer.
