@@ -1,0 +1,43 @@
+# Called by release.yml after the archives are built. Artifacts named artifacts-* are attached to the GitHub Release.
+name: Package for npm and WinGet
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-build-local-*
+          merge-multiple: true
+          path: release-assets
+      - name: Pack all npm targets and verify an offline native install
+        run: |
+          bash npm/scripts/unpack-archives.sh release-assets artifacts
+          node npm/scripts/stage-release.mjs --artifacts artifacts
+          bash npm/scripts/pack-release.sh
+      - name: Render the WinGet manifest
+        run: python3 packaging/render-winget.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-npm
+          path: npm/dist/*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winget-manifest
+          path: rendered/sight.yaml
+          if-no-files-found: error

@@ -245,8 +245,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "sight"
-version = "0.1.1"
+name = "sight-cli"
+version = "0.1.2"
 dependencies = [
  "indexmap",
  "jpeg-encoder",

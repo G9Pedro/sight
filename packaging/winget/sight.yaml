@@ -1,9 +1,9 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 # Winget portable manifest template for sight.
-# Submit the rendered copy from the release-metadata artifact.
+# Submit the rendered copy from the winget-manifest artifact.
 
 PackageIdentifier: SightCLI.Sight
-PackageVersion: 0.1.1
+PackageVersion: 0.1.2
 PackageLocale: en-US
 Publisher: sight-cli
 PublisherUrl: https://github.com/G9Pedro/sight
@@ -22,7 +22,7 @@ Tags:
   - reconstruction
   - cli
   - rust
-ReleaseNotesUrl: https://github.com/G9Pedro/sight/releases/tag/v0.1.1
+ReleaseNotesUrl: https://github.com/G9Pedro/sight/releases/tag/v0.1.2
 Installers:
   - Architecture: x64
     InstallerType: zip
@@ -32,7 +32,7 @@ Installers:
         PortableCommandAlias: sight
     Commands:
       - sight
-    InstallerUrl: https://github.com/G9Pedro/sight/releases/download/v0.1.1/sight-v0.1.1-x86_64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/G9Pedro/sight/releases/download/v0.1.2/sight-cli-x86_64-pc-windows-msvc.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: singleton
 ManifestVersion: 1.6.0

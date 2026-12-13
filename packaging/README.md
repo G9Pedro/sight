@@ -1,8 +1,20 @@
 # Packaging & Distribution
 
-The release workflow targets macOS, Linux and Windows. Install from a checkout with `cargo install --locked --path .`. The other commands below require published packages or a public repository. Video decoding requires `ffmpeg` on PATH. Install `ffprobe` for duration detection.
+[cargo-dist](https://github.com/axodotdev/cargo-dist) builds the releases for macOS, Linux and Windows. Install from a checkout with `cargo install --locked --path .`. The other commands below require published packages. Video decoding requires `ffmpeg` on PATH. Install `ffprobe` for duration detection.
 
 ## Install
+
+### Installer scripts
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/G9Pedro/sight/releases/latest/download/sight-cli-installer.sh | sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/G9Pedro/sight/releases/latest/download/sight-cli-installer.ps1 | iex"
+```
+
+Both install `sight` into Cargo's bin directory (`~/.cargo/bin` by default) and add it to PATH.
 
 ### npm / npx (zero-postinstall prebuilt binary)
 
@@ -23,8 +35,7 @@ SIGHT_BIN=./target/release/sight node npm/sight/bin/sight.js --version
 ### Homebrew (macOS & Linux)
 
 ```bash
-brew tap G9Pedro/tap
-brew install sight
+brew install G9Pedro/tap/sight
 ```
 
 ### Winget (Windows)
@@ -33,29 +44,32 @@ brew install sight
 winget install SightCLI.Sight
 ```
 
-### Cargo (build from source)
+### Cargo
+
+The crate is `sight-cli`, because `sight` on crates.io is another project. The library and the binary are both named `sight`.
 
 ```bash
-cargo install --git https://github.com/G9Pedro/sight
+cargo binstall sight-cli          # prebuilt binary from the GitHub Release
+cargo install --locked sight-cli  # from source, Rust 1.85 or later
 ```
 
 ### GitHub Releases (direct archives)
 
-Download the archive for your platform from the [GitHub Releases](https://github.com/G9Pedro/sight/releases) page and verify its digest against `SHA256SUMS.txt`:
+Download the archive for your platform from the [GitHub Releases](https://github.com/G9Pedro/sight/releases) page and verify its digest against `sha256.sum`:
 
 ```bash
-sha256sum -c SHA256SUMS.txt --ignore-missing
+sha256sum -c sha256.sum --ignore-missing
 ```
 
 ## Release Targets
 
 | Platform | Rust Target | npm Package | Release Archive |
 | --- | --- | --- | --- |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `sight-cli-darwin-arm64` | `sight-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `x86_64-apple-darwin` | `sight-cli-darwin-x64` | `sight-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
-| Linux x64 (glibc) | `x86_64-unknown-linux-gnu` | `sight-cli-linux-x64` | `sight-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 (glibc) | `aarch64-unknown-linux-gnu` | `sight-cli-linux-arm64` | `sight-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | `x86_64-pc-windows-msvc` | `@g9pedro/sight-cli-win32-x64` | `sight-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `sight-cli-darwin-arm64` | `sight-cli-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `sight-cli-darwin-x64` | `sight-cli-x86_64-apple-darwin.tar.gz` |
+| Linux x64 (glibc) | `x86_64-unknown-linux-gnu` | `sight-cli-linux-x64` | `sight-cli-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 (glibc) | `aarch64-unknown-linux-gnu` | `sight-cli-linux-arm64` | `sight-cli-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x64 | `x86_64-pc-windows-msvc` | `@g9pedro/sight-cli-win32-x64` | `sight-cli-x86_64-pc-windows-msvc.zip` |
 
 ## Release Checklist
 
@@ -64,26 +78,32 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
    ```bash
    node npm/scripts/stage-release.mjs
    ```
-3. Update `version` in `Formula/sight.rb` and `PackageVersion` / release URLs in `packaging/winget/sight.yaml`.
-4. Verify every manifest matches `Cargo.toml`:
+3. Update `PackageVersion` and the release URLs in `packaging/winget/sight.yaml`.
+4. Verify every manifest and the release plan:
    ```bash
    node npm/scripts/stage-release.mjs --check
+   cargo publish --dry-run --locked
+   dist plan
    ```
-5. Use the manual workflow with `dry_run` enabled to inspect all artifacts before publishing. For publication, the repository must match `Cargo.toml` and the workflow must run on the matching tag. Commit the version bump, tag `vX.Y.Z` and push.
+5. To rehearse the release, set `pr-run-mode = "upload"` in `dist-workspace.toml`, run `dist generate` and open a pull request. It runs the release tests, builds every archive and installer, and packs npm without publishing anything. Set it back to `"plan"` before merging.
+6. Merge, then tag the commit on `main` and publish the crate:
    ```bash
    git tag vX.Y.Z
-   git push origin main vX.Y.Z
+   git push origin vX.Y.Z
+   cargo publish --locked
    ```
-6. `.github/workflows/release.yml` automatically:
-   - Verifies the tag matches `Cargo.toml`.
-   - Publishes nothing when the tag already has a GitHub Release with `SHA256SUMS.txt`, such as one published from a draft.
-   - Runs `cargo test --release --locked` on native targets and builds all 5 release targets.
-   - Links Linux binaries against glibc 2.17, the Windows binary against the static C runtime and macOS binaries for macOS 11 and later, packages archives with `LICENSE` and `README.md`, and generates `SHA256SUMS.txt`.
-   - Packs all six npm tarballs and checks their binaries and licenses. An offline installation runs the packaged command on Linux x64 without `SIGHT_BIN`. The `npm-packages` artifact contains the tested tarballs, which are also attached to the GitHub Release.
-   - Creates the GitHub Release via `softprops/action-gh-release@v2`.
-   - Stages and publishes the 5 platform packages followed by `sight-cli` when `secrets.NPM_TOKEN` is configured. Versions already on npm are skipped.
-   - Renders `Formula/sight.rb` with exact release checksums (attached as the `release-metadata` artifact) and pushes it to the Homebrew tap when `secrets.HOMEBREW_TAP_TOKEN` is configured.
-7. Validate the rendered `sight.yaml` from the `release-metadata` artifact and submit it separately to `microsoft/winget-pkgs`. The workflow does not publish to WinGet or crates.io.
+
+The tag starts `.github/workflows/release.yml`. It fails without changing a GitHub Release that already exists for the tag. The workflow
+
+- runs the release tests on each target and builds its archive. `.github/build-setup.yml` links Linux binaries against glibc 2.17 and targets macOS 11. dist links the Windows binary against the static C runtime.
+- builds the installer scripts, the Homebrew formula and `sha256.sum`.
+- packs the six npm tarballs from those archives, checks their binaries and licenses, and runs the packaged command from an offline install on Linux x64 (`package.yml`). The tarballs are attached to the GitHub Release. The rendered WinGet manifest is the `winget-manifest` workflow artifact.
+- creates the GitHub Release.
+- pushes the formula to `G9Pedro/homebrew-tap`, and publishes the platform packages followed by `sight-cli` to npm (`publish-npm.yml`). npm versions that already exist are skipped.
+
+Validate the rendered `sight.yaml` and submit it separately to `microsoft/winget-pkgs`. The workflow does not publish to WinGet or crates.io.
+
+`release.yml` is generated. Change `dist-workspace.toml` and run `dist generate` instead of editing it, or the plan step fails.
 
 ## Build a release without CI
 
@@ -95,27 +115,29 @@ XWIN_SDK=~/xwin-sdk bash packaging/cross-build.sh
 node npm/scripts/stage-release.mjs --artifacts artifacts
 bash npm/scripts/pack-release.sh
 cp npm/dist/*.tgz release-assets/
-(cd release-assets && sha256sum *.tar.gz *.zip *.tgz | sort -k2 > SHA256SUMS.txt)
-python3 packaging/render-release.py
+(cd release-assets && sha256sum *.tar.gz *.zip *.tgz | sort -k2 > sha256.sum)
+python3 packaging/render-winget.py
 ```
+
+It does not build the installer scripts or the Homebrew formula.
 
 Publish the platform tarballs before `sight-cli-X.Y.Z.tgz`, which depends on them.
 
 ## Reproduce the packaging checks
 
-With binaries under `artifacts/bin-<rust-target>/` and the archive checksum file in `release-assets/`, run these commands from the repository root in Bash. The checks use npm, tar and Python 3.11 or later.
+With the archives for all five targets in `release-assets/`, run these commands from the repository root in Bash. The checks use npm, tar, unzip and Python 3.11 or later.
 
 ```bash
 node npm/scripts/stage-release.mjs --check
+bash npm/scripts/unpack-archives.sh release-assets artifacts
 node npm/scripts/stage-release.mjs --artifacts artifacts
 bash npm/scripts/pack-release.sh
-python3 packaging/render-release.py
+python3 packaging/render-winget.py
 ```
 
-The install test runs the current host's binary. The renderer verifies archive names and release URLs, then writes Homebrew and WinGet manifests into `rendered/`.
+The install test runs the current host's binary. The renderer checks the release URL and writes the WinGet manifest into `rendered/`.
 
 ## CI Secrets & Variables
 
 - `NPM_TOKEN` (secret, optional): npm automation token with publish access to `sight-cli`, `sight-cli-*` and `@g9pedro/sight-cli-win32-x64`. When unset, npm staging and dry-run packing still run and publishing is skipped.
-- `HOMEBREW_TAP_TOKEN` (secret, optional): GitHub token with write access to the Homebrew tap repository. When unset, the rendered `Formula/sight.rb` is still attached as a workflow artifact.
-- `HOMEBREW_TAP_REPO` (repository variable, optional): Override tap repository slug (defaults to `<repository owner>/homebrew-tap`).
+- `HOMEBREW_TAP_TOKEN` (secret, required for Homebrew): GitHub token with write access to the contents of `G9Pedro/homebrew-tap`. Without it the Homebrew job fails. The GitHub Release and npm are unaffected, and `sight.rb` is still attached to the release.

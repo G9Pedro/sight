@@ -1,0 +1,41 @@
+# Called by release.yml once the GitHub Release exists.
+name: Publish npm packages
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-npm
+          path: packages
+      - name: Publish npm packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::notice::NPM_TOKEN is not set. Skipping npm publish."
+            exit 0
+          fi
+          for archive in ./packages/{g9pedro-sight-cli-*,sight-cli-darwin-*,sight-cli-linux-*,sight-cli-[0-9]*}.tgz; do
+            spec=$(tar -xzOf "$archive" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
+            if npm view "$spec" version >/dev/null 2>&1; then
+              echo "$spec is already published."
+              continue
+            fi
+            npm publish "$archive" --access public
+          done
