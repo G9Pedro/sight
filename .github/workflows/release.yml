@@ -35,9 +35,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import os, sys, tomllib
+          import os, subprocess, sys, tomllib
 
           with open("Cargo.toml", "rb") as f:
               cargo = tomllib.load(f)
@@ -53,6 +54,14 @@ jobs:
               repository = "https://github.com/" + os.environ["GITHUB_REPOSITORY"]
               if repository.lower() != cargo["package"]["repository"].lower():
                   sys.exit("Release repository does not match Cargo.toml")
+
+              release = subprocess.run(
+                  ["gh", "release", "view", tag, "--json", "assets", "--jq", ".assets[].name"],
+                  capture_output=True, text=True,
+              )
+              if "SHA256SUMS.txt" in release.stdout.split():
+                  print(f"{tag} is already released, so this run only verifies the build")
+                  dry_run = "true"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={version}\n")

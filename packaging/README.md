@@ -76,6 +76,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
    ```
 6. `.github/workflows/release.yml` automatically:
    - Verifies the tag matches `Cargo.toml`.
+   - Publishes nothing when the tag already has a GitHub Release with `SHA256SUMS.txt`, such as one published from a draft.
    - Runs `cargo test --release --locked` on native targets and builds all 5 release targets.
    - Links Linux binaries against glibc 2.17 the Windows binary against the static C runtime and macOS binaries for macOS 11 and later, packages archives with `LICENSE` and `README.md`, and generates `SHA256SUMS.txt`.
    - Packs all six npm tarballs and checks their binaries and licenses. An offline installation runs the packaged command on Linux x64 without `SIGHT_BIN`. The `npm-packages` artifact contains the tested tarballs, which are also attached to the GitHub Release.
