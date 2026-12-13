@@ -1,6 +1,6 @@
 [package]
 name = "sight"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Rust CLI for 3D reconstruction and measurement from images and video"
 license = "MIT"

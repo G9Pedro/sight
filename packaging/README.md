@@ -12,7 +12,7 @@ npm install -g sight-cli
 npx sight-cli --version
 ```
 
-The npm wrapper requires Node.js 18 or later and selects its native binary from platform-specific optional dependencies. It needs no postinstall script.
+The npm wrapper requires Node.js 18 or later and selects its native binary from platform-specific optional dependencies. It needs no postinstall script. The Windows binary is in the `@g9pedro` scope because npm rejects the unscoped name as spam.
 
 For local development or testing against a custom build, set `SIGHT_BIN`:
 
@@ -55,7 +55,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 | macOS Intel | `x86_64-apple-darwin` | `sight-cli-darwin-x64` | `sight-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
 | Linux x64 (glibc) | `x86_64-unknown-linux-gnu` | `sight-cli-linux-x64` | `sight-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux arm64 (glibc) | `aarch64-unknown-linux-gnu` | `sight-cli-linux-arm64` | `sight-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | `x86_64-pc-windows-msvc` | `sight-cli-win32-x64` | `sight-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+| Windows x64 | `x86_64-pc-windows-msvc` | `@g9pedro/sight-cli-win32-x64` | `sight-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
 
 ## Release Checklist
 
@@ -78,10 +78,10 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
    - Verifies the tag matches `Cargo.toml`.
    - Publishes nothing when the tag already has a GitHub Release with `SHA256SUMS.txt`, such as one published from a draft.
    - Runs `cargo test --release --locked` on native targets and builds all 5 release targets.
-   - Links Linux binaries against glibc 2.17 the Windows binary against the static C runtime and macOS binaries for macOS 11 and later, packages archives with `LICENSE` and `README.md`, and generates `SHA256SUMS.txt`.
+   - Links Linux binaries against glibc 2.17, the Windows binary against the static C runtime and macOS binaries for macOS 11 and later, packages archives with `LICENSE` and `README.md`, and generates `SHA256SUMS.txt`.
    - Packs all six npm tarballs and checks their binaries and licenses. An offline installation runs the packaged command on Linux x64 without `SIGHT_BIN`. The `npm-packages` artifact contains the tested tarballs, which are also attached to the GitHub Release.
    - Creates the GitHub Release via `softprops/action-gh-release@v2`.
-   - Stages and publishes the 5 `sight-cli-<os>-<arch>` packages followed by `sight-cli` when `secrets.NPM_TOKEN` is configured. Versions already on npm are skipped.
+   - Stages and publishes the 5 platform packages followed by `sight-cli` when `secrets.NPM_TOKEN` is configured. Versions already on npm are skipped.
    - Renders `Formula/sight.rb` with exact release checksums (attached as the `release-metadata` artifact) and pushes it to the Homebrew tap when `secrets.HOMEBREW_TAP_TOKEN` is configured.
 7. Validate the rendered `sight.yaml` from the `release-metadata` artifact and submit it separately to `microsoft/winget-pkgs`. The workflow does not publish to WinGet or crates.io.
 
@@ -95,7 +95,7 @@ XWIN_SDK=~/xwin-sdk bash packaging/cross-build.sh
 node npm/scripts/stage-release.mjs --artifacts artifacts
 bash npm/scripts/pack-release.sh
 cp npm/dist/*.tgz release-assets/
-(cd release-assets && sha256sum sight-* | sort -k2 > SHA256SUMS.txt)
+(cd release-assets && sha256sum *.tar.gz *.zip *.tgz | sort -k2 > SHA256SUMS.txt)
 python3 packaging/render-release.py
 ```
 
@@ -116,6 +116,6 @@ The install test runs the current host's binary. The renderer verifies archive n
 
 ## CI Secrets & Variables
 
-- `NPM_TOKEN` (secret, optional): npm automation token with publish access to `sight-cli` and `sight-cli-*`. When unset, npm staging and dry-run packing still run and publishing is skipped.
+- `NPM_TOKEN` (secret, optional): npm automation token with publish access to `sight-cli`, `sight-cli-*` and `@g9pedro/sight-cli-win32-x64`. When unset, npm staging and dry-run packing still run and publishing is skipped.
 - `HOMEBREW_TAP_TOKEN` (secret, optional): GitHub token with write access to the Homebrew tap repository. When unset, the rendered `Formula/sight.rb` is still attached as a workflow artifact.
 - `HOMEBREW_TAP_REPO` (repository variable, optional): Override tap repository slug (defaults to `<repository owner>/homebrew-tap`).

@@ -8,7 +8,7 @@ const PLATFORMS = {
   "darwin-x64": ["sight-cli-darwin-x64", "bin/sight"],
   "linux-x64": ["sight-cli-linux-x64", "bin/sight"],
   "linux-arm64": ["sight-cli-linux-arm64", "bin/sight"],
-  "win32-x64": ["sight-cli-win32-x64", "bin/sight.exe"],
+  "win32-x64": ["@g9pedro/sight-cli-win32-x64", "bin/sight.exe"],
 };
 
 function resolveBinary() {

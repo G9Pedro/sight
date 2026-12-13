@@ -10,7 +10,7 @@ for line in Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").sp
     digest, name = line.split()
     if not re.fullmatch("[a-f0-9]{64}", digest) or digest == "0" * 64 or name in sums:
         raise SystemExit(f"Invalid or duplicate checksum for {name}")
-    if not name.startswith("sight-cli-"):
+    if not name.endswith(".tgz"):
         sums[name] = digest
 
 

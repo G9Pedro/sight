@@ -238,7 +238,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum sight-* | sort -k2 > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip *.tgz | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Render Homebrew and WinGet manifests with archive checksums
@@ -261,8 +261,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: |
-            release-assets/sight-*
-            release-assets/SHA256SUMS.txt
+            release-assets/*
 
   publish-npm:
     needs: [prepare, release]
@@ -287,7 +286,7 @@ jobs:
             echo "::notice::NPM_TOKEN is not set. Skipping npm publish."
             exit 0
           fi
-          for archive in ./packages/sight-cli-{darwin-*,linux-*,win32-*,[0-9]*}.tgz; do
+          for archive in ./packages/{g9pedro-sight-cli-*,sight-cli-darwin-*,sight-cli-linux-*,sight-cli-[0-9]*}.tgz; do
             spec=$(tar -xzOf "$archive" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
             if npm view "$spec" version >/dev/null 2>&1; then
               echo "$spec is already published."

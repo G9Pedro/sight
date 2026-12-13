@@ -1,7 +1,7 @@
 class Sight < Formula
   desc "Standalone Rust spatial geometry and 3D reconstruction CLI"
   homepage "https://github.com/G9Pedro/sight"
-  version "0.1.0"
+  version "0.1.1"
   license "MIT"
 
   # Placeholder SHA-256 digests below are substituted automatically by

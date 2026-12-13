@@ -37,7 +37,7 @@ const TARGETS = [
   },
   {
     platform: "win32-x64",
-    pkg: "sight-cli-win32-x64",
+    pkg: "@g9pedro/sight-cli-win32-x64",
     rustTarget: "x86_64-pc-windows-msvc",
     bin: "sight.exe",
     posix: false,
