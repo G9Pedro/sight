@@ -4,6 +4,13 @@ Sight is a Rust CLI for reconstructing 3D geometry from overlapping images and m
 
 ## Install
 
+With Node.js 18 or later, run
+
+```bash
+npm install -g sight-cli
+sight --version
+```
+
 From a checkout with Rust and Cargo installed, run
 
 ```bash
@@ -11,7 +18,7 @@ cargo install --locked --path .
 sight --version
 ```
 
-Video input requires `ffmpeg` on PATH. Install `ffprobe` for duration detection. The [distribution guide](packaging/README.md) covers npm, Homebrew, WinGet and release archives. Those channels require a published release.
+Video input requires `ffmpeg` on PATH. Install `ffprobe` for duration detection. The [distribution guide](packaging/README.md) covers npm, Homebrew, WinGet and release archives. These commands work once the release is published.
 
 ## Reconstruct an image sequence
 

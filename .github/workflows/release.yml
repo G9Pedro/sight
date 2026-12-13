@@ -27,7 +27,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve release metadata
         id: meta
@@ -97,7 +97,7 @@ jobs:
             native: true
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -112,12 +112,18 @@ jobs:
         run: cargo test --release --locked --target ${{ matrix.target }}
 
       - name: Build release binary
+        if: runner.os != 'Linux'
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Strip POSIX binary
-        if: runner.os != 'Windows'
-        shell: bash
-        run: strip "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+      - name: Build release binary for glibc 2.17 and later
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1 cargo-zigbuild==0.25.0
+          PATH="$RUNNER_TEMP/zig/bin:$PATH" cargo zigbuild --release --locked --target ${{ matrix.target }}.2.17
 
       - name: Smoke-test native binary
         if: matrix.native
@@ -161,14 +167,14 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip" -Force
 
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.target }}
           path: dist/sight-*.${{ matrix.archive }}
           if-no-files-found: error
 
       - name: Upload raw binary for npm staging
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.bin }}
@@ -178,11 +184,11 @@ jobs:
     needs: [prepare, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: bin-*
           merge-multiple: false
@@ -191,7 +197,7 @@ jobs:
         run: |
           node npm/scripts/stage-release.mjs --artifacts artifacts
           bash npm/scripts/pack-release.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-packages
           path: npm/dist/*.tgz
@@ -203,13 +209,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: archive-*
           merge-multiple: true
+          path: release-assets
+
+      - name: Download npm packages
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
           path: release-assets
 
       - name: Generate SHA256SUMS.txt
@@ -224,7 +236,7 @@ jobs:
         run: python3 packaging/render-release.py
 
       - name: Upload release metadata
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-metadata
           path: |
@@ -235,7 +247,7 @@ jobs:
 
       - name: Create GitHub Release
         if: needs.prepare.outputs.dry_run != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
@@ -248,11 +260,11 @@ jobs:
     if: needs.prepare.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: npm-packages
           path: packages
@@ -266,7 +278,12 @@ jobs:
             echo "::notice::NPM_TOKEN is not set. Skipping npm publish."
             exit 0
           fi
-          for archive in ./packages/sight-cli-{darwin-*,linux-*,win32-*,sight-*}.tgz; do
+          for archive in ./packages/sight-cli-{darwin-*,linux-*,win32-*,[0-9]*}.tgz; do
+            spec=$(tar -xzOf "$archive" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
+            if npm view "$spec" version >/dev/null 2>&1; then
+              echo "$spec is already published."
+              continue
+            fi
             npm publish "$archive" --access public
           done
 
@@ -275,7 +292,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download rendered Homebrew formula
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-metadata
           path: metadata

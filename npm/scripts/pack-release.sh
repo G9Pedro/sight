@@ -25,7 +25,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 echo '{}' > "$scratch/package.json"
 npm install --offline --ignore-scripts --no-audit --no-fund --prefix "$scratch" \
-  "./npm/dist/sight-cli-$host-$version.tgz" "./npm/dist/sight-cli-sight-$version.tgz"
+  "./npm/dist/sight-cli-$host-$version.tgz" "./npm/dist/sight-cli-$version.tgz"
 actual=$("$scratch/node_modules/.bin/sight" --version)
 echo "$actual"
 test "${actual%$'\r'}" = "sight $version"

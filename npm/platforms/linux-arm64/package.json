@@ -1,5 +1,5 @@
 {
-  "name": "@sight-cli/linux-arm64",
+  "name": "sight-cli-linux-arm64",
   "version": "0.1.0",
   "description": "Prebuilt sight native binary for Linux arm64 (glibc)",
   "license": "MIT",

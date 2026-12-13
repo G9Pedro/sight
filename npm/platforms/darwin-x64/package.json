@@ -1,5 +1,5 @@
 {
-  "name": "@sight-cli/darwin-x64",
+  "name": "sight-cli-darwin-x64",
   "version": "0.1.0",
   "description": "Prebuilt sight native binary for macOS x64",
   "license": "MIT",

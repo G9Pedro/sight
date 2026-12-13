@@ -4,11 +4,11 @@
 const { spawnSync } = require("node:child_process");
 
 const PLATFORMS = {
-  "darwin-arm64": ["@sight-cli/darwin-arm64", "bin/sight"],
-  "darwin-x64": ["@sight-cli/darwin-x64", "bin/sight"],
-  "linux-x64": ["@sight-cli/linux-x64", "bin/sight"],
-  "linux-arm64": ["@sight-cli/linux-arm64", "bin/sight"],
-  "win32-x64": ["@sight-cli/win32-x64", "bin/sight.exe"],
+  "darwin-arm64": ["sight-cli-darwin-arm64", "bin/sight"],
+  "darwin-x64": ["sight-cli-darwin-x64", "bin/sight"],
+  "linux-x64": ["sight-cli-linux-x64", "bin/sight"],
+  "linux-arm64": ["sight-cli-linux-arm64", "bin/sight"],
+  "win32-x64": ["sight-cli-win32-x64", "bin/sight.exe"],
 };
 
 function resolveBinary() {
@@ -32,7 +32,7 @@ function resolveBinary() {
   } catch {
     console.error(
       `sight: missing platform binary package "${pkg}" for ${key}.\n` +
-        "Reinstall without omitting optional dependencies (`npm install -g @sight-cli/sight`) or set SIGHT_BIN."
+        "Reinstall without omitting optional dependencies (`npm install -g sight-cli`) or set SIGHT_BIN."
     );
     process.exit(1);
   }
