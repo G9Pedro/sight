@@ -1,7 +1,7 @@
 use sight::auto_types::{
     CameraPose, DenseCloud, FrameEntry, IngestedPacket, MaskImage, SparseModel, Track3D,
 };
-use sight::dense::{reconstruct_dense, reconstruct_dense_with_hull};
+use sight::dense::{DenseQuality, reconstruct_dense, reconstruct_dense_with_hull};
 use sight::geom::{cross, dot, mv3, norm, sub, tr3, unit, V3};
 use sight::hull::solve_silhouette_poses_and_hull;
 use sight::image::{save_png, Img};
@@ -198,9 +198,9 @@ fn compare(surface: Surface, name: &str, p90_limit: f64) {
         Scratch(std::env::temp_dir().join(format!("sight-mvs-{name}-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let (coarse_packet, coarse_model) = render(surface, (160, 128), &root);
-    let coarse = reconstruct_dense(&coarse_packet, &coarse_model).unwrap();
+    let coarse = reconstruct_dense(&coarse_packet, &coarse_model, DenseQuality::Standard).unwrap();
     let (packet, model) = render(surface, (480, 384), &root);
-    let full = reconstruct_dense(&packet, &model).unwrap();
+    let full = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
     let a = accuracy(&coarse, surface, &coarse_packet, &coarse_model);
     let b = accuracy(&full, surface, &packet, &model);
     eprintln!(
@@ -215,6 +215,21 @@ fn compare(surface: Surface, name: &str, p90_limit: f64) {
         b.0 < a.0 && b.1 < a.1 && b.1 < p90_limit,
         "coarse {a:?}, full {b:?}"
     );
+}
+
+#[test]
+fn quality_presets_trade_detail_for_work() {
+    let root = Scratch(std::env::temp_dir().join(format!("sight-mvs-quality-{}", std::process::id())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (packet, model) = render(Surface::Plane, (960, 768), &root);
+    let clouds = [DenseQuality::Draft, DenseQuality::Standard, DenseQuality::High]
+        .map(|quality| reconstruct_dense(&packet, &model, quality).unwrap());
+    let counts = clouds.each_ref().map(|cloud| cloud.points.len());
+    let errors = clouds.each_ref().map(|cloud| accuracy(cloud, Surface::Plane, &packet, &model));
+    eprintln!("draft, standard, high: {counts:?} {errors:?}");
+    assert!(counts[0] * 5 < counts[1] * 4 && counts[1] * 5 < counts[2] * 4, "{counts:?}");
+    assert!(errors.iter().all(|e| e.1 < 0.012), "{errors:?}");
+    assert!(errors[2].1 <= errors[0].1, "{errors:?}");
 }
 
 #[test]
@@ -379,7 +394,7 @@ fn specimen_hull_guided_mvs_recovers_textured_concavity() {
     let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
         .unwrap()
         .unwrap();
-    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull).unwrap();
+    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     assert!(!note.is_empty());
     assert!(cloud.points.len() > 2_000, "only {} points", cloud.points.len());
     assert_eq!(cloud.kind, "dense MVS");
@@ -450,7 +465,7 @@ fn specimen_hull_guided_mvs_falls_back_on_textureless_object() {
     let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
         .unwrap()
         .unwrap();
-    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull).unwrap();
+    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     assert_eq!(parse_specimen_fallback(&note), hull.cloud.points.len());
     assert_eq!(hull.cloud.kind, "visual hull");
     assert_eq!(cloud.kind, "visual hull");
@@ -639,7 +654,7 @@ fn sub_inch_steep_slanted_plane_precision() {
             ..Track3D::default()
         });
     }
-    let cloud = reconstruct_dense(&packet, &model).unwrap();
+    let cloud = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
     assert!(
         cloud.points.len() > 80_000,
         "only {} points",
@@ -757,7 +772,7 @@ fn sub_inch_curved_surface_zero_shrinkage() {
         }));
         model.poses.push(cam);
     }
-    let cloud = reconstruct_dense(&packet, &model).unwrap();
+    let cloud = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
     assert!(
         cloud.points.len() > 60_000,
         "only {} points",
@@ -866,7 +881,7 @@ fn sub_inch_concave_bowl_precision() {
     let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
         .unwrap()
         .unwrap();
-    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull).unwrap();
+    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     let fallback = parse_specimen_fallback(&note);
     let r_out = 0.24_f64;
     let cav_center = [0.0, 0.20, 0.0];
@@ -1106,7 +1121,7 @@ fn sub_inch_thin_open_lattice_precision() {
     let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
         .unwrap()
         .unwrap();
-    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull).unwrap();
+    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     let fallback = parse_specimen_fallback(&note);
     let void_half = 0.145_f64;
     let mut errs = Vec::with_capacity(cloud.points.len());

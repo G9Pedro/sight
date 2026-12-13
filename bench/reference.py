@@ -71,9 +71,9 @@ def render(packet, truth, seed, degraded):
     (packet / "inputs.json").write_text(json.dumps({"scaleHints": hints}))
 
 
-def reconstruct(exe, packet, out):
-    subprocess.run([exe, "auto", "--input", packet, "--out", out],
-                   check=True, timeout=300, stdout=subprocess.DEVNULL)
+def reconstruct(exe, packet, out, quality):
+    subprocess.run([exe, "auto", "--input", packet, "--out", out, "--quality", quality],
+                   check=True, timeout=1800, stdout=subprocess.DEVNULL)
     result = json.loads((out / "result.json").read_text())
     if result.get("frame") != "local" or result.get("runtime", {}).get("geometrySource") != "stereo":
         raise ValueError(f"Expected metric stereo output: {result.get('reason', result.get('warnings'))}")
@@ -173,17 +173,21 @@ def main():
     parser.add_argument("--seed", type=int, default=73)
     parser.add_argument("--colmap", action="store_true")
     parser.add_argument("--check", action="store_true", help="fail on reconstruction regressions")
+    parser.add_argument("--quality", default="standard", choices=["draft", "standard", "high", "ultra"])
+    parser.add_argument("--scale", type=int, default=1, help="multiply the rendered image size and focal length")
     args = parser.parse_args()
+    global W, H, F
+    W, H, F = W * args.scale, H * args.scale, F * args.scale
     truth = rig()
     for degraded in (False, True):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             packet = root / "input"
             render(packet, truth, args.seed, degraded)
-            poses, cloud = reconstruct(args.exe.resolve(), packet, root / "output")
+            poses, cloud = reconstruct(args.exe.resolve(), packet, root / "output", args.quality)
             scores, transform = align(poses, truth, True)
             scores.update(surface(transform(cloud)))
-            report = {"seed": args.seed, "degraded": degraded, "sight": scores}
+            report = {"seed": args.seed, "degraded": degraded, "size": [W, H], "quality": args.quality, "sight": scores}
             if args.colmap:
                 report["colmap"] = align(colmap(packet, root), truth, False)[0]
             print(json.dumps(report, allow_nan=False), flush=True)

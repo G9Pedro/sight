@@ -2,7 +2,7 @@ use sight::auto_types::{
     mask_candidates, CameraPose, FrameEntry, IngestedPacket, Intrinsics, MaskImage, SparseModel,
     Track3D,
 };
-use sight::dense::reconstruct_dense;
+use sight::dense::{DenseQuality, reconstruct_dense};
 use sight::geom::{add, cross, dot, mul3, mv3, norm, rodrigues, sub, tr3, unit, V3};
 use sight::hull::solve_silhouette_poses_and_hull;
 use sight::image::{load, save_png, Img};
@@ -450,7 +450,7 @@ fn patchmatch_recovers_masked_slanted_plane() {
             ..Track3D::default()
         });
     }
-    let cloud = reconstruct_dense(&packet, &model).unwrap();
+    let cloud = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
     assert!(cloud.points.len() > 900, "{}", cloud.points.len());
     let mut errors: Vec<_> = cloud
         .points
@@ -564,7 +564,7 @@ fn check_specimen(root: &Path) {
     assert!(hull.cloud.points.len() >= 50_000);
     if std::env::var_os("SIGHT_DEV_STEREO").is_some() {
         let start = Instant::now();
-        let stereo = reconstruct_dense(&packet, &model).unwrap();
+        let stereo = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
         println!(
             "stereo after silhouette registration, {} points in {:.3} s",
             stereo.points.len(),

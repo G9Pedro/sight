@@ -70,7 +70,8 @@ JSON is already a scene.
   sight eval-points <case.json>                        measure a points file case blind
   sight auto --input <dir> --out <dir>                 automatic reconstruction pipeline
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
-        [--video <file>] [--max-frames N] [--mesh] [--cad]
+        [--video <file|dir|url> ...] [--max-frames N] [--video-height PX] [--mesh] [--cad]
+        [--quality draft|standard|high|ultra]          dense width and view count (standard)
   sight mesh <cloud.ply> --out <mesh.glb|.ply|.stl|.obj>   surface mesh from an oriented coloured point cloud
         [--voxel SIZE | --depth N] [--target-tris N]   (x y z nx ny nz + rgb, as dense.ply): resolution from point
         [--density N] [--trim N] [--levels N]          density unless given (--density points per voxel); faces

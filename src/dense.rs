@@ -8,9 +8,7 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::hash::{BuildHasherDefault, Hasher};
 
-const WIDTHS: [usize; 3] = [160, 320, 640];
-const SPECIMEN_WIDTHS: [usize; 3] = [128, 240, 560];
-const LEVELS: usize = WIDTHS.len();
+const LEVELS: usize = 3;
 const MAX_SOURCES: usize = 8;
 const MAX_SPECIMEN_VIEWS: usize = 84;
 const MAX_COST: f32 = 2.0;
@@ -20,6 +18,64 @@ const INV_SQRT6: f32 = 0.40824829;
 
 #[derive(Default)]
 struct FxHasher(u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DenseQuality {
+    Draft,
+    #[default]
+    Standard,
+    High,
+    Ultra,
+}
+
+impl DenseQuality {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "draft" => Some(Self::Draft),
+            "standard" => Some(Self::Standard),
+            "high" => Some(Self::High),
+            "ultra" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Standard => "standard",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    fn widths(self) -> [usize; LEVELS] {
+        match self {
+            Self::Draft => [120, 240, 480],
+            Self::Standard => [160, 320, 640],
+            Self::High => [240, 480, 960],
+            Self::Ultra => [320, 640, 1280],
+        }
+    }
+
+    fn specimen_widths(self) -> [usize; LEVELS] {
+        match self {
+            Self::Draft => [96, 192, 384],
+            Self::Standard => [128, 240, 560],
+            Self::High => [192, 384, 840],
+            Self::Ultra => [256, 512, 1120],
+        }
+    }
+
+    fn max_views(self) -> usize {
+        match self {
+            Self::Draft => 16,
+            Self::Standard => 24,
+            Self::High => 48,
+            Self::Ultra => 72,
+        }
+    }
+}
+
 
 impl Hasher for FxHasher {
     #[inline]
@@ -3838,7 +3894,9 @@ pub fn reconstruct_dense_with_hull(
     packet: &IngestedPacket,
     model: &SparseModel,
     hull: &VisualHull,
+    quality: DenseQuality,
 ) -> Result<(DenseCloud, String), String> {
+    let widths = quality.specimen_widths();
     let last_level = LEVELS - 1;
     let config = MvsConfig::SPECIMEN;
     let registered: Vec<_> = model
@@ -3882,7 +3940,7 @@ pub fn reconstruct_dense_with_hull(
             let mask = mask_for(pose);
             let bounds = image_bounds(&img, mask, pose)?;
             let levels = std::array::from_fn(|lv| {
-                Level::new(&img, mask, pose, bounds, SPECIMEN_WIDTHS[lv], lv < last_level)
+                Level::new(&img, mask, pose, bounds, widths[lv], lv < last_level)
             });
             Some(View::new(pose, img, levels))
         })
@@ -4049,7 +4107,9 @@ pub fn reconstruct_dense_with_hull(
 pub fn reconstruct_dense(
     packet: &IngestedPacket,
     model: &SparseModel,
+    quality: DenseQuality,
 ) -> Result<DenseCloud, String> {
+    let widths = quality.widths();
     let last_level = LEVELS - 1;
     let config = MvsConfig::STANDARD;
     let registered: Vec<_> = model
@@ -4066,7 +4126,7 @@ pub fn reconstruct_dense(
     if registered.len() < 2 {
         return Err("dense: need at least two usable registered views".into());
     }
-    let count = registered.len().min(24);
+    let count = registered.len().min(quality.max_views());
     let mask_for = |pose: &CameraPose| packet.masks.get(pose.frame_idx).and_then(Option::as_ref);
     let masks: Vec<_> = registered
         .iter()
@@ -4080,7 +4140,7 @@ pub fn reconstruct_dense(
             let mask = mask_for(pose);
             let bounds = image_bounds(&img, mask, pose)?;
             let levels = std::array::from_fn(|lv| {
-                Level::new(&img, mask, pose, bounds, WIDTHS[lv], false)
+                Level::new(&img, mask, pose, bounds, widths[lv], false)
             });
             Some(View::new(pose, img, levels))
         })

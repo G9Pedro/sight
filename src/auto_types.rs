@@ -17,6 +17,7 @@ pub struct AutoArgs {
     pub cad: bool,
     pub videos: Vec<PathBuf>,
     pub video_height: Option<u32>,
+    pub quality: crate::dense::DenseQuality,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

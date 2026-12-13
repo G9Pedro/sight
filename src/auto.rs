@@ -20,11 +20,16 @@ pub fn parse_args(flags: &indexmap::IndexMap<String, Option<String>>) -> Result<
         Some(s) => Some(s.trim_end_matches('p').parse::<u32>().map_err(|_| format!("--video-height \"{s}\" is not a height in pixels"))?),
         None => None,
     };
+    let quality = match flags.get("quality") {
+        Some(Some(s)) => crate::dense::DenseQuality::parse(s).ok_or_else(|| format!("--quality \"{s}\" is not draft, standard, high or ultra"))?,
+        Some(None) => return Err("--quality needs draft, standard, high or ultra".into()),
+        None => Default::default(),
+    };
     let max_frames = match flags.get("max-frames").and_then(|v| v.as_deref()) {
         Some(s) => Some(s.parse::<usize>().map_err(|_| format!("--max-frames \"{s}\" is not a count"))?),
         None => None,
     };
-    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames, mesh: flags.contains_key("mesh"), cad: flags.contains_key("cad"), videos, video_height })
+    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames, mesh: flags.contains_key("mesh"), cad: flags.contains_key("cad"), videos, video_height, quality })
 }
 
 struct Stages {
@@ -188,7 +193,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         let hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
         let dense = if model.registered_count() >= 2 {
             if let Some(h) = hull.as_ref() {
-                let r = st.time("dense", || crate::dense::reconstruct_dense_with_hull(&packet, &model, h));
+                let r = st.time("dense", || crate::dense::reconstruct_dense_with_hull(&packet, &model, h, args.quality));
                 st.soft("dense", r).and_then(|(c, note)| {
                     if !note.is_empty() {
                         model.notes.push(note);
@@ -196,7 +201,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
                     (!c.points.is_empty()).then_some(c)
                 })
             } else {
-                let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model));
+                let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model, args.quality));
                 st.soft("dense", r).filter(|c| !c.points.is_empty())
             }
         } else {
@@ -205,7 +210,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
         (hull, dense)
     } else {
         let dense = if model.registered_count() >= 2 {
-            let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model));
+            let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model, args.quality));
             st.soft("dense", r).filter(|c| !c.points.is_empty())
         } else {
             None
@@ -285,6 +290,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
             "meanReprojPx": if model.mean_reproj_px.is_finite() && !model.tracks.is_empty() { json!(model.mean_reproj_px) } else { Value::Null },
             "geometryPoints": cloud.points.len(),
             "geometrySource": source,
+            "denseQuality": args.quality.as_str(),
             "silhouetteIouSource": hull_iou.map(|_| "visual hull before stereo fusion"),
             "silhouetteIou": hull_iou.filter(|v| v.is_finite()),
             "stageSeconds": st.timings,
@@ -336,6 +342,12 @@ mod tests {
         assert_eq!(a.requests, Some(PathBuf::from("r.json")));
         assert_eq!(a.masks, Some(PathBuf::from("m")));
         assert_eq!(a.max_frames, Some(12));
+        assert_eq!(a.quality, crate::dense::DenseQuality::Standard);
+        for name in ["draft", "standard", "high", "ultra"] {
+            let a = parse_args(&flags(&[("input", "in"), ("out", "o"), ("quality", name)])).unwrap();
+            assert_eq!(a.quality.as_str(), name);
+        }
+        assert!(parse_args(&flags(&[("input", "in"), ("out", "o"), ("quality", "best")])).is_err());
         assert!(parse_args(&flags(&[("input", "in")])).is_err());
         assert!(parse_args(&flags(&[("out", "o")])).is_err());
     }
