@@ -16,9 +16,12 @@ There are three kinds of scene:
 
 | Kind | Flag | Compared with |
 | --- | --- | --- |
-| Rendered | `--scenes tower,yard,model` | the exact surface, in millimetres |
+| Rendered | `--scenes tower,yard,model,mug,drum` | the exact surface, in millimetres |
 | Laser scanned | `--eth3d <scene dir>` | a laser scan, in millimetres |
 | Photo sequence | `--real <frames dir>` | itself: the even frames against the odd ones |
+
+`mug` and `drum` are small masked objects on a turntable, given with masks and lens intrinsics. The
+drum is round, so only its surface pattern shows how far it has turned.
 
 Rendered and scanned scenes are aligned to the reference by the camera centres before scoring. The
 surface is also scored after a second alignment of the cloud itself, which separates a shape error

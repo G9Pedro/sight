@@ -16,7 +16,7 @@ type Metrics = Map<String, Value>;
 pub const USAGE: &str = r#"sight bench: score sight binaries on accuracy, completeness and speed
   sight bench --bin [label=]<sight binary> [--engine-args "<flags>"] [--frame-scale 0.5]
               [--bin ...]                      more binaries: the first is the baseline of the deltas
-              [--scenes tower,yard,model|none] rendered scenes with exact ground truth (default: all)
+              [--scenes tower,yard,model,mug,drum|none] rendered scenes with exact ground truth (default: all)
               [--eth3d <scene dir>]...         unpacked ETH3D scenes (laser-scan ground truth)
               [--eth3d-divisor 3]              ETH3D photos are fed shrunk by this whole factor
               [--real <frames dir>]...         frame sequences without ground truth (repeatability)
@@ -374,7 +374,7 @@ fn specs(kind: &str, thresholds: &[f64], runs: &[Metrics]) -> Vec<Spec> {
     let mut s = vec![];
     let stages = |s: &mut Vec<Spec>| {
         s.push(spec("wallSeconds", "total wall time (s)", -1, 0.05, 0.5, 1));
-        for st in ["ingest", "features", "sfm", "ba", "fusion", "dense", "measure", "write"] {
+        for st in ["ingest", "features", "sfm", "ba", "fusion", "hull", "dense", "measure", "write"] {
             s.push(spec(&format!("stage.{st}"), &format!("stage {st} (s)"), -1, 0.1, 0.3, 1));
         }
     };
@@ -648,7 +648,7 @@ pub fn run(argv: &[String]) -> R<Value> {
         say(format!("synthetic/{name}: {} frames, {} truth samples ({:.1} s to render or find cached)", frames, samples.len(), t.elapsed().as_secs_f64()));
         let st = SceneTruth::new(&scene, &samples);
         let truth = st.truth(&scene, scene.gsd(), &o.thresholds);
-        let mut card = Card { name: format!("synthetic/{name}"), kind: "synthetic", about: scene.about.clone(), notes: vec![format!("{} frames of {}x{}, seed {}, lens f {:.0} px, k1 {}, k2 {}; engine given the frames only", frames, scene.intr.w, scene.intr.h, o.seed, scene.intr.f, scene.intr.k1, scene.intr.k2), format!("\"px\" is one pixel's footprint on the subject at the rendered size: {:.2} mm", 1000.0 * scene.gsd())], rows: vec![] };
+        let mut card = Card { name: format!("synthetic/{name}"), kind: "synthetic", about: scene.about.clone(), notes: vec![format!("{} frames of {}x{}, seed {}, lens f {:.0} px, k1 {}, k2 {}; engine given {}", frames, scene.intr.w, scene.intr.h, o.seed, scene.intr.f, scene.intr.k1, scene.intr.k2, if scene.masked { "the frames, object masks and lens intrinsics" } else { "the frames only" }), format!("\"px\" is one pixel's footprint on the subject at the rendered size: {:.2} mm", 1000.0 * scene.gsd())], rows: vec![] };
         for bin in &o.bins {
             let fed = if bin.divisor > 1 {
                 let d = dir.join(format!("frames_div{}", bin.divisor));
@@ -657,11 +657,20 @@ pub fn run(argv: &[String]) -> R<Value> {
             } else {
                 native.clone()
             };
+            let mut extra = vec![];
+            if scene.masked {
+                let (masks, kfile) = (dir.join(format!("masks_div{}", bin.divisor)), dir.join(format!("intrinsics_div{}.json", bin.divisor)));
+                if !kfile.is_file() {
+                    render::write_masks(&scene, &masks, bin.divisor)?;
+                    std::fs::write(&kfile, scene.intrinsics_json(bin.divisor).to_string()).map_err(|e| format!("{}: {e}", kfile.display()))?;
+                }
+                extra = vec!["--masks".to_string(), plain(&masks), "--intrinsics".to_string(), plain(&kfile)];
+            }
             let mut runs = vec![];
             for rep in 0..o.repeats {
                 say(format!("synthetic/{name}: {} repeat {}", bin.label, rep + 1));
                 let out = run_dir(&card.name, bin, rep, "");
-                let mut run = run_engine(bin, &fed, &out, &[]);
+                let mut run = run_engine(bin, &fed, &out, &extra);
                 put(&mut run.m, "gsdMm", 1000.0 * scene.gsd() * bin.divisor as f64);
                 if let Some(f) = run.focal {
                     let want = scene.intr.f / bin.divisor as f64;

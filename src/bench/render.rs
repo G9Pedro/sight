@@ -109,6 +109,7 @@ pub struct Scene {
     pub roi: [f64; 3],
     pub tex_scale: f64,
     pub about: String,
+    pub masked: bool,
 }
 
 fn mix(mut z: u64) -> u64 {
@@ -512,6 +513,7 @@ impl Scene {
                     let d = self.intr.ray(c, x as f64 + tap[0], y as f64 + tap[1]);
                     let col = match self.cast(&c.center, &d) {
                         Some(hit) => self.shade(&hit),
+                        None if self.masked => [0.1; 3],
                         None => {
                             let k = d[2].clamp(0.0, 1.0);
                             [0.70 - 0.25 * k, 0.80 - 0.2 * k, 0.95]
@@ -529,6 +531,26 @@ impl Scene {
             }
         });
         Img { w, h, px }
+    }
+
+    pub fn mask(&self, cam: usize) -> Vec<u8> {
+        let (w, h) = (self.intr.w, self.intr.h);
+        let c = &self.cams[cam];
+        let mut px = vec![0u8; w * h];
+        px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, v) in row.iter_mut().enumerate() {
+                if self.cast(&c.center, &self.intr.ray(c, x as f64, y as f64)).is_some() {
+                    *v = 255;
+                }
+            }
+        });
+        px
+    }
+
+    pub fn intrinsics_json(&self, divisor: usize) -> Value {
+        let (i, d) = (&self.intr, divisor as f64);
+        let centre = |c: f64| (c + 0.5) / d - 0.5;
+        json!({ "focal": i.f / d, "principal": [centre(i.cx), centre(i.cy)], "size": [i.w / divisor, i.h / divisor] })
     }
 
     fn views_seeing(&self, p: &V3, n: &V3) -> usize {
@@ -680,10 +702,14 @@ fn crates(prims: &mut Vec<Prim>, rng: &mut Rand, count: usize, area: [f64; 4], k
     }
 }
 
-pub const SCENES: [&str; 3] = ["tower", "yard", "model"];
+pub const SCENES: [&str; 5] = ["tower", "yard", "model", "mug", "drum"];
 
 pub fn default_frames(name: &str) -> usize {
-    if name == "tower" { 60 } else { 48 }
+    match name {
+        "tower" => 60,
+        "mug" | "drum" => 84,
+        _ => 48,
+    }
 }
 
 pub fn build(name: &str, seed: u64, width: usize, frames: usize) -> Result<Scene, String> {
@@ -692,7 +718,8 @@ pub fn build(name: &str, seed: u64, width: usize, frames: usize) -> Result<Scene
     }
     let height = width * 9 / 16;
     let s = width as f64 / 1920.0;
-    let intr = Intr { w: width, h: height, f: 1500.0 * s, cx: (width as f64 - 1.0) / 2.0 + 7.0 * s, cy: (height as f64 - 1.0) / 2.0 - 5.0 * s, k1: -0.05, k2: 0.012 };
+    let masked = matches!(name, "mug" | "drum");
+    let mut intr = Intr { w: width, h: height, f: 1500.0 * s, cx: (width as f64 - 1.0) / 2.0 + 7.0 * s, cy: (height as f64 - 1.0) / 2.0 - 5.0 * s, k1: -0.05, k2: 0.012 };
     let mut rng = Rand(mix(seed ^ 0xD1B5_4A32_D192_ED03));
     let mut prims = vec![solid(Shape::Ground, Material::Paving)];
     let id = |i: usize| format!("f_{:04}", i + 1);
@@ -785,9 +812,38 @@ pub fn build(name: &str, seed: u64, width: usize, frames: usize) -> Result<Scene
                 cams.push(look_at(id(i), [r * a.cos(), r * a.sin(), z], target, 1.5 * (a * 4.0 + phase).sin()));
             }
         }
+        "mug" | "drum" => {
+            scale = 0.02;
+            lawn = [0.0; 4];
+            sun = sun_dir(60.0, 55.0);
+            roi = [0.0, 0.0, 8.0];
+            intr = Intr { f: 2200.0 * s, k1: 0.0, k2: 0.0, ..intr };
+            prims.clear();
+            if name == "mug" {
+                about = "a 0.18 m mug with a handle on a square base, masked on a turntable, photographed in three rings";
+                prims.push(solid(Shape::boxed([0.0, 0.0, 0.4], [3.6, 3.6, 0.4], 20.0), Material::Blocks));
+                prims.push(solid(Shape::Cyl { base: [0.0, 0.0, 0.8], r: 2.8, h: 7.6 }, Material::Stucco));
+                prims.push(solid(Shape::boxed([3.9, 0.0, 5.0], [1.3, 0.45, 2.2], 0.0), Material::Wood));
+                prims.push(solid(Shape::boxed([0.6, -0.4, 8.7], [1.4, 0.9, 0.3], 35.0), Material::Wood));
+            } else {
+                about = "a 0.18 m round drum, masked on a turntable and photographed in three rings; its outline is the same from every side";
+                prims.push(solid(Shape::Cyl { base: [0.0, 0.0, 0.0], r: 3.6, h: 1.6 }, Material::Blocks));
+                prims.push(solid(Shape::Cyl { base: [0.0, 0.0, 1.6], r: 2.8, h: 6.4 }, Material::Stucco));
+                prims.push(solid(Shape::Cyl { base: [0.0, 0.0, 8.0], r: 3.4, h: 1.0 }, Material::Wood));
+            }
+            let (phase, ph2) = (rng.range(0.0, 6.28), rng.range(0.0, 6.28));
+            for i in 0..frames {
+                let ring = 3 * i / frames;
+                let (first, next) = ((ring * frames).div_ceil(3), ((ring + 1) * frames).div_ceil(3));
+                let a = std::f64::consts::TAU * (i - first) as f64 / (next - first) as f64 + [0.0, 0.05, 0.11][ring] + phase;
+                let el = [12.0f64, 32.0, 52.0][ring].to_radians();
+                let r = 29.0 * (1.0 + 0.004 * (2.0 * a + ph2).sin());
+                cams.push(look_at(id(i), [r * el.cos() * a.cos(), r * el.cos() * a.sin(), 4.5 + r * el.sin()], [0.0, 0.0, 4.5], 0.4 * (3.0 * a + ph2).sin()));
+            }
+        }
         _ => return Err(format!("bench scene \"{name}\": known scenes are {}", SCENES.join(", "))),
     }
-    let scene = Scene { name: name.into(), seed, prims, sun, lawn, intr, cams, roi, tex_scale: 1.0, about: about.into() };
+    let scene = Scene { name: name.into(), seed, prims, sun, lawn, intr, cams, roi, tex_scale: 1.0, about: about.into(), masked };
     Ok(if scale == 1.0 { scene } else { scene.scaled(scale) })
 }
 
@@ -795,6 +851,30 @@ pub fn save_jpeg(img: &Img, path: &Path, quality: u8) -> Result<(), String> {
     let mut enc = jpeg_encoder::Encoder::new_file(path, quality).map_err(|e| format!("{}: {e}", path.display()))?;
     enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
     enc.encode(&img.px, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn save_mask(px: &[u8], w: usize, h: usize, path: &Path) -> Result<(), String> {
+    let fail = |e: String| format!("{}: {e}", path.display());
+    let file = std::fs::File::create(path).map_err(|e| fail(e.to_string()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().and_then(|mut out| out.write_image_data(px)).map_err(|e| fail(e.to_string()))
+}
+
+pub fn write_masks(scene: &Scene, dir: &Path, divisor: usize) -> Result<(), String> {
+    let (w, h) = (scene.intr.w / divisor, scene.intr.h / divisor);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    (0..scene.cams.len()).into_par_iter().try_for_each(|i| {
+        let full = scene.mask(i);
+        let mut px = vec![0u8; w * h];
+        for (k, v) in px.iter_mut().enumerate() {
+            let (x, y) = (k % w * divisor, k / w * divisor);
+            let covered = (0..divisor * divisor).filter(|t| full[(y + t / divisor) * scene.intr.w + x + t % divisor] != 0).count();
+            *v = if 2 * covered >= divisor * divisor { 255 } else { 0 };
+        }
+        save_mask(&px, w, h, &dir.join(format!("{}.png", scene.cams[i].id)))
+    })
 }
 
 pub fn shrink(img: &Img, n: usize) -> Img {
@@ -874,7 +954,7 @@ mod tests {
         let intr = Intr { w: 320, h: 240, f: 300.0, cx: 159.5, cy: 119.5, k1: -0.08, k2: 0.02 };
         let prims = vec![solid(Shape::Ground, Material::Paving), solid(Shape::boxed([0.0, 0.0, 1.0], [1.0, 1.5, 1.0], 0.0), Material::Wood), pole(3.0, 0.0, 0.0, 0.25, 4.0)];
         let cams = vec![look_at("nadir".into(), [0.0, 0.0, 10.0], [0.0, 1e-9, 0.0], 0.0), look_at("oblique".into(), [9.0, -7.0, 6.0], [0.0, 0.0, 1.0], 3.0)];
-        Scene { name: "simple".into(), seed: 1, prims, sun: sun_dir(200.0, 45.0), lawn: [50.0, 50.0, 60.0, 60.0], intr, cams, roi: [0.0, 0.0, 8.0], tex_scale: 1.0, about: String::new() }
+        Scene { name: "simple".into(), seed: 1, prims, sun: sun_dir(200.0, 45.0), lawn: [50.0, 50.0, 60.0, 60.0], intr, cams, roi: [0.0, 0.0, 8.0], tex_scale: 1.0, about: String::new(), masked: false }
     }
 
     #[test]
@@ -926,6 +1006,21 @@ mod tests {
         }
         assert!(samples.iter().any(|s| s.region == Region::Thin));
         assert!(samples.iter().any(|s| s.region == Region::Shadowed));
+    }
+
+    #[test]
+    fn turntable_masks_cover_the_object_and_stay_inside_the_frame() {
+        for name in ["mug", "drum"] {
+            let s = build(name, 7, 320, 12).unwrap();
+            for cam in 0..s.cams.len() {
+                let m = s.mask(cam);
+                let share = m.iter().filter(|v| **v != 0).count() as f64 / m.len() as f64;
+                assert!((0.1..0.6).contains(&share), "{name} {cam}: {share}");
+                let (w, h) = (s.intr.w, s.intr.h);
+                assert!((0..w).all(|x| m[x] == 0 && m[(h - 1) * w + x] == 0) && (0..h).all(|y| m[y * w] == 0 && m[y * w + w - 1] == 0), "{name} {cam} touches the border");
+            }
+            assert!(s.surface_samples(4.0 * s.sample_spacing()).len() > 100);
+        }
     }
 
     #[test]
