@@ -49,6 +49,8 @@ JSON is already a scene.
         [--requests <file>] [--footprints <file>]      footprints, measurement requests) in, result.json with
         [--masks <dir>] [--intrinsics <file>]          cameras, elements, dimensions with errorM and geometry out
         [--video <file>] [--max-frames N]
+  sight bench --bin [label=]<sight binary>...          score binaries on accuracy, completeness and speed against
+        [--eth3d <dir>] [--real <dir>] [--scenes ..]   ground truth and compare them (sight bench --help)
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
@@ -543,6 +545,7 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             let n = done.len();
             solve_and_save(&ctx, &path, &mut sc, Some(format!("batch of {n}")))?
         }
+        "bench" => crate::bench::run(&argv[1..])?,
         "auto" => crate::auto::run(&crate::auto::parse_args(&a.flags)?)?,
         "eval" => crate::eval::run(&a.pos[1..], &ctx.priors)?,
         "eval-points" => crate::eval::points_case(a.need(1, "case file")?, &ctx.priors)?,
