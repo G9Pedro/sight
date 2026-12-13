@@ -201,7 +201,8 @@ fn focal_from_notes(notes: &[String]) -> Option<f64> {
         n.rmatch_indices("focal ").find_map(|(i, _)| {
             let rest = &n[i + 6..];
             let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if rest[num.len()..].trim_start().starts_with("px") { num.parse::<f64>().ok() } else { None }
+            let tail = rest[num.len()..].trim_start_matches(|c: char| c == '/' || c == '.' || c.is_ascii_digit());
+            if tail.trim_start().starts_with("px") { num.parse::<f64>().ok() } else { None }
         })
     })
 }
@@ -809,6 +810,8 @@ mod tests {
     fn reads_the_focal_length_from_the_notes_and_binary_ply_vertices() {
         let notes = vec!["sfm: start focal 1900.0 px".to_string(), "bundle adjustment: 60 views, focal 1418.9 px, k1 -0.04".to_string(), "dense: 5 px steps".to_string()];
         assert_eq!(focal_from_notes(&notes), Some(1418.9));
+        let both = vec!["self-calibrated focal 396.8 px".to_string(), "bundle adjustment: focal 999.7/999.5 px, k1 -0.04".to_string()];
+        assert_eq!(focal_from_notes(&both), Some(999.7));
         assert_eq!(focal_from_notes(&["no such thing".to_string()]), None);
         let dir = std::env::temp_dir().join(format!("sight-bench-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
