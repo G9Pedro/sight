@@ -5,7 +5,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 : "${XWIN_SDK:?set XWIN_SDK to an xwin splat directory}"
-version=$(node -p 'require("./npm/sight/package.json").version')
 node npm/scripts/stage-release.mjs --check
 rm -rf artifacts release-assets
 mkdir -p release-assets
@@ -28,7 +27,7 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     *-apple-darwin) rcodesign sign --binary-identifier sight "artifacts/bin-$target/$binary" ;;
   esac
 
-  name="sight-v$version-$target"
+  name="sight-cli-$target"
   stage=$(mktemp -d)
   mkdir "$stage/$name"
   cp "artifacts/bin-$target/$binary" LICENSE README.md "$stage/$name/"

@@ -174,12 +174,6 @@ function runCheck(version, npmOnly) {
   }
 
   if (!npmOnly) {
-    const formula = fs.readFileSync(path.join(ROOT, "Formula/sight.rb"), "utf8");
-    if (formula.match(/^\s*version\s+"([^"]+)"/m)?.[1] !== version) {
-      errors.push(`Formula/sight.rb: expected version "${version}"`);
-    }
-    checked.push("Formula/sight.rb");
-
     const winget = fs.readFileSync(path.join(ROOT, "packaging/winget/sight.yaml"), "utf8");
     if (winget.match(/^PackageVersion:\s*(\S+)/m)?.[1] !== version) {
       errors.push(`packaging/winget/sight.yaml: expected PackageVersion "${version}"`);

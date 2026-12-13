@@ -1,10 +1,32 @@
 [package]
-name = "sight"
-version = "0.1.1"
+name = "sight-cli"
+version = "0.1.2"
 edition = "2021"
+rust-version = "1.85"
 description = "Rust CLI for 3D reconstruction and measurement from images and video"
 license = "MIT"
 repository = "https://github.com/G9Pedro/sight"
+homepage = "https://github.com/G9Pedro/sight#readme"
+readme = "README.md"
+keywords = ["photogrammetry", "reconstruction", "metrology", "3d", "cli"]
+categories = ["command-line-utilities", "computer-vision", "graphics"]
+include = ["/src", "/priors", "/README.md", "/LICENSE"]
+
+[lib]
+name = "sight"
+
+[[bin]]
+name = "sight"
+path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +47,8 @@ strip = true
 
 [profile.dev]
 opt-level = 2
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

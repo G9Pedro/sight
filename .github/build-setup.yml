@@ -1,0 +1,17 @@
+- name: Link against glibc 2.17 and later
+  if: runner.os == 'Linux'
+  run: |
+    python3 -m venv "$RUNNER_TEMP/zig"
+    "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1 cargo-zigbuild==0.25.0
+    for arch in x86_64 aarch64; do
+      linker="$RUNNER_TEMP/zig/$arch-linker"
+      printf '#!/bin/sh\nPATH="%s:$PATH" exec cargo-zigbuild zig cc -- -target %s-linux-gnu.2.17 "$@"\n' "$RUNNER_TEMP/zig/bin" "$arch" > "$linker"
+      chmod +x "$linker"
+    done
+    echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$RUNNER_TEMP/zig/x86_64-linker" >> "$GITHUB_ENV"
+    echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$RUNNER_TEMP/zig/aarch64-linker" >> "$GITHUB_ENV"
+- name: Target macOS 11 and later
+  if: runner.os == 'macOS'
+  run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+- name: Run release tests
+  run: cargo test --profile dist --locked --target ${{ join(matrix.targets, ' --target ') }}
