@@ -85,6 +85,8 @@ JSON is already a scene.
         [--min-inliers N] [--tolerance M]              (x=, y=, z=, up=H above the main plane, or n=nx,ny,nz,d)
   sight tile --input <cloud.ply> --out <dir>           point cloud to a streaming level-of-detail tile set
         [--normals] [--node-points N] [--memory-mb N]  (docs/tiles.md; view it with web/tiles-demo.html)
+  sight bench --bin [label=]<sight binary>...          score binaries on accuracy, completeness and speed against
+        [--eth3d <dir>] [--real <dir>] [--scenes ..]   ground truth and compare them (sight bench --help)
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
@@ -734,6 +736,7 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             }
             out
         }
+        "bench" => crate::bench::run(&argv[1..])?,
         "mesh" => crate::mesh::run_cli(a.need(1, "cloud .ply")?, &a.flags)?,
         "cad" => crate::cad::run(&crate::cad::parse_args(&a.pos, &a.flags, &argv)?)?,
         "tile" => crate::tiles::tile(&crate::tiles::parse_args(&a.flags)?)?,

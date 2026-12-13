@@ -1,6 +1,7 @@
 pub mod auto;
 pub mod auto_types;
 pub mod ba;
+pub mod bench;
 pub mod blueprint;
 pub mod cad;
 pub mod cli;

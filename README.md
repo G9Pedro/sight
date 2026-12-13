@@ -110,3 +110,11 @@ sight tile --input reconstruction/dense.ply --out tiles
 ```
 
 Both write a level-of-detail tile set, so a viewer loads a coarse cloud first and fetches detail where the camera needs it. The [tile guide](docs/tiles.md) covers the format, the three.js module in `web/` and the demo viewer.
+
+## Compare two builds
+
+```bash
+sight bench --bin main=old/sight --bin new=target/release/sight
+```
+
+This renders scenes with a known surface, runs both binaries on them and marks each difference as better, worse or within noise. The [comparison guide](docs/bench.md) covers laser-scanned scenes and photo sequences.
