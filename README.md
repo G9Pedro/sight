@@ -101,3 +101,11 @@ sight auto --video https://example.com/watch?v=ID --out scene  # fetched with yt
 | `groundHeight`, `groundConfidence` | Suggested ground plane `dot(x, up) = groundHeight`, the lowest well-populated level of the sparse points; confidence falls when points continue below it (a slope or hill) |
 | `toUpright` | `rotation` (row-major 3x3) and `translation` with `x' = rotation * x + translation`: +Y is up, `focus` is the origin, the first camera sits over +Z |
 | `notes` | Why a fallback was taken |
+
+## Compare two builds
+
+```bash
+sight bench --bin main=old/sight --bin new=target/release/sight
+```
+
+This renders scenes with a known surface, runs both binaries on them and marks each difference as better, worse or within noise. The [comparison guide](docs/bench.md) covers laser-scanned scenes and photo sequences.
