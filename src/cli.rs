@@ -48,7 +48,9 @@ JSON is already a scene.
   sight auto --input <dir> --out <dir>                 automatic reconstruction: frames (and masks, intrinsics,
         [--requests <file>] [--footprints <file>]      footprints, measurement requests) in, result.json with
         [--masks <dir>] [--intrinsics <file>]          cameras, elements, dimensions with errorM and geometry out
-        [--video <file>] [--max-frames N]
+        [--video <file>] [--max-frames N] [--tiles]    --tiles also writes <out>/tiles, a streamable tile set
+  sight tile --input <cloud.ply> --out <dir>           point cloud to a streaming level-of-detail tile set
+        [--normals] [--node-points N] [--memory-mb N]  (docs/tiles.md; view it with web/tiles-demo.html)
   sight version | sight --version                     print the version
 
 Global flags: --priors <file> (more known objects; repeatable), --no-solve, --pretty.
@@ -137,7 +139,7 @@ pub struct Args {
     pub pos: Vec<String>,
     pub flags: IndexMap<String, Option<String>>,
 }
-const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry"];
+const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "tiles", "normals"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
     let mut flags = IndexMap::new();
@@ -543,7 +545,15 @@ pub fn run(argv: Vec<String>) -> R<Value> {
             let n = done.len();
             solve_and_save(&ctx, &path, &mut sc, Some(format!("batch of {n}")))?
         }
-        "auto" => crate::auto::run(&crate::auto::parse_args(&a.flags)?)?,
+        "auto" => {
+            let args = crate::auto::parse_args(&a.flags)?;
+            let mut out = crate::auto::run(&args)?;
+            if a.flags.contains_key("tiles") {
+                crate::auto::write_tiles(&args.out, &mut out);
+            }
+            out
+        }
+        "tile" => crate::tiles::tile(&crate::tiles::parse_args(&a.flags)?)?,
         "eval" => crate::eval::run(&a.pos[1..], &ctx.priors)?,
         "eval-points" => crate::eval::points_case(a.need(1, "case file")?, &ctx.priors)?,
         "import" => {

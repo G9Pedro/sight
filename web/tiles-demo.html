@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sight tiles</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1117; color: #dbe2ea; font: 13px/1.45 ui-monospace, Consolas, Menlo, monospace; overflow: hidden; }
+  canvas { display: block; }
+  #hud { position: fixed; top: 12px; left: 12px; padding: 10px 12px; background: rgba(13, 17, 23, .82); border: 1px solid #2b3440; border-radius: 8px; min-width: 250px; white-space: pre; }
+  #hud b { color: #fff; }
+  #controls { position: fixed; top: 12px; right: 12px; padding: 10px 12px; background: rgba(13, 17, 23, .82); border: 1px solid #2b3440; border-radius: 8px; width: 230px; }
+  #controls label { display: block; margin: 0 0 8px; }
+  #controls input { width: 100%; }
+  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 40px; text-align: center; font-size: 15px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.180.0/build/three.module.js", "three/addons/": "https://unpkg.com/three@0.180.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="hud">loading…</div>
+<div id="controls">
+  <label>point budget <span id="budgetText"></span><input id="budget" type="range" min="0.25" max="20" step="0.25"></label>
+  <label>point size <span id="sizeText"></span><input id="size" type="range" min="0.5" max="4" step="0.1"></label>
+  <label>target spacing <span id="pxText"></span><input id="px" type="range" min="0.5" max="6" step="0.25"></label>
+  <div>drag: orbit · wheel: zoom · right-drag: pan<br>click: pick a point</div>
+</div>
+<div id="msg"></div>
+<script type="module">
+// Minimal viewer for a `sight tile` tile set.
+//   tiles-demo.html?tiles=<url of tileset.json>[&budget=4000000][&px=1.5][&size=1.6][&up=0,-1,0][&pr=1]
+//   tiles-demo.html?raw=<url of a .ply>[&spacing=0.02]   draws the whole PLY as one buffer, for comparison
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { SightTiles, createDefaultMaterial } from './sight-tiles.js';
+
+const t0 = performance.timeOrigin;
+const since = () => Math.round(performance.timeOrigin + performance.now() - t0);
+const q = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const fail = (text) => { $('msg').style.display = 'flex'; $('msg').textContent = text; $('hud').style.display = 'none'; };
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Number(q.get('pr')) || Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x0d1117);
+document.body.appendChild(renderer.domElement);
+const gl = renderer.getContext();
+const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.01, 1000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+const app = (window.__sight = { THREE, renderer, scene, camera, controls, gpu, tiles: null, raw: null, timings: { hierarchyMs: null, firstPointsMs: null, settledMs: null }, focus: new THREE.Vector3(), radius: 1, frames: 0 });
+
+function frameView(center, radius, up) {
+  app.focus.copy(center);
+  app.radius = radius;
+  camera.up.copy(up);
+  // a side to look from: across the up vector, raised 25 degrees
+  const side = new THREE.Vector3(1, 0, 0).cross(up).lengthSq() > 0.01 ? new THREE.Vector3(1, 0, 0).cross(up).normalize() : new THREE.Vector3(0, 0, 1).cross(up).normalize();
+  const dir = side.multiplyScalar(Math.cos(0.45)).addScaledVector(up, Math.sin(0.45));
+  camera.position.copy(center).addScaledVector(dir, radius * 2.4);
+  camera.near = radius / 2000;
+  camera.far = radius * 400;
+  camera.updateProjectionMatrix();
+  controls.target.copy(center);
+  controls.update();
+}
+
+function upVector(hint) {
+  const text = q.get('up');
+  const v = text ? text.split(',').map(Number) : Array.isArray(hint) ? hint : [0, -1, 0]; // sight's frames follow the first camera: image y points down
+  return new THREE.Vector3(v[0], v[1], v[2]).normalize();
+}
+
+let material = null;
+if (q.get('tiles')) {
+  const tiles = (app.tiles = new SightTiles(q.get('tiles'), {
+    pointBudget: Number(q.get('budget')) || undefined,
+    targetPixelSpacing: Number(q.get('px')) || undefined,
+    pointSizeScale: Number(q.get('size')) || undefined,
+  }));
+  scene.add(tiles);
+  tiles.addEventListener('error', (e) => console.error(e.error));
+  tiles.ready.then(() => {
+    app.timings.hierarchyMs = since();
+    material = tiles.material;
+    const hint = tiles.scene || {};
+    const dense = tiles.getDenseRegion();
+    const center = Array.isArray(hint.focus) ? new THREE.Vector3().fromArray(hint.focus) : dense.center;
+    frameView(center, typeof hint.radius === 'number' ? hint.radius : dense.radius, upVector(hint.up));
+    syncControls();
+  }, (e) => fail(String(e.message || e)));
+} else if (q.get('raw')) {
+  loadRaw(q.get('raw')).catch((e) => fail(String(e.message || e)));
+} else {
+  fail('Give a tile set: tiles-demo.html?tiles=/data/<path>/tileset.json  (start web/serve.mjs first)');
+}
+
+// The comparison case: one PLY, one vertex buffer, one draw call.
+async function loadRaw(url) {
+  const buf = await (await fetch(url)).arrayBuffer();
+  app.timings.hierarchyMs = since();
+  const bytes = new Uint8Array(buf);
+  const head = new TextDecoder().decode(bytes.subarray(0, 4096));
+  const end = head.indexOf('end_header\n') + 11;
+  const lines = head.slice(0, end).split('\n');
+  const n = Number(lines.find((l) => l.startsWith('element vertex')).split(' ')[2]);
+  const sizes = { char: 1, uchar: 1, short: 2, ushort: 2, int: 4, uint: 4, float: 4, double: 8 };
+  const at = {};
+  let stride = 0;
+  let inVertex = false;
+  for (const l of lines) {
+    const w = l.trim().split(/\s+/);
+    if (w[0] === 'element') inVertex = w[1] === 'vertex';
+    if (w[0] === 'property' && inVertex && w[1] !== 'list') { at[w[2]] = stride; stride += sizes[w[1]]; }
+  }
+  const dv = new DataView(buf, end);
+  const position = new Float32Array(n * 3);
+  const color = new Uint8Array(n * 3);
+  const box = new THREE.Box3();
+  const xs = [], ys = [], zs = [];
+  for (let i = 0; i < n; i++) {
+    const o = i * stride;
+    const x = dv.getFloat32(o + at.x, true), y = dv.getFloat32(o + at.y, true), z = dv.getFloat32(o + at.z, true);
+    position[i * 3] = x; position[i * 3 + 1] = y; position[i * 3 + 2] = z;
+    color[i * 3] = bytes[end + o + at.red]; color[i * 3 + 1] = bytes[end + o + at.green]; color[i * 3 + 2] = bytes[end + o + at.blue];
+    if (i % 997 === 0) { xs.push(x); ys.push(y); zs.push(z); }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(position, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(color, 3, true));
+  material = createDefaultMaterial();
+  material.uniforms.uSpacing.value = Number(q.get('spacing')) || 0.02;
+  const points = new THREE.Points(geometry, material);
+  points.frustumCulled = false;
+  scene.add(points);
+  app.raw = { points: n };
+  const med = (a) => a.sort((p, r) => p - r)[a.length >> 1];
+  const center = new THREE.Vector3(med(xs), med(ys), med(zs));
+  const dist = xs.map((x, i) => Math.hypot(x - center.x, ys[i] - center.y, zs[i] - center.z)).sort((p, r) => p - r);
+  const f = (q.get('focus') || '').split(',').map(Number);
+  frameView(f.length === 3 ? new THREE.Vector3(...f) : center, Number(q.get('radius')) || dist[Math.floor(dist.length * 0.9)], upVector());
+  void box;
+}
+
+// controls
+function syncControls() {
+  const tiles = app.tiles;
+  $('budget').value = tiles.pointBudget / 1e6;
+  $('size').value = tiles.pointSizeScale;
+  $('px').value = tiles.targetPixelSpacing;
+  showControls();
+}
+function showControls() {
+  $('budgetText').textContent = Number($('budget').value).toFixed(2) + ' M';
+  $('sizeText').textContent = '× ' + Number($('size').value).toFixed(1);
+  $('pxText').textContent = Number($('px').value).toFixed(2) + ' px';
+}
+for (const id of ['budget', 'size', 'px']) {
+  $(id).addEventListener('input', () => {
+    if (!app.tiles) return;
+    app.tiles.pointBudget = Number($('budget').value) * 1e6;
+    app.tiles.pointSizeScale = Number($('size').value);
+    app.tiles.targetPixelSpacing = Number($('px').value);
+    showControls();
+  });
+}
+
+// click to pick
+const marker = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), new THREE.MeshBasicMaterial({ color: 0xff3b6b }));
+marker.visible = false;
+scene.add(marker);
+const raycaster = new THREE.Raycaster();
+let downAt = null;
+let picked = '';
+renderer.domElement.addEventListener('pointerdown', (e) => (downAt = [e.clientX, e.clientY]));
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || !app.tiles) return;
+  raycaster.setFromCamera(new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2), camera);
+  const t = performance.now();
+  const hit = app.tiles.pick(raycaster);
+  if (!hit) return;
+  marker.position.copy(hit.point);
+  marker.scale.setScalar(hit.distance * 0.004);
+  marker.visible = true;
+  picked = `\npick   ${hit.point.toArray().map((v) => v.toFixed(3)).join(', ')}  (${(performance.now() - t).toFixed(1)} ms)`;
+});
+
+// frame loop
+let fpsFrames = 0;
+let fpsSince = performance.now();
+let fps = 0;
+const mb = (b) => (b / 1048576).toFixed(0) + ' MB';
+const M = (n) => (n / 1e6).toFixed(2) + ' M';
+function frame() {
+  requestAnimationFrame(frame);
+  if (app.paused) return;
+  controls.update();
+  drawOnce();
+  fpsFrames++;
+  const now = performance.now();
+  if (now - fpsSince >= 500) {
+    fps = (fpsFrames * 1000) / (now - fpsSince);
+    fpsFrames = 0;
+    fpsSince = now;
+    hud();
+  }
+}
+function drawOnce() {
+  const tiles = app.tiles;
+  if (material && material.uniforms.uViewport) material.uniforms.uViewport.value = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  if (tiles) {
+    tiles.update(camera, renderer);
+    const s = tiles.stats;
+    if (app.timings.firstPointsMs === null && s.visiblePoints > 0) app.timings.firstPointsMs = -1; // stamped after this frame is drawn
+    if (app.timings.settledMs === null && tiles.isReady && s.settled && s.visiblePoints > 0) app.timings.settledMs = -1;
+  }
+  renderer.render(scene, camera);
+  app.frames++;
+  for (const k of ['firstPointsMs', 'settledMs']) if (app.timings[k] === -1) app.timings[k] = since();
+  if (app.raw && app.timings.firstPointsMs === null) { gl.finish(); app.timings.firstPointsMs = app.timings.settledMs = since(); }
+}
+function hud() {
+  const tiles = app.tiles;
+  const t = app.timings;
+  let text = `<b>${fps.toFixed(0)} fps</b>  ${gpu.replace(/ANGLE \(|, D3D.*|\)$/g, '').slice(0, 40)}\n`;
+  if (tiles && tiles.isReady) {
+    const s = tiles.stats;
+    text += `visible  ${M(s.visiblePoints)} pts in ${s.visibleNodes} nodes (level ≤ ${s.maxLevel})\n`;
+    text += `cloud    ${M(s.points)} pts in ${s.nodes} nodes\n`;
+    text += `loaded   ${s.loadedNodes} nodes, ${mb(s.loadedBytes)}, ${mb(s.downloadedBytes)} fetched\n`;
+    text += `pending  ${s.pendingRequests} requests, ${s.wantedNodes} nodes wanted\n`;
+    text += `update   ${s.updateMs.toFixed(2)} ms\n`;
+    text += `first points ${t.firstPointsMs ?? '…'} ms, settled ${t.settledMs ?? '…'} ms`;
+  } else if (app.raw) {
+    text += `raw PLY  ${M(app.raw.points)} pts, one buffer\nloaded and drawn after ${t.firstPointsMs ?? '…'} ms`;
+  }
+  $('hud').innerHTML = text + picked;
+}
+requestAnimationFrame(frame);
+
+// Hooks for web/tools/measure.mjs
+app.drawOnce = drawOnce;
+app.setView = (azimuthDeg, elevationDeg, distanceInRadii, target) => {
+  const up = camera.up.clone().normalize();
+  const ref = Math.abs(up.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+  const a = ref.clone().cross(up).normalize();
+  const b = up.clone().cross(a).normalize();
+  const az = (azimuthDeg * Math.PI) / 180, el = (elevationDeg * Math.PI) / 180;
+  const dir = a.multiplyScalar(Math.cos(az) * Math.cos(el)).addScaledVector(b, Math.sin(az) * Math.cos(el)).addScaledVector(up, Math.sin(el));
+  const center = target ? new THREE.Vector3().fromArray(target) : app.focus;
+  controls.target.copy(center);
+  camera.position.copy(center).addScaledVector(dir, app.radius * distanceInRadii);
+  camera.lookAt(center);
+  controls.update();
+};
+// Orbit once round the focus for `seconds`, drawing as fast as frames are presented. With `finish`,
+// every frame waits for the GPU, so the frame time is the real cost of drawing it.
+app.orbitBench = ({ seconds = 8, distance = 2.4, elevation = 25, finish = true, turns = 1 } = {}) =>
+  new Promise((resolve) => {
+    app.paused = true;
+    const times = [];
+    const updates = [];
+    let minVisible = Infinity, maxVisible = 0;
+    const start = performance.now();
+    let last = start;
+    const step = () => {
+      const now = performance.now();
+      const t = (now - start) / (seconds * 1000);
+      if (t >= 1) {
+        app.paused = false;
+        times.sort((p, r) => p - r);
+        const sum = times.reduce((p, r) => p + r, 0);
+        const pct = (f) => times[Math.min(times.length - 1, Math.floor(times.length * f))];
+        return resolve({ frames: times.length, seconds, fpsMean: (times.length * 1000) / sum, frameMsMedian: pct(0.5), frameMsP95: pct(0.95), frameMsP99: pct(0.99), frameMsMax: times[times.length - 1], updateMsMean: updates.length ? updates.reduce((p, r) => p + r, 0) / updates.length : 0, updateMsMax: Math.max(0, ...updates), visiblePointsMin: minVisible, visiblePointsMax: maxVisible, finish });
+      }
+      app.setView(t * 360 * turns, elevation, distance);
+      drawOnce();
+      if (finish) gl.finish();
+      if (app.tiles) {
+        updates.push(app.tiles.stats.updateMs);
+        minVisible = Math.min(minVisible, app.tiles.stats.visiblePoints);
+        maxVisible = Math.max(maxVisible, app.tiles.stats.visiblePoints);
+      } else if (app.raw) minVisible = maxVisible = app.raw.points;
+      times.push(now - last);
+      last = now;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+</script>
+</body>
+</html>

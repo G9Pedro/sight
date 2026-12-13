@@ -256,6 +256,31 @@ pub fn run(args: &AutoArgs) -> Result<Value, String> {
     Ok(summary)
 }
 
+/// `sight auto --tiles`: tiles the geometry the run wrote into `<out>/tiles` and records it in
+/// result.json under `runtime.tiles` and in the printed summary.
+pub fn write_tiles(out_dir: &Path, summary: &mut Value) {
+    let Some(name) = summary["geometry"]["path"].as_str().map(String::from) else {
+        summary["tiles"] = json!({ "ok": false, "error": "no geometry to tile" });
+        return;
+    };
+    let opts = crate::tiles::TileOptions::new(out_dir.join(&name), out_dir.join("tiles"));
+    let report = match crate::tiles::tile(&opts) {
+        Ok(mut r) => {
+            r["path"] = json!(format!("tiles/{}", crate::tiles::TILESET_FILE));
+            r
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    };
+    let path = out_dir.join(RESULT_FILE);
+    if let Some(mut result) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        if result.get("runtime").map_or(false, Value::is_object) {
+            result["runtime"]["tiles"] = report.clone();
+            let _ = write_json(&path, &result);
+        }
+    }
+    summary["tiles"] = report;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
