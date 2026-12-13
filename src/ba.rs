@@ -121,7 +121,55 @@ struct Lin {
     valid: bool,
 }
 
-fn linearize(cam: &BaCamera, l: &[f64; 7], x: &[f64; 3], px: &[f64; 2], huber: f64) -> Lin {
+#[derive(Clone, Copy)]
+enum Loss {
+    Huber(f64),
+    Cauchy(f64),
+}
+
+impl Loss {
+    fn rho(self, e2: f64) -> f64 {
+        match self {
+            Loss::Huber(h) => {
+                let h2 = h * h;
+                if e2 <= h2 {
+                    e2
+                } else {
+                    2.0 * h * e2.sqrt() - h2
+                }
+            }
+            Loss::Cauchy(c) => {
+                let c2 = c * c;
+                c2 * (1.0 + e2 / c2).ln()
+            }
+        }
+    }
+
+    fn weight(self, e2: f64) -> f64 {
+        match self {
+            Loss::Huber(h) => {
+                let h2 = h * h;
+                if e2 <= h2 {
+                    1.0
+                } else {
+                    h / e2.sqrt()
+                }
+            }
+            Loss::Cauchy(c) => {
+                let c2 = c * c;
+                1.0 / (1.0 + e2 / c2)
+            }
+        }
+    }
+
+    fn scale(self) -> f64 {
+        match self {
+            Loss::Huber(h) | Loss::Cauchy(h) => h,
+        }
+    }
+}
+
+fn linearize(cam: &BaCamera, l: &[f64; 7], x: &[f64; 3], px: &[f64; 2], loss: Loss) -> Lin {
     let r = &cam.r;
     let rx = [r[0] * x[0] + r[1] * x[1] + r[2] * x[2], r[3] * x[0] + r[4] * x[1] + r[5] * x[2], r[6] * x[0] + r[7] * x[1] + r[8] * x[2]];
     let xc = [rx[0] + cam.t[0], rx[1] + cam.t[1], rx[2] + cam.t[2]];
@@ -163,19 +211,10 @@ fn linearize(cam: &BaCamera, l: &[f64; 7], x: &[f64; 3], px: &[f64; 2], huber: f
     lin.jl[0] = [dxp, 1.0, 0.0, f * xn * r2, f * xn * r2 * r2, f * 2.0 * xn * yn, f * (r2 + 2.0 * xn * xn)];
     lin.jl[1] = [dyp, 0.0, 1.0, f * yn * r2, f * yn * r2 * r2, f * (r2 + 2.0 * yn * yn), f * 2.0 * xn * yn];
     lin.res = [l[1] + f * dxp - px[0], l[2] + f * dyp - px[1]];
-    let e = lin.res[0].hypot(lin.res[1]);
-    lin.w = if e <= huber { 1.0 } else { huber / e };
+    let e2 = lin.res[0] * lin.res[0] + lin.res[1] * lin.res[1];
+    lin.w = loss.weight(e2);
     lin.valid = lin.res[0].is_finite() && lin.res[1].is_finite();
     lin
-}
-
-fn rho(e2: f64, huber: f64) -> f64 {
-    let h2 = huber * huber;
-    if e2 <= h2 {
-        e2
-    } else {
-        2.0 * huber * e2.sqrt() - h2
-    }
 }
 
 const BEHIND_PENALTY: f64 = 1e4;
@@ -206,7 +245,8 @@ fn prior_cost(p: &BaProblem) -> f64 {
     s
 }
 
-fn total_cost(p: &BaProblem, huber: f64) -> (f64, f64) {
+fn total_cost(p: &BaProblem, loss: Loss) -> (f64, f64) {
+    let pen = BEHIND_PENALTY * loss.scale() * loss.scale();
     let (c, sq, n) = p
         .obs
         .par_iter()
@@ -216,12 +256,12 @@ fn total_cost(p: &BaProblem, huber: f64) -> (f64, f64) {
                 Some(q) => {
                     let e2 = (q[0] - o.px[0]).powi(2) + (q[1] - o.px[1]).powi(2);
                     if e2.is_finite() {
-                        (rho(e2, huber), e2, 1.0)
+                        (loss.rho(e2), e2, 1.0)
                     } else {
-                        (BEHIND_PENALTY * huber * huber, 0.0, 0.0)
+                        (pen, 0.0, 0.0)
                     }
                 }
-                None => (BEHIND_PENALTY * huber * huber, 0.0, 0.0),
+                None => (pen, 0.0, 0.0),
             }
         })
         .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
@@ -496,18 +536,22 @@ fn apply_step(p: &BaProblem, lay: &Layout, lins: &[Lin], groups: &[Vec<usize>], 
     q
 }
 
-fn linearize_all(p: &BaProblem, huber: f64) -> Vec<Lin> {
+fn linearize_all(p: &BaProblem, loss: Loss) -> Vec<Lin> {
     p.obs
         .par_iter()
         .map(|o| {
             let c = &p.cameras[o.cam];
-            linearize(c, &p.lenses[c.lens].p, &p.points[o.point], &o.px, huber)
+            linearize(c, &p.lenses[c.lens].p, &p.points[o.point], &o.px, loss)
         })
         .collect()
 }
 
 pub fn solve(p: &mut BaProblem, o: &BaOptions) -> BaSummary {
-    let (c0, rms0) = total_cost(p, o.huber_px);
+    solve_with_loss(p, o, Loss::Huber(o.huber_px))
+}
+
+fn solve_with_loss(p: &mut BaProblem, o: &BaOptions, loss: Loss) -> BaSummary {
+    let (c0, rms0) = total_cost(p, loss);
     let mut summary = BaSummary { initial_rms_px: rms0, final_rms_px: rms0, initial_cost: c0, final_cost: c0, iterations: 0 };
     if p.obs.is_empty() || p.points.is_empty() {
         return summary;
@@ -518,23 +562,38 @@ pub fn solve(p: &mut BaProblem, o: &BaOptions) -> BaSummary {
     let mut cost = c0;
     for it in 0..o.max_iters {
         summary.iterations = it + 1;
-        let lins = linearize_all(p, o.huber_px);
+        let lins = linearize_all(p, loss);
         let mut improved = false;
         for _ in 0..8 {
             let sys = build_system(p, &lay, &lins, &groups, lambda);
-            let mat = Mat { n: lay.n, a: sys.s };
+            let n = lay.n;
+            let mut sc = vec![1.0; n];
+            for i in 0..n {
+                if lay.free[i] {
+                    sc[i] = 1.0 / sys.s[i * n + i].max(1e-12).sqrt();
+                }
+            }
+            let mut sa = sys.s;
+            for i in 0..n {
+                let si = sc[i];
+                for j in 0..n {
+                    sa[i * n + j] *= si * sc[j];
+                }
+            }
+            let sb: Vec<f64> = sys.b.iter().zip(&sc).map(|(b, s)| b * s).collect();
+            let mat = Mat { n, a: sa };
             let Some((l, _)) = cholesky_ridged(&mat) else {
                 lambda *= 10.0;
                 continue;
             };
-            let sol = chol_solve(&l, &sys.b);
-            let dc: Vec<f64> = sol.iter().map(|v| -v).collect();
+            let sol = chol_solve(&l, &sb);
+            let dc: Vec<f64> = sol.iter().zip(&sc).map(|(v, s)| -v * s).collect();
             if !dc.iter().all(|v| v.is_finite()) {
                 lambda *= 10.0;
                 continue;
             }
             let q = apply_step(p, &lay, &lins, &groups, &dc, lambda);
-            let (c1, _) = total_cost(&q, o.huber_px);
+            let (c1, _) = total_cost(&q, loss);
             if c1.is_finite() && c1 < cost {
                 let rel = (cost - c1) / cost.max(1e-300);
                 *p = q;
@@ -542,7 +601,7 @@ pub fn solve(p: &mut BaProblem, o: &BaOptions) -> BaSummary {
                 lambda = (lambda * 0.3).max(1e-9);
                 improved = true;
                 if rel < o.rel_tol {
-                    let (c, rms) = total_cost(p, o.huber_px);
+                    let (c, rms) = total_cost(p, loss);
                     summary.final_cost = c;
                     summary.final_rms_px = rms;
                     return summary;
@@ -555,7 +614,7 @@ pub fn solve(p: &mut BaProblem, o: &BaOptions) -> BaSummary {
             break;
         }
     }
-    let (c, rms) = total_cost(p, o.huber_px);
+    let (c, rms) = total_cost(p, loss);
     summary.final_cost = c;
     summary.final_rms_px = rms;
     summary
@@ -609,7 +668,7 @@ pub fn covariances(p: &BaProblem, huber: f64) -> Option<Covariances> {
         return None;
     }
     let groups = point_groups(p);
-    let lins = linearize_all(p, huber);
+    let lins = linearize_all(p, Loss::Huber(huber));
     let sys = build_system(p, &lay, &lins, &groups, 0.0);
     let (l, _) = cholesky_ridged(&Mat { n: lay.n, a: sys.s })?;
     let mut inv = chol_inverse(&l);
@@ -718,8 +777,8 @@ pub fn self_calibration_lens_with_diversity(mut p: [f64; 7], width: f64, height:
             0.03 * d,
             if high_rot { 0.4 } else { 0.15 },
             0.8,
-            0.005,
-            0.005,
+            0.002,
+            0.002,
         ],
     };
     if registered >= 3 {
@@ -827,34 +886,47 @@ pub fn bundle_adjust(packet: &IngestedPacket, model: &mut SparseModel) -> Result
     }
     let anchor = (0..prob.cameras.len()).min_by_key(|&c| reg[c]).unwrap_or(0);
     fix_gauge(&mut prob, anchor);
+    let prune_pass = |prob: &mut BaProblem, track_of_point: &mut Vec<usize>, mult: f64, lo: f64, hi: f64, max_drop_frac: f64| -> f64 {
+        let errs = obs_errors(prob);
+        let mut sorted: Vec<f64> = errs.iter().copied().filter(|e| e.is_finite()).collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = sorted.get(sorted.len() / 2).copied().unwrap_or(1.0);
+        let mut thr = (mult * 1.4826 * med).clamp(lo, hi);
+        if !sorted.is_empty() && max_drop_frac > 0.0 && max_drop_frac < 1.0 {
+            let floor_idx = (((1.0 - max_drop_frac) * sorted.len() as f64).floor() as usize).min(sorted.len() - 1);
+            thr = thr.max(sorted[floor_idx]);
+        }
+        let keep: Vec<bool> = errs.iter().map(|e| e.is_finite() && *e <= thr).collect();
+        let mut counts = vec![0usize; prob.points.len()];
+        for (o, k) in prob.obs.iter().zip(&keep) {
+            if *k {
+                counts[o.point] += 1;
+            }
+        }
+        let mut remap = vec![usize::MAX; prob.points.len()];
+        let mut new_points = vec![];
+        let mut new_tracks = vec![];
+        for (i, &c) in counts.iter().enumerate() {
+            if c >= 2 {
+                remap[i] = new_points.len();
+                new_points.push(prob.points[i]);
+                new_tracks.push(track_of_point[i]);
+            }
+        }
+        if new_points.is_empty() {
+            return thr;
+        }
+        prob.obs = prob.obs.iter().zip(&keep).filter(|(o, k)| **k && remap[o.point] != usize::MAX).map(|(o, _)| BaObs { point: remap[o.point], ..*o }).collect();
+        prob.points = new_points;
+        *track_of_point = new_tracks;
+        thr
+    };
     let huber = 1.0;
-    let first = solve(&mut prob, &BaOptions { max_iters: 60, huber_px: huber, rel_tol: 1e-8 });
-    let errs = obs_errors(&prob);
-    let mut sorted: Vec<f64> = errs.iter().copied().filter(|e| e.is_finite()).collect();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let med = sorted.get(sorted.len() / 2).copied().unwrap_or(1.0);
-    let thr = (3.0 * 1.4826 * med).clamp(2.0, 4.0);
-    let keep: Vec<bool> = errs.iter().map(|e| e.is_finite() && *e <= thr).collect();
-    let mut counts = vec![0usize; prob.points.len()];
-    for (o, k) in prob.obs.iter().zip(&keep) {
-        if *k {
-            counts[o.point] += 1;
-        }
-    }
-    let mut remap = vec![usize::MAX; prob.points.len()];
-    let mut new_points = vec![];
-    let mut new_tracks = vec![];
-    for (i, &c) in counts.iter().enumerate() {
-        if c >= 2 {
-            remap[i] = new_points.len();
-            new_points.push(prob.points[i]);
-            new_tracks.push(track_of_point[i]);
-        }
-    }
-    prob.obs = prob.obs.iter().zip(&keep).filter(|(o, k)| **k && remap[o.point] != usize::MAX).map(|(o, _)| BaObs { point: remap[o.point], ..*o }).collect();
-    prob.points = new_points;
-    let track_of_point = new_tracks;
-    let second = solve(&mut prob, &BaOptions { max_iters: 60, huber_px: huber, rel_tol: 1e-9 });
+    let first = solve_with_loss(&mut prob, &BaOptions { max_iters: 40, huber_px: huber, rel_tol: 1e-6 }, Loss::Cauchy(0.9));
+    prune_pass(&mut prob, &mut track_of_point, 3.5, 1.7, 3.5, 0.08);
+    solve_with_loss(&mut prob, &BaOptions { max_iters: 35, huber_px: 0.7, rel_tol: 1e-6 }, Loss::Cauchy(0.65));
+    let thr = prune_pass(&mut prob, &mut track_of_point, 3.0, 1.45, 2.6, 0.06);
+    let second = solve_with_loss(&mut prob, &BaOptions { max_iters: 30, huber_px: huber, rel_tol: 1e-7 }, Loss::Huber(0.85));
     let cov = covariances(&prob, huber);
     let errs = obs_errors(&prob);
     for (&i, cam) in reg.iter().zip(&prob.cameras) {

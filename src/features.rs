@@ -20,6 +20,76 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, Arc<FrameSamples>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn gray_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Gray>>> {
+    static GCACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Gray>>>> = OnceLock::new();
+    GCACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn cached_or_load_gray(path: &Path) -> Option<Arc<Gray>> {
+    if let Some(g) = gray_cache().lock().ok().and_then(|m| m.get(path).cloned()) {
+        return Some(g);
+    }
+    if !path.exists() {
+        return None;
+    }
+    let (_, g) = load_gray(path).ok()?;
+    let a = Arc::new(g);
+    if let Ok(mut m) = gray_cache().lock() {
+        m.insert(path.to_path_buf(), a.clone());
+    }
+    Some(a)
+}
+
+#[inline]
+pub(crate) fn sample_bicubic_grad(g: &Gray, x: f64, y: f64) -> Option<(f64, f64, f64)> {
+    if !(x >= 2.0 && y >= 2.0 && x <= (g.w as f64 - 3.0) && y <= (g.h as f64 - 3.0)) {
+        return None;
+    }
+    let ix = x.floor() as isize;
+    let iy = y.floor() as isize;
+    let tx = x - ix as f64;
+    let ty = y - iy as f64;
+    let catmull = |t: f64| -> ([f64; 4], [f64; 4]) {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        (
+            [
+                0.5 * (-t + 2.0 * t2 - t3),
+                0.5 * (2.0 - 5.0 * t2 + 3.0 * t3),
+                0.5 * (t + 4.0 * t2 - 3.0 * t3),
+                0.5 * (-t2 + t3),
+            ],
+            [
+                0.5 * (-1.0 + 4.0 * t - 3.0 * t2),
+                0.5 * (-10.0 * t + 9.0 * t2),
+                0.5 * (1.0 + 8.0 * t - 9.0 * t2),
+                0.5 * (-2.0 * t + 3.0 * t2),
+            ],
+        )
+    };
+    let (wx, dwx) = catmull(tx);
+    let (wy, dwy) = catmull(ty);
+    let w = g.w;
+    let mut val = 0.0;
+    let mut gx = 0.0;
+    let mut gy = 0.0;
+    for j in 0..4isize {
+        let row = ((iy + j - 1) as usize) * w;
+        let x0 = (ix - 1) as usize;
+        let p0 = g.v[row + x0] as f64;
+        let p1 = g.v[row + x0 + 1] as f64;
+        let p2 = g.v[row + x0 + 2] as f64;
+        let p3 = g.v[row + x0 + 3] as f64;
+        let rv = wx[0] * p0 + wx[1] * p1 + wx[2] * p2 + wx[3] * p3;
+        let rdx = dwx[0] * p0 + dwx[1] * p1 + dwx[2] * p2 + dwx[3] * p3;
+        let ju = j as usize;
+        val += wy[ju] * rv;
+        gx += wy[ju] * rdx;
+        gy += dwy[ju] * rv;
+    }
+    Some((val, gx, gy))
+}
+
 pub fn remember_samples(path: &Path, s: FrameSamples) -> Arc<FrameSamples> {
     let a = Arc::new(s);
     if let Ok(mut m) = cache().lock() {
@@ -88,6 +158,19 @@ fn clipped_cdf(mut hist: [f32; 256], count: f32, clip: f32) -> [f32; 256] {
 }
 
 fn masked_clahe(g: &Gray, tiles: usize, clip: f32, mask: Option<&MaskImage>) -> Gray {
+    masked_clahe_roi(g, tiles, clip, mask, 0, 0, g.w, g.h)
+}
+
+fn masked_clahe_roi(
+    g: &Gray,
+    tiles: usize,
+    clip: f32,
+    mask: Option<&MaskImage>,
+    ox: usize,
+    oy: usize,
+    full_w: usize,
+    full_h: usize,
+) -> Gray {
     let (w, h) = (g.w, g.h);
     let tx = tiles.max(1);
     let ty = ((tiles as f32 * h as f32 / w.max(1) as f32).round() as usize).max(1);
@@ -96,6 +179,8 @@ fn masked_clahe(g: &Gray, tiles: usize, clip: f32, mask: Option<&MaskImage>) -> 
     let mut maps = vec![[0f32; 256]; tx * ty];
     let mut global = [0.0; 256];
     let mut empty = Vec::new();
+    let fw = full_w.max(1);
+    let fh = full_h.max(1);
     for j in 0..ty {
         for i in 0..tx {
             let x0 = (i as f32 * tw) as usize;
@@ -105,9 +190,11 @@ fn masked_clahe(g: &Gray, tiles: usize, clip: f32, mask: Option<&MaskImage>) -> 
             let mut hist = [0f32; 256];
             let mut count = 0f32;
             for y in y0..y1 {
+                let fy = oy + y;
                 for x in x0..x1 {
                     if let Some(m) = mask {
-                        if !m.is_foreground((x * m.width as usize / w) as i64, (y * m.height as usize / h) as i64) {
+                        let fx = ox + x;
+                        if !m.is_foreground((fx * m.width as usize / fw) as i64, (fy * m.height as usize / fh) as i64) {
                             continue;
                         }
                     }
@@ -165,20 +252,22 @@ pub fn blur(g: &Gray, sigma: f32) -> Gray {
         *v /= s;
     }
     let (w, h) = (g.w, g.h);
+    let ru = r as usize;
+    let kc = k[ru];
     let mut tmp = vec![0f32; w * h];
     for y in 0..h {
         let row = &g.v[y * w..(y + 1) * w];
         for x in 0..w {
-            let mut acc = 0f32;
-            if x as isize >= r && (x as isize + r) < w as isize {
-                let base = x - r as usize;
-                for (i, kv) in k.iter().enumerate() {
-                    acc += kv * row[base + i];
+            let mut acc = kc * row[x];
+            if x >= ru && x + ru < w {
+                for d in 1..=ru {
+                    acc += k[ru - d] * (row[x - d] + row[x + d]);
                 }
             } else {
-                for (i, kv) in k.iter().enumerate() {
-                    let xx = (x as isize + i as isize - r).clamp(0, w as isize - 1) as usize;
-                    acc += kv * row[xx];
+                for d in 1..=ru {
+                    let xl = (x as isize - d as isize).max(0) as usize;
+                    let xr = (x + d).min(w - 1);
+                    acc += k[ru - d] * (row[xl] + row[xr]);
                 }
             }
             tmp[y * w + x] = acc;
@@ -211,22 +300,32 @@ fn downsample(g: &Gray) -> Gray {
 }
 
 fn upsample(g: &Gray) -> Gray {
-    let w = g.w * 2;
-    let h = g.h * 2;
+    let (gw, gh) = (g.w, g.h);
+    let w = gw * 2;
+    let h = gh * 2;
+    let mut tmp = vec![0f32; w * gh];
+    for y in 0..gh {
+        let src = &g.v[y * gw..(y + 1) * gw];
+        let dst = &mut tmp[y * w..(y + 1) * w];
+        for x in 0..gw {
+            let p1 = src[x];
+            dst[2 * x] = p1;
+            let p0 = src[x.saturating_sub(1)];
+            let p2 = src[(x + 1).min(gw - 1)];
+            let p3 = src[(x + 2).min(gw - 1)];
+            dst[2 * x + 1] = -0.0625 * (p0 + p3) + 0.5625 * (p1 + p2);
+        }
+    }
     let mut v = vec![0f32; w * h];
-    for y in 0..h {
-        let sy = y as f32 * 0.5;
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(g.h - 1);
-        let fy = sy - y0 as f32;
+    for y in 0..gh {
+        let r0 = &tmp[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+        let r1 = &tmp[y * w..(y + 1) * w];
+        let r2 = &tmp[(y + 1).min(gh - 1) * w..((y + 1).min(gh - 1) + 1) * w];
+        let r3 = &tmp[(y + 2).min(gh - 1) * w..((y + 2).min(gh - 1) + 1) * w];
+        v[(2 * y) * w..(2 * y + 1) * w].copy_from_slice(r1);
+        let odd = &mut v[(2 * y + 1) * w..(2 * y + 2) * w];
         for x in 0..w {
-            let sx = x as f32 * 0.5;
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(g.w - 1);
-            let fx = sx - x0 as f32;
-            let a = g.v[y0 * g.w + x0] * (1.0 - fx) + g.v[y0 * g.w + x1] * fx;
-            let b = g.v[y1 * g.w + x0] * (1.0 - fx) + g.v[y1 * g.w + x1] * fx;
-            v[y * w + x] = a * (1.0 - fy) + b * fy;
+            odd[x] = -0.0625 * (r0[x] + r3[x]) + 0.5625 * (r1[x] + r2[x]);
         }
     }
     Gray { w, h, v }
@@ -328,7 +427,7 @@ fn refine_dog(oct: &Octave, o: usize, x0: usize, y0: usize, s0: usize, threshold
     let mut val = 0f32;
     let mut hxy = (0f32, 0f32, 0f32);
     let mut converged = false;
-    for _ in 0..5 {
+    for _ in 0..6 {
         let at = |s: isize, x: isize, y: isize| d[s as usize].v[(y * w + x) as usize];
         let c = at(s, x, y);
         let dx = 0.5 * (at(s, x + 1, y) - at(s, x - 1, y));
@@ -456,23 +555,50 @@ fn harris_laplace(oct: &Octave, o: usize, out: &mut Vec<Cand>) {
                 if lap < 0.5 * CONTRAST || lap < dm[i].abs() || lap < dp[i].abs() {
                     continue;
                 }
-                let rx = |dx: isize, dy: isize| resp[(i as isize + dy * w as isize + dx) as usize];
-                let gx = 0.5 * (rx(1, 0) - rx(-1, 0));
-                let gy = 0.5 * (rx(0, 1) - rx(0, -1));
-                let hxx = rx(1, 0) + rx(-1, 0) - 2.0 * r;
-                let hyy = rx(0, 1) + rx(0, -1) - 2.0 * r;
-                let hxy = 0.25 * (rx(1, 1) - rx(-1, 1) - rx(1, -1) + rx(-1, -1));
-                let det = hxx * hyy - hxy * hxy;
-                let (mut ox, mut oy) = (0.0, 0.0);
-                if det.abs() > 1e-20 {
-                    ox = -(hyy * gx - hxy * gy) / det;
-                    oy = -(hxx * gy - hxy * gx) / det;
-                    if ox.abs() > 0.75 || oy.abs() > 0.75 {
+                let (mut ix, mut iy) = (x as isize, y as isize);
+                let (mut ox, mut oy) = (0.0f32, 0.0f32);
+                for _ in 0..3 {
+                    let ci = (iy * w as isize + ix) as usize;
+                    let rc = resp[ci];
+                    let rx = |dx: isize, dy: isize| resp[(ci as isize + dy * w as isize + dx) as usize];
+                    let gx = 0.5 * (rx(1, 0) - rx(-1, 0));
+                    let gy = 0.5 * (rx(0, 1) - rx(0, -1));
+                    let hxx = rx(1, 0) + rx(-1, 0) - 2.0 * rc;
+                    let hyy = rx(0, 1) + rx(0, -1) - 2.0 * rc;
+                    let hxy = 0.25 * (rx(1, 1) - rx(-1, 1) - rx(1, -1) + rx(-1, -1));
+                    let det = hxx * hyy - hxy * hxy;
+                    if det.abs() <= 1e-20 || hxx >= 0.0 || hyy >= 0.0 {
                         ox = 0.0;
                         oy = 0.0;
+                        break;
                     }
+                    let nx = -(hyy * gx - hxy * gy) / det;
+                    let ny = -(hxx * gy - hxy * gx) / det;
+                    if !nx.is_finite() || !ny.is_finite() || nx.abs() > 0.75 || ny.abs() > 0.75 {
+                        ox = 0.0;
+                        oy = 0.0;
+                        break;
+                    }
+                    ox = nx;
+                    oy = ny;
+                    if ox.abs() < 0.5 && oy.abs() < 0.5 {
+                        break;
+                    }
+                    let tx = ix + ox.round() as isize;
+                    let ty = iy + oy.round() as isize;
+                    if tx < border as isize || ty < border as isize || tx >= w as isize - border as isize || ty >= h as isize - border as isize {
+                        break;
+                    }
+                    ix = tx;
+                    iy = ty;
                 }
-                out.push(Cand { o, s, x: x as f32 + ox, y: y as f32 + oy, sigma_oct: sigma, response: r / maxr, harris: true });
+                let ld = dm[i].abs();
+                let lc = dc[i].abs();
+                let lp = dp[i].abs();
+                let ds_den = ld - 2.0 * lc + lp;
+                let ds = if ds_den.abs() > 1e-12 { (0.5 * (ld - lp) / ds_den).clamp(-0.5, 0.5) } else { 0.0 };
+                let sigma_ref = SIGMA0 * 2f32.powf((s as f32 + ds) / SCALES as f32);
+                out.push(Cand { o, s, x: ix as f32 + ox, y: iy as f32 + oy, sigma_oct: sigma_ref, response: r / maxr, harris: true });
             }
         }
     }
@@ -633,9 +759,74 @@ fn near_foreground(mask: &MaskImage, w: usize, h: usize, x: f32, y: f32, r: i64)
     false
 }
 
+fn mask_roi(mask: &MaskImage, gw: usize, gh: usize, pad: usize) -> Option<(usize, usize, usize, usize)> {
+    let (mw, mh) = (mask.width as usize, mask.height as usize);
+    if mw == 0 || mh == 0 || gw == 0 || gh == 0 {
+        return None;
+    }
+    let (mut mx0, mut my0, mut mx1, mut my1) = (mw, mh, 0usize, 0usize);
+    for y in 0..mh {
+        let row = &mask.foreground[y * mw..(y + 1) * mw];
+        for (x, &v) in row.iter().enumerate() {
+            if v != 0 {
+                mx0 = mx0.min(x);
+                my0 = my0.min(y);
+                mx1 = mx1.max(x);
+                my1 = my1.max(y);
+            }
+        }
+    }
+    if mx0 > mx1 || my0 > my1 {
+        return None;
+    }
+    let x0 = (mx0 * gw / mw).saturating_sub(pad);
+    let y0 = (my0 * gh / mh).saturating_sub(pad);
+    let x1 = (((mx1 + 1) * gw + mw - 1) / mw + pad).min(gw);
+    let y1 = (((my1 + 1) * gh + mh - 1) / mh + pad).min(gh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, y0, x1, y1))
+}
+
+fn crop_gray(g: &Gray, x0: usize, y0: usize, x1: usize, y1: usize) -> Gray {
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let mut v = Vec::with_capacity(w * h);
+    for y in y0..y1 {
+        v.extend_from_slice(&g.v[y * g.w + x0..y * g.w + x1]);
+    }
+    Gray { w, h, v }
+}
+
 pub fn detect(gray: &Gray, mask: Option<&MaskImage>, cap: usize) -> Vec<Keypoint> {
-    let eq = masked_clahe(gray, 8, 2.5, mask);
+    if gray.w < 16 || gray.h < 16 {
+        return vec![];
+    }
     let up = gray.w.max(gray.h) <= 1000;
+    let pad = if up { 24 } else { 40 };
+    let (ox, oy, roi_owned): (usize, usize, Option<Gray>) = match mask {
+        Some(m) => {
+            let Some((x0, y0, x1, y1)) = mask_roi(m, gray.w, gray.h, pad) else {
+                return vec![];
+            };
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            if rw >= 24 && rh >= 24 && rw * rh * 4 < gray.w * gray.h * 3 {
+                (x0, y0, Some(crop_gray(gray, x0, y0, x1, y1)))
+            } else {
+                (0, 0, None)
+            }
+        }
+        None => (0, 0, None),
+    };
+    let work = roi_owned.as_ref().unwrap_or(gray);
+    let tiles = if roi_owned.is_some() {
+        ((8.0 * work.w as f32 / gray.w.max(1) as f32).round() as usize).clamp(3, 8)
+    } else {
+        8
+    };
+    let eq = masked_clahe_roi(work, tiles, 2.5, mask, ox, oy, gray.w, gray.h);
     let (base, init_sigma, coord_scale) = if up { (upsample(&eq), 1.0f32, 0.5f32) } else { (eq, 0.5f32, 1.0f32) };
     let base = blur(&base, (SIGMA0 * SIGMA0 - init_sigma * init_sigma).max(0.01).sqrt());
     let octaves = build_pyramid(&base, 24);
@@ -644,7 +835,14 @@ pub fn detect(gray: &Gray, mask: Option<&MaskImage>, cap: usize) -> Vec<Keypoint
         .enumerate()
         .flat_map_iter(|(o, oct)| {
             let mut dog = vec![];
-            dog_extrema(oct, o, if mask.is_some() { 0.004 } else { CONTRAST }, &mut dog);
+            let thr = if mask.is_some() {
+                0.004
+            } else if o == 0 {
+                0.0072
+            } else {
+                CONTRAST
+            };
+            dog_extrema(oct, o, thr, &mut dog);
             let mut har = vec![];
             harris_laplace(oct, o, &mut har);
             dog.into_iter().chain(har)
@@ -652,7 +850,7 @@ pub fn detect(gray: &Gray, mask: Option<&MaskImage>, cap: usize) -> Vec<Keypoint
         .collect();
     let to_img = |c: &Cand| -> (f32, f32, f32) {
         let k = 2f32.powi(c.o as i32) * coord_scale;
-        (c.x * k, c.y * k, c.sigma_oct * k)
+        (ox as f32 + c.x * k, oy as f32 + c.y * k, c.sigma_oct * k)
     };
     if let Some(m) = mask {
         cands.retain(|c| {
@@ -755,6 +953,11 @@ fn extract_frame(packet: &IngestedPacket, idx: usize, cap: usize) -> Result<(Vec
     let mask = packet.masks.get(idx).and_then(|m| m.as_ref());
     let kps = detect(&gray, mask, cap);
     let rgb = kps.iter().map(|k| img.sample(k.x as f64, k.y as f64)).collect();
+    if mask.is_none() {
+        if let Ok(mut m) = gray_cache().lock() {
+            m.insert(frame.path.clone(), Arc::new(gray));
+        }
+    }
     Ok((kps, rgb))
 }
 
