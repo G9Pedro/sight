@@ -1,5 +1,5 @@
 use crate::auto_types::*;
-use crate::ba::{self, BaCamera, BaLens, BaObs, BaOptions, BaProblem};
+use crate::ba::{self, prof, BaCamera, BaLens, BaObs, BaOptions, BaProblem};
 use crate::geom::{cross, dot, mul3, mv3, norm, rodrigues, sub, tr3, unit, Rng};
 use crate::linalg::{solve_small, sym_eig};
 use rayon::prelude::*;
@@ -1319,28 +1319,28 @@ impl Recon {
 
     fn grow(&mut self, max_views: usize, lens_free: bool, min_inliers: usize) {
         while self.registered() < max_views {
-            let Some(v) = self.register_next(min_inliers) else { break };
+            let Some(v) = prof::time("grow.register_next", || self.register_next(min_inliers)) else { break };
             let nreg = self.registered();
             if nreg <= 8 || nreg as f64 >= 1.3 * self.last_global as f64 {
-                self.run_ba(true, None, lens_free && nreg >= 3, 15);
+                prof::time("grow.global_ba", || self.run_ba(true, None, lens_free && nreg >= 3, 15));
                 self.last_global = nreg;
             } else {
                 let w = self.covisible_window(v, 8);
-                self.run_ba(false, Some(&w), false, 10);
+                prof::time("grow.local_ba", || self.run_ba(false, Some(&w), false, 10));
             }
-            self.filter();
-            self.retriangulate();
+            prof::time("grow.filter", || self.filter());
+            prof::time("grow.retriangulate", || self.retriangulate());
         }
     }
 
     fn polish(&mut self, lens_free: bool) {
         for _ in 0..2 {
-            self.run_ba(true, None, lens_free, 30);
-            self.filter();
-            self.retriangulate();
+            prof::time("polish.global_ba", || self.run_ba(true, None, lens_free, 30));
+            prof::time("polish.filter", || self.filter());
+            prof::time("polish.retriangulate", || self.retriangulate());
         }
-        self.run_ba(true, None, lens_free, 20);
-        self.filter();
+        prof::time("polish.global_ba", || self.run_ba(true, None, lens_free, 20));
+        prof::time("polish.filter", || self.filter());
     }
 
     fn complete_tracks(&mut self, features: &[FeatureSet]) -> (usize, usize) {
@@ -1592,7 +1592,7 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
             kp_counts[fs.frame_idx] = fs.keypoints.len();
         }
     }
-    let tracks = build_tracks(n, &kp_counts, matches);
+    let tracks = prof::time("build_tracks", || build_tracks(n, &kp_counts, matches));
     if tracks.is_empty() {
         return Err("sfm: no feature tracks".into());
     }
@@ -1602,7 +1602,8 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
     let focal = if known {
         None
     } else {
-        let sc = self_calibrate_focal(packet, matches);
+        let sc = prof::time("focal.self_calibrate", || self_calibrate_focal(packet, matches));
+        let t_probe = std::time::Instant::now();
         let mut cands: Vec<f64> = vec![];
         if let Some(f) = sc {
             cands.push(f);
@@ -1628,6 +1629,8 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
                 }
             })
             .collect();
+        prof::add("focal.probe(wall)", t_probe);
+        prof::dump("sfm-probe");
         let best = results.iter().copied().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         notes.push(format!(
             "focal seeds: {}",
@@ -1639,12 +1642,12 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
         Some(best.filter(|b| b.1 > 0.0).map(|b| b.0).unwrap_or(sc.unwrap_or(1.2 * d)))
     };
     let base = Recon::new(packet, features, &tracks, focal, 17);
-    let pairs = rank_init_pairs(&base, matches, 30);
+    let pairs = prof::time("rank_init_pairs", || rank_init_pairs(&base, matches, 30));
     if pairs.is_empty() {
         return Err("sfm: no image pair has enough parallax and inliers to initialise".into());
     }
-    let (mut rc, init_k) = attempt(&base, matches, &pairs, n, !known, 3).ok_or("sfm: every initial pair failed to triangulate")?;
-    rc.polish(!known);
+    let (mut rc, init_k) = prof::time("attempt(total)", || attempt(&base, matches, &pairs, n, !known, 3)).ok_or("sfm: every initial pair failed to triangulate")?;
+    prof::time("polish(total)", || rc.polish(!known));
     for _ in 0..3 {
         let before = rc.registered();
         rc.grow(n, !known, 10);
@@ -1667,14 +1670,15 @@ pub fn reconstruct_sparse(packet: &IngestedPacket, features: &[FeatureSet], matc
         }
     }
     for _ in 0..2 {
-        let (added, nearby) = rc.complete_tracks(features);
+        let (added, nearby) = prof::time("complete_tracks", || rc.complete_tracks(features));
         notes.push(format!("guided completion attached {added} observations from {nearby} projected track-view pairs with unused keypoints within 3 px"));
         if added == 0 {
             break;
         }
-        rc.run_ba_with_huber(true, None, !known, 40, 1.0);
+        prof::time("complete.global_ba", || rc.run_ba_with_huber(true, None, !known, 40, 1.0));
         rc.filter();
     }
+    prof::dump("sfm");
     let m = &matches[init_k];
     notes.push(format!("initial pair {} / {}", packet.frames[m.i].id, packet.frames[m.j].id));
     notes.push(format!("registered {} of {} views", rc.registered(), n));

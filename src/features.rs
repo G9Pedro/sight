@@ -1,4 +1,5 @@
 use crate::auto_types::{FeatureSet, IngestedPacket, Keypoint, MaskImage, MatchPair};
+use crate::ba::prof;
 use crate::sfm::{ransac_epipolar, sampson2, M3, V2};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -158,6 +159,32 @@ pub fn blur(g: &Gray, sigma: f32) -> Gray {
     if sigma < 0.05 {
         return g.clone();
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { blur_avx2(g, sigma) };
+        }
+    }
+    blur_impl(g, sigma)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blur_avx2(g: &Gray, sigma: f32) -> Gray {
+    blur_impl(g, sigma)
+}
+
+#[inline(always)]
+fn axpy(out: &mut [f32], src: &[f32], k: f32) {
+    for (o, s) in out.iter_mut().zip(src) {
+        *o += k * *s;
+    }
+}
+
+// Separable Gaussian. Every output pixel sums its taps in kernel order, so the result does not depend on
+// the vector width; the tap-outer loops are what let the compiler vectorise them.
+#[inline(always)]
+fn blur_impl(g: &Gray, sigma: f32) -> Gray {
     let r = (3.0 * sigma).ceil().max(1.0) as isize;
     let mut k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
     let s: f32 = k.iter().sum();
@@ -165,33 +192,33 @@ pub fn blur(g: &Gray, sigma: f32) -> Gray {
         *v /= s;
     }
     let (w, h) = (g.w, g.h);
+    let ru = r as usize;
     let mut tmp = vec![0f32; w * h];
     for y in 0..h {
         let row = &g.v[y * w..(y + 1) * w];
-        for x in 0..w {
+        let out = &mut tmp[y * w..(y + 1) * w];
+        let (lo, hi) = if w > 2 * ru { (ru, w - ru) } else { (w, w) };
+        for (i, kv) in k.iter().enumerate() {
+            axpy(&mut out[lo..hi], &row[i..i + hi - lo], *kv);
+        }
+        for x in (0..lo).chain(hi..w) {
             let mut acc = 0f32;
-            if x as isize >= r && (x as isize + r) < w as isize {
-                let base = x - r as usize;
-                for (i, kv) in k.iter().enumerate() {
-                    acc += kv * row[base + i];
-                }
-            } else {
-                for (i, kv) in k.iter().enumerate() {
-                    let xx = (x as isize + i as isize - r).clamp(0, w as isize - 1) as usize;
-                    acc += kv * row[xx];
-                }
+            for (i, kv) in k.iter().enumerate() {
+                let xx = (x as isize + i as isize - r).clamp(0, w as isize - 1) as usize;
+                acc += kv * row[xx];
             }
-            tmp[y * w + x] = acc;
+            out[x] = acc;
         }
     }
+    const STRIP: usize = 512;
     let mut out = vec![0f32; w * h];
     for y in 0..h {
         let o = &mut out[y * w..(y + 1) * w];
-        for (i, kv) in k.iter().enumerate() {
-            let yy = (y as isize + i as isize - r).clamp(0, h as isize - 1) as usize;
-            let src = &tmp[yy * w..(yy + 1) * w];
-            for x in 0..w {
-                o[x] += kv * src[x];
+        for x0 in (0..w).step_by(STRIP) {
+            let x1 = (x0 + STRIP).min(w);
+            for (i, kv) in k.iter().enumerate() {
+                let yy = (y as isize + i as isize - r).clamp(0, h as isize - 1) as usize;
+                axpy(&mut o[x0..x1], &tmp[yy * w + x0..yy * w + x1], *kv);
             }
         }
     }
@@ -634,11 +661,16 @@ fn near_foreground(mask: &MaskImage, w: usize, h: usize, x: f32, y: f32, r: i64)
 }
 
 pub fn detect(gray: &Gray, mask: Option<&MaskImage>, cap: usize) -> Vec<Keypoint> {
+    let t0 = std::time::Instant::now();
     let eq = masked_clahe(gray, 8, 2.5, mask);
+    prof::add("extract.clahe(sum threads)", t0);
+    let t0 = std::time::Instant::now();
     let up = gray.w.max(gray.h) <= 1000;
     let (base, init_sigma, coord_scale) = if up { (upsample(&eq), 1.0f32, 0.5f32) } else { (eq, 0.5f32, 1.0f32) };
     let base = blur(&base, (SIGMA0 * SIGMA0 - init_sigma * init_sigma).max(0.01).sqrt());
     let octaves = build_pyramid(&base, 24);
+    prof::add("extract.pyramid(sum threads)", t0);
+    let t0 = std::time::Instant::now();
     let mut cands: Vec<Cand> = octaves
         .par_iter()
         .enumerate()
@@ -650,6 +682,8 @@ pub fn detect(gray: &Gray, mask: Option<&MaskImage>, cap: usize) -> Vec<Keypoint
             dog.into_iter().chain(har)
         })
         .collect();
+    prof::add("extract.detect(sum threads)", t0);
+    let t0 = std::time::Instant::now();
     let to_img = |c: &Cand| -> (f32, f32, f32) {
         let k = 2f32.powi(c.o as i32) * coord_scale;
         (c.x * k, c.y * k, c.sigma_oct * k)
@@ -730,6 +764,8 @@ pub fn detect(gray: &Gray, mask: Option<&MaskImage>, cap: usize) -> Vec<Keypoint
         }
         round += 1;
     }
+    prof::add("extract.select(sum threads)", t0);
+    let t0 = std::time::Instant::now();
     let score_of: HashMap<usize, f32> = scored.iter().map(|q| (q.1, q.0)).collect();
     let mut kps: Vec<Keypoint> = chosen
         .par_iter()
@@ -746,16 +782,27 @@ pub fn detect(gray: &Gray, mask: Option<&MaskImage>, cap: usize) -> Vec<Keypoint
         .collect();
     kps.retain(|k| k.x >= 0.0 && k.y >= 0.0 && k.x <= (gray.w - 1) as f32 && k.y <= (gray.h - 1) as f32 && k.descriptor.iter().any(|v| *v > 0.0));
     kps.truncate(cap);
+    prof::add("extract.describe(sum threads)", t0);
     kps
 }
 
 fn extract_frame(packet: &IngestedPacket, idx: usize, cap: usize) -> Result<(Vec<Keypoint>, Vec<[u8; 3]>), String> {
     let frame = &packet.frames[idx];
+    let t0 = std::time::Instant::now();
     let (img, gray) = load_gray(&frame.path)?;
+    prof::add("extract.decode(sum threads)", t0);
     let mask = packet.masks.get(idx).and_then(|m| m.as_ref());
     let kps = detect(&gray, mask, cap);
     let rgb = kps.iter().map(|k| img.sample(k.x as f64, k.y as f64)).collect();
     Ok((kps, rgb))
+}
+
+struct ProfGuard(&'static str, std::time::Instant);
+
+impl Drop for ProfGuard {
+    fn drop(&mut self) {
+        prof::add(self.0, self.1);
+    }
 }
 
 fn flat(kps: &[Keypoint], n: usize) -> Vec<f32> {
@@ -810,42 +857,53 @@ fn match_scalar(a: &[f32], na: usize, b: &[f32], nb: usize, rows: &mut [RowBest]
     }
 }
 
+// Queries go four at a time against one target, as before, but in tiles: a 32-target tile stays in L1 while a
+// 256-query block stays in L2. Every row still meets its targets in ascending order and every column its
+// queries in ascending order, so ties resolve exactly as in the untiled loop.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn match_avx2(a: &[f32], na: usize, b: &[f32], nb: usize, rows: &mut [RowBest], cols: &mut [(f32, u32)]) {
     use std::arch::x86_64::*;
+    const QUERY_BLOCK: usize = 256;
+    const TARGET_TILE: usize = 32;
     let blocks = na / 4;
     let pa = a.as_ptr();
     let pb = b.as_ptr();
-    for bi in 0..blocks {
-        let i0 = bi * 4;
-        let q0 = pa.add(i0 * 128);
-        let q1 = pa.add((i0 + 1) * 128);
-        let q2 = pa.add((i0 + 2) * 128);
-        let q3 = pa.add((i0 + 3) * 128);
-        for j in 0..nb {
-            let t = pb.add(j * 128);
-            let mut c0 = _mm256_setzero_ps();
-            let mut c1 = _mm256_setzero_ps();
-            let mut c2 = _mm256_setzero_ps();
-            let mut c3 = _mm256_setzero_ps();
-            let mut k = 0;
-            while k < 128 {
-                let tv = _mm256_loadu_ps(t.add(k));
-                c0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(k)), tv, c0);
-                c1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(k)), tv, c1);
-                c2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2.add(k)), tv, c2);
-                c3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3.add(k)), tv, c3);
-                k += 8;
-            }
-            let s01 = _mm256_hadd_ps(c0, c1);
-            let s23 = _mm256_hadd_ps(c2, c3);
-            let s = _mm256_hadd_ps(s01, s23);
-            let r = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
-            let mut out = [0f32; 4];
-            _mm_storeu_ps(out.as_mut_ptr(), r);
-            for l in 0..4 {
-                update(rows, cols, i0 + l, j, out[l]);
+    for b0 in (0..blocks).step_by(QUERY_BLOCK / 4) {
+        let b1 = (b0 + QUERY_BLOCK / 4).min(blocks);
+        for j0 in (0..nb).step_by(TARGET_TILE) {
+            let j1 = (j0 + TARGET_TILE).min(nb);
+            for bi in b0..b1 {
+                let i0 = bi * 4;
+                let q0 = pa.add(i0 * 128);
+                let q1 = pa.add((i0 + 1) * 128);
+                let q2 = pa.add((i0 + 2) * 128);
+                let q3 = pa.add((i0 + 3) * 128);
+                for j in j0..j1 {
+                    let t = pb.add(j * 128);
+                    let mut c0 = _mm256_setzero_ps();
+                    let mut c1 = _mm256_setzero_ps();
+                    let mut c2 = _mm256_setzero_ps();
+                    let mut c3 = _mm256_setzero_ps();
+                    let mut k = 0;
+                    while k < 128 {
+                        let tv = _mm256_loadu_ps(t.add(k));
+                        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(k)), tv, c0);
+                        c1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(k)), tv, c1);
+                        c2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2.add(k)), tv, c2);
+                        c3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3.add(k)), tv, c3);
+                        k += 8;
+                    }
+                    let s01 = _mm256_hadd_ps(c0, c1);
+                    let s23 = _mm256_hadd_ps(c2, c3);
+                    let s = _mm256_hadd_ps(s01, s23);
+                    let r = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+                    let mut out = [0f32; 4];
+                    _mm_storeu_ps(out.as_mut_ptr(), r);
+                    for l in 0..4 {
+                        update(rows, cols, i0 + l, j, out[l]);
+                    }
+                }
             }
         }
     }
@@ -925,9 +983,18 @@ fn f_from_e(e: &M3, la: &[f64; 7], lb: &[f64; 7]) -> M3 {
     f.map(|v| v / n)
 }
 
+fn eprintln_pairs(n: usize, pairs: usize) {
+    if std::env::var_os("SIGHT_PROFILE").is_some() {
+        eprintln!("[prof] features {pairs} pairs selected of {} possible", n * n.saturating_sub(1) / 2);
+    }
+}
+
 fn verify_pair(packet: &IngestedPacket, feats: &[FeatureSet], descs: &[Vec<f32>], i: usize, j: usize) -> Option<MatchPair> {
     let masked = packet.has_masks && [i, j].iter().all(|&v| packet.masks.get(v).is_some_and(Option::is_some));
+    let t0 = std::time::Instant::now();
     let tent = mutual_ratio_matches(&descs[i], &descs[j], if masked { 0.84 } else { 0.8 });
+    prof::add("match.descriptor(sum threads)", t0);
+    let _g = ProfGuard("match.ransac(sum threads)", std::time::Instant::now());
     if tent.len() < 15 {
         return None;
     }
@@ -995,8 +1062,11 @@ pub fn match_features(packet: &IngestedPacket, feats: &[FeatureSet]) -> Vec<Matc
     let n = feats.len();
     let descs: Vec<Vec<f32>> = feats.par_iter().map(|f| flat(&f.keypoints, usize::MAX)).collect();
     let previews: Vec<Vec<f32>> = if n > 40 { feats.par_iter().map(|f| flat(&f.keypoints, 500)).collect() } else { Vec::new() };
-    let pairs = select_pairs(n, &previews);
+    let pairs = prof::time("match.select_pairs", || select_pairs(n, &previews));
+    eprintln_pairs(n, pairs.len());
+    let t0 = std::time::Instant::now();
     let mut out: Vec<MatchPair> = pairs.par_iter().filter_map(|&(i, j)| verify_pair(packet, feats, &descs, i, j)).collect();
+    prof::add("match.verify_pairs", t0);
     out.sort_by_key(|m| (m.i, m.j));
     out
 }
@@ -1007,7 +1077,9 @@ pub fn extract_and_match(packet: &IngestedPacket) -> Result<(Vec<FeatureSet>, Ve
         return Err("features: no frames".into());
     }
     let cap = cap_for(n);
+    let t0 = std::time::Instant::now();
     let extracted: Vec<Result<(Vec<Keypoint>, Vec<[u8; 3]>), String>> = (0..n).into_par_iter().map(|i| extract_frame(packet, i, cap)).collect();
+    prof::add("extract", t0);
     let mut feats = Vec::with_capacity(n);
     let mut failures = vec![];
     for (i, r) in extracted.into_iter().enumerate() {
@@ -1025,7 +1097,8 @@ pub fn extract_and_match(packet: &IngestedPacket) -> Result<(Vec<FeatureSet>, Ve
     if failures.len() == n {
         return Err(format!("features: no frame could be read ({})", failures.join("; ")));
     }
-    let matches = match_features(packet, &feats);
+    let matches = prof::time("match", || match_features(packet, &feats));
+    prof::dump("features");
     if matches.is_empty() {
         return Err("features: no image pair passed geometric verification".into());
     }
@@ -1056,5 +1129,73 @@ mod tests {
         assert!(c.v[0] > 0.0);
         let full = MaskImage { width: 1, height: 1, foreground: vec![1] };
         assert_eq!(clahe(&image(0.0), 4, 2.5).v, masked_clahe(&image(0.0), 4, 2.5, Some(&full)).v);
+    }
+
+    fn pseudo(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    #[test]
+    fn blur_matches_the_per_pixel_reference() {
+        let mut seed = 3u32;
+        for (w, h, sigma) in [(67usize, 41usize, 1.6f32), (9, 5, 2.4), (530, 23, 1.2), (3, 3, 4.0)] {
+            let g = Gray { w, h, v: (0..w * h).map(|_| pseudo(&mut seed)).collect() };
+            let r = (3.0 * sigma).ceil().max(1.0) as isize;
+            let mut k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
+            let s: f32 = k.iter().sum();
+            k.iter_mut().for_each(|v| *v /= s);
+            let mut tmp = Gray { w, h, v: vec![0.0; w * h] };
+            let mut want = tmp.clone();
+            for y in 0..h as isize {
+                for x in 0..w as isize {
+                    tmp.v[y as usize * w + x as usize] = k.iter().enumerate().fold(0f32, |acc, (i, kv)| acc + kv * g.at(x + i as isize - r, y));
+                }
+            }
+            for y in 0..h as isize {
+                for x in 0..w as isize {
+                    want.v[y as usize * w + x as usize] = k.iter().enumerate().fold(0f32, |acc, (i, kv)| acc + kv * tmp.at(x, y + i as isize - r));
+                }
+            }
+            let got = blur(&g, sigma);
+            for (a, b) in got.v.iter().zip(&want.v) {
+                assert!((a - b).abs() <= 1e-6, "{w}x{h} sigma {sigma}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_matcher_agrees_with_the_scalar_matcher() {
+        let mut seed = 11u32;
+        let mut set = |n: usize| -> Vec<f32> {
+            let mut v: Vec<f32> = (0..n * 128).map(|_| pseudo(&mut seed)).collect();
+            for d in v.chunks_mut(128) {
+                let norm = d.iter().map(|x| x * x).sum::<f32>().sqrt();
+                d.iter_mut().for_each(|x| *x /= norm);
+            }
+            v
+        };
+        let b = set(301);
+        let mut a = set(263);
+        for i in 0..120 {
+            let j = (i * 7) % 301;
+            for k in 0..128 {
+                a[i * 128 + k] = 0.9 * b[j * 128 + k] + 0.1 * a[i * 128 + k];
+            }
+        }
+        let (na, nb) = (263, 301);
+        let mut rows = vec![RowBest { s1: -2.0, s2: -2.0, j: 0 }; na];
+        let mut cols = vec![(-2.0f32, 0u32); nb];
+        match_scalar(&a, na, &b, nb, &mut rows, &mut cols);
+        let got = mutual_ratio_matches(&a, &b, 0.8);
+        let mut want = vec![];
+        for (i, r) in rows.iter().enumerate() {
+            let j = r.j as usize;
+            if cols[j].1 as usize == i && (2.0 - 2.0 * r.s1).max(0.0) < 0.64 * (2.0 - 2.0 * r.s2).max(0.0) {
+                want.push([i as u32, j as u32]);
+            }
+        }
+        assert!(want.len() >= 100, "only {} reference matches", want.len());
+        assert_eq!(got, want);
     }
 }
