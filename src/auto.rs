@@ -11,15 +11,20 @@ pub fn parse_args(flags: &indexmap::IndexMap<String, Option<String>>) -> Result<
     let path = |k: &str| flags.get(k).and_then(|v| v.as_deref()).map(PathBuf::from);
     let out = path("out").ok_or("sight auto: give --out <dir>")?;
     let input = path("input");
-    let video = path("video");
+    let videos: Vec<PathBuf> = flags.get("video").and_then(|v| v.as_deref()).map(|s| s.split('\n').filter(|v| !v.is_empty()).map(PathBuf::from).collect()).unwrap_or_default();
+    let video = videos.first().cloned();
     if input.is_none() && video.is_none() {
-        return Err("sight auto: give --input <dir> (or --video <file>)".into());
+        return Err("sight auto: give --input <dir> (or --video <file, directory or URL>)".into());
     }
+    let video_height = match flags.get("video-height").and_then(|v| v.as_deref()) {
+        Some(s) => Some(s.trim_end_matches('p').parse::<u32>().map_err(|_| format!("--video-height \"{s}\" is not a height in pixels"))?),
+        None => None,
+    };
     let max_frames = match flags.get("max-frames").and_then(|v| v.as_deref()) {
         Some(s) => Some(s.parse::<usize>().map_err(|_| format!("--max-frames \"{s}\" is not a count"))?),
         None => None,
     };
-    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames, mesh: flags.contains_key("mesh"), cad: flags.contains_key("cad") })
+    Ok(AutoArgs { input, out, requests: path("requests"), footprints: path("footprints"), masks: path("masks"), intrinsics: path("intrinsics"), video, max_frames, mesh: flags.contains_key("mesh"), cad: flags.contains_key("cad"), videos, video_height })
 }
 
 struct Stages {
@@ -225,6 +230,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
     }
     let geometry_kind = if cloud.kind == "sparse SfM" { "sparse SfM" } else { "dense MVS" };
     let specimen = is_specimen(&packet, &model);
+    let scene = crate::orient::scene_frame(&model);
     let measured = if cloud.points.is_empty() {
         None
     } else {
@@ -284,6 +290,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> Result<Value, String> {
             "stageSeconds": st.timings,
             "notes": model.notes,
         })),
+        scene,
     };
     serde_json::to_value(&result).map_err(|e| e.to_string())
 }
@@ -331,6 +338,16 @@ mod tests {
         assert_eq!(a.max_frames, Some(12));
         assert!(parse_args(&flags(&[("input", "in")])).is_err());
         assert!(parse_args(&flags(&[("out", "o")])).is_err());
+    }
+
+    #[test]
+    fn video_flag_repeats_and_takes_a_height_cap() {
+        let argv: Vec<String> = ["auto", "--video", "a.mp4", "--video", "https://example.com/v", "--out", "o", "--video-height", "720p", "--max-frames", "40"].iter().map(|s| s.to_string()).collect();
+        let a = parse_args(&crate::cli::parse(&argv).flags).unwrap();
+        assert_eq!(a.videos, vec![PathBuf::from("a.mp4"), PathBuf::from("https://example.com/v")]);
+        assert_eq!(a.video, Some(PathBuf::from("a.mp4")));
+        assert_eq!((a.video_height, a.max_frames), (Some(720), Some(40)));
+        assert!(parse_args(&flags(&[("video", "a.mp4"), ("out", "o"), ("video-height", "tall")])).is_err());
     }
 
     #[test]

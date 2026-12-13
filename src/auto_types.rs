@@ -15,6 +15,8 @@ pub struct AutoArgs {
     pub max_frames: Option<usize>,
     pub mesh: bool,
     pub cad: bool,
+    pub videos: Vec<PathBuf>,
+    pub video_height: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -387,6 +389,8 @@ pub struct AutoResult {
     pub runtime: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<crate::orient::SceneFrame>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

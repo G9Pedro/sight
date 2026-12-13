@@ -22,6 +22,7 @@ pub mod mesh;
 pub mod mesh_io;
 pub mod mesh_simplify;
 pub mod photo;
+pub mod orient;
 pub mod points;
 pub mod priors;
 pub mod problem;

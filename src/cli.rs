@@ -163,6 +163,7 @@ pub struct Args {
     pub flags: IndexMap<String, Option<String>>,
 }
 const SWITCHES: &[&str] = &["no-solve", "pretty", "full", "rm", "dry", "wide", "plate", "vertical", "3d", "embed-image", "mesh", "cad", "step", "dxf", "ply"];
+const REPEATABLE: &[&str] = &["video"];
 pub fn parse(args: &[String]) -> Args {
     let mut pos = vec![];
     let mut flags = IndexMap::new();
@@ -175,7 +176,11 @@ pub fn parse(args: &[String]) -> Args {
             } else if SWITCHES.contains(&k) || i + 1 >= args.len() || args[i + 1].starts_with("--") {
                 flags.insert(k.to_string(), None);
             } else {
-                flags.insert(k.to_string(), Some(args[i + 1].clone()));
+                let v = match flags.get(k) {
+                    Some(Some(prev)) if REPEATABLE.contains(&k) => format!("{prev}\n{}", args[i + 1]),
+                    _ => args[i + 1].clone(),
+                };
+                flags.insert(k.to_string(), Some(v));
                 i += 1;
             }
         } else {

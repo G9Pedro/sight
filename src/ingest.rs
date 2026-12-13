@@ -8,6 +8,13 @@ use std::process::Command;
 
 const IMAGE_EXTS: [&str; 3] = ["png", "jpg", "jpeg"];
 const THUMB_W: usize = 64;
+const VIDEO_EXTS: [&str; 7] = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "mts"];
+pub const DEFAULT_VIDEO_FRAMES: usize = 72;
+pub const DEFAULT_VIDEO_HEIGHT: u32 = 1080;
+const DUPLICATE_FLOOR: f64 = 0.0025;
+const CUT_RESIDUAL: f64 = 0.45;
+const CUT_RATIO: f64 = 3.0;
+const MIN_TAKE_FRAMES: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 struct FrameMeta {
@@ -418,8 +425,8 @@ fn subsample<T: Clone>(v: &[T], n: usize) -> Vec<T> {
     (0..n).map(|k| v[((k as f64 + 0.5) * v.len() as f64 / n as f64) as usize].clone()).collect()
 }
 
-fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false)
+fn tool_available(tool: &str, flag: &str) -> bool {
+    Command::new(tool).arg(flag).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 fn probe_duration(video: &Path) -> Option<f64> {
@@ -436,39 +443,126 @@ fn sanitize(s: &str) -> String {
     }
 }
 
-pub fn select_keyframes(sharp: &[f64], thumbs: &[Thumb], target: f64) -> Vec<usize> {
-    let n = sharp.len();
-    let ok: Vec<bool> = (0..n)
+pub fn is_video(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).map_or(false, |e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+pub fn is_url(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+fn url_has_credentials(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |x| x.1);
+    let authority = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or_default();
+    authority.contains('@')
+}
+
+pub fn ytdlp_args(url: &str, dir: &Path, max_height: u32) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = ["--ignore-config", "--no-playlist", "--no-progress", "--restrict-filenames", "--no-simulate", "-f", "bv*/b", "-S"].iter().map(|s| s.into()).collect();
+    a.push(format!("res:{max_height}").into());
+    a.push("--print".into());
+    a.push("after_move:filepath".into());
+    a.push("-o".into());
+    a.push(dir.join("%(id)s.%(ext)s").into_os_string());
+    a.push("--".into());
+    a.push(url.into());
+    a
+}
+
+fn download_video(url: &str, dir: &Path, max_height: u32, warnings: &mut Vec<String>) -> Result<PathBuf, String> {
+    if url_has_credentials(url) {
+        return Err("ingest: the --video URL carries a user name or password; remove it and download private videos yourself".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let before: HashSet<PathBuf> = std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
+    let o = match Command::new("yt-dlp").args(ytdlp_args(url, dir, max_height)).output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("ingest: --video <URL> needs yt-dlp on PATH to download it; install yt-dlp (https://github.com/yt-dlp/yt-dlp) or download the video yourself and pass the file".into())
+        }
+        Err(e) => return Err(format!("ingest: yt-dlp failed to start: {e}")),
+    };
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        let tail: String = err.lines().filter(|l| !l.trim().is_empty()).rev().take(2).collect::<Vec<_>>().join(" | ");
+        return Err(format!("ingest: yt-dlp could not download {url}: {tail}"));
+    }
+    let printed = String::from_utf8_lossy(&o.stdout).lines().rev().map(|l| PathBuf::from(l.trim())).find(|p| p.is_file());
+    let file = printed.or_else(|| {
+        let mut new: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file() && is_video(p)).collect();
+        new.sort_by_key(|p| before.contains(p));
+        new.into_iter().next()
+    });
+    let file = file.ok_or_else(|| format!("ingest: yt-dlp reported success but no video file appeared in {}", dir.display()))?;
+    warnings.push(format!("video: downloaded {url} to {} (at most {max_height}p; raise with --video-height)", file.display()));
+    Ok(file)
+}
+
+fn resolve_videos(sources: &[PathBuf], out: &Path, max_height: u32, warnings: &mut Vec<String>) -> Result<Vec<PathBuf>, String> {
+    let mut videos = vec![];
+    for src in sources {
+        let text = src.to_string_lossy();
+        if is_url(&text) {
+            videos.push(download_video(&text, &out.join("video"), max_height, warnings)?);
+        } else if src.is_dir() {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file() && is_video(p)).collect();
+            found.sort();
+            if found.is_empty() {
+                return Err(format!("ingest: no video files ({}) in {}", VIDEO_EXTS.join(", "), src.display()));
+            }
+            videos.extend(found);
+        } else if src.is_file() {
+            videos.push(src.clone());
+        } else {
+            return Err(format!("ingest: video {} not found", src.display()));
+        }
+    }
+    Ok(videos)
+}
+
+pub fn detect_cuts(thumbs: &[Thumb]) -> Vec<usize> {
+    let n = thumbs.len();
+    if n < 4 {
+        return vec![];
+    }
+    let res: Vec<f64> = (1..n).into_par_iter().map(|i| thumb_shift(&thumbs[i - 1], &thumbs[i]).2).collect();
+    (0..res.len())
+        .filter(|&k| {
+            let lo = k.saturating_sub(8);
+            let hi = (k + 9).min(res.len());
+            let mut around: Vec<f64> = (lo..hi).filter(|&j| j != k).map(|j| res[j]).filter(|r| r.is_finite()).collect();
+            if around.len() < 3 {
+                return !res[k].is_finite();
+            }
+            around.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let calm = around[around.len() / 4];
+            !res[k].is_finite() || (res[k] > CUT_RESIDUAL && res[k] > CUT_RATIO * calm)
+        })
+        .map(|k| k + 1)
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TakeSelection {
+    pub start: usize,
+    pub end: usize,
+    pub keys: Vec<usize>,
+    pub blurred: usize,
+    pub duplicates: usize,
+    pub motion: f64,
+}
+
+fn sharp_enough(sharp: &[f64], start: usize, end: usize) -> Vec<bool> {
+    (start..end)
         .map(|i| {
-            let lo = i.saturating_sub(7);
-            let hi = (i + 8).min(n);
+            let lo = i.saturating_sub(7).max(start);
+            let hi = (i + 8).min(end);
             let mut win: Vec<f64> = sharp[lo..hi].to_vec();
             let m = median(&mut win);
             sharp[i] >= 0.45 * m
         })
-        .collect();
-    let Some(first) = (0..n).find(|&i| ok[i]) else { return vec![] };
-    let mut keys = vec![first];
-    let mut window_start: Option<usize> = None;
-    for i in first + 1..n {
-        if !ok[i] {
-            continue;
-        }
-        let last = *keys.last().unwrap_or(&first);
-        let p = parallax(&thumbs[last], &thumbs[i]);
-        if p >= 0.7 * target && window_start.is_none() {
-            window_start = Some(i);
-        }
-        if p >= target {
-            let s = window_start.unwrap_or(i);
-            let best = (s..=i).filter(|&k| ok[k]).max_by(|&a, &b| sharp[a].partial_cmp(&sharp[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(i);
-            if best > last {
-                keys.push(best);
-            }
-            window_start = None;
-        }
-    }
-    keys
+        .collect()
 }
 
 struct CandidateDir(PathBuf);
@@ -494,24 +588,132 @@ impl Drop for CandidateDir {
     }
 }
 
-fn video_frames(video: &Path, out: &Path, max_frames: Option<usize>, warnings: &mut Vec<String>) -> Result<Vec<(PathBuf, FrameMeta, Loaded)>, String> {
-    if !video.is_file() {
-        return Err(format!("ingest: video {} not found", video.display()));
+struct TakeTrack {
+    start: usize,
+    end: usize,
+    ok: Vec<bool>,
+    path: Vec<f64>,
+    motion: f64,
+}
+
+fn pick_take(t: &TakeTrack, slots: usize, sharp: &[f64], thumbs: &[Thumb]) -> TakeSelection {
+    let blurred = t.ok.iter().filter(|o| !**o).count();
+    let mut sel = TakeSelection { start: t.start, end: t.end, keys: vec![], blurred, duplicates: 0, motion: t.motion };
+    let len = t.end - t.start;
+    if slots == 0 || len == 0 {
+        return sel;
     }
-    if !ffmpeg_available() {
-        return Err("ingest: --video needs ffmpeg on PATH to decode frames; install ffmpeg or pass extracted frames with --input".into());
+    let total = t.path[len - 1].max(1e-12);
+    let mut best: Vec<Option<(usize, f64)>> = vec![None; slots];
+    for k in 0..len {
+        if !t.ok[k] {
+            continue;
+        }
+        let pos = if len == 1 { 0.5 } else { t.path[k] / total * (slots as f64 - 1e-9) };
+        let slot = (pos as usize).min(slots - 1);
+        let off = (2.0 * (pos - slot as f64) - 1.0).abs().min(1.0);
+        let score = sharp[t.start + k] * (1.0 - 0.4 * off);
+        if best[slot].map_or(true, |b| score > b.1) {
+            best[slot] = Some((t.start + k, score));
+        }
     }
-    let max_frames = max_frames.unwrap_or(60).max(2);
-    let duration = probe_duration(video);
-    let candidates = max_frames.saturating_mul(5).clamp(40, 400) as f64;
-    let fps = match duration {
-        Some(d) => (candidates / d).clamp(0.5, 30.0),
+    for (i, _) in best.into_iter().flatten() {
+        match sel.keys.last() {
+            Some(&last) if parallax(&thumbs[last], &thumbs[i]) < DUPLICATE_FLOOR => sel.duplicates += 1,
+            _ => sel.keys.push(i),
+        }
+    }
+    sel
+}
+
+pub fn select_keyframes(sharp: &[f64], thumbs: &[Thumb], cuts: &[usize], budget: usize) -> Vec<TakeSelection> {
+    let n = sharp.len().min(thumbs.len());
+    if n == 0 {
+        return vec![];
+    }
+    let mut bounds: Vec<usize> = cuts.iter().copied().filter(|&c| c > 0 && c < n).collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds.insert(0, 0);
+    bounds.push(n);
+    let steps: Vec<f64> = (0..n).into_par_iter().map(|i| if i == 0 || bounds.contains(&i) { 0.0 } else { parallax(&thumbs[i - 1], &thumbs[i]) }).collect();
+    let moving: Vec<f64> = steps.iter().copied().filter(|s| *s > 0.0).collect();
+    let tick = 0.25 * moving.iter().sum::<f64>() / moving.len().max(1) as f64;
+    let tracks: Vec<TakeTrack> = bounds
+        .windows(2)
+        .map(|w| {
+            let (start, end) = (w[0], w[1]);
+            let mut acc = 0.0;
+            let path: Vec<f64> = (start..end)
+                .map(|i| {
+                    acc += steps[i] + tick;
+                    acc
+                })
+                .collect();
+            TakeTrack { start, end, ok: sharp_enough(sharp, start, end), path, motion: (start..end).map(|i| steps[i]).sum() }
+        })
+        .collect();
+    let select = |ask: usize| -> Vec<TakeSelection> {
+        let weight: Vec<f64> = tracks.iter().map(|t| if t.end - t.start >= MIN_TAKE_FRAMES { t.motion + tick * (t.end - t.start) as f64 } else { 0.0 }).collect();
+        let sum = weight.iter().sum::<f64>();
+        let mut share: Vec<usize> = if sum > 0.0 { weight.iter().map(|w| (ask as f64 * w / sum) as usize).collect() } else { tracks.iter().map(|_| ask / tracks.len()).collect() };
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        let lost = |i: usize| if sum > 0.0 { ask as f64 * weight[i] / sum - share[i] as f64 } else { 0.0 };
+        order.sort_by(|&a, &b| lost(b).partial_cmp(&lost(a)).unwrap_or(std::cmp::Ordering::Equal));
+        let mut left = ask.saturating_sub(share.iter().sum());
+        for &i in order.iter().cycle().take(tracks.len() * 2) {
+            if left == 0 {
+                break;
+            }
+            if weight[i] > 0.0 || sum <= 0.0 {
+                share[i] += 1;
+                left -= 1;
+            }
+        }
+        tracks.iter().zip(&share).map(|(t, &s)| pick_take(t, s.min(4 * (t.end - t.start)), sharp, thumbs)).collect()
+    };
+    let count = |s: &[TakeSelection]| s.iter().map(|t| t.keys.len()).sum::<usize>();
+    let budget = budget.max(1);
+    let mut best = select(budget);
+    let (mut ask, mut over) = (budget, None);
+    for _ in 0..8 {
+        let got = count(&best);
+        if got >= budget || got == 0 {
+            break;
+        }
+        let next = match over {
+            Some(o) => (ask + o) / 2,
+            None => ((ask as f64 * budget as f64 / got as f64).ceil() as usize).max(ask + 1).min(4 * n),
+        };
+        if next <= ask {
+            break;
+        }
+        let trial = select(next);
+        if count(&trial) > budget {
+            over = Some(next);
+        } else if count(&trial) < got {
+            break;
+        } else {
+            ask = next;
+            best = trial;
+        }
+    }
+    best
+}
+
+struct Candidate {
+    file: PathBuf,
+    pts: Option<f64>,
+    loaded: Loaded,
+}
+
+fn decode_candidates(video: &Path, cand_dir: &Path, want: usize, max_width: u32) -> Result<(Vec<Candidate>, f64, usize), String> {
+    let fps = match probe_duration(video) {
+        Some(d) => (want as f64 / d).clamp(0.5, 30.0),
         None => 4.0,
     };
-    let frames_dir = out.join("frames");
-    let scratch = CandidateDir::create(&frames_dir)?;
-    let cand_dir = &scratch.0;
-    let filter = format!("fps={fps:.6},scale='min(1920,iw)':-2,showinfo");
+    std::fs::create_dir_all(cand_dir).map_err(|e| format!("{}: {e}", cand_dir.display()))?;
+    let filter = format!("fps={fps:.6},scale='min({max_width},iw)':-2,showinfo");
     let o = Command::new("ffmpeg")
         .args(["-hide_banner", "-nostdin", "-y", "-i"])
         .arg(video)
@@ -535,47 +737,128 @@ fn video_frames(video: &Path, out: &Path, max_frames: Option<usize>, warnings: &
         return Err(format!("ingest: ffmpeg produced no frames from {}", video.display()));
     }
     let loaded: Vec<Result<Loaded, String>> = files.par_iter().map(|p| analyse(p)).collect();
-    let mut good: Vec<(usize, Loaded)> = vec![];
-    for (i, l) in loaded.into_iter().enumerate() {
-        if let Ok(l) = l {
-            good.push((i, l));
+    let decoded = files.len();
+    let cands: Vec<Candidate> = files.into_iter().zip(loaded).enumerate().filter_map(|(i, (file, l))| Some(Candidate { file, pts: pts.get(i).copied(), loaded: l.ok()? })).collect();
+    Ok((cands, fps, decoded))
+}
+
+fn span_text(cands: &[Candidate], start: usize, end: usize) -> String {
+    match (cands.get(start).and_then(|c| c.pts), end.checked_sub(1).and_then(|e| cands.get(e)).and_then(|c| c.pts)) {
+        (Some(a), Some(b)) => format!("{a:.1}-{b:.1} s"),
+        _ => format!("candidates {}-{}", start + 1, end),
+    }
+}
+
+fn video_frames(sources: &[PathBuf], out: &Path, max_frames: Option<usize>, max_height: Option<u32>, warnings: &mut Vec<String>) -> Result<Vec<(PathBuf, FrameMeta, Loaded)>, String> {
+    let scratch = CandidateDir::create(&out.join("frames"))?;
+    keyframes_from_videos(sources, out, &scratch.0, max_frames, max_height, warnings)
+}
+
+fn keyframes_from_videos(sources: &[PathBuf], out: &Path, cand_root: &Path, max_frames: Option<usize>, max_height: Option<u32>, warnings: &mut Vec<String>) -> Result<Vec<(PathBuf, FrameMeta, Loaded)>, String> {
+    let max_height = max_height.unwrap_or(DEFAULT_VIDEO_HEIGHT).max(144);
+    let videos = resolve_videos(sources, out, max_height, warnings)?;
+    if videos.is_empty() {
+        return Err("ingest: give --video <file, directory or URL>".into());
+    }
+    if !tool_available("ffmpeg", "-version") {
+        return Err("ingest: --video needs ffmpeg on PATH to decode frames; install ffmpeg or pass extracted frames with --input".into());
+    }
+    let budget = max_frames.unwrap_or(DEFAULT_VIDEO_FRAMES).max(2);
+    let max_width = ((max_height as u64 * 16 + 8) / 9) as u32;
+    let durations: Vec<Option<f64>> = videos.iter().map(|v| probe_duration(v)).collect();
+    let total: f64 = durations.iter().map(|d| d.unwrap_or(0.0)).sum();
+    let frames_dir = out.join("frames");
+    let mut stems: Vec<String> = vec![];
+    let mut cands: Vec<Candidate> = vec![];
+    let mut video_start: Vec<usize> = vec![];
+    for (v, video) in videos.iter().enumerate() {
+        let share = match durations[v] {
+            Some(d) if total > 0.0 => budget as f64 * d / total,
+            _ => budget as f64 / videos.len() as f64,
+        };
+        let want = ((share * 5.0).ceil() as usize).clamp(40, 400).max(2 * share.ceil() as usize);
+        let (mut c, fps, decoded) = decode_candidates(video, &cand_root.join(format!("v{v:02}")), want, max_width)?;
+        let base = sanitize(&video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        let mut stem = base.clone();
+        let mut k = 2;
+        while stems.contains(&stem) {
+            stem = format!("{base}-{k}");
+            k += 1;
+        }
+        warnings.push(format!("video {stem}: decoded {decoded} candidate frames at {fps:.2} fps from {}", video.display()));
+        if decoded > c.len() {
+            warnings.push(format!("video {stem}: {} candidate frames were unreadable", decoded - c.len()));
+        }
+        stems.push(stem);
+        video_start.push(cands.len());
+        cands.append(&mut c);
+    }
+    let sharp: Vec<f64> = cands.iter().map(|c| c.loaded.sharpness).collect();
+    let thumbs: Vec<Thumb> = cands.iter().map(|c| c.loaded.thumb.clone()).collect();
+    let video_of = |i: usize| video_start.iter().rposition(|&s| s <= i).unwrap_or(0);
+    let mut cuts: Vec<usize> = video_start.iter().copied().filter(|&s| s > 0).collect();
+    for v in 0..videos.len() {
+        let (lo, hi) = (video_start[v], video_start.get(v + 1).copied().unwrap_or(cands.len()));
+        cuts.extend(detect_cuts(&thumbs[lo..hi]).into_iter().map(|c| lo + c));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut takes = select_keyframes(&sharp, &thumbs, &cuts, budget);
+    let usable = takes.iter().filter(|t| t.keys.len() >= MIN_TAKE_FRAMES).count();
+    let mut labels: Vec<String> = vec![];
+    let mut per_video = vec![0usize; videos.len()];
+    for t in &takes {
+        per_video[video_of(t.start)] += 1;
+    }
+    let mut seen = vec![0usize; videos.len()];
+    for t in &takes {
+        let v = video_of(t.start);
+        seen[v] += 1;
+        labels.push(if per_video[v] > 1 { format!("{}-t{:02}", stems[v], seen[v]) } else { stems[v].clone() });
+    }
+    let (mut blurred, mut duplicates) = (0, 0);
+    for (t, label) in takes.iter_mut().zip(&labels) {
+        blurred += t.blurred;
+        duplicates += t.duplicates;
+        if usable > 0 && t.keys.len() < MIN_TAKE_FRAMES {
+            let why = if t.end - t.start < MIN_TAKE_FRAMES { "too short" } else { "static or blurred" };
+            warnings.push(format!("video: take {label} ({}) dropped: {why}, {} distinct frames", span_text(&cands, t.start, t.end), t.keys.len()));
+            t.keys.clear();
         }
     }
-    let sharp: Vec<f64> = good.iter().map(|g| g.1.sharpness).collect();
-    let thumbs: Vec<Thumb> = good.iter().map(|g| g.1.thumb.clone()).collect();
-    let want = max_frames.min(good.len());
-    let mut target = 0.06;
-    let mut keys = select_keyframes(&sharp, &thumbs, target);
-    for _ in 0..4 {
-        if keys.len() >= want.min(12) {
-            break;
+    let mut kept: usize = takes.iter().map(|t| t.keys.len()).sum();
+    if kept < 2 {
+        warnings.push(format!("video: keyframe selection found {kept} distinct frames; falling back to an even spread of the candidates"));
+        let all: Vec<usize> = subsample(&(0..cands.len()).collect::<Vec<_>>(), budget);
+        for t in takes.iter_mut() {
+            t.keys = all.iter().copied().filter(|i| *i >= t.start && *i < t.end).collect();
         }
-        target *= 0.5;
-        keys = select_keyframes(&sharp, &thumbs, target);
+        kept = all.len();
     }
-    if keys.len() < 2 {
-        keys = (0..good.len()).collect();
+    let live = takes.iter().filter(|t| !t.keys.is_empty()).count();
+    let mut summary = format!("video: kept {kept} keyframes of a {budget}-frame budget in {live} take{}", if live == 1 { "" } else { "s" });
+    if cuts.len() + 1 > videos.len() {
+        summary.push_str(&format!(" ({} hard cut{} split)", cuts.len() + 1 - videos.len(), if cuts.len() + 1 - videos.len() == 1 { "" } else { "s" }));
     }
-    let unreadable = files.len() - good.len();
-    let keys = subsample(&keys, max_frames);
-    warnings.push(format!("video: decoded {} candidate frames at {fps:.2} fps, kept {} keyframes (parallax target {:.3} of width)", files.len(), keys.len(), target));
-    if unreadable > 0 {
-        warnings.push(format!("video: {unreadable} candidate frames were unreadable"));
+    summary.push_str(&format!("; skipped {blurred} blurred candidates, dropped {duplicates} near-duplicate picks (under {:.1}% of the width apart)", 100.0 * DUPLICATE_FLOOR));
+    if kept < budget {
+        summary.push_str("; the budget was not reached because the footage has no more distinct sharp frames");
     }
-    let stem = sanitize(&video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+    warnings.push(summary);
     let mut out_frames = vec![];
-    let mut good_opt: Vec<Option<(usize, Loaded)>> = good.into_iter().map(Some).collect();
-    for (k, &gi) in keys.iter().enumerate() {
-        let Some((fi, l)) = good_opt[gi].take() else { continue };
-        let id = format!("{stem}-{:04}", k + 1);
-        let dst = frames_dir.join(format!("{id}.png"));
-        let src = &files[fi];
-        if std::fs::rename(src, &dst).is_err() {
-            let img = load(&src.to_string_lossy())?;
-            save_png(&img, &dst.to_string_lossy())?;
+    let mut slots: Vec<Option<Candidate>> = cands.into_iter().map(Some).collect();
+    for (t, label) in takes.iter().zip(&labels) {
+        for (k, &ci) in t.keys.iter().enumerate() {
+            let Some(c) = slots[ci].take() else { continue };
+            let id = format!("{label}-{:04}", k + 1);
+            let dst = frames_dir.join(format!("{id}.png"));
+            let _ = std::fs::remove_file(&dst);
+            if std::fs::rename(&c.file, &dst).is_err() {
+                let img = load(&c.file.to_string_lossy())?;
+                save_png(&img, &dst.to_string_lossy())?;
+            }
+            out_frames.push((dst, FrameMeta { id: Some(id), timestamp_s: c.pts, take: Some(label.clone()) }, c.loaded));
         }
-        let ts = pts.get(fi).copied();
-        out_frames.push((dst, FrameMeta { id: Some(id), timestamp_s: ts, take: Some(stem.clone()) }, l));
     }
     Ok(out_frames)
 }
@@ -597,8 +880,9 @@ fn video_scratch_only_cleans_up_its_own_directory() {
 pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
     let mut warnings: Vec<String> = vec![];
     let root = args.input.clone();
+    let sources: Vec<PathBuf> = if args.videos.is_empty() { args.video.iter().cloned().collect() } else { args.videos.clone() };
     if let Some(r) = &root {
-        if args.video.is_none() && !r.is_dir() {
+        if sources.is_empty() && !r.is_dir() {
             return Err(format!("ingest: input {} is not a directory", r.display()));
         }
     }
@@ -607,8 +891,8 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
         None => None,
     };
     let mut complete = true;
-    let raw: Vec<(PathBuf, FrameMeta, Loaded)> = if let Some(video) = &args.video {
-        video_frames(video, &args.out, args.max_frames, &mut warnings)?
+    let raw: Vec<(PathBuf, FrameMeta, Loaded)> = if !sources.is_empty() {
+        video_frames(&sources, &args.out, args.max_frames, args.video_height, &mut warnings)?
     } else {
         let r = root.as_ref().ok_or("ingest: give --input <dir>")?;
         let mut found = discover_frames(r, &frame_metadata(meta.as_ref()));
@@ -743,4 +1027,119 @@ pub fn ingest_packet(args: &AutoArgs) -> Result<IngestedPacket, String> {
     }
     let full_optical = complete && n > 0 && intrinsics.is_some() && masks.iter().all(|m| m.is_some());
     Ok(IngestedPacket { frames, masks, intrinsics, location, footprints, requests, scale_hints, full_optical, has_masks, gsd_floor_m: None, warnings })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip(seed: u64) -> Vec<f32> {
+        let (w, h) = (6000usize, 72usize);
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % 256) as f32
+        };
+        let blocks: Vec<f32> = (0..(w / 8) * (h / 8)).map(|_| next()).collect();
+        (0..w * h).map(|i| blocks[(i / w / 8) * (w / 8) + (i % w) / 8]).collect()
+    }
+
+    fn frame(strip: &[f32], offset: usize) -> Thumb {
+        let g: Vec<f32> = (0..72).flat_map(|y| strip[y * 6000 + offset..y * 6000 + offset + 128].iter().copied()).collect();
+        thumbnail(&g, 128, 72, THUMB_W)
+    }
+
+    fn keys(takes: &[TakeSelection]) -> Vec<usize> {
+        takes.iter().flat_map(|t| t.keys.iter().copied()).collect()
+    }
+
+    #[test]
+    fn budget_is_the_keyframe_count() {
+        let s = strip(1);
+        let thumbs: Vec<Thumb> = (0..300).map(|i| frame(&s, 4 * i)).collect();
+        let sharp: Vec<f64> = (0..300).map(|i| 100.0 + (i % 7) as f64).collect();
+        for budget in [20, 72, 150] {
+            let takes = select_keyframes(&sharp, &thumbs, &[], budget);
+            let k = keys(&takes);
+            assert_eq!(k.len(), budget, "budget {budget}");
+            assert!(k.windows(2).all(|w| w[0] < w[1]));
+            let widest = k.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+            assert!(widest <= 2 * 300 / budget + 1, "budget {budget} widest gap {widest}");
+        }
+        assert_eq!(keys(&select_keyframes(&sharp[..30], &thumbs[..30], &[], 72)).len(), 30);
+    }
+
+    #[test]
+    fn sharpest_frame_of_each_slot_wins_and_blur_is_skipped() {
+        let s = strip(2);
+        let thumbs: Vec<Thumb> = (0..200).map(|i| frame(&s, 4 * i)).collect();
+        let sharp: Vec<f64> = (0..200).map(|i| if i % 10 == 7 { 300.0 } else if i % 10 == 5 { 5.0 } else { 100.0 }).collect();
+        let takes = select_keyframes(&sharp, &thumbs, &[], 20);
+        let k = keys(&takes);
+        assert_eq!(k.len(), 20);
+        assert!(k.iter().all(|i| i % 10 == 7), "{k:?}");
+        assert_eq!(takes[0].blurred, 20);
+        let k = keys(&select_keyframes(&sharp, &thumbs, &[], 200));
+        assert!(k.iter().all(|i| i % 10 != 5) && k.len() == 180);
+    }
+
+    #[test]
+    fn near_duplicate_frames_are_dropped() {
+        let s = strip(3);
+        let offset = |i: usize| if i < 100 { 4 * i } else if i < 200 { 400 } else { 400 + 4 * (i - 200) };
+        let thumbs: Vec<Thumb> = (0..300).map(|i| frame(&s, offset(i))).collect();
+        let sharp = vec![100.0; 300];
+        let takes = select_keyframes(&sharp, &thumbs, &[], 60);
+        let k = keys(&takes);
+        let hovering = k.iter().filter(|&&i| (101..200).contains(&i)).count();
+        assert!(hovering <= 1, "{hovering} keyframes while hovering: {k:?}");
+        assert!(k.len() > 54 && k.len() <= 60, "{}", k.len());
+        assert!(takes[0].duplicates > 0 || hovering == 0);
+        let still: Vec<Thumb> = (0..50).map(|_| frame(&s, 40)).collect();
+        assert_eq!(keys(&select_keyframes(&sharp[..50], &still, &[], 20)).len(), 1);
+    }
+
+    #[test]
+    fn hard_cuts_split_takes_and_a_fast_pan_does_not() {
+        let (a, b, c) = (strip(4), strip(5), strip(6));
+        let mut thumbs: Vec<Thumb> = (0..120).map(|i| frame(&a, 4 * i)).collect();
+        thumbs.extend((0..80).map(|i| frame(&b, 4 * i)));
+        thumbs.extend((0..4).map(|i| frame(&c, 4 * i)));
+        let cuts = detect_cuts(&thumbs);
+        assert_eq!(cuts, vec![120, 200]);
+        let sharp = vec![100.0; thumbs.len()];
+        let takes = select_keyframes(&sharp, &thumbs, &cuts, 50);
+        assert_eq!(takes.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>(), vec![(0, 120), (120, 200), (200, 204)]);
+        for t in &takes {
+            assert!(t.keys.iter().all(|&i| i >= t.start && i < t.end));
+        }
+        assert_eq!(keys(&takes).len(), 50);
+        assert!((takes[0].keys.len() as i64 - 30).abs() <= 2 && (takes[1].keys.len() as i64 - 20).abs() <= 2, "{} {}", takes[0].keys.len(), takes[1].keys.len());
+        let pan: Vec<Thumb> = (0..60).map(|i| frame(&a, if i < 30 { 4 * i } else { 120 + 24 * (i - 30) })).collect();
+        assert!(detect_cuts(&pan).is_empty());
+    }
+
+    #[test]
+    fn video_sources_and_download_arguments() {
+        assert!(is_url("https://example.com/watch?v=abc") && is_url("HTTP://example.com/a.mp4"));
+        assert!(!is_url("C:/clips/a.mp4") && !is_url("clips/https.mp4"));
+        assert!(url_has_credentials("https://me:secret@example.com/a") && !url_has_credentials("https://example.com/a?mail=me@example.com"));
+        assert!(is_video(Path::new("a/B.MP4")) && !is_video(Path::new("a/b.png")));
+        let url = "https://example.com/watch?v=abc&t=1";
+        let args = ytdlp_args(url, Path::new("out/video"), 720);
+        assert_eq!(args[args.len() - 2], "--");
+        assert_eq!(args[args.len() - 1], url);
+        assert!(args.iter().any(|a| a == "res:720") && args.iter().any(|a| a == "--ignore-config") && args.iter().any(|a| a == "--no-playlist"));
+        let mut warnings = vec![];
+        assert!(download_video("https://me:secret@example.com/a", Path::new("unused"), 720, &mut warnings).unwrap_err().contains("password"));
+        let dir = std::env::temp_dir().join(format!("sight-ingest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        for name in ["b.mp4", "a.MOV", "notes.txt"] {
+            std::fs::write(dir.join("clips").join(name), b"x").unwrap();
+        }
+        let found = resolve_videos(&[dir.join("clips")], &dir, 1080, &mut warnings).unwrap();
+        assert_eq!(found, vec![dir.join("clips").join("a.MOV"), dir.join("clips").join("b.mp4")]);
+        assert!(resolve_videos(&[dir.join("missing.mp4")], &dir, 1080, &mut warnings).unwrap_err().contains("not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
