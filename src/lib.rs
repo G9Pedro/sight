@@ -30,3 +30,4 @@ pub mod scene;
 pub mod sfm;
 pub mod snap;
 pub mod solve;
+pub mod tiles;
