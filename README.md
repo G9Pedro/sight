@@ -44,6 +44,8 @@ The result estimates separation in pixels. Choose edges that correspond to the p
 
 Geometry in an `arbitrary_scale` frame has no fixed conversion to meters. A known length or other metric constraint is needed for physical measurements. Where reported, `errorM` estimates one standard deviation under the model assumptions. Pixel residuals, point density and silhouette overlap alone cannot establish sub-inch accuracy. Verify against independent dimensions at the working distance and resolution.
 
+The same build and input give the same cameras, points and planes on every run, at any thread count. That is repeatability, not accuracy: a slightly different set of photos can still change which planes are found.
+
 ## Benchmark against known geometry
 
 The [reference benchmark](bench/reference.py) renders twelve 512 × 384 views of four textured rectangular panels. It runs the release CLI twice per seed, with light sensor noise and then with stronger noise, blur and exposure changes. Each input contains only PNG images, fixed lens intrinsics and a known 760 mm camera baseline. The scorer keeps the geometry and camera poses separately.
