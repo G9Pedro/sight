@@ -57,6 +57,19 @@ For a CPU camera-pose comparison on the same images, install `pycolmap==4.2.1` a
 - The scorer estimates the 12.7 mm step from the difference in median depths inside the two left panels, excluding a 20 mm rim. This tests the exported PLY with known regions. Automatic discovery of the panels and individual point accuracy are separate problems.
 - The CI check requires all twelve poses, center RMSE at most 5 mm, median rotation error at most 0.5°, 90th-percentile surface error at most 25.4 mm, F1 of at least 90% at 25.4 mm and step error at most 6.35 mm. These limits apply to this synthetic target only.
 
+## Dense quality presets
+
+`sight auto --quality draft|standard|high|ultra` sets the finest depth-map width and how many views are used. `standard` is the default. Images are never enlarged, so `high` and `ultra` only help when the source is wider than 640 px. `runtime.denseQuality` in `result.json` records the choice.
+
+| Preset | Width, scene / masked specimen | Views, scene | p90 surface error, light / degraded | F1 at 5 mm, light / degraded | Points, light |
+| --- | --- | --- | --- | --- | --- |
+| `draft` | 480 / 384 | 16 | 6.83 / 7.32 mm | 92.3 / 91.4% | 54,929 |
+| `standard` | 640 / 560 | 24 | 2.87 / 4.08 mm | 93.8 / 93.4% | 94,534 |
+| `high` | 960 / 840 | 48 | 0.89 / 2.37 mm | 95.9 / 95.3% | 203,928 |
+| `ultra` | 1280 / 1120 | 72 | 0.64 / 2.07 mm | 96.8 / 96.2% | 355,304 |
+
+Errors come from `python bench/reference.py target/release/sight --seed 589 --scale 4 --quality NAME`: one seed of the synthetic target rendered at 2048x1536. It has twelve views, so it does not measure the view limits. Masked specimens use up to 84 views at every preset.
+
 ## Video to an upright scene
 
 ```bash
