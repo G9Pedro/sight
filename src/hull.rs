@@ -1213,7 +1213,17 @@ impl CarveView<'_> {
         if p[2] <= 1e-6 {
             return -1e6;
         }
-        let [x, y] = self.pose.distort_normalized(p[0] / p[2], p[1] / p[2]);
+        let inv_z = 1.0 / p[2];
+        let (x, y) = if self.pose.k1 == 0.0
+            && self.pose.k2 == 0.0
+            && self.pose.p1 == 0.0
+            && self.pose.p2 == 0.0
+        {
+            (p[0] * inv_z, p[1] * inv_z)
+        } else {
+            let [dx, dy] = self.pose.distort_normalized(p[0] * inv_z, p[1] * inv_z);
+            (dx, dy)
+        };
         let signed = self.field.at(
             self.pose.cx + self.pose.focal * x,
             self.pose.cy + self.pose.focal * y,
@@ -1386,14 +1396,26 @@ fn corner_index(grid: [usize; 3]) -> u32 {
 fn surface_cell(
     carver: &Carver<'_>,
     grid: [usize; 3],
-    samples: &mut HashMap<u32, f64>,
+    block_origin: [usize; 3],
+    block_stride: usize,
+    samples: &mut [f64],
+    bisect: usize,
 ) -> Option<SurfaceCell> {
     let corners = CORNERS.map(|s| std::array::from_fn(|k| grid[k] + s[k]));
     let world = corners.map(|q| carver.world(q));
     let values = std::array::from_fn::<_, 8, _>(|i| {
-        *samples
-            .entry(corner_index(corners[i]))
-            .or_insert_with(|| carver.field(&world[i]))
+        let lx = corners[i][0] - block_origin[0];
+        let ly = corners[i][1] - block_origin[1];
+        let lz = corners[i][2] - block_origin[2];
+        let idx = lx + block_stride * (ly + block_stride * lz);
+        let v = samples[idx];
+        if v.is_nan() {
+            let f = carver.field(&world[i]);
+            samples[idx] = f;
+            f
+        } else {
+            v
+        }
     });
     let inside = values
         .iter()
@@ -1414,7 +1436,7 @@ fn surface_cell(
         let mut v0 = values[a];
         let mut v1 = values[b];
         let mut hit = world[a];
-        for _ in 0..2 {
+        for _ in 0..bisect {
             let t = (lo + hi) * 0.5;
             hit[axis] = world[a][axis] + carver.step * t;
             let value = carver.field(&hit);
@@ -1451,11 +1473,14 @@ fn refine_octree(
     carver: &Carver<'_>,
     grid: [usize; 3],
     step: usize,
-    samples: &mut HashMap<u32, f64>,
+    block_origin: [usize; 3],
+    block_stride: usize,
+    samples: &mut [f64],
+    bisect: usize,
     surface: &mut Vec<SurfaceCell>,
 ) {
     if step == 1 {
-        if let Some(cell) = surface_cell(carver, grid, samples) {
+        if let Some(cell) = surface_cell(carver, grid, block_origin, block_stride, samples, bisect) {
             surface.push(cell);
         }
         return;
@@ -1467,7 +1492,16 @@ fn refine_octree(
     }
     for s in CORNERS {
         let child = std::array::from_fn(|k| grid[k] + s[k] * half);
-        refine_octree(carver, child, half, samples, surface);
+        refine_octree(
+            carver,
+            child,
+            half,
+            block_origin,
+            block_stride,
+            samples,
+            bisect,
+            surface,
+        );
     }
 }
 
@@ -1883,23 +1917,27 @@ fn fuse(dense: &DenseCloud, hull: &mut DenseCloud, carver: &Carver<'_>) {
     }
 }
 
-fn carve(
+fn carve_grid(
     views: &[CarveView<'_>],
     center: V3,
     radius: f64,
     votes: usize,
+    grid_size: usize,
+    bisect: usize,
 ) -> (V3, f64, Vec<SurfaceCell>) {
     let mut carver = Carver {
         views,
         origin: center.map(|v| v - radius),
-        step: radius * 2.0 / GRID as f64,
+        step: radius * 2.0 / grid_size as f64,
         votes,
     };
     let (carve_center, carve_radius) = carver.tighten(center, radius);
     carver.origin = carve_center.map(|v| v - carve_radius);
-    carver.step = carve_radius * 2.0 / GRID as f64;
+    carver.step = carve_radius * 2.0 / grid_size as f64;
     let initial = 16;
-    let step = GRID / initial;
+    let step = grid_size / initial;
+    let stride = step + 1;
+    let cache_len = stride * stride * stride;
     let surface = (0..initial * initial * initial)
         .into_par_iter()
         .flat_map_iter(|i| {
@@ -1908,8 +1946,22 @@ fn carve(
                 i / initial % initial * step,
                 i / initial / initial * step,
             ];
+            let block_center = carver.world(grid.map(|p| p + step / 2));
+            if !carver.mixed(&block_center, 2.45 * (step / 2) as f64 * carver.step) {
+                return Vec::new();
+            }
             let mut surface = Vec::new();
-            refine_octree(&carver, grid, step, &mut HashMap::new(), &mut surface);
+            let mut samples = vec![f64::NAN; cache_len];
+            refine_octree(
+                &carver,
+                grid,
+                step,
+                grid,
+                stride,
+                &mut samples,
+                bisect,
+                &mut surface,
+            );
             surface
         })
         .collect();
@@ -2078,8 +2130,9 @@ pub fn solve_silhouette_poses_and_hull_with_features(
     } else {
         0
     };
-    let mut carved = carve(&views, center, radius, votes);
+    let mut final_votes = votes;
     if recover {
+        let mut preview = carve_grid(&views, center, radius, votes, 128, 1);
         let locked: Vec<_> = views
             .iter()
             .map(|v| {
@@ -2088,42 +2141,61 @@ pub fn solve_silhouette_poses_and_hull_with_features(
                     .any(|b| b.registered && b.frame_idx == v.pose.frame_idx)
             })
             .collect();
-        if refine_rims(&mut views, &locked, &carved.2) {
-            carved = carve(&views, center, radius, votes);
-        }
-        let surface_pts: Vec<(V3, V3)> = carved.2.iter().map(|c| (c.xyz, c.normal)).collect();
+        refine_rims(&mut views, &locked, &preview.2);
+        preview = carve_grid(&views, center, radius, votes, GRID, 0);
+        let surface_pts: Vec<(V3, V3)> = preview.2.iter().map(|c| (c.xyz, c.normal)).collect();
         let mut pose_vec: Vec<CameraPose> = views.iter().map(|v| v.pose.clone()).collect();
-        let mut recarve_fn = |updated: &[CameraPose]| -> Vec<(V3, V3)> {
-            for (v, p) in views.iter_mut().zip(updated) {
-                v.pose = p.clone();
-            }
-            carve(&views, center, radius, votes)
-                .2
-                .iter()
-                .map(|c| (c.xyz, c.normal))
-                .collect()
+        let orig_tol = if cautious { 1.0 } else { 0.25 };
+        let rc_tol = if cautious { 0.45 } else { 0.25 };
+        let mut rc_call = 0usize;
+        let refined = {
+            let mut recarve_fn = |updated: &[CameraPose]| -> Vec<(V3, V3)> {
+                for (v, p) in views.iter_mut().zip(updated) {
+                    v.pose = p.clone();
+                    v.tolerance = rc_tol;
+                }
+                let (g, b) = if rc_call == 0 { (128, 1) } else { (GRID, 0) };
+                rc_call += 1;
+                carve_grid(&views, center, radius, votes, g, b)
+                    .2
+                    .iter()
+                    .map(|c| (c.xyz, c.normal))
+                    .collect()
+            };
+            crate::photo::refine_silhouette_poses_with_recarve(
+                packet,
+                &mut pose_vec,
+                &locked,
+                &surface_pts,
+                pre_features,
+                Some(&mut recarve_fn),
+                &mut model.notes,
+            )
         };
-        if crate::photo::refine_silhouette_poses_with_recarve(
-            packet,
-            &mut pose_vec,
-            &locked,
-            &surface_pts,
-            pre_features,
-            Some(&mut recarve_fn),
-            &mut model.notes,
-        ) {
+        if refined {
+            let final_tol = if cautious { 0.20 } else { 0.05 };
             for (v, p) in views.iter_mut().zip(pose_vec) {
                 v.pose = p;
+                v.tolerance = final_tol;
             }
-            carved = carve(&views, center, radius, votes);
+            final_votes = if cautious {
+                votes.min(2)
+            } else {
+                votes.min(1)
+            };
+        } else {
+            for v in &mut views {
+                v.tolerance = orig_tol;
+            }
         }
     }
+    let carved = carve_grid(&views, center, radius, final_votes, GRID, 2);
     let (origin_grid, size, surface) = carved;
     let carver = Carver {
         views: &views,
         origin: origin_grid,
         step: size,
-        votes,
+        votes: final_votes,
     };
     if surface.is_empty() {
         return Ok(None);

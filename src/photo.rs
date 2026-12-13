@@ -5,6 +5,7 @@ use crate::linalg::{chol_solve, cholesky_ridged, solve_small, Mat};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::time::Instant;
 
 const SUPPORT_DIRS: usize = 32;
 const DOG_SCALES: usize = 3;
@@ -17,12 +18,6 @@ fn percentile(values: &mut [f64], fraction: f64) -> f64 {
     }
     values.sort_unstable_by(f64::total_cmp);
     values[((values.len() - 1) as f64 * fraction).round() as usize]
-}
-
-fn gray_at(g: &Gray, x: isize, y: isize) -> f32 {
-    let x = x.clamp(0, g.w as isize - 1) as usize;
-    let y = y.clamp(0, g.h as isize - 1) as usize;
-    g.v[y * g.w + x]
 }
 
 fn downsample_gray(g: &Gray) -> Gray {
@@ -106,24 +101,54 @@ fn highpass_gray(gray: &Gray) -> Gray {
     Gray { w: gray.w, h: gray.h, v }
 }
 
-fn dog_orientations(g: &Gray, x: f32, y: f32, sigma: f32) -> Vec<f32> {
+struct GradField {
+    w: usize,
+    h: usize,
+    mag: Vec<f32>,
+    ang: Vec<f32>,
+}
+
+impl GradField {
+    fn from_gray(g: &Gray) -> Self {
+        let n = g.w * g.h;
+        let mut mag = vec![0.0_f32; n];
+        let mut ang = vec![0.0_f32; n];
+        for y in 1..g.h.saturating_sub(1) {
+            let row = y * g.w;
+            for x in 1..g.w.saturating_sub(1) {
+                let i = row + x;
+                let gx = g.v[i + 1] - g.v[i - 1];
+                let gy = g.v[i + g.w] - g.v[i - g.w];
+                mag[i] = (gx * gx + gy * gy).sqrt();
+                ang[i] = gy.atan2(gx);
+            }
+        }
+        Self { w: g.w, h: g.h, mag, ang }
+    }
+}
+
+fn dog_orientations(gf: &GradField, x: f32, y: f32, sigma: f32) -> Vec<f32> {
     const BINS: usize = 36;
     let sw = 1.5 * sigma;
     let rad = (3.0 * sw).round() as isize;
     let mut hist = [0.0_f32; BINS];
     let (cx, cy) = (x.round() as isize, y.round() as isize);
-    for dy in -rad..=rad {
-        for dx in -rad..=rad {
-            let (px, py) = (cx + dx, cy + dy);
-            if px < 1 || py < 1 || px >= g.w as isize - 1 || py >= g.h as isize - 1 {
-                continue;
-            }
-            let gx = gray_at(g, px + 1, py) - gray_at(g, px - 1, py);
-            let gy = gray_at(g, px, py + 1) - gray_at(g, px, py - 1);
-            let mag = (gx * gx + gy * gy).sqrt();
-            let wgt = (-((dx * dx + dy * dy) as f32) / (2.0 * sw * sw)).exp();
-            let ang = gy.atan2(gx);
-            let b = ((ang + std::f32::consts::PI) / std::f32::consts::TAU * BINS as f32).floor() as isize;
+    let y_lo = (cy - rad).max(1);
+    let y_hi = (cy + rad).min(gf.h as isize - 2);
+    let x_lo = (cx - rad).max(1);
+    let x_hi = (cx + rad).min(gf.w as isize - 2);
+    let inv_2sw2 = -1.0 / (2.0 * sw * sw);
+    let scale_b = BINS as f32 / std::f32::consts::TAU;
+    for py in y_lo..=y_hi {
+        let dy = (py - cy) as f32;
+        let dy2 = dy * dy;
+        let row = py as usize * gf.w;
+        for px in x_lo..=x_hi {
+            let dx = (px - cx) as f32;
+            let idx = row + px as usize;
+            let mag = gf.mag[idx];
+            let wgt = ((dx * dx + dy2) * inv_2sw2).exp();
+            let b = ((gf.ang[idx] + std::f32::consts::PI) * scale_b).floor() as isize;
             hist[b.rem_euclid(BINS as isize) as usize] += wgt * mag;
         }
     }
@@ -160,37 +185,38 @@ fn dog_orientations(g: &Gray, x: f32, y: f32, sigma: f32) -> Vec<f32> {
     }
 }
 
-fn rootsift_desc(g: &Gray, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 128] {
+fn rootsift_desc(gf: &GradField, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 128] {
     const D: usize = 4;
     const N: usize = 8;
     let hw = 3.0 * sigma;
     let rad = ((hw * std::f32::consts::SQRT_2 * (D as f32 + 1.0) * 0.5).round() as isize)
-        .min(((g.w * g.w + g.h * g.h) as f32).sqrt() as isize);
+        .min(((gf.w * gf.w + gf.h * gf.h) as f32).sqrt() as isize);
     let (ca, sa) = (angle.cos(), angle.sin());
     let mut hist = [0.0_f32; (D + 2) * (D + 2) * (N + 2)];
     let bins_per_rad = N as f32 / std::f32::consts::TAU;
     let exp_scale = -1.0 / (D as f32 * D as f32 * 0.5);
     let (cx, cy) = (x.round() as isize, y.round() as isize);
     let (fx, fy) = (x - cx as f32, y - cy as f32);
-    for dy in -rad..=rad {
-        for dx in -rad..=rad {
-            let ox = dx as f32 - fx;
-            let oy = dy as f32 - fy;
-            let c_rot = (ca * ox + sa * oy) / hw;
-            let r_rot = (-sa * ox + ca * oy) / hw;
+    let inv_hw = 1.0 / hw;
+    let y_lo = (cy - rad).max(1);
+    let y_hi = (cy + rad).min(gf.h as isize - 2);
+    let x_lo = (cx - rad).max(1);
+    let x_hi = (cx + rad).min(gf.w as isize - 2);
+    for py in y_lo..=y_hi {
+        let oy = (py - cy) as f32 - fy;
+        let row = py as usize * gf.w;
+        for px in x_lo..=x_hi {
+            let ox = (px - cx) as f32 - fx;
+            let c_rot = (ca * ox + sa * oy) * inv_hw;
+            let r_rot = (-sa * ox + ca * oy) * inv_hw;
             let rbin = r_rot + D as f32 * 0.5 - 0.5;
             let cbin = c_rot + D as f32 * 0.5 - 0.5;
             if rbin <= -1.0 || rbin >= D as f32 || cbin <= -1.0 || cbin >= D as f32 {
                 continue;
             }
-            let (px, py) = (cx + dx, cy + dy);
-            if px < 1 || py < 1 || px >= g.w as isize - 1 || py >= g.h as isize - 1 {
-                continue;
-            }
-            let gx = gray_at(g, px + 1, py) - gray_at(g, px - 1, py);
-            let gy = gray_at(g, px, py + 1) - gray_at(g, px, py - 1);
-            let mag = (gx * gx + gy * gy).sqrt() * ((c_rot * c_rot + r_rot * r_rot) * exp_scale).exp();
-            let mut ori = gy.atan2(gx) - angle;
+            let idx = row + px as usize;
+            let mag = gf.mag[idx] * ((c_rot * c_rot + r_rot * r_rot) * exp_scale).exp();
+            let mut ori = gf.ang[idx] - angle;
             while ori < 0.0 {
                 ori += std::f32::consts::TAU;
             }
@@ -211,8 +237,8 @@ fn rootsift_desc(g: &Gray, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 128]
                     }
                     for (oi, wo) in [(o0, 1.0 - dob), (o0 + 1, dob)] {
                         let oi = oi.rem_euclid(N as isize) as usize;
-                        let idx = ((ri + 1) as usize * (D + 2) + (ci + 1) as usize) * (N + 2) + oi;
-                        hist[idx] += mag * wr * wc * wo;
+                        let hidx = ((ri + 1) as usize * (D + 2) + (ci + 1) as usize) * (N + 2) + oi;
+                        hist[hidx] += mag * wr * wc * wo;
                     }
                 }
             }
@@ -253,6 +279,7 @@ fn detect_cropped_dog(
     ox: f64,
     oy: f64,
     mask: &MaskImage,
+    spec: &SpecMask,
     contrast: f32,
     cap: usize,
 ) -> (Vec<V2>, Vec<f32>) {
@@ -311,7 +338,7 @@ fn detect_cropped_dog(
                     }
                     let ix = (ox + f64::from(x as f32 * scale_k)).round() as i64;
                     let iy = (oy + f64::from(y as f32 * scale_k)).round() as i64;
-                    if !mask.is_foreground(ix, iy) {
+                    if !mask.is_foreground(ix, iy) || spec.is_bad(ix, iy) {
                         continue;
                     }
                     let mut is_ext = true;
@@ -340,7 +367,7 @@ fn detect_cropped_dog(
                     let mut hxy = (0.0_f32, 0.0_f32, 0.0_f32);
                     let mut ok = false;
                     let wi = w as isize;
-                    for _ in 0..5 {
+                    for _ in 0..4 {
                         let at = |ss: isize, xx: isize, yy: isize| d[ss as usize].v[(yy * wi + xx) as usize];
                         let c = at(rs, rx, ry);
                         let dx = 0.5 * (at(rs, rx + 1, ry) - at(rs, rx - 1, ry));
@@ -426,7 +453,7 @@ fn detect_cropped_dog(
                     let fy = ry as f32 + off[1];
                     let ix_f = (ox + f64::from(fx * scale_k)).round() as i64;
                     let iy_f = (oy + f64::from(fy * scale_k)).round() as i64;
-                    if !mask.is_foreground(ix_f, iy_f) {
+                    if !mask.is_foreground(ix_f, iy_f) || spec.is_bad(ix_f, iy_f) {
                         continue;
                     }
                     let sigma_oct = DOG_SIGMA0 * 2.0_f32.powf((rs as f32 + off[2]) / DOG_SCALES as f32);
@@ -437,13 +464,16 @@ fn detect_cropped_dog(
     }
     cands.sort_by(|a, b| b.0.total_cmp(&a.0));
     cands.truncate(cap);
+    let stride_s = DOG_SCALES + 3;
+    let mut grad_cache: Vec<Option<GradField>> = (0..octaves.len() * stride_s).map(|_| None).collect();
     let mut pts = Vec::with_capacity(cands.len());
     let mut descs = Vec::with_capacity(cands.len() * 128);
     for (_, o, s, x, y, sigma_oct) in cands {
-        let g = &octaves[o].0[s];
+        let slot = o * stride_s + s;
+        let gf = grad_cache[slot].get_or_insert_with(|| GradField::from_gray(&octaves[o].0[s]));
         let scale_k = 2.0_f64.powi(o as i32) * f64::from(coord_scale);
-        for ang in dog_orientations(g, x, y, sigma_oct) {
-            let d = rootsift_desc(g, x, y, sigma_oct, ang);
+        for ang in dog_orientations(gf, x, y, sigma_oct) {
+            let d = rootsift_desc(gf, x, y, sigma_oct, ang);
             if d.iter().any(|&v| v > 0.0) {
                 pts.push([ox + f64::from(x) * scale_k, oy + f64::from(y) * scale_k]);
                 descs.extend_from_slice(&d);
@@ -492,8 +522,262 @@ fn mask_support(mask: &MaskImage, dirs: &[V2; SUPPORT_DIRS]) -> [f64; SUPPORT_DI
     sup
 }
 
+fn edt_1d(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+    for q in 1..n {
+        let fq = f[q];
+        loop {
+            let vk = v[k];
+            let s = ((fq + (q * q) as f64) - (f[vk] + (vk * vk) as f64))
+                / (2.0 * (q as f64 - vk as f64));
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    z[1] = f64::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f64::INFINITY;
+                break;
+            }
+        }
+    }
+    let mut k = 0usize;
+    for q in 0..n {
+        let qf = q as f64;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let d = qf - v[k] as f64;
+        out[q] = d * d + f[v[k]];
+    }
+}
+
+fn edt_2d(binary: &[bool], w: usize, h: usize, target: bool) -> Vec<f64> {
+    let mut grid = vec![0.0_f64; w * h];
+    let max_dim = w.max(h);
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0_f64; max_dim + 1];
+    let mut line = vec![0.0_f64; max_dim];
+    let mut out = vec![0.0_f64; max_dim];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            line[x] = if binary[row + x] == target { 0.0 } else { 1e12 };
+        }
+        edt_1d(&line[..w], &mut out[..w], &mut v, &mut z);
+        grid[row..row + w].copy_from_slice(&out[..w]);
+    }
+    for x in 0..w {
+        for y in 0..h {
+            line[y] = grid[y * w + x];
+        }
+        edt_1d(&line[..h], &mut out[..h], &mut v, &mut z);
+        for y in 0..h {
+            grid[y * w + x] = out[y];
+        }
+    }
+    grid
+}
+
+struct OuterSdf {
+    ox: i32,
+    oy: i32,
+    w: usize,
+    h: usize,
+    sdf: Vec<f32>,
+}
+
+impl OuterSdf {
+    fn from_mask(mask: &MaskImage) -> Self {
+        let mw = mask.width as usize;
+        let mh = mask.height as usize;
+        let (mut x0, mut y0, mut x1, mut y1) = (mw, mh, 0usize, 0usize);
+        for y in 0..mh {
+            let row = &mask.foreground[y * mw..(y + 1) * mw];
+            for (x, &val) in row.iter().enumerate() {
+                if val != 0 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if x0 > x1 || y0 > y1 {
+            return Self {
+                ox: 0,
+                oy: 0,
+                w: 2,
+                h: 2,
+                sdf: vec![-10.0; 4],
+            };
+        }
+        let pad = 20i32;
+        let ox = x0 as i32 - pad;
+        let oy = y0 as i32 - pad;
+        let w = (x1 - x0 + 1) + 2 * pad as usize;
+        let h = (y1 - y0 + 1) + 2 * pad as usize;
+        let mut fg = vec![false; w * h];
+        for y in 0..h {
+            let my = oy + y as i32;
+            for x in 0..w {
+                let mx = ox + x as i32;
+                fg[y * w + x] = mask.is_foreground(i64::from(mx), i64::from(my));
+            }
+        }
+        let mut bg_seen = vec![false; w * h];
+        let mut queue = Vec::with_capacity(w * h / 2);
+        for x in 0..w {
+            for y in [0, h - 1] {
+                let idx = y * w + x;
+                if !fg[idx] && !bg_seen[idx] {
+                    bg_seen[idx] = true;
+                    queue.push(idx);
+                }
+            }
+        }
+        for y in 0..h {
+            for x in [0, w - 1] {
+                let idx = y * w + x;
+                if !fg[idx] && !bg_seen[idx] {
+                    bg_seen[idx] = true;
+                    queue.push(idx);
+                }
+            }
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let p = queue[head];
+            head += 1;
+            let px = p % w;
+            let py = p / w;
+            let nbrs = [
+                (px > 0).then(|| p - 1),
+                (px + 1 < w).then(|| p + 1),
+                (py > 0).then(|| p - w),
+                (py + 1 < h).then(|| p + w),
+            ];
+            for q in nbrs.into_iter().flatten() {
+                if !fg[q] && !bg_seen[q] {
+                    bg_seen[q] = true;
+                    queue.push(q);
+                }
+            }
+        }
+        let mut outer = vec![false; w * h];
+        for i in 0..w * h {
+            outer[i] = !bg_seen[i];
+        }
+        let d_out_sq = edt_2d(&outer, w, h, true);
+        let d_in_sq = edt_2d(&outer, w, h, false);
+        let mut sdf = vec![0.0_f32; w * h];
+        for i in 0..w * h {
+            let val = if outer[i] {
+                d_in_sq[i].sqrt() - 0.5
+            } else {
+                -(d_out_sq[i].sqrt() - 0.5)
+            };
+            sdf[i] = val as f32;
+        }
+        Self { ox, oy, w, h, sdf }
+    }
+
+    #[inline]
+    fn sample(&self, u: f64, v: f64) -> f64 {
+        let fx = u - self.ox as f64;
+        let fy = v - self.oy as f64;
+        let max_x = (self.w - 1) as f64;
+        let max_y = (self.h - 1) as f64;
+        if fx >= 0.0 && fy >= 0.0 && fx < max_x && fy < max_y {
+            let x0 = fx as usize;
+            let y0 = fy as usize;
+            let a = fx - x0 as f64;
+            let b = fy - y0 as f64;
+            let i = y0 * self.w + x0;
+            let v00 = f64::from(self.sdf[i]);
+            let v10 = f64::from(self.sdf[i + 1]);
+            let v01 = f64::from(self.sdf[i + self.w]);
+            let v11 = f64::from(self.sdf[i + self.w + 1]);
+            let top = v00 + a * (v10 - v00);
+            let bot = v01 + a * (v11 - v01);
+            top + b * (bot - top)
+        } else {
+            let cx = fx.clamp(0.0, max_x);
+            let cy = fy.clamp(0.0, max_y);
+            let xi = (cx as usize).min(self.w - 1);
+            let yi = (cy as usize).min(self.h - 1);
+            let base = f64::from(self.sdf[yi * self.w + xi]);
+            base - (fx - cx).hypot(fy - cy)
+        }
+    }
+}
+
+fn select_check_views(dirs: &[V3], max_k: usize) -> Vec<usize> {
+    let n = dirs.len();
+    if n <= max_k {
+        return (0..n).collect();
+    }
+    let mut picked = Vec::with_capacity(max_k);
+    picked.push(0);
+    while picked.len() < max_k {
+        let mut best_i = 0;
+        let mut best_max_dot = f64::INFINITY;
+        for i in 0..n {
+            if picked.contains(&i) {
+                continue;
+            }
+            let max_d = picked
+                .iter()
+                .map(|&j| dot(&dirs[i], &dirs[j]))
+                .fold(f64::NEG_INFINITY, f64::max);
+            if max_d < best_max_dot {
+                best_max_dot = max_d;
+                best_i = i;
+            }
+        }
+        picked.push(best_i);
+    }
+    picked
+}
+
+#[inline]
+fn hull_visible(
+    x: &V3,
+    poses: &[CameraPose],
+    sdfs: &[OuterSdf],
+    check_views: &[usize],
+    margin_px: f64,
+) -> bool {
+    let max_fail = usize::from(check_views.len() >= 6);
+    let mut fails = 0usize;
+    for &vi in check_views {
+        let ok = poses[vi]
+            .project(x)
+            .is_some_and(|[u, v]| sdfs[vi].sample(u, v) >= -margin_px);
+        if !ok {
+            fails += 1;
+            if fails > max_fail {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn outer_envelope(surface: &[(V3, V3)], center: V3) -> Vec<V3> {
-    let n_dirs = 400usize;
+    let n_dirs = 320usize;
     let golden = PI * (3.0 - 5.0_f64.sqrt());
     let mut best_idx = Vec::with_capacity(n_dirs);
     for k in 0..n_dirs {
@@ -904,23 +1188,164 @@ fn pairwise_zncc_zbuf(
     }
 }
 
-fn linear_fit_radius(els: &[f64], dists: &[f64]) -> (f64, f64, f64) {
-    let n = els.len() as f64;
-    if n < 3.0 {
-        return (0.0, dists.first().copied().unwrap_or(1.0), 1.0);
+#[derive(Clone, Copy)]
+struct DomePrior {
+    center: V3,
+    up: V3,
+    el0: f64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    sigma: f64,
+    sphere_r: f64,
+    sphere_sigma: f64,
+}
+
+impl DomePrior {
+    #[inline]
+    fn target_radius(&self, c: &V3) -> f64 {
+        let rel = sub(c, &self.center);
+        let dist = norm(&rel).max(1e-9);
+        let s = (dot(&rel, &self.up) / dist).clamp(-1.0, 1.0);
+        let de = s.asin() - self.el0;
+        self.a0 + self.a1 * de + self.a2 * de * de
     }
-    let mx = els.iter().sum::<f64>() / n;
-    let my = dists.iter().sum::<f64>() / n;
-    let mut sxx = 0.0;
-    let mut sxy = 0.0;
-    for (&x, &y) in els.iter().zip(dists) {
-        sxx += (x - mx) * (x - mx);
-        sxy += (x - mx) * (y - my);
+
+    #[inline]
+    fn sphere_residual_norm(&self, c: &V3) -> f64 {
+        let dist = norm(&sub(c, &self.center));
+        (dist - self.sphere_r) / self.sphere_sigma
     }
-    let slope = if sxx > 1e-9 { sxy / sxx } else { 0.0 };
-    let intercept = my - slope * mx;
-    let var = dists.iter().map(|&y| (y - my) * (y - my)).sum::<f64>() / n;
-    (slope, intercept, var.sqrt())
+}
+
+fn fit_camera_dome(centers: &[V3], obj_center: &V3, up: &V3) -> Option<DomePrior> {
+    let n = centers.len();
+    if n < 8 {
+        return None;
+    }
+    let mut els: Vec<f64> = centers
+        .iter()
+        .map(|c| dot(&unit(&sub(c, obj_center)), up).clamp(-1.0, 1.0).asin())
+        .collect();
+    let el_span = percentile(&mut els, 0.90) - percentile(&mut els, 0.10);
+    if el_span < 0.15 {
+        return None;
+    }
+    let mut weights = vec![1.0_f64; n];
+    let mut center = *obj_center;
+    let mut radius = 1.0_f64;
+    for pass in 0..3 {
+        let mut a = vec![vec![0.0_f64; 4]; 4];
+        let mut b = vec![0.0_f64; 4];
+        for (i, c) in centers.iter().enumerate() {
+            let w = weights[i];
+            let row = [2.0 * c[0], 2.0 * c[1], 2.0 * c[2], 1.0];
+            let y = dot(c, c);
+            for r in 0..4 {
+                b[r] += w * row[r] * y;
+                for col in 0..4 {
+                    a[r][col] += w * row[r] * row[col];
+                }
+            }
+        }
+        let sol = solve_small(&a, &b)?;
+        center = [sol[0], sol[1], sol[2]];
+        let r2 = dot(&center, &center) + sol[3];
+        if !(r2 > 1e-12 && r2.is_finite()) {
+            return None;
+        }
+        radius = r2.sqrt();
+        if pass < 2 {
+            let delta = (0.015 * radius).max(1e-6);
+            for (i, c) in centers.iter().enumerate() {
+                let err = (norm(&sub(c, &center)) - radius).abs();
+                weights[i] = if err <= delta { 1.0 } else { delta / err };
+            }
+        }
+    }
+    let mut errs_sph: Vec<f64> = centers
+        .iter()
+        .map(|c| (norm(&sub(c, &center)) - radius).abs())
+        .collect();
+    let mad_sph = 1.4826 * percentile(&mut errs_sph, 0.5);
+    let p90_sph = percentile(&mut errs_sph, 0.90);
+    let std_sph = mad_sph.max(0.5 * p90_sph);
+    if !(std_sph.is_finite() && std_sph / radius < 0.04) {
+        return None;
+    }
+    let rels: Vec<(f64, f64)> = centers
+        .iter()
+        .map(|c| {
+            let rel = sub(c, &center);
+            let dist = norm(&rel).max(1e-9);
+            let el = (dot(&rel, up) / dist).clamp(-1.0, 1.0).asin();
+            (dist, el)
+        })
+        .collect();
+    let el0 = rels.iter().map(|&(_, el)| el).sum::<f64>() / n as f64;
+    let mut a0 = radius;
+    let mut a1 = 0.0_f64;
+    let mut a2 = 0.0_f64;
+    if el_span >= 0.25 && n >= 16 {
+        let mut qw = vec![1.0_f64; n];
+        for pass in 0..3 {
+            let mut m = vec![vec![0.0_f64; 3]; 3];
+            let mut rhs = vec![0.0_f64; 3];
+            for (i, &(dist, el)) in rels.iter().enumerate() {
+                let de = el - el0;
+                let row = [1.0, de, de * de];
+                let w = qw[i];
+                for r in 0..3 {
+                    rhs[r] += w * row[r] * dist;
+                    for col in 0..3 {
+                        m[r][col] += w * row[r] * row[col];
+                    }
+                }
+            }
+            let Some(sol) = solve_small(&m, &rhs) else {
+                break;
+            };
+            if sol.iter().all(|v| v.is_finite()) && sol[0] > 0.5 * radius && sol[0] < 1.5 * radius {
+                a0 = sol[0];
+                a1 = sol[1];
+                a2 = sol[2];
+            } else {
+                break;
+            }
+            if pass < 2 {
+                let delta = (0.008 * radius).max(1e-6);
+                for (i, &(dist, el)) in rels.iter().enumerate() {
+                    let de = el - el0;
+                    let err = (dist - (a0 + a1 * de + a2 * de * de)).abs();
+                    qw[i] = if err <= delta { 1.0 } else { delta / err };
+                }
+            }
+        }
+    }
+    let mut errs: Vec<f64> = rels
+        .iter()
+        .map(|&(dist, el)| {
+            let de = el - el0;
+            (dist - (a0 + a1 * de + a2 * de * de)).abs()
+        })
+        .collect();
+    let mad = 1.4826 * percentile(&mut errs, 0.5);
+    let p90 = percentile(&mut errs, 0.90);
+    let std = mad.max(0.5 * p90);
+    if !(std.is_finite() && std / radius < 0.03) {
+        return None;
+    }
+    Some(DomePrior {
+        center,
+        up: *up,
+        el0,
+        a0,
+        a1,
+        a2,
+        sigma: std.max(0.004 * radius),
+        sphere_r: radius,
+        sphere_sigma: std_sph.max(0.005 * radius),
+    })
 }
 
 fn log_so3(r: &M3) -> V3 {
@@ -962,6 +1387,13 @@ fn soft_l1_cost_w(r: f64, f_scale: f64) -> (f64, f64) {
     let s2 = f_scale * f_scale;
     let sq = (1.0 + (r * r) / s2).sqrt();
     (2.0 * s2 * (sq - 1.0), 1.0 / sq)
+}
+
+#[inline]
+fn cauchy_cost_w(r: f64, f_scale: f64) -> (f64, f64) {
+    let s2 = f_scale * f_scale;
+    let q = 1.0 + (r * r) / s2;
+    (s2 * q.ln(), 1.0 / q)
 }
 
 #[inline]
@@ -1015,14 +1447,18 @@ fn uf_find(parent: &mut HashMap<(usize, u8, u32), (usize, u8, u32)>, mut k: (usi
 
 fn build_clean_tracks(
     poses: &[CameraPose],
+    sdfs: &[OuterSdf],
+    check_views: &[usize],
     idx_pairs: &[(usize, usize, Vec<(u8, u32, u32)>)],
     hp_pts: &[Vec<V2>],
     cl_pts: &[Vec<V2>],
+    pre_pts: &[Vec<V2>],
     obj_center: &V3,
     hull_radius: f64,
     min_depth: f64,
     edge_px: f64,
     track_px: f64,
+    min_par_deg: f64,
     prefer_three_plus: bool,
     max_tracks: usize,
 ) -> Vec<BaTrack> {
@@ -1030,9 +1466,16 @@ fn build_clean_tracks(
     let centers: Vec<V3> = poses.iter().map(CameraPose::center).collect();
     let r_c2ws: Vec<M3> = poses.iter().map(|p| tr3(&p.r_w2c)).collect();
     let cos3 = 3.0_f64.to_radians().cos();
-    let cos4 = 4.0_f64.to_radians().cos();
+    let cos_par = min_par_deg.to_radians().cos();
+    let pt_of = |src: u8, v: usize, idx: u32| -> V2 {
+        match src {
+            0 => hp_pts[v][idx as usize],
+            1 => cl_pts[v][idx as usize],
+            _ => pre_pts[v][idx as usize],
+        }
+    };
 
-    let good_edges: Vec<(usize, u8, u32, usize, u32)> = idx_pairs
+    let mut good_edges: Vec<(f64, usize, u8, u32, usize, u32)> = idx_pairs
         .par_iter()
         .flat_map_iter(|(a, b, ms)| {
             let pa = &poses[*a];
@@ -1043,8 +1486,8 @@ fn build_clean_tracks(
             let rc2wb = &r_c2ws[*b];
             let mut out = Vec::new();
             for &(src, ia, ib) in ms {
-                let uva = if src == 0 { hp_pts[*a][ia as usize] } else { cl_pts[*a][ia as usize] };
-                let uvb = if src == 0 { hp_pts[*b][ib as usize] } else { cl_pts[*b][ib as usize] };
+                let uva = pt_of(src, *a, ia);
+                let uvb = pt_of(src, *b, ib);
                 let ra = unit(&mv3(rc2wa, &[(uva[0] - pa.cx) / pa.focal, (uva[1] - pa.cy) / pa.focal, 1.0]));
                 let rb = unit(&mv3(rc2wb, &[(uvb[0] - pb.cx) / pb.focal, (uvb[1] - pb.cy) / pb.focal, 1.0]));
                 if dot(&ra, &rb) > cos3 {
@@ -1072,26 +1515,58 @@ fn build_clean_tracks(
                 let (Some(qa), Some(qb)) = (pa.project(&x), pb.project(&x)) else {
                     continue;
                 };
-                if (qa[0] - uva[0]).hypot(qa[1] - uva[1]) < edge_px
-                    && (qb[0] - uvb[0]).hypot(qb[1] - uvb[1]) < edge_px
-                {
-                    out.push((*a, src, ia, *b, ib));
+                let ea = (qa[0] - uva[0]).hypot(qa[1] - uva[1]);
+                let eb = (qb[0] - uvb[0]).hypot(qb[1] - uvb[1]);
+                if ea < edge_px && eb < edge_px {
+                    out.push((ea + eb, *a, src, ia, *b, ib));
                 }
             }
             out
         })
         .collect();
 
+    good_edges.sort_unstable_by(|x, y| {
+        x.0.total_cmp(&y.0)
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| x.4.cmp(&y.4))
+            .then_with(|| x.3.cmp(&y.3))
+    });
+
     let mut parent: HashMap<(usize, u8, u32), (usize, u8, u32)> = HashMap::new();
-    for &(a, src, ia, b, ib) in &good_edges {
+    let mut comp_views: HashMap<(usize, u8, u32), Vec<usize>> = HashMap::new();
+    for &(_, a, src, ia, b, ib) in &good_edges {
         let na = (a, src, ia);
         let nb = (b, src, ib);
-        parent.entry(na).or_insert(na);
-        parent.entry(nb).or_insert(nb);
+        if !parent.contains_key(&na) {
+            parent.insert(na, na);
+            comp_views.insert(na, vec![a]);
+        }
+        if !parent.contains_key(&nb) {
+            parent.insert(nb, nb);
+            comp_views.insert(nb, vec![b]);
+        }
         let ra = uf_find(&mut parent, na);
         let rb = uf_find(&mut parent, nb);
-        if ra != rb {
-            parent.insert(ra, rb);
+        if ra == rb {
+            continue;
+        }
+        let overlap = {
+            let va = &comp_views[&ra];
+            let vb = &comp_views[&rb];
+            va.iter().any(|v| vb.contains(v))
+        };
+        if !overlap {
+            let (keep, drop) = if comp_views[&ra].len() >= comp_views[&rb].len() {
+                (ra, rb)
+            } else {
+                (rb, ra)
+            };
+            parent.insert(drop, keep);
+            if let Some(dropped_views) = comp_views.remove(&drop) {
+                if let Some(kv) = comp_views.get_mut(&keep) {
+                    kv.extend(dropped_views);
+                }
+            }
         }
     }
     let mut groups: HashMap<(usize, u8, u32), Vec<(usize, u8, u32)>> = HashMap::new();
@@ -1108,79 +1583,94 @@ fn build_clean_tracks(
         }
         let mut seen_v = HashSet::new();
         let mut obs = Vec::with_capacity(nodes.len());
-        let mut dup = false;
         for (v, src, idx) in nodes {
-            if !seen_v.insert(v) {
-                dup = true;
-                break;
+            if seen_v.insert(v) {
+                obs.push((v, pt_of(src, v, idx)));
             }
-            let uv = if src == 0 { hp_pts[v][idx as usize] } else { cl_pts[v][idx as usize] };
-            obs.push((v, uv));
         }
-        if dup || obs.len() < 2 {
+        if obs.len() < 2 {
             continue;
         }
         obs.sort_unstable_by_key(|&(v, _)| v);
-        let mut a_mat = [[0.0_f64; 3]; 3];
-        let mut b_vec = [0.0_f64; 3];
-        let mut rays = Vec::with_capacity(obs.len());
-        for &(v, uv) in &obs {
-            let p = &poses[v];
-            let r = unit(&mv3(&r_c2ws[v], &[(uv[0] - p.cx) / p.focal, (uv[1] - p.cy) / p.focal, 1.0]));
-            rays.push(r);
-            let c = &centers[v];
-            for row in 0..3 {
-                for col in 0..3 {
-                    let pij = (if row == col { 1.0 } else { 0.0 }) - r[row] * r[col];
-                    a_mat[row][col] += pij;
-                    b_vec[row] += pij * c[col];
+        loop {
+            if obs.len() < 2 {
+                break;
+            }
+            let mut a_mat = [[0.0_f64; 3]; 3];
+            let mut b_vec = [0.0_f64; 3];
+            let mut rays = Vec::with_capacity(obs.len());
+            for &(v, uv) in &obs {
+                let p = &poses[v];
+                let r = unit(&mv3(&r_c2ws[v], &[(uv[0] - p.cx) / p.focal, (uv[1] - p.cy) / p.focal, 1.0]));
+                rays.push(r);
+                let c = &centers[v];
+                for row in 0..3 {
+                    for col in 0..3 {
+                        let pij = (if row == col { 1.0 } else { 0.0 }) - r[row] * r[col];
+                        a_mat[row][col] += pij;
+                        b_vec[row] += pij * c[col];
+                    }
                 }
             }
-        }
-        let mut min_cos = 1.0_f64;
-        for i in 0..rays.len() {
-            for j in (i + 1)..rays.len() {
-                min_cos = min_cos.min(dot(&rays[i], &rays[j]));
+            let mut min_cos = 1.0_f64;
+            for i in 0..rays.len() {
+                for j in (i + 1)..rays.len() {
+                    min_cos = min_cos.min(dot(&rays[i], &rays[j]));
+                }
             }
-        }
-        if min_cos > cos4 {
-            continue;
-        }
-        let Some(a_inv) = inv3_mat(&a_mat) else {
-            continue;
-        };
-        let x = [
-            a_inv[0][0] * b_vec[0] + a_inv[0][1] * b_vec[1] + a_inv[0][2] * b_vec[2],
-            a_inv[1][0] * b_vec[0] + a_inv[1][1] * b_vec[1] + a_inv[1][2] * b_vec[2],
-            a_inv[2][0] * b_vec[0] + a_inv[2][1] * b_vec[1] + a_inv[2][2] * b_vec[2],
-        ];
-        if !x.iter().all(|v| v.is_finite()) || norm(&sub(&x, obj_center)) > hull_radius {
-            continue;
-        }
-        let mut valid = true;
-        for &(v, uv) in &obs {
-            let xc = poses[v].to_camera(&x);
-            if xc[2] < min_depth {
-                valid = false;
+            if min_cos > cos_par {
                 break;
             }
-            let Some(q) = poses[v].project(&x) else {
-                valid = false;
+            let Some(a_inv) = inv3_mat(&a_mat) else {
                 break;
             };
-            if (q[0] - uv[0]).hypot(q[1] - uv[1]) > track_px {
-                valid = false;
+            let x = [
+                a_inv[0][0] * b_vec[0] + a_inv[0][1] * b_vec[1] + a_inv[0][2] * b_vec[2],
+                a_inv[1][0] * b_vec[0] + a_inv[1][1] * b_vec[1] + a_inv[1][2] * b_vec[2],
+                a_inv[2][0] * b_vec[0] + a_inv[2][1] * b_vec[1] + a_inv[2][2] * b_vec[2],
+            ];
+            if !x.iter().all(|v| v.is_finite()) || norm(&sub(&x, obj_center)) > hull_radius {
                 break;
             }
-        }
-        if valid {
+            let mut worst_k = usize::MAX;
+            let mut worst_err = -1.0_f64;
+            let mut depth_bad = false;
+            for (k, &(v, uv)) in obs.iter().enumerate() {
+                let xc = poses[v].to_camera(&x);
+                if xc[2] < min_depth {
+                    depth_bad = true;
+                    worst_k = k;
+                    break;
+                }
+                let Some(q) = poses[v].project(&x) else {
+                    depth_bad = true;
+                    worst_k = k;
+                    break;
+                };
+                let e = (q[0] - uv[0]).hypot(q[1] - uv[1]);
+                if e > worst_err {
+                    worst_err = e;
+                    worst_k = k;
+                }
+            }
+            if depth_bad || worst_err > track_px {
+                if obs.len() >= 3 && worst_k < obs.len() {
+                    obs.remove(worst_k);
+                    continue;
+                }
+                break;
+            }
+            if !hull_visible(&x, poses, sdfs, check_views, 5.0) {
+                break;
+            }
             tracks.push(BaTrack { xyz: x, obs });
+            break;
         }
     }
 
     if prefer_three_plus {
         let n3 = tracks.iter().filter(|t| t.obs.len() >= 3).count();
-        if n3 >= 400 {
+        if n3 >= 350 {
             let mut per_v3 = vec![0usize; n];
             for tr in &tracks {
                 if tr.obs.len() >= 3 {
@@ -1207,7 +1697,7 @@ fn build_clean_tracks(
         let mut per_v = vec![0usize; n];
         let mut count = 0usize;
         for (idx, tr) in tracks.iter().enumerate() {
-            if tr.obs.iter().any(|&(v, _)| per_v[v] < 35) {
+            if tr.obs.iter().any(|&(v, _)| per_v[v] < 40) {
                 selected[idx] = true;
                 count += 1;
                 for &(v, _) in &tr.obs {
@@ -1238,6 +1728,21 @@ fn build_clean_tracks(
     tracks
 }
 
+#[derive(Clone, Copy)]
+struct BaParams {
+    w_sil: f64,
+    w_sil_low: f64,
+    w_rad: f64,
+    w_rad_low: f64,
+    w_rot_p: f64,
+    w_t_p: f64,
+    w_two_view: f64,
+    f_scale: f64,
+    use_cauchy: bool,
+    low_mult: f64,
+    max_iters: usize,
+}
+
 fn eval_ba_cost(
     rs: &[M3],
     ts: &[V3],
@@ -1247,23 +1752,17 @@ fn eval_ba_cost(
     ch_pts: &[V3],
     sdirs: &[V2; SUPPORT_DIRS],
     obs_sup: &[[f64; SUPPORT_DIRS]],
-    obj_center: &V3,
-    up: &V3,
-    use_radius_prior: bool,
-    r_slope: f64,
-    r_int: f64,
-    r_sigma: f64,
+    dome: Option<DomePrior>,
+    target_r: &[f64],
     med_r: f64,
     obs_per_v: &[usize],
-    w_sil: f64,
-    w_rad: f64,
-    w_rot_p: f64,
-    w_t_p: f64,
-    f_scale: f64,
+    bp: BaParams,
 ) -> Option<f64> {
     let mut cost = 0.0;
+    let loss_fn = if bp.use_cauchy { cauchy_cost_w } else { soft_l1_cost_w };
     for (j, tr) in tracks.iter().enumerate() {
         let x = &xs[j];
+        let tw = if tr.obs.len() >= 3 { 1.0 } else { bp.w_two_view };
         for &(v, uv) in &tr.obs {
             let rx = mv3(&rs[v], x);
             let xc = [rx[0] + ts[v][0], rx[1] + ts[v][1], rx[2] + ts[v][2]];
@@ -1271,15 +1770,16 @@ fn eval_ba_cost(
                 return None;
             }
             let p0 = &poses0[v];
-            let du = p0.focal * (xc[0] / xc[2]) + p0.cx - uv[0];
-            let dv = p0.focal * (xc[1] / xc[2]) + p0.cy - uv[1];
-            cost += soft_l1_cost_w(du, f_scale).0 + soft_l1_cost_w(dv, f_scale).0;
+            let du = tw * (p0.focal * (xc[0] / xc[2]) + p0.cx - uv[0]);
+            let dv = tw * (p0.focal * (xc[1] / xc[2]) + p0.cy - uv[1]);
+            cost += loss_fn(du, bp.f_scale).0 + loss_fn(dv, bp.f_scale).0;
         }
     }
     let deg1 = 1.0_f64.to_radians();
     for v in 0..rs.len() {
         let p0 = &poses0[v];
-        if w_sil > 0.0 && !ch_pts.is_empty() {
+        let w_sil_v = if obs_per_v[v] < 10 { bp.w_sil_low } else { bp.w_sil };
+        if w_sil_v > 0.0 && !ch_pts.is_empty() {
             let mut max_s = [f64::NEG_INFINITY; SUPPORT_DIRS];
             for p in ch_pts {
                 let rx = mv3(&rs[v], p);
@@ -1298,28 +1798,29 @@ fn eval_ba_cost(
             }
             for k in 0..SUPPORT_DIRS {
                 if max_s[k].is_finite() {
-                    let e = w_sil * (max_s[k] - obs_sup[v][k]);
-                    cost += soft_l1_cost_w(e, f_scale).0;
+                    let e = w_sil_v * (max_s[k] - obs_sup[v][k]);
+                    cost += soft_l1_cost_w(e, 1.5).0;
                 }
             }
         }
-        if use_radius_prior && w_rad > 0.0 {
-            let rt = tr3(&rs[v]);
-            let c = mv3(&rt, &[-ts[v][0], -ts[v][1], -ts[v][2]]);
-            let rel = sub(&c, obj_center);
-            let dist = norm(&rel).max(1e-9);
-            let el = (dot(&rel, up) / dist).clamp(-1.0, 1.0).asin();
-            let e = w_rad * (dist - (r_slope * el + r_int)) / r_sigma;
-            cost += soft_l1_cost_w(e, f_scale).0;
+        let w_rad_v = if obs_per_v[v] < 15 { bp.w_rad_low } else { bp.w_rad };
+        if w_rad_v > 0.0 {
+            if let Some(dm) = dome {
+                let rt = tr3(&rs[v]);
+                let c = mv3(&rt, &[-ts[v][0], -ts[v][1], -ts[v][2]]);
+                let dist = norm(&sub(&c, &dm.center));
+                let e = w_rad_v * (dist - target_r[v]) / dm.sigma;
+                cost += soft_l1_cost_w(e, 1.5).0;
+            }
         }
-        let mult = if obs_per_v[v] < 6 { 10.0 } else { 1.0 };
+        let mult = if obs_per_v[v] < 6 { bp.low_mult } else { 1.0 };
         let r_rel = mul3(&rs[v], &tr3(&p0.r_w2c));
         let w_err = log_so3(&r_rel);
-        let sr = w_rot_p * mult / deg1;
-        let st = w_t_p * mult / (0.02 * med_r);
+        let sr = bp.w_rot_p * mult / deg1;
+        let st = bp.w_t_p * mult / (0.02 * med_r);
         for k in 0..3 {
-            cost += soft_l1_cost_w(sr * w_err[k], f_scale).0;
-            cost += soft_l1_cost_w(st * (ts[v][k] - p0.t_w2c[k]), f_scale).0;
+            cost += soft_l1_cost_w(sr * w_err[k], 1.5).0;
+            cost += soft_l1_cost_w(st * (ts[v][k] - p0.t_w2c[k]), 1.5).0;
         }
     }
     cost.is_finite().then_some(cost)
@@ -1332,28 +1833,23 @@ fn run_joint_ba(
     ch_pts: &[V3],
     sdirs: &[V2; SUPPORT_DIRS],
     obs_sup: &[[f64; SUPPORT_DIRS]],
-    obj_center: &V3,
-    up: &V3,
-    use_radius_prior: bool,
-    r_slope: f64,
-    r_int: f64,
-    r_sigma: f64,
+    dome: Option<DomePrior>,
     med_r: f64,
-    w_sil: f64,
-    w_rad: f64,
-    w_rot_p: f64,
-    w_t_p: f64,
-    max_iters: usize,
+    bp: BaParams,
 ) -> bool {
     let n = poses.len();
     let m = tracks.len();
     if n < 4 || m < 20 {
         return false;
     }
-    let f_scale = 1.5;
     let deg1 = 1.0_f64.to_radians();
+    let loss_fn = if bp.use_cauchy { cauchy_cost_w } else { soft_l1_cost_w };
 
     let poses0 = poses.to_vec();
+    let target_r: Vec<f64> = poses0
+        .iter()
+        .map(|p| dome.map_or(0.0, |dm| dm.target_radius(&p.center())))
+        .collect();
     let mut rs: Vec<M3> = poses.iter().map(|p| p.r_w2c).collect();
     let mut ts: Vec<V3> = poses.iter().map(|p| p.t_w2c).collect();
     let mut xs: Vec<V3> = tracks.iter().map(|t| t.xyz).collect();
@@ -1365,9 +1861,7 @@ fn run_joint_ba(
     }
 
     let Some(mut cur_cost) = eval_ba_cost(
-        &rs, &ts, &xs, &poses0, tracks, ch_pts, sdirs, obs_sup, obj_center, up,
-        use_radius_prior, r_slope, r_int, r_sigma, med_r, &obs_per_v,
-        w_sil, w_rad, w_rot_p, w_t_p, f_scale,
+        &rs, &ts, &xs, &poses0, tracks, ch_pts, sdirs, obs_sup, dome, &target_r, med_r, &obs_per_v, bp,
     ) else {
         return false;
     };
@@ -1375,7 +1869,7 @@ fn run_joint_ba(
     let nc = 6 * n;
     let mut lambda = 1e-2_f64;
 
-    for _iter in 0..max_iters {
+    for _iter in 0..bp.max_iters {
         let mut h_cc = Mat::zeros(nc);
         let mut g_c = vec![0.0_f64; nc];
         let mut h_pp = vec![[[0.0_f64; 3]; 3]; m];
@@ -1384,33 +1878,37 @@ fn run_joint_ba(
 
         for (j, tr) in tracks.iter().enumerate() {
             let x = &xs[j];
+            let tw = if tr.obs.len() >= 3 { 1.0 } else { bp.w_two_view };
             let mut cp_list = Vec::with_capacity(tr.obs.len());
             for &(v, uv) in &tr.obs {
                 let p0 = &poses0[v];
                 let Some((q, jc, jp)) = proj_jac(&rs[v], &ts[v], p0.focal, p0.cx, p0.cy, x) else {
                     continue;
                 };
-                let res = [q[0] - uv[0], q[1] - uv[1]];
-                let w = [soft_l1_cost_w(res[0], f_scale).1, soft_l1_cost_w(res[1], f_scale).1];
+                let res = [tw * (q[0] - uv[0]), tw * (q[1] - uv[1])];
+                let w = [
+                    loss_fn(res[0], bp.f_scale).1,
+                    loss_fn(res[1], bp.f_scale).1,
+                ];
                 let mut hcp_v = [[0.0_f64; 3]; 6];
                 for row in 0..2 {
                     let wr = w[row];
                     let r_val = res[row];
                     for a in 0..6 {
-                        let ja = jc[row][a];
+                        let ja = tw * jc[row][a];
                         g_c[6 * v + a] += wr * ja * r_val;
-                        for b in 0..6 {
-                            h_cc.add(6 * v + a, 6 * v + b, wr * ja * jc[row][b]);
+                        for b in a..6 {
+                            h_cc.add(6 * v + a, 6 * v + b, wr * ja * (tw * jc[row][b]));
                         }
                         for b in 0..3 {
-                            hcp_v[a][b] += wr * ja * jp[row][b];
+                            hcp_v[a][b] += wr * ja * (tw * jp[row][b]);
                         }
                     }
                     for a in 0..3 {
-                        let ja = jp[row][a];
+                        let ja = tw * jp[row][a];
                         g_p[j][a] += wr * ja * r_val;
                         for b in 0..3 {
-                            h_pp[j][a][b] += wr * ja * jp[row][b];
+                            h_pp[j][a][b] += wr * ja * (tw * jp[row][b]);
                         }
                     }
                 }
@@ -1421,7 +1919,8 @@ fn run_joint_ba(
 
         for v in 0..n {
             let p0 = &poses0[v];
-            if w_sil > 0.0 && !ch_pts.is_empty() {
+            let w_sil_v = if obs_per_v[v] < 10 { bp.w_sil_low } else { bp.w_sil };
+            if w_sil_v > 0.0 && !ch_pts.is_empty() {
                 let mut best_s = [f64::NEG_INFINITY; SUPPORT_DIRS];
                 let mut best_idx = [usize::MAX; SUPPORT_DIRS];
                 for (pi, p) in ch_pts.iter().enumerate() {
@@ -1446,66 +1945,57 @@ fn run_joint_ba(
                         continue;
                     }
                     if let Some((_, jc, _)) = proj_jac(&rs[v], &ts[v], p0.focal, p0.cx, p0.cy, &ch_pts[pi]) {
-                        let res = w_sil * (best_s[k] - obs_sup[v][k]);
-                        let w = soft_l1_cost_w(res, f_scale).1;
+                        let res = w_sil_v * (best_s[k] - obs_sup[v][k]);
+                        let w = soft_l1_cost_w(res, 1.5).1;
                         let mut j_row = [0.0_f64; 6];
                         for a in 0..6 {
-                            j_row[a] = w_sil * (sdirs[k][0] * jc[0][a] + sdirs[k][1] * jc[1][a]);
+                            j_row[a] = w_sil_v * (sdirs[k][0] * jc[0][a] + sdirs[k][1] * jc[1][a]);
                         }
                         for a in 0..6 {
                             g_c[6 * v + a] += w * j_row[a] * res;
-                            for b in 0..6 {
+                            for b in a..6 {
                                 h_cc.add(6 * v + a, 6 * v + b, w * j_row[a] * j_row[b]);
                             }
                         }
                     }
                 }
             }
-            if use_radius_prior && w_rad > 0.0 {
-                let rt = tr3(&rs[v]);
-                let c = mv3(&rt, &[-ts[v][0], -ts[v][1], -ts[v][2]]);
-                let rel = sub(&c, obj_center);
-                let dist = norm(&rel).max(1e-9);
-                let u_rel = [rel[0] / dist, rel[1] / dist, rel[2] / dist];
-                let sin_el = dot(&u_rel, up).clamp(-1.0, 1.0);
-                let el = sin_el.asin();
-                let cos_el = (1.0 - sin_el * sin_el).max(0.0).sqrt().max(0.05);
-                let res = w_rad * (dist - (r_slope * el + r_int)) / r_sigma;
-                let w = soft_l1_cost_w(res, f_scale).1;
-                let d_el_dc = [
-                    (up[0] - sin_el * u_rel[0]) / (dist * cos_el),
-                    (up[1] - sin_el * u_rel[1]) / (dist * cos_el),
-                    (up[2] - sin_el * u_rel[2]) / (dist * cos_el),
-                ];
-                let scale = w_rad / r_sigma;
-                let d_res_dc = [
-                    scale * (u_rel[0] - r_slope * d_el_dc[0]),
-                    scale * (u_rel[1] - r_slope * d_el_dc[1]),
-                    scale * (u_rel[2] - r_slope * d_el_dc[2]),
-                ];
-                let a_cam = mv3(&rs[v], &d_res_dc);
-                let j_w = cross(&ts[v], &a_cam);
-                let j_row = [j_w[0], j_w[1], j_w[2], -a_cam[0], -a_cam[1], -a_cam[2]];
-                for a in 0..6 {
-                    g_c[6 * v + a] += w * j_row[a] * res;
-                    for b in 0..6 {
-                        h_cc.add(6 * v + a, 6 * v + b, w * j_row[a] * j_row[b]);
+            let w_rad_v = if obs_per_v[v] < 15 { bp.w_rad_low } else { bp.w_rad };
+            if w_rad_v > 0.0 {
+                if let Some(dm) = dome {
+                    let rt = tr3(&rs[v]);
+                    let c = mv3(&rt, &[-ts[v][0], -ts[v][1], -ts[v][2]]);
+                    let rel = sub(&c, &dm.center);
+                    let dist = norm(&rel).max(1e-9);
+                    let u_rel = [rel[0] / dist, rel[1] / dist, rel[2] / dist];
+                    let res = w_rad_v * (dist - target_r[v]) / dm.sigma;
+                    let w = soft_l1_cost_w(res, 1.5).1;
+                    let scale = w_rad_v / dm.sigma;
+                    let d_res_dc = [scale * u_rel[0], scale * u_rel[1], scale * u_rel[2]];
+                    let a_cam = mv3(&rs[v], &d_res_dc);
+                    let j_w = cross(&ts[v], &a_cam);
+                    let j_row = [j_w[0], j_w[1], j_w[2], -a_cam[0], -a_cam[1], -a_cam[2]];
+                    for a in 0..6 {
+                        g_c[6 * v + a] += w * j_row[a] * res;
+                        for b in a..6 {
+                            h_cc.add(6 * v + a, 6 * v + b, w * j_row[a] * j_row[b]);
+                        }
                     }
                 }
             }
-            let mult = if obs_per_v[v] < 6 { 10.0 } else { 1.0 };
+            let mult = if obs_per_v[v] < 6 { bp.low_mult } else { 1.0 };
             let r_rel = mul3(&rs[v], &tr3(&p0.r_w2c));
             let w_err = log_so3(&r_rel);
-            let sr = w_rot_p * mult / deg1;
-            let st = w_t_p * mult / (0.02 * med_r);
+            let sr = bp.w_rot_p * mult / deg1;
+            let st = bp.w_t_p * mult / (0.02 * med_r);
             for k in 0..3 {
                 let re = sr * w_err[k];
-                let wr = soft_l1_cost_w(re, f_scale).1;
+                let wr = soft_l1_cost_w(re, 1.5).1;
                 g_c[6 * v + k] += wr * sr * re;
                 h_cc.add(6 * v + k, 6 * v + k, wr * sr * sr);
 
                 let te = st * (ts[v][k] - p0.t_w2c[k]);
-                let wt = soft_l1_cost_w(te, f_scale).1;
+                let wt = soft_l1_cost_w(te, 1.5).1;
                 g_c[6 * v + 3 + k] += wt * st * te;
                 h_cc.add(6 * v + 3 + k, 6 * v + 3 + k, wt * st * st);
             }
@@ -1538,7 +2028,7 @@ fn run_joint_ba(
                     inv[2][0] * g_p[j][0] + inv[2][1] * g_p[j][1] + inv[2][2] * g_p[j][2],
                 ];
                 let list = &h_cp[j];
-                for &(va, ref ha) in list {
+                for (ai, &(va, ref ha)) in list.iter().enumerate() {
                     for a in 0..6 {
                         rhs[6 * va + a] -= ha[a][0] * ig[0] + ha[a][1] * ig[1] + ha[a][2] * ig[2];
                     }
@@ -1548,14 +2038,41 @@ fn run_joint_ba(
                             ha_inv[a][b] = ha[a][0] * inv[0][b] + ha[a][1] * inv[1][b] + ha[a][2] * inv[2][b];
                         }
                     }
-                    for &(vb, ref hb) in list {
-                        for a in 0..6 {
-                            for b in 0..6 {
-                                let v_sub = ha_inv[a][0] * hb[b][0] + ha_inv[a][1] * hb[b][1] + ha_inv[a][2] * hb[b][2];
-                                s_mat.add(6 * va + a, 6 * vb + b, -v_sub);
+                    for &(vb, ref hb) in &list[ai..] {
+                        if va == vb {
+                            for a in 0..6 {
+                                for b in a..6 {
+                                    let v_sub = ha_inv[a][0] * hb[b][0]
+                                        + ha_inv[a][1] * hb[b][1]
+                                        + ha_inv[a][2] * hb[b][2];
+                                    s_mat.add(6 * va + a, 6 * va + b, -v_sub);
+                                }
+                            }
+                        } else if va < vb {
+                            for a in 0..6 {
+                                for b in 0..6 {
+                                    let v_sub = ha_inv[a][0] * hb[b][0]
+                                        + ha_inv[a][1] * hb[b][1]
+                                        + ha_inv[a][2] * hb[b][2];
+                                    s_mat.add(6 * va + a, 6 * vb + b, -v_sub);
+                                }
+                            }
+                        } else {
+                            for a in 0..6 {
+                                for b in 0..6 {
+                                    let v_sub = ha_inv[a][0] * hb[b][0]
+                                        + ha_inv[a][1] * hb[b][1]
+                                        + ha_inv[a][2] * hb[b][2];
+                                    s_mat.add(6 * vb + b, 6 * va + a, -v_sub);
+                                }
                             }
                         }
                     }
+                }
+            }
+            for i in 0..nc {
+                for j in (i + 1)..nc {
+                    s_mat.a[j * nc + i] = s_mat.a[i * nc + j];
                 }
             }
             for v in 0..n {
@@ -1616,9 +2133,8 @@ fn run_joint_ba(
                 }
             }
             if let Some(cand_cost) = eval_ba_cost(
-                &rs_cand, &ts_cand, &xs_cand, &poses0, tracks, ch_pts, sdirs, obs_sup, obj_center, up,
-                use_radius_prior, r_slope, r_int, r_sigma, med_r, &obs_per_v,
-                w_sil, w_rad, w_rot_p, w_t_p, f_scale,
+                &rs_cand, &ts_cand, &xs_cand, &poses0, tracks, ch_pts, sdirs, obs_sup, dome,
+                &target_r, med_r, &obs_per_v, bp,
             ) {
                 if cand_cost < cur_cost {
                     rs = rs_cand;
@@ -1632,7 +2148,7 @@ fn run_joint_ba(
             }
             lambda = (lambda * 4.0).min(1e8);
         }
-        if !accepted || (prev_cost - cur_cost) / prev_cost.max(1e-9) < 1e-5 {
+        if !accepted || (prev_cost - cur_cost) / prev_cost.max(1e-9) < 3e-5 {
             break;
         }
     }
@@ -1644,6 +2160,176 @@ fn run_joint_ba(
         }
     }
     true
+}
+
+struct SpecMask {
+    ox: usize,
+    oy: usize,
+    w: usize,
+    h: usize,
+    bad: Vec<bool>,
+}
+
+impl SpecMask {
+    fn from_crop(gray: &Gray, mask: &MaskImage, x0: usize, y0: usize, x1: usize, y1: usize) -> Self {
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let mut inter_vals = Vec::new();
+        let step = (w.max(h) / 64).max(1);
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                let xi = x as i64;
+                let yi = y as i64;
+                if mask.is_foreground(xi, yi)
+                    && mask.is_foreground(xi - 1, yi)
+                    && mask.is_foreground(xi + 1, yi)
+                    && mask.is_foreground(xi, yi - 1)
+                    && mask.is_foreground(xi, yi + 1)
+                {
+                    inter_vals.push(gray.v[y * gray.w + x]);
+                }
+                x += step;
+            }
+            y += step;
+        }
+        if inter_vals.len() < 16 {
+            return Self { ox: x0, oy: y0, w, h, bad: Vec::new() };
+        }
+        inter_vals.sort_unstable_by(f32::total_cmp);
+        let fg_med = inter_vals[inter_vals.len() / 2];
+        let fg_p99 = inter_vals[((inter_vals.len() - 1) as f64 * 0.99).round() as usize];
+        if !(fg_med < 0.40 && fg_p99 > 0.85) {
+            return Self { ox: x0, oy: y0, w, h, bad: Vec::new() };
+        }
+        let thr = (fg_med + 0.45).clamp(0.58, 0.78);
+        let mut seed = vec![false; w * h];
+        let mut any = false;
+        for ly in 0..h {
+            let gy = y0 + ly;
+            let yi = gy as i64;
+            for lx in 0..w {
+                let gx = x0 + lx;
+                if gray.v[gy * gray.w + gx] > thr {
+                    let xi = gx as i64;
+                    if mask.is_foreground(xi, yi)
+                        && mask.is_foreground(xi - 1, yi)
+                        && mask.is_foreground(xi + 1, yi)
+                        && mask.is_foreground(xi, yi - 1)
+                        && mask.is_foreground(xi, yi + 1)
+                    {
+                        seed[ly * w + lx] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return Self { ox: x0, oy: y0, w, h, bad: Vec::new() };
+        }
+        let rad = 3usize;
+        let mut horiz = vec![false; w * h];
+        for ly in 0..h {
+            let row = ly * w;
+            let mut run = 0usize;
+            for lx in 0..w {
+                if seed[row + lx] {
+                    run = rad + 1;
+                }
+                if run > 0 {
+                    horiz[row + lx] = true;
+                    run -= 1;
+                }
+            }
+            run = 0;
+            for lx in (0..w).rev() {
+                if seed[row + lx] {
+                    run = rad + 1;
+                }
+                if run > 0 {
+                    horiz[row + lx] = true;
+                    run -= 1;
+                }
+            }
+        }
+        let mut bad = vec![false; w * h];
+        for lx in 0..w {
+            let mut run = 0usize;
+            for ly in 0..h {
+                if horiz[ly * w + lx] {
+                    run = rad + 1;
+                }
+                if run > 0 {
+                    bad[ly * w + lx] = true;
+                    run -= 1;
+                }
+            }
+            run = 0;
+            for ly in (0..h).rev() {
+                if horiz[ly * w + lx] {
+                    run = rad + 1;
+                }
+                if run > 0 {
+                    bad[ly * w + lx] = true;
+                    run -= 1;
+                }
+            }
+        }
+        Self { ox: x0, oy: y0, w, h, bad }
+    }
+
+    #[inline]
+    fn is_bad(&self, ix: i64, iy: i64) -> bool {
+        if self.bad.is_empty() {
+            return false;
+        }
+        let lx = ix - self.ox as i64;
+        let ly = iy - self.oy as i64;
+        if lx < 0 || ly < 0 || lx >= self.w as i64 || ly >= self.h as i64 {
+            return false;
+        }
+        self.bad[ly as usize * self.w + lx as usize]
+    }
+}
+
+fn extract_pre_features(
+    fs: &FeatureSet,
+    mask: &MaskImage,
+    spec: &SpecMask,
+    cap: usize,
+) -> (Vec<V2>, Vec<f32>) {
+    let mut pts = Vec::new();
+    let mut descs = Vec::new();
+    for kp in &fs.keypoints {
+        if !(kp.scale.is_finite() && kp.scale <= 5.0) {
+            continue;
+        }
+        let x = f64::from(kp.x);
+        let y = f64::from(kp.y);
+        let ix = x.round() as i64;
+        let iy = y.round() as i64;
+        if !mask.is_foreground(ix, iy) || spec.is_bad(ix, iy) {
+            continue;
+        }
+        let n2: f32 = kp.descriptor.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !(n2 > 1e-6 && n2.is_finite()) {
+            continue;
+        }
+        pts.push([x, y]);
+        if (n2 - 1.0).abs() > 1e-3 {
+            let inv = 1.0 / n2;
+            for &v in &kp.descriptor {
+                descs.push(v * inv);
+            }
+        } else {
+            descs.extend_from_slice(&kp.descriptor);
+        }
+        if pts.len() >= cap {
+            break;
+        }
+    }
+    (pts, descs)
 }
 
 pub fn refine_silhouette_poses(
@@ -1662,10 +2348,11 @@ pub fn refine_silhouette_poses_with_recarve(
     poses: &mut [CameraPose],
     locked: &[bool],
     surface: &[(V3, V3)],
-    _pre_features: Option<&[FeatureSet]>,
+    pre_features: Option<&[FeatureSet]>,
     mut recarve: Option<&mut dyn FnMut(&[CameraPose]) -> Vec<(V3, V3)>>,
     notes: &mut Vec<String>,
 ) -> bool {
+    let t_all = Instant::now();
     let n = poses.len();
     if n < 4 || surface.is_empty() || !packet.has_masks || locked.iter().all(|&l| l) {
         return false;
@@ -1710,51 +2397,71 @@ pub fn refine_silhouette_poses_with_recarve(
     let surf_sub: Vec<(V3, V3)> = surface.iter().step_by(surf_stride).copied().collect();
     let sdirs = support_dirs();
 
-    let loaded: Option<Vec<(Gray, (Vec<V2>, Vec<f32>), (Vec<V2>, Vec<f32>), [f64; SUPPORT_DIRS])>> = (0..n)
+    let pre_map: HashMap<usize, &FeatureSet> = pre_features
+        .map(|fs| fs.iter().map(|f| (f.frame_idx, f)).collect())
+        .unwrap_or_default();
+
+    let t_feat = Instant::now();
+    let loaded: Option<Vec<(Gray, OuterSdf, (Vec<V2>, Vec<f32>), (Vec<V2>, Vec<f32>), (Vec<V2>, Vec<f32>), [f64; SUPPORT_DIRS])>> = (0..n)
         .into_par_iter()
         .map(|i| {
             let fidx = poses[i].frame_idx;
             let (_, gray) = load_gray(&packet.frames[fidx].path).ok()?;
             let mask = masks[i];
             let sup = mask_support(mask, &sdirs);
+            let sdf = OuterSdf::from_mask(mask);
             let Some((x0, y0, x1, y1)) = mask_bbox(mask, 20) else {
-                return Some((gray, (vec![], vec![]), (vec![], vec![]), sup));
+                return Some((gray, sdf, (vec![], vec![]), (vec![], vec![]), (vec![], vec![]), sup));
             };
+            let spec = SpecMask::from_crop(&gray, mask, x0, y0, x1, y1);
+            let pre = pre_map
+                .get(&fidx)
+                .map(|fs| extract_pre_features(fs, mask, &spec, 1200))
+                .unwrap_or_else(|| (vec![], vec![]));
             let crop = crop_gray(&gray, x0, y0, x1, y1);
             let hp_crop = highpass_gray(&crop);
             let cl_crop = clahe(&crop, 4, 2.5);
-            let hp = detect_cropped_dog(&hp_crop, x0 as f64, y0 as f64, mask, 0.0022, 2000);
-            let cl = detect_cropped_dog(&cl_crop, x0 as f64, y0 as f64, mask, 0.0022, 2000);
-            Some((gray, cl, hp, sup))
+            let hp = detect_cropped_dog(&hp_crop, x0 as f64, y0 as f64, mask, &spec, 0.0022, 1800);
+            let cl = detect_cropped_dog(&cl_crop, x0 as f64, y0 as f64, mask, &spec, 0.0022, 1800);
+            Some((gray, sdf, cl, hp, pre, sup))
         })
         .collect();
     let Some(loaded) = loaded else {
         return false;
     };
+    let dt_feat = t_feat.elapsed().as_secs_f64();
+
     let mut grays = Vec::with_capacity(n);
+    let mut sdfs = Vec::with_capacity(n);
     let mut cl_pts = Vec::with_capacity(n);
     let mut cl_desc = Vec::with_capacity(n);
     let mut hp_pts = Vec::with_capacity(n);
     let mut hp_desc = Vec::with_capacity(n);
+    let mut pre_pts = Vec::with_capacity(n);
+    let mut pre_desc = Vec::with_capacity(n);
     let mut obs_sup = Vec::with_capacity(n);
-    for (g, (cp, cd), (hp, hd), sup) in loaded {
+    for (g, sdf, (cp, cd), (hp, hd), (pp, pd), sup) in loaded {
         grays.push(g);
+        sdfs.push(sdf);
         cl_pts.push(cp);
         cl_desc.push(cd);
         hp_pts.push(hp);
         hp_desc.push(hd);
+        pre_pts.push(pp);
+        pre_desc.push(pd);
         obs_sup.push(sup);
     }
 
+    let t_match = Instant::now();
     let dirs0: Vec<V3> = poses.iter().map(|p| unit(&sub(&p.center(), &obj_center))).collect();
-    let cos40 = 40.0_f64.to_radians().cos();
+    let cos42 = 42.0_f64.to_radians().cos();
     let mut pair_list = Vec::new();
     let mut pair_seen = HashSet::new();
     for a in 0..n {
         let mut order: Vec<(usize, f64)> = (0..n)
             .filter(|&b| b != a)
             .map(|b| (b, dot(&dirs0[a], &dirs0[b])))
-            .filter(|&(_, c)| c >= cos40)
+            .filter(|&(_, c)| c >= cos42)
             .collect();
         order.sort_unstable_by(|x, y| y.1.total_cmp(&x.1));
         for &(b, _) in order.iter().take(18) {
@@ -1765,39 +2472,53 @@ pub fn refine_silhouette_poses_with_recarve(
         }
     }
 
-    let matched_all: Vec<((usize, usize), Vec<(V2, V2)>, Vec<(u8, u32, u32)>)> = pair_list
+    let matched_all: Vec<((usize, usize), Vec<(V2, V2)>, Vec<(u8, u32, u32)>, [usize; 3])> = pair_list
         .par_iter()
         .filter_map(|&(a, b)| {
             let mut combined: Vec<(V2, V2)> = Vec::new();
             let mut idx_ms: Vec<(u8, u32, u32)> = Vec::new();
-            for (src, (pts, descs)) in [(0_u8, (&hp_pts, &hp_desc)), (1_u8, (&cl_pts, &cl_desc))] {
+            let mut cnts = [0usize; 3];
+            for (src, ratio, (pts, descs)) in [
+                (0_u8, 0.84_f32, (&hp_pts, &hp_desc)),
+                (1_u8, 0.84_f32, (&cl_pts, &cl_desc)),
+                (2_u8, 0.78_f32, (&pre_pts, &pre_desc)),
+            ] {
                 if pts[a].len() < 8 || pts[b].len() < 8 {
                     continue;
                 }
-                for m in mutual_ratio_matches(&descs[a], &descs[b], 0.84) {
+                let add_to_raw = src < 2 || combined.len() < 30;
+                for m in mutual_ratio_matches(&descs[a], &descs[b], ratio) {
+                    cnts[src as usize] += 1;
                     let pa = pts[a][m[0] as usize];
                     let pb = pts[b][m[1] as usize];
                     idx_ms.push((src, m[0], m[1]));
-                    let dup = combined.iter().any(|&(qa, qb)| {
-                        (pa[0] - qa[0]).abs() < 2.0
-                            && (pa[1] - qa[1]).abs() < 2.0
-                            && (pb[0] - qb[0]).abs() < 2.0
-                            && (pb[1] - qb[1]).abs() < 2.0
-                    });
-                    if !dup {
-                        combined.push((pa, pb));
+                    if add_to_raw {
+                        let dup = combined.iter().any(|&(qa, qb)| {
+                            (pa[0] - qa[0]).abs() < 2.0
+                                && (pa[1] - qa[1]).abs() < 2.0
+                                && (pb[0] - qb[0]).abs() < 2.0
+                                && (pb[1] - qb[1]).abs() < 2.0
+                        });
+                        if !dup {
+                            combined.push((pa, pb));
+                        }
                     }
                 }
             }
-            (combined.len() >= 10).then_some(((a, b), combined, idx_ms))
+            (combined.len() >= 10).then_some(((a, b), combined, idx_ms, cnts))
         })
         .collect();
+    let dt_match = t_match.elapsed().as_secs_f64();
 
     let mut raw_pairs: HashMap<(usize, usize), Vec<(V2, V2)>> = HashMap::with_capacity(matched_all.len());
     let mut idx_pairs: Vec<(usize, usize, Vec<(u8, u32, u32)>)> = Vec::with_capacity(matched_all.len());
-    for ((a, b), coords, idxs) in matched_all {
+    let mut tot_m = [0usize; 3];
+    for ((a, b), coords, idxs, cnts) in matched_all {
         raw_pairs.insert((a, b), coords);
         idx_pairs.push((a, b, idxs));
+        for k in 0..3 {
+            tot_m[k] += cnts[k];
+        }
     }
 
     if raw_pairs.is_empty() {
@@ -1807,9 +2528,10 @@ pub fn refine_silhouette_poses_with_recarve(
     let (before_med, before_mean, before_cnt) =
         feature_reproj_stats(poses, &raw_pairs, &obj_center, hull_radius, min_depth);
 
+    let t_s1 = Instant::now();
     let mut view_msac0 = vec![0.0_f64; n];
     let mut s1_kept_counts = [0usize; 2];
-    for (pass_idx, &(d_max, d_step)) in [(10.0_f64, 0.5_f64), (4.0_f64, 0.25_f64)].iter().enumerate() {
+    for (pass_idx, &(d_max, d_step, thr_px)) in [(10.0_f64, 0.5_f64, 2.0_f64), (4.0_f64, 0.25_f64, 2.0_f64)].iter().enumerate() {
         let steps = ((2.0 * d_max / d_step).round() as usize) + 1;
         let degs: Vec<f64> = (0..steps).map(|k| -d_max + k as f64 * d_step).collect();
         let mid_k = steps / 2;
@@ -1828,7 +2550,7 @@ pub fn refine_silhouette_poses_with_recarve(
                 for &d in &degs {
                     let pbp = rotate_pose_around(pb, &obj_center, &up, d.to_radians());
                     let cbp = pbp.center();
-                    scs.push(pair_msac_score(pa, ca, &pbp, &cbp, matches, &obj_center, hull_radius, min_depth, 2.0));
+                    scs.push(pair_msac_score(pa, ca, &pbp, &cbp, matches, &obj_center, hull_radius, min_depth, thr_px));
                 }
                 let sc0 = scs[mid_k];
                 let mut best_k = 0;
@@ -1903,11 +2625,11 @@ pub fn refine_silhouette_poses_with_recarve(
             deg_cnt[b] += 1;
         }
         let pw = if pass_idx == 0 {
-            if sym_ratio > 0.7 { 0.35 } else { 0.65 }
+            if sym_ratio > 0.7 { 0.12 } else { 0.55 }
         } else if sym_ratio > 0.7 {
-            0.50
+            0.15
         } else {
-            1.0
+            0.85
         };
         let delta = solve_irls_azimuth(n, &kept, &deg_cnt, locked, pw);
         for i in 0..n {
@@ -1916,39 +2638,44 @@ pub fn refine_silhouette_poses_with_recarve(
             }
         }
     }
+    let dt_s1 = t_s1.elapsed().as_secs_f64();
 
+    let t_s2 = Instant::now();
     let centers_s1: Vec<V3> = poses.iter().map(CameraPose::center).collect();
     let dirs_s1: Vec<V3> = centers_s1.iter().map(|c| unit(&sub(c, &obj_center))).collect();
     let dists_s1: Vec<f64> = centers_s1.iter().map(|c| norm(&sub(c, &obj_center))).collect();
-    let els_s1: Vec<f64> = dirs_s1.iter().map(|d| dot(d, &up).clamp(-1.0, 1.0).asin()).collect();
-    let (r_slope, r_int, r_std) = linear_fit_radius(&els_s1, &dists_s1);
     let mut dists_copy = dists_s1.clone();
     let med_r = percentile(&mut dists_copy, 0.5).max(1e-6);
-    let use_radius_prior = r_std / med_r < 0.06;
-    let r_sigma = r_std.max(0.01 * med_r);
+    let sphere_s1 = fit_camera_dome(&centers_s1, &obj_center, &up);
 
     let mut msac_copy = view_msac0.clone();
     let med_msac = percentile(&mut msac_copy, 0.5);
     let wide_set: HashSet<usize> = (0..n)
         .filter(|&i| {
-            let r_pred = r_slope * els_s1[i] + r_int;
-            let r_z = (dists_s1[i] - r_pred).abs() / r_sigma;
+            let r_z = sphere_s1.map_or(0.0, |dm| dm.sphere_residual_norm(&centers_s1[i]).abs());
             if sym_ratio < 0.75 {
-                view_msac0[i] < 0.35 * med_msac || (use_radius_prior && r_z > 2.5)
+                view_msac0[i] < 0.35 * med_msac || (sphere_s1.is_some() && r_z > 2.5)
             } else {
-                use_radius_prior && r_z > 2.2
+                sphere_s1.is_some() && r_z > 2.5
             }
         })
         .collect();
 
     let poses_snap = poses.to_vec();
-    let refined_poses: Vec<CameraPose> = (0..n)
+    let refined_out: Vec<(CameraPose, bool)> = (0..n)
         .into_par_iter()
         .map(|i| {
             if locked[i] {
-                return poses_snap[i].clone();
+                return (poses_snap[i].clone(), false);
             }
+            let is_wide = wide_set.contains(&i);
             let base = &poses_snap[i];
+            if sym_ratio >= 0.75 && !is_wide {
+                let (_, se0) = fit_4dof_support(base, &ch_pts, &sdirs, &obs_sup[i], med_r);
+                if se0 <= 0.85 {
+                    return (poses_snap[i].clone(), false);
+                }
+            }
             let mut nbr_order: Vec<(usize, f64)> = (0..n)
                 .filter(|&j| j != i)
                 .map(|j| (j, dot(&dirs_s1[i], &dirs_s1[j])))
@@ -1979,7 +2706,7 @@ pub fn refine_silhouette_poses_with_recarve(
                 .collect();
 
             let right_ax = [base.r_w2c[0], base.r_w2c[1], base.r_w2c[2]];
-            let eval = |d_el: f64, d_az: f64| -> (f64, CameraPose) {
+            let eval = |d_el: f64, d_az: f64| -> (f64, f64, CameraPose) {
                 let p1 = rotate_pose_around(base, &obj_center, &right_ax, d_el.to_radians());
                 let p2 = rotate_pose_around(&p1, &obj_center, &up, d_az.to_radians());
                 let (pf, se) = fit_4dof_support(&p2, &ch_pts, &sdirs, &obs_sup[i], med_r);
@@ -1993,23 +2720,19 @@ pub fn refine_silhouette_poses_with_recarve(
                 } else {
                     0.0
                 };
-                let r_pen = if use_radius_prior {
-                    let rel = sub(&cf, &obj_center);
-                    let dist = norm(&rel);
-                    let el = dot(&unit(&rel), &up).clamp(-1.0, 1.0).asin();
-                    let pred = r_slope * el + r_int;
-                    (dist - pred).abs() / r_sigma
+                let r_pen = sphere_s1.map_or(0.0, |dm| dm.sphere_residual_norm(&cf).abs());
+                let score = if sym_ratio < 0.75 {
+                    2.0 * zncc + 0.06 * ff - 0.55 * se - 0.15 * r_pen
                 } else {
-                    0.0
+                    0.02 * ff - 1.20 * se - 0.35 * r_pen
                 };
-                let w_r = if sym_ratio < 0.75 { 0.20 } else { 0.35 };
-                let score = 2.0 * zncc + 0.06 * ff - 0.55 * se - w_r * r_pen;
-                (score, pf)
+                (score, se, pf)
             };
 
-            let (mut best_sc, mut best_pose) = eval(0.0, 0.0);
+            let (sc0, se0, pf0) = eval(0.0, 0.0);
+            let mut best_sc = sc0;
+            let mut best_pose = pf0;
             let mut best_da = (0.0_f64, 0.0_f64);
-            let is_wide = wide_set.contains(&i);
             if sym_ratio < 0.75 {
                 if is_wide {
                     for el_i in (-18..=12).step_by(3) {
@@ -2017,7 +2740,7 @@ pub fn refine_silhouette_poses_with_recarve(
                             if el_i == 0 && az_i == 0 {
                                 continue;
                             }
-                            let (sc, pf) = eval(el_i as f64, az_i as f64);
+                            let (sc, _, pf) = eval(el_i as f64, az_i as f64);
                             if sc > best_sc {
                                 best_sc = sc;
                                 best_pose = pf;
@@ -2031,7 +2754,7 @@ pub fn refine_silhouette_poses_with_recarve(
                             if el_i == 0 && az_i == 0 {
                                 continue;
                             }
-                            let (sc, pf) = eval(el_i as f64, az_i as f64);
+                            let (sc, _, pf) = eval(el_i as f64, az_i as f64);
                             if sc > best_sc {
                                 best_sc = sc;
                                 best_pose = pf;
@@ -2048,7 +2771,7 @@ pub fn refine_silhouette_poses_with_recarve(
                             if de == 0.0 && da == 0.0 {
                                 continue;
                             }
-                            let (sc, pf) = eval(ce + de, ca + da);
+                            let (sc, _, pf) = eval(ce + de, ca + da);
                             if sc > best_sc {
                                 best_sc = sc;
                                 best_pose = pf;
@@ -2057,14 +2780,18 @@ pub fn refine_silhouette_poses_with_recarve(
                         }
                     }
                 }
-            } else if is_wide {
-                for el_i in -4..=4 {
+                (best_pose, best_da.0.abs() > 1e-6 || best_da.1.abs() > 1e-6)
+            } else {
+                let mut best_se = se0;
+                let lim = if is_wide { 4 } else { 3 };
+                for el_i in -lim..=lim {
                     if el_i == 0 {
                         continue;
                     }
-                    let (sc, pf) = eval(el_i as f64, 0.0);
+                    let (sc, se, pf) = eval(el_i as f64, 0.0);
                     if sc > best_sc {
                         best_sc = sc;
+                        best_se = se;
                         best_pose = pf;
                         best_da = (el_i as f64, 0.0);
                     }
@@ -2072,22 +2799,31 @@ pub fn refine_silhouette_poses_with_recarve(
                 for &st in &[0.5_f64, 0.25] {
                     let ce = best_da.0;
                     for de in [-st, st] {
-                        let (sc, pf) = eval(ce + de, 0.0);
+                        let (sc, se, pf) = eval(ce + de, 0.0);
                         if sc > best_sc {
                             best_sc = sc;
+                            best_se = se;
                             best_pose = pf;
                             best_da = (ce + de, 0.0);
                         }
                     }
                 }
-            } else {
-                return poses_snap[i].clone();
+                if is_wide || (best_sc > sc0 + 0.10 && best_se < se0 - 0.15) {
+                    (best_pose, true)
+                } else {
+                    (poses_snap[i].clone(), false)
+                }
             }
-            best_pose
         })
         .collect();
-
-    poses.clone_from_slice(&refined_poses);
+    let mut s2_moved = 0usize;
+    for (i, (p, mv)) in refined_out.into_iter().enumerate() {
+        poses[i] = p;
+        if mv {
+            s2_moved += 1;
+        }
+    }
+    let dt_s2 = t_s2.elapsed().as_secs_f64();
 
     let centers_s2: Vec<V3> = poses.iter().map(CameraPose::center).collect();
     let dirs_s2: Vec<V3> = centers_s2.iter().map(|c| unit(&sub(c, &obj_center))).collect();
@@ -2096,7 +2832,7 @@ pub fn refine_silhouette_poses_with_recarve(
         let mut order: Vec<(usize, f64)> = (0..n)
             .filter(|&b| b != a)
             .map(|b| (b, dot(&dirs_s2[a], &dirs_s2[b])))
-            .filter(|&(_, c)| c >= cos40)
+            .filter(|&(_, c)| c >= cos42)
             .collect();
         order.sort_unstable_by(|x, y| y.1.total_cmp(&x.1));
         for &(b, _) in order.iter().take(18) {
@@ -2111,11 +2847,15 @@ pub fn refine_silhouette_poses_with_recarve(
             .par_iter()
             .filter_map(|&(a, b)| {
                 let mut idx_ms: Vec<(u8, u32, u32)> = Vec::new();
-                for (src, (pts, descs)) in [(0_u8, (&hp_pts, &hp_desc)), (1_u8, (&cl_pts, &cl_desc))] {
+                for (src, ratio, (pts, descs)) in [
+                    (0_u8, 0.84_f32, (&hp_pts, &hp_desc)),
+                    (1_u8, 0.84_f32, (&cl_pts, &cl_desc)),
+                    (2_u8, 0.78_f32, (&pre_pts, &pre_desc)),
+                ] {
                     if pts[a].len() < 8 || pts[b].len() < 8 {
                         continue;
                     }
-                    for m in mutual_ratio_matches(&descs[a], &descs[b], 0.84) {
+                    for m in mutual_ratio_matches(&descs[a], &descs[b], ratio) {
                         idx_ms.push((src, m[0], m[1]));
                     }
                 }
@@ -2125,49 +2865,57 @@ pub fn refine_silhouette_poses_with_recarve(
         idx_pairs.extend(extra_matched);
     }
 
-    let (ch_ba, obj_c_ba, hull_r_ba) = if let Some(ref mut rc) = recarve {
-        let fresh = rc(poses);
-        if fresh.len() >= 100 {
-            let oc = fresh
-                .iter()
-                .fold([0.0; 3], |acc, (p, _)| add(&acc, p, 1.0 / fresh.len() as f64));
-            let hr = fresh
-                .iter()
-                .map(|(p, _)| norm(&sub(p, &oc)))
-                .fold(0.0_f64, f64::max)
-                * 1.15;
-            (outer_envelope(&fresh, oc), oc, hr.max(hull_radius * 0.5))
+    let t_rc1 = Instant::now();
+    let check_views = select_check_views(&dirs_s2, 12);
+    let (ch_ba, obj_c_ba, hull_r_ba) = if sym_ratio < 0.75 || !wide_set.is_empty() {
+        if let Some(ref mut rc) = recarve {
+            let fresh = rc(poses);
+            if fresh.len() >= 100 {
+                let oc = fresh
+                    .iter()
+                    .fold([0.0; 3], |acc, (p, _)| add(&acc, p, 1.0 / fresh.len() as f64));
+                let hr = fresh
+                    .iter()
+                    .map(|(p, _)| norm(&sub(p, &oc)))
+                    .fold(0.0_f64, f64::max)
+                    * 1.15;
+                (outer_envelope(&fresh, oc), oc, hr.max(hull_radius * 0.5))
+            } else {
+                (ch_pts.clone(), obj_center, hull_radius)
+            }
         } else {
             (ch_pts.clone(), obj_center, hull_radius)
         }
     } else {
         (ch_pts.clone(), obj_center, hull_radius)
     };
+    let mut dt_rc = t_rc1.elapsed().as_secs_f64();
 
-    let dists_s2: Vec<f64> = centers_s2.iter().map(|c| norm(&sub(c, &obj_c_ba))).collect();
-    let els_s2: Vec<f64> = centers_s2
-        .iter()
-        .map(|c| dot(&unit(&sub(c, &obj_c_ba)), &up).clamp(-1.0, 1.0).asin())
-        .collect();
-    let (r_slope2, r_int2, r_std2) = linear_fit_radius(&els_s2, &dists_s2);
-    let mut dists_s2_copy = dists_s2.clone();
-    let med_r2 = percentile(&mut dists_s2_copy, 0.5).max(1e-6);
-    let use_radius_prior2 = r_std2 / med_r2 < 0.06;
-    let r_sigma2 = r_std2.max(0.01 * med_r2);
+    let centers_p1: Vec<V3> = poses.iter().map(CameraPose::center).collect();
+    let mut d_p1: Vec<f64> = centers_p1.iter().map(|c| norm(&sub(c, &obj_c_ba))).collect();
+    let mr_p1 = percentile(&mut d_p1, 0.5).max(1e-6);
+    let sp_p1 = fit_camera_dome(&centers_p1, &obj_c_ba, &up);
 
+    let t_tr1 = Instant::now();
     let ba_tracks = build_clean_tracks(
         poses,
+        &sdfs,
+        &check_views,
         &idx_pairs,
         &hp_pts,
         &cl_pts,
+        &pre_pts,
         &obj_c_ba,
         hull_r_ba,
         min_depth,
         4.0,
         3.5,
+        4.0,
         false,
-        3000,
+        2500,
     );
+    let mut dt_tr = t_tr1.elapsed().as_secs_f64();
+    let t_ba1 = Instant::now();
     let mut ba_ran = run_joint_ba(
         poses,
         locked,
@@ -2175,21 +2923,28 @@ pub fn refine_silhouette_poses_with_recarve(
         &ch_ba,
         &sdirs,
         &obs_sup,
-        &obj_c_ba,
-        &up,
-        use_radius_prior2,
-        r_slope2,
-        r_int2,
-        r_sigma2,
-        med_r2,
-        0.35,
-        10.0,
-        0.22,
-        0.22,
-        25,
+        sp_p1,
+        mr_p1,
+        BaParams {
+            w_sil: 0.35,
+            w_sil_low: 0.70,
+            w_rad: 1.6,
+            w_rad_low: 4.5,
+            w_rot_p: 0.15,
+            w_t_p: 0.15,
+            w_two_view: 1.0,
+            f_scale: 1.5,
+            use_cauchy: false,
+            low_mult: 5.0,
+            max_iters: 20,
+        },
     );
+    let dt_ba1 = t_ba1.elapsed().as_secs_f64();
+    let mut dt_ba2 = 0.0_f64;
     let mut ba_tracks2_len = 0usize;
+    let mut rescued_ids: Vec<usize> = Vec::new();
     if ba_ran {
+        let t_rc2 = Instant::now();
         let ch_ba2 = if sym_ratio < 0.75 {
             if let Some(rc) = recarve {
                 let fresh2 = rc(poses);
@@ -2204,32 +2959,149 @@ pub fn refine_silhouette_poses_with_recarve(
         } else {
             ch_ba.clone()
         };
-        let centers_b1: Vec<V3> = poses.iter().map(CameraPose::center).collect();
-        let dists_b1: Vec<f64> = centers_b1.iter().map(|c| norm(&sub(c, &obj_c_ba))).collect();
-        let els_b1: Vec<f64> = centers_b1
-            .iter()
-            .map(|c| dot(&unit(&sub(c, &obj_c_ba)), &up).clamp(-1.0, 1.0).asin())
+        dt_rc += t_rc2.elapsed().as_secs_f64();
+        let mut obs_p1 = vec![0usize; n];
+        for tr in &ba_tracks {
+            for &(v, _) in &tr.obs {
+                obs_p1[v] += 1;
+            }
+        }
+        let centers_p2: Vec<V3> = poses.iter().map(CameraPose::center).collect();
+        let mut d_p2: Vec<f64> = centers_p2.iter().map(|c| norm(&sub(c, &obj_c_ba))).collect();
+        let mr_p2 = percentile(&mut d_p2, 0.5).max(1e-6);
+        let strong_centers: Vec<V3> = (0..n)
+            .filter(|&i| obs_p1[i] >= 15)
+            .map(|i| centers_p2[i])
             .collect();
-        let (rs_b1, ri_b1, rstd_b1) = linear_fit_radius(&els_b1, &dists_b1);
-        let mut d_copy = dists_b1.clone();
-        let mr_b1 = percentile(&mut d_copy, 0.5).max(1e-6);
-        let use_rp_b1 = rstd_b1 / mr_b1 < 0.06;
-        let rsig_b1 = rstd_b1.max(0.01 * mr_b1);
+        let sp_p2 = if strong_centers.len() >= 12 {
+            fit_camera_dome(&strong_centers, &obj_c_ba, &up)
+        } else {
+            fit_camera_dome(&centers_p2, &obj_c_ba, &up)
+        };
+        if sym_ratio < 0.75 {
+            let poses_p1 = poses.to_vec();
+            let dirs_p1: Vec<V3> = centers_p2.iter().map(|c| unit(&sub(c, &obj_c_ba))).collect();
+            let rescued: Vec<(usize, CameraPose)> = (0..n)
+                .into_par_iter()
+                .filter(|&i| !locked[i] && (obs_p1[i] < 10 || wide_set.contains(&i)))
+                .filter_map(|i| {
+                    let base = &poses_p1[i];
+                    let (_, init_se) = fit_4dof_support(base, &ch_ba2, &sdirs, &obs_sup[i], mr_p2);
+                    if obs_p1[i] >= 10 && init_se <= 1.25 {
+                        return None;
+                    }
+                    let mut nbr_order: Vec<(usize, f64)> = (0..n)
+                        .filter(|&j| j != i && obs_p1[j] >= 12)
+                        .map(|j| (j, dot(&dirs_p1[i], &dirs_p1[j])))
+                        .collect();
+                    nbr_order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    let nbr_matches: Vec<(usize, Vec<(V2, V2)>)> = nbr_order
+                        .iter()
+                        .take(8)
+                        .filter_map(|&(j, _)| {
+                            let key = (i.min(j), i.max(j));
+                            let m = raw_pairs.get(&key)?;
+                            let oriented = if i < j {
+                                m.clone()
+                            } else {
+                                m.iter().map(|&(a, b)| (b, a)).collect()
+                            };
+                            Some((j, oriented))
+                        })
+                        .collect();
+                    let right_ax = [base.r_w2c[0], base.r_w2c[1], base.r_w2c[2]];
+                    let r_targ_i = sp_p2.map_or(0.0, |dm| dm.target_radius(&base.center()));
+                    let eval_p1 = |d_el: f64, d_az: f64| -> (f64, f64, CameraPose) {
+                        let p1 = rotate_pose_around(base, &obj_c_ba, &right_ax, d_el.to_radians());
+                        let p2 = rotate_pose_around(&p1, &obj_c_ba, &up, d_az.to_radians());
+                        let (pf, se) = fit_4dof_support(&p2, &ch_ba2, &sdirs, &obs_sup[i], mr_p2);
+                        let cf = pf.center();
+                        let mut ff = 0.0;
+                        for (j, matches) in &nbr_matches {
+                            ff += pair_msac_score(
+                                &pf,
+                                &cf,
+                                &poses_p1[*j],
+                                &centers_p2[*j],
+                                matches,
+                                &obj_c_ba,
+                                hull_r_ba,
+                                min_depth,
+                                2.0,
+                            );
+                        }
+                        let r_pen = sp_p2.map_or(0.0, |dm| {
+                            (norm(&sub(&cf, &dm.center)) - r_targ_i).abs() / dm.sigma
+                        });
+                        (0.06 * ff - 0.85 * se - 0.45 * r_pen, se, pf)
+                    };
+                    let (sc0, se0, pf0) = eval_p1(0.0, 0.0);
+                    let mut best_sc = sc0;
+                    let mut best_se = se0;
+                    let mut best_pose = pf0;
+                    let mut best_da = (0.0_f64, 0.0_f64);
+                    for el_i in -4..=4 {
+                        for az_i in -4..=4 {
+                            if el_i == 0 && az_i == 0 {
+                                continue;
+                            }
+                            let (sc, se, pf) = eval_p1(el_i as f64, az_i as f64);
+                            if sc > best_sc {
+                                best_sc = sc;
+                                best_se = se;
+                                best_pose = pf;
+                                best_da = (el_i as f64, az_i as f64);
+                            }
+                        }
+                    }
+                    for &st in &[0.5_f64, 0.25, 0.125] {
+                        let (ce, ca) = best_da;
+                        for de in [-st, 0.0, st] {
+                            for da in [-st, 0.0, st] {
+                                if de == 0.0 && da == 0.0 {
+                                    continue;
+                                }
+                                let (sc, se, pf) = eval_p1(ce + de, ca + da);
+                                if sc > best_sc {
+                                    best_sc = sc;
+                                    best_se = se;
+                                    best_pose = pf;
+                                    best_da = (ce + de, ca + da);
+                                }
+                            }
+                        }
+                    }
+                    (best_sc > sc0 + 0.15 && (obs_p1[i] < 10 || best_se < se0 - 0.15))
+                        .then_some((i, best_pose))
+                })
+                .collect();
+            for (i, p) in rescued {
+                rescued_ids.push(poses[i].frame_idx);
+                poses[i] = p;
+            }
+        }
+        let t_tr2 = Instant::now();
         let ba_tracks2 = build_clean_tracks(
             poses,
+            &sdfs,
+            &check_views,
             &idx_pairs,
             &hp_pts,
             &cl_pts,
+            &pre_pts,
             &obj_c_ba,
             hull_r_ba,
             min_depth,
-            2.5,
-            2.0,
+            2.2,
+            1.8,
+            if sym_ratio >= 0.75 { 5.0 } else { 4.0 },
             true,
-            3000,
+            2500,
         );
+        dt_tr += t_tr2.elapsed().as_secs_f64();
         ba_tracks2_len = ba_tracks2.len();
         if ba_tracks2.len() >= 40 {
+            let t_b2 = Instant::now();
             ba_ran |= run_joint_ba(
                 poses,
                 locked,
@@ -2237,24 +3109,45 @@ pub fn refine_silhouette_poses_with_recarve(
                 &ch_ba2,
                 &sdirs,
                 &obs_sup,
-                &obj_c_ba,
-                &up,
-                use_rp_b1,
-                rs_b1,
-                ri_b1,
-                rsig_b1,
-                mr_b1,
-                0.30,
-                8.0,
-                0.15,
-                0.15,
-                15,
+                sp_p2,
+                mr_p2,
+                BaParams {
+                    w_sil: 0.30,
+                    w_sil_low: if sym_ratio >= 0.75 { 0.65 } else { 0.85 },
+                    w_rad: 3.5,
+                    w_rad_low: 4.5,
+                    w_rot_p: 0.09,
+                    w_t_p: 0.09,
+                    w_two_view: 0.55,
+                    f_scale: if sym_ratio >= 0.75 { 0.85 } else { 0.95 },
+                    use_cauchy: true,
+                    low_mult: if sym_ratio < 0.75 { 3.0 } else { 2.5 },
+                    max_iters: 16,
+                },
             );
+            dt_ba2 = t_b2.elapsed().as_secs_f64();
         }
     }
 
     let (after_med, after_mean, after_cnt) =
         feature_reproj_stats(poses, &raw_pairs, &obj_center, hull_radius, min_depth);
+    eprintln!(
+        "[photo timing] total={:.2}s feat={:.2}s (m={:?}) match={:.2}s s1={:.2}s s2={:.2}s(mv={}) rc={:.2}s tr={:.2}s ba={:.2}+{:.2}s tracks=[{},{}] p1_resc={:?}",
+        t_all.elapsed().as_secs_f64(),
+        dt_feat,
+        tot_m,
+        dt_match,
+        dt_s1,
+        dt_s2,
+        s2_moved,
+        dt_rc,
+        dt_tr,
+        dt_ba1,
+        dt_ba2,
+        ba_tracks.len(),
+        ba_tracks2_len,
+        rescued_ids
+    );
     notes.push(format!(
         "photo refine: sym={sym_ratio:.3}, pairs={}, az_edges={}/{}, wide_rescue={}, ba_tracks={}/{}({}), masked-feature reproj med {:.2}->{:.2} px (mean {:.2}->{:.2} px over {}->{} inliers)",
         raw_pairs.len(),
