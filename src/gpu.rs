@@ -26,7 +26,11 @@ type ClKernel = *mut c_void;
 
 const CL_SUCCESS: ClInt = 0;
 const CL_DEVICE_TYPE_GPU: ClBitfield = 1 << 2;
-const CL_DEVICE_TYPE_ALL: ClBitfield = 0xFFFF_FFFF;
+const CL_DEVICE_NOT_FOUND: ClInt = -1;
+const CL_PLATFORM_NOT_FOUND_KHR: ClInt = -1001;
+const MAX_PLATFORMS: ClUint = 256;
+const MAX_DEVICES: ClUint = 1024;
+const MAX_DIMENSIONS: usize = 32;
 
 const CL_DEVICE_NAME: ClUint = 0x102B;
 const CL_DEVICE_VENDOR: ClUint = 0x102C;
@@ -35,6 +39,8 @@ const CL_DEVICE_VERSION: ClUint = 0x102F;
 const CL_DEVICE_MAX_COMPUTE_UNITS: ClUint = 0x1002;
 const CL_DEVICE_MAX_CLOCK_FREQUENCY: ClUint = 0x100C;
 const CL_DEVICE_GLOBAL_MEM_SIZE: ClUint = 0x101F;
+const CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS: ClUint = 0x1003;
+const CL_DEVICE_MAX_WORK_ITEM_SIZES: ClUint = 0x1005;
 const CL_DEVICE_MAX_WORK_GROUP_SIZE: ClUint = 0x1004;
 
 const CL_MEM_READ_WRITE: ClBitfield = 1 << 0;
@@ -45,202 +51,26 @@ const CL_MEM_COPY_HOST_PTR: ClBitfield = 1 << 5;
 const CL_PROGRAM_BUILD_LOG: ClUint = 0x1183;
 const CL_TRUE: ClUint = 1;
 
-#[cfg(windows)]
-mod dynlib {
-    use std::ffi::{c_char, c_void};
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-    pub unsafe fn open(candidates: &[&str]) -> Option<*mut c_void> {
-        for c in candidates {
-            if let Ok(cs) = std::ffi::CString::new(*c) {
-                let h = LoadLibraryA(cs.as_ptr());
-                if !h.is_null() {
-                    return Some(h);
-                }
-            }
-        }
-        None
-    }
-    pub unsafe fn sym(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
-        let cs = std::ffi::CString::new(name).ok()?;
-        let p = GetProcAddress(handle, cs.as_ptr());
-        (!p.is_null()).then_some(p)
+mod opencl;
+use opencl::ClApi;
+
+fn backend(message: impl Into<String>) -> crate::Error {
+    crate::Error::Backend(message.into())
+}
+
+fn check(rc: ClInt, operation: &str) -> crate::error::Result<()> {
+    if rc == CL_SUCCESS {
+        Ok(())
+    } else {
+        Err(backend(format!("{operation} failed ({rc})")))
     }
 }
 
-#[cfg(unix)]
-mod dynlib {
-    use std::ffi::{c_char, c_int, c_void};
-    const RTLD_LAZY: c_int = 1;
-    extern "C" {
-        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-    pub unsafe fn open(candidates: &[&str]) -> Option<*mut c_void> {
-        for c in candidates {
-            if let Ok(cs) = std::ffi::CString::new(*c) {
-                let h = dlopen(cs.as_ptr(), RTLD_LAZY);
-                if !h.is_null() {
-                    return Some(h);
-                }
-            }
-        }
-        None
-    }
-    pub unsafe fn sym(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
-        let cs = std::ffi::CString::new(name).ok()?;
-        let p = dlsym(handle, cs.as_ptr());
-        (!p.is_null()).then_some(p)
-    }
-}
-
-// One declaration supplies the ABI, symbol name and destination pointer type.
-macro_rules! opencl_api {
-    ($($name:ident: $signature:ty),+ $(,)?) => {
-        #[allow(non_snake_case)]
-        struct ClApi { $($name: $signature),+ }
-        impl ClApi {
-            fn bind(handle: *mut c_void) -> crate::error::Result<Self> {
-                Ok(Self {
-                    $($name: {
-                        let symbol = unsafe { dynlib::sym(handle, stringify!($name)) }
-                            .ok_or_else(|| format!("OpenCL symbol missing: {}", stringify!($name)))?;
-                        // SAFETY: The field names and system ABI signatures below follow OpenCL 1.2.
-                        unsafe { std::mem::transmute::<*mut c_void, $signature>(symbol) }
-                    }),+
-                })
-            }
-        }
-    };
-}
-
-opencl_api! {
-    clGetPlatformIDs: unsafe extern "system" fn(ClUint, *mut ClPlatformId, *mut ClUint) -> ClInt,
-    clGetDeviceIDs:
-        unsafe extern "system" fn(ClPlatformId, ClBitfield, ClUint, *mut ClDeviceId, *mut ClUint) -> ClInt,
-    clGetDeviceInfo: unsafe extern "system" fn(ClDeviceId, ClUint, usize, *mut c_void, *mut usize) -> ClInt,
-    clCreateContext: unsafe extern "system" fn(
-        *const isize,
-        ClUint,
-        *const ClDeviceId,
-        *const c_void,
-        *mut c_void,
-        *mut ClInt,
-    ) -> ClContext,
-    clCreateCommandQueue:
-        unsafe extern "system" fn(ClContext, ClDeviceId, ClBitfield, *mut ClInt) -> ClCommandQueue,
-    clCreateBuffer: unsafe extern "system" fn(ClContext, ClBitfield, usize, *mut c_void, *mut ClInt) -> ClMem,
-    clReleaseMemObject: unsafe extern "system" fn(ClMem) -> ClInt,
-    clEnqueueWriteBuffer: unsafe extern "system" fn(
-        ClCommandQueue,
-        ClMem,
-        ClUint,
-        usize,
-        usize,
-        *const c_void,
-        ClUint,
-        *const c_void,
-        *mut c_void,
-    ) -> ClInt,
-    clEnqueueReadBuffer: unsafe extern "system" fn(
-        ClCommandQueue,
-        ClMem,
-        ClUint,
-        usize,
-        usize,
-        *mut c_void,
-        ClUint,
-        *const c_void,
-        *mut c_void,
-    ) -> ClInt,
-    clCreateProgramWithSource: unsafe extern "system" fn(
-        ClContext,
-        ClUint,
-        *const *const c_char,
-        *const usize,
-        *mut ClInt,
-    ) -> ClProgram,
-    clBuildProgram: unsafe extern "system" fn(
-        ClProgram,
-        ClUint,
-        *const ClDeviceId,
-        *const c_char,
-        *const c_void,
-        *mut c_void,
-    ) -> ClInt,
-    clGetProgramBuildInfo:
-        unsafe extern "system" fn(ClProgram, ClDeviceId, ClUint, usize, *mut c_void, *mut usize) -> ClInt,
-    clCreateKernel: unsafe extern "system" fn(ClProgram, *const c_char, *mut ClInt) -> ClKernel,
-    clReleaseKernel: unsafe extern "system" fn(ClKernel) -> ClInt,
-    clSetKernelArg: unsafe extern "system" fn(ClKernel, ClUint, usize, *const c_void) -> ClInt,
-    clEnqueueNDRangeKernel: unsafe extern "system" fn(
-        ClCommandQueue,
-        ClKernel,
-        ClUint,
-        *const usize,
-        *const usize,
-        *const usize,
-        ClUint,
-        *const c_void,
-        *mut c_void,
-    ) -> ClInt,
-    clFinish: unsafe extern "system" fn(ClCommandQueue) -> ClInt,
-}
-
-impl ClApi {
-    fn load() -> crate::error::Result<Self> {
-        #[cfg(windows)]
-        let candidates = &["OpenCL.dll"];
-        #[cfg(target_os = "macos")]
-        let candidates = &["/System/Library/Frameworks/OpenCL.framework/OpenCL"];
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let candidates = &["libOpenCL.so.1", "libOpenCL.so"];
-
-        let h = unsafe { dynlib::open(candidates) }.ok_or("OpenCL runtime library not found")?;
-        Self::bind(h)
-    }
-
-    fn device_str(&self, dev: ClDeviceId, param: ClUint) -> String {
-        let mut sz = 0usize;
-        unsafe { (self.clGetDeviceInfo)(dev, param, 0, ptr::null_mut(), &mut sz) };
-        if sz == 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u8; sz];
-        unsafe { (self.clGetDeviceInfo)(dev, param, sz, buf.as_mut_ptr() as *mut c_void, ptr::null_mut()) };
-        CStr::from_bytes_until_nul(&buf)
-            .map(|c| c.to_string_lossy().trim().to_string())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&buf).trim().to_string())
-    }
-
-    fn device_u32(&self, dev: ClDeviceId, param: ClUint) -> u32 {
-        let mut v = 0u32;
-        unsafe { (self.clGetDeviceInfo)(dev, param, 4, &mut v as *mut u32 as *mut c_void, ptr::null_mut()) };
-        v
-    }
-
-    fn device_u64(&self, dev: ClDeviceId, param: ClUint) -> u64 {
-        let mut v = 0u64;
-        unsafe { (self.clGetDeviceInfo)(dev, param, 8, &mut v as *mut u64 as *mut c_void, ptr::null_mut()) };
-        v
-    }
-
-    fn device_usize(&self, dev: ClDeviceId, param: ClUint) -> usize {
-        let mut v = 0usize;
-        unsafe {
-            (self.clGetDeviceInfo)(
-                dev,
-                param,
-                std::mem::size_of::<usize>(),
-                &mut v as *mut usize as *mut c_void,
-                ptr::null_mut(),
-            )
-        };
-        v
-    }
+#[cold]
+fn report_release_error(what: &str, rc: ClInt) {
+    // Destructors cannot propagate errors or panic if stderr is closed.
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "OpenCL: failed to release {what} ({rc})");
 }
 
 #[derive(Clone, Debug)]
@@ -280,27 +110,62 @@ impl GpuInfo {
 const KERNELS_SRC: &str = include_str!("gpu/kernels.cl");
 
 pub struct GpuContext {
+    // Rust drops fields in declaration order. Keep the API loaded through the final release.
+    program: Handle,
+    queue: Handle,
+    context: Handle,
     api: ClApi,
-    context: ClContext,
-    queue: ClCommandQueue,
-    program: ClProgram,
     pub info: GpuInfo,
+    item_limits: [usize; 2],
     lock: Mutex<()>,
 }
 
-// SAFETY: OpenCL contexts and command queues are synchronized via `self.lock`.
+// SAFETY: OpenCL 1.2 permits handle use and release from different threads.
+// The library is owned by this context until every borrowed resource has gone.
 unsafe impl Send for GpuContext {}
+// SAFETY: OpenCL queue/buffer calls are thread-safe. Each dispatch owns its
+// kernels (clSetKernelArg is not shared) and locks multi-call sequences.
 unsafe impl Sync for GpuContext {}
 
-struct Kernel {
-    raw: ClKernel,
-    release: unsafe extern "system" fn(ClKernel) -> ClInt,
+type Release = unsafe extern "system" fn(*mut c_void) -> ClInt;
+
+struct Handle {
+    raw: *mut c_void,
+    release: Release,
+    name: &'static str,
 }
-impl Drop for Kernel {
-    fn drop(&mut self) {
-        // SAFETY: Each successful clCreateKernel has one non-clonable owner.
-        unsafe { (self.release)(self.raw) };
+
+impl Handle {
+    fn created(
+        raw: *mut c_void,
+        rc: ClInt,
+        release: Release,
+        name: &'static str,
+    ) -> crate::error::Result<Self> {
+        if raw.is_null() {
+            return Err(backend(format!("{name} returned null ({rc})")));
+        }
+        // Even a non-null handle accompanied by an error must be cleaned up.
+        let owned = Self { raw, release, name };
+        check(rc, name)?;
+        Ok(owned)
     }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: The unique owner pairs each non-null creation with its matching
+        // release. The API outlives these fields, init locals and borrowed resources.
+        let rc = unsafe { (self.release)(self.raw) };
+        if rc != CL_SUCCESS {
+            report_release_error(self.name, rc);
+        }
+    }
+}
+
+struct Kernel<'a> {
+    handle: Handle,
+    _owner: &'a GpuContext,
 }
 
 mod sealed {
@@ -315,16 +180,23 @@ mod sealed {
 pub trait DeviceValue: sealed::Scalar + Copy {}
 impl<T: sealed::Scalar + Copy> DeviceValue for T {}
 
-pub struct GpuBuffer {
-    mem: ClMem,
-    api_release: unsafe extern "system" fn(ClMem) -> ClInt,
+enum BufferInit<'a, T> {
+    Empty(usize),
+    Copy(&'a [T]),
 }
 
-impl Drop for GpuBuffer {
-    fn drop(&mut self) {
-        if !self.mem.is_null() {
-            unsafe { (self.api_release)(self.mem) };
+pub struct GpuBuffer<'a> {
+    handle: Handle,
+    owner: &'a GpuContext,
+    bytes: usize,
+}
+
+impl GpuBuffer<'_> {
+    fn validate(&self, owner: &GpuContext, bytes: usize) -> crate::error::Result<()> {
+        if !ptr::eq(owner, self.owner) || bytes > self.bytes {
+            return Err(backend("foreign or undersized OpenCL buffer"));
         }
+        Ok(())
     }
 }
 
@@ -346,169 +218,200 @@ pub fn gpu_enabled() -> bool {
     device_preference() != "cpu"
 }
 
+static CTX: OnceLock<crate::error::Result<GpuContext>> = OnceLock::new();
+
+fn enumerate(
+    what: &str,
+    cap: ClUint,
+    query: impl Fn(ClUint, *mut *mut c_void, &mut ClUint) -> ClInt,
+) -> crate::error::Result<Vec<*mut c_void>> {
+    let mut count = 0;
+    let rc = query(0, ptr::null_mut(), &mut count);
+    if rc == CL_PLATFORM_NOT_FOUND_KHR {
+        return Err(backend("no OpenCL platforms found (-1001)"));
+    }
+    if rc == CL_DEVICE_NOT_FOUND && what == "clGetDeviceIDs" {
+        return Ok(Vec::new());
+    }
+    check(rc, what)?;
+    if count > cap {
+        return Err(backend(format!("invalid {what} count {count}")));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ids = vec![ptr::null_mut(); count as usize];
+    let mut actual = 0;
+    check(query(count, ids.as_mut_ptr(), &mut actual), what)?;
+    if actual != count || ids.iter().any(|id| id.is_null()) {
+        return Err(backend(format!("invalid {what} handles or count")));
+    }
+    Ok(ids)
+}
+
 impl GpuContext {
     pub fn global() -> Option<&'static GpuContext> {
         if !gpu_enabled() {
             return None;
         }
-        static CTX: OnceLock<crate::error::Result<GpuContext>> = OnceLock::new();
         CTX.get_or_init(Self::init).as_ref().ok()
     }
 
     pub fn probe_status() -> Value {
-        if device_preference() == "cpu" {
+        if !gpu_enabled() {
             return json!({ "available": false, "disabledBy": "SIGHT_DEVICE=cpu" });
         }
-        match Self::global() {
-            Some(ctx) => ctx.info.to_json(),
-            None => {
-                let err = Self::init().err().unwrap_or_else(|| "no OpenCL GPU detected".into());
-                json!({ "available": false, "reason": err })
-            }
+        Self::probe_with(&CTX, Self::init)
+    }
+
+    fn probe_with(
+        cache: &OnceLock<crate::error::Result<Self>>,
+        init: impl FnOnce() -> crate::error::Result<Self>,
+    ) -> Value {
+        match cache.get_or_init(init) {
+            Ok(ctx) => ctx.info.to_json(),
+            Err(err) => json!({ "available": false, "reason": err.to_string() }),
         }
     }
 
     fn init() -> crate::error::Result<Self> {
-        let t0 = Instant::now();
-        let api = ClApi::load()?;
-        let mut n_plat = 0 as ClUint;
-        let rc = unsafe { (api.clGetPlatformIDs)(0, ptr::null_mut(), &mut n_plat) };
-        if rc != CL_SUCCESS || n_plat == 0 {
-            return Err(crate::Error::Backend("no OpenCL platforms found".into()));
-        }
-        let mut plats = vec![ptr::null_mut(); n_plat as usize];
-        unsafe { (api.clGetPlatformIDs)(n_plat, plats.as_mut_ptr(), ptr::null_mut()) };
+        Self::init_with_api(ClApi::load()?)
+    }
 
-        // Pick best GPU (highest compute_units * vram)
-        let mut best: Option<(u64, ClDeviceId)> = None;
-        for &plat in &plats {
-            let mut n_dev = 0 as ClUint;
-            let rc =
-                unsafe { (api.clGetDeviceIDs)(plat, CL_DEVICE_TYPE_GPU, 0, ptr::null_mut(), &mut n_dev) };
-            if rc != CL_SUCCESS || n_dev == 0 {
-                continue;
-            }
-            let mut devs = vec![ptr::null_mut(); n_dev as usize];
-            unsafe {
-                (api.clGetDeviceIDs)(plat, CL_DEVICE_TYPE_GPU, n_dev, devs.as_mut_ptr(), ptr::null_mut())
-            };
-            for dev in devs {
-                let cu = api.device_u32(dev, CL_DEVICE_MAX_COMPUTE_UNITS) as u64;
-                let mem = api.device_u64(dev, CL_DEVICE_GLOBAL_MEM_SIZE) / (1024 * 1024);
-                let score = cu.max(1) * mem.max(1);
-                if best.is_none_or(|b| score > b.0) {
-                    best = Some((score, dev));
+    fn init_with_api(api: ClApi) -> crate::error::Result<Self> {
+        let t0 = Instant::now();
+        let plats = enumerate("clGetPlatformIDs", MAX_PLATFORMS, |n, out, count| {
+            // SAFETY: enumerate provides a writable count and either null/0 or n handle slots.
+            unsafe { (api.clGetPlatformIDs)(n, out, count) }
+        })?;
+        if plats.is_empty() {
+            return Err(backend("no OpenCL platforms found"));
+        }
+        let mut best: Option<(u128, ClDeviceId, u32, u64)> = None;
+        for plat in plats {
+            let devices = enumerate("clGetDeviceIDs", MAX_DEVICES, |n, out, count| {
+                // SAFETY: plat was enumerated and is non-null. Output storage is bounded as above.
+                unsafe { (api.clGetDeviceIDs)(plat, CL_DEVICE_TYPE_GPU, n, out, count) }
+            })?;
+            for dev in devices {
+                let units: u32 = api.device_word(dev, CL_DEVICE_MAX_COMPUTE_UNITS)?;
+                let vram = api.device_word::<u64>(dev, CL_DEVICE_GLOBAL_MEM_SIZE)? / (1024 * 1024);
+                let score = u128::from(units.max(1)) * u128::from(vram.max(1));
+                if best.is_none_or(|(prev, ..)| score > prev) {
+                    best = Some((score, dev, units, vram));
                 }
             }
         }
-        let Some((_, dev)) = best else {
-            // Check if any OpenCL device exists at all for diagnostics
-            let _ = CL_DEVICE_TYPE_ALL;
-            return Err(crate::Error::Backend("no OpenCL GPU device found".into()));
+        let Some((_, dev, compute_units, vram_mb)) = best else {
+            return Err(backend("no OpenCL GPU device found"));
+        };
+        let dims = api.device_word::<u32>(dev, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS)? as usize;
+        if !(2..=MAX_DIMENSIONS).contains(&dims) {
+            return Err(backend("invalid OpenCL work item dimension count"));
+        }
+        let mut limits = [0usize; MAX_DIMENSIONS];
+        api.device_values(dev, CL_DEVICE_MAX_WORK_ITEM_SIZES, &mut limits[..dims])?;
+        let max_work_group = api.device_word::<usize>(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE)?;
+        if max_work_group == 0 || limits[..dims].contains(&0) {
+            return Err(backend("invalid OpenCL work group limits"));
+        }
+        let mut info = GpuInfo {
+            name: api.device_str(dev, CL_DEVICE_NAME)?,
+            vendor: api.device_str(dev, CL_DEVICE_VENDOR)?,
+            driver: api.device_str(dev, CL_DRIVER_VERSION)?,
+            opencl_version: api.device_str(dev, CL_DEVICE_VERSION)?,
+            compute_units,
+            max_clock_mhz: api.device_word(dev, CL_DEVICE_MAX_CLOCK_FREQUENCY)?,
+            vram_mb,
+            max_work_group,
+            compile_ms: 0.,
         };
 
-        let mut err = 0 as ClInt;
-        let context =
-            unsafe { (api.clCreateContext)(ptr::null(), 1, &dev, ptr::null(), ptr::null_mut(), &mut err) };
-        if err != CL_SUCCESS || context.is_null() {
-            return Err(crate::Error::Backend(format!("clCreateContext failed ({err})")));
-        }
-        let queue = unsafe { (api.clCreateCommandQueue)(context, dev, 0, &mut err) };
-        if err != CL_SUCCESS || queue.is_null() {
-            return Err(crate::Error::Backend(format!("clCreateCommandQueue failed ({err})")));
-        }
-
-        let src_c = CString::new(KERNELS_SRC).map_err(|e| e.to_string())?;
-        let src_ptr = src_c.as_ptr();
-        let src_len = KERNELS_SRC.len();
-        let program = unsafe { (api.clCreateProgramWithSource)(context, 1, &src_ptr, &src_len, &mut err) };
-        if err != CL_SUCCESS || program.is_null() {
-            return Err(crate::Error::Backend(format!("clCreateProgramWithSource failed ({err})")));
-        }
+        let mut err = 0;
+        // SAFETY: One enumerated device, no callback or properties, writable error slot.
+        let raw = unsafe { (api.clCreateContext)(ptr::null(), 1, &dev, None, ptr::null_mut(), &mut err) };
+        let context = Handle::created(raw, err, api.clReleaseContext, "clCreateContext")?;
+        // SAFETY: The live context was created for dev. Zero selects an in-order queue.
+        let raw = unsafe { (api.clCreateCommandQueue)(context.raw, dev, 0, &mut err) };
+        let queue = Handle::created(raw, err, api.clReleaseCommandQueue, "clCreateCommandQueue")?;
+        let src = KERNELS_SRC.as_ptr().cast::<c_char>();
+        let len = KERNELS_SRC.len();
+        // SAFETY: One static source string with explicit byte length, copied during creation.
+        let raw = unsafe { (api.clCreateProgramWithSource)(context.raw, 1, &src, &len, &mut err) };
+        let program = Handle::created(raw, err, api.clReleaseProgram, "clCreateProgramWithSource")?;
         let opts = c"-cl-fast-relaxed-math -cl-mad-enable";
-        let build_rc =
-            unsafe { (api.clBuildProgram)(program, 1, &dev, opts.as_ptr(), ptr::null(), ptr::null_mut()) };
-        if build_rc != CL_SUCCESS {
-            let mut log_sz = 0usize;
-            unsafe {
-                (api.clGetProgramBuildInfo)(
-                    program,
-                    dev,
-                    CL_PROGRAM_BUILD_LOG,
-                    0,
-                    ptr::null_mut(),
-                    &mut log_sz,
-                )
-            };
-            let mut log_buf = vec![0u8; log_sz.max(1)];
-            unsafe {
-                (api.clGetProgramBuildInfo)(
-                    program,
-                    dev,
-                    CL_PROGRAM_BUILD_LOG,
-                    log_buf.len(),
-                    log_buf.as_mut_ptr() as *mut c_void,
-                    ptr::null_mut(),
-                )
-            };
-            let log = String::from_utf8_lossy(&log_buf);
-            return Err(crate::Error::Backend(format!("OpenCL kernel build failed ({build_rc}): {log}")));
+        // SAFETY: The program and its device are live, options are terminated, and no callback escapes.
+        let rc = unsafe { (api.clBuildProgram)(program.raw, 1, &dev, opts.as_ptr(), None, ptr::null_mut()) };
+        if rc != CL_SUCCESS {
+            let log = api.build_log(program.raw, dev).unwrap_or_else(|err| format!("log unavailable: {err}"));
+            return Err(backend(format!("OpenCL kernel build failed ({rc}): {log}")));
         }
-
-        let info = GpuInfo {
-            name: api.device_str(dev, CL_DEVICE_NAME),
-            vendor: api.device_str(dev, CL_DEVICE_VENDOR),
-            driver: api.device_str(dev, CL_DRIVER_VERSION),
-            opencl_version: api.device_str(dev, CL_DEVICE_VERSION),
-            compute_units: api.device_u32(dev, CL_DEVICE_MAX_COMPUTE_UNITS),
-            max_clock_mhz: api.device_u32(dev, CL_DEVICE_MAX_CLOCK_FREQUENCY),
-            vram_mb: api.device_u64(dev, CL_DEVICE_GLOBAL_MEM_SIZE) / (1024 * 1024),
-            max_work_group: api.device_usize(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE),
-            compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        };
-
-        Ok(Self { api, context, queue, program, info, lock: Mutex::new(()) })
+        info.compile_ms = t0.elapsed().as_secs_f64() * 1000.;
+        Ok(Self {
+            program,
+            queue,
+            context,
+            api,
+            info,
+            item_limits: [limits[0], limits[1]],
+            lock: Mutex::new(()),
+        })
     }
 
     pub fn alloc_copy<T: DeviceValue>(
         &self,
         data: &[T],
         flags: ClBitfield,
-    ) -> crate::error::Result<GpuBuffer> {
-        let bytes = std::mem::size_of_val(data);
-        if bytes == 0 {
-            return self.alloc_empty(4, flags);
-        }
-        let mut err = 0 as ClInt;
-        let ptr_in = data.as_ptr() as *mut c_void;
-        let use_flags = flags | CL_MEM_COPY_HOST_PTR;
-        let mem = unsafe { (self.api.clCreateBuffer)(self.context, use_flags, bytes, ptr_in, &mut err) };
-        if err != CL_SUCCESS || mem.is_null() {
-            return Err(crate::Error::Backend(format!("clCreateBuffer({bytes}B) failed ({err})")));
-        }
-        Ok(GpuBuffer { mem, api_release: self.api.clReleaseMemObject })
+    ) -> crate::error::Result<GpuBuffer<'_>> {
+        self.allocate(flags, BufferInit::Copy(data))
     }
 
-    pub fn alloc_empty(&self, bytes: usize, flags: ClBitfield) -> crate::error::Result<GpuBuffer> {
-        let mut err = 0 as ClInt;
-        let mem = unsafe {
-            (self.api.clCreateBuffer)(self.context, flags, bytes.max(4), ptr::null_mut(), &mut err)
+    pub fn alloc_empty(&self, bytes: usize, flags: ClBitfield) -> crate::error::Result<GpuBuffer<'_>> {
+        self.allocate(flags, BufferInit::<u8>::Empty(bytes))
+    }
+
+    fn allocate<T: DeviceValue>(
+        &self,
+        flags: ClBitfield,
+        init: BufferInit<'_, T>,
+    ) -> crate::error::Result<GpuBuffer<'_>> {
+        let (bytes, src) = match init {
+            BufferInit::Copy(data) => (std::mem::size_of_val(data), data.as_ptr().cast_mut().cast()),
+            BufferInit::Empty(bytes) => (bytes, ptr::null_mut::<c_void>()),
         };
-        if err != CL_SUCCESS || mem.is_null() {
-            return Err(crate::Error::Backend(format!("clCreateBuffer({bytes}B) failed ({err})")));
+        // Never allow CL_MEM_USE_HOST_PTR to retain a borrowed Rust slice.
+        if flags & !(CL_MEM_READ_WRITE | CL_MEM_READ_ONLY | CL_MEM_WRITE_ONLY) != 0
+            || flags.count_ones() > 1
+            || bytes > isize::MAX as usize
+        {
+            return Err(backend("invalid OpenCL buffer flags or size"));
         }
-        Ok(GpuBuffer { mem, api_release: self.api.clReleaseMemObject })
+        let (flags, size, host) = if bytes == 0 {
+            (flags, 4, ptr::null_mut())
+        } else if src.is_null() {
+            (flags, bytes, src)
+        } else {
+            (flags | CL_MEM_COPY_HOST_PTR, bytes, src)
+        };
+        let mut err = 0;
+        // SAFETY: host is null or points to exactly size initialized DeviceValue bytes
+        // copied synchronously by CL_MEM_COPY_HOST_PTR. The context owns the API.
+        let raw = unsafe { (self.api.clCreateBuffer)(self.context.raw, flags, size, host, &mut err) };
+        let handle = Handle::created(raw, err, self.api.clReleaseMemObject, "clCreateBuffer")?;
+        Ok(GpuBuffer { handle, bytes, owner: self })
     }
 
     pub fn write_buf<T: DeviceValue>(&self, buf: &GpuBuffer, data: &[T]) -> crate::error::Result<()> {
-        if data.is_empty() {
+        let bytes = std::mem::size_of_val(data);
+        buf.validate(self, bytes)?;
+        if bytes == 0 {
             return Ok(());
         }
-        let bytes = std::mem::size_of_val(data);
+        // SAFETY: Both buffers cover bytes. CL_TRUE completes the copy before data is released.
         let rc = unsafe {
             (self.api.clEnqueueWriteBuffer)(
-                self.queue,
-                buf.mem,
+                self.queue.raw,
+                buf.handle.raw,
                 CL_TRUE,
                 0,
                 bytes,
@@ -531,14 +434,17 @@ impl GpuContext {
     }
 
     pub fn read_buf<T: DeviceValue>(&self, buf: &GpuBuffer, out: &mut [T]) -> crate::error::Result<()> {
-        if out.is_empty() {
+        let bytes = std::mem::size_of_val(out);
+        buf.validate(self, bytes)?;
+        if bytes == 0 {
             return Ok(());
         }
-        let bytes = std::mem::size_of_val(out);
+        // SAFETY: The destination is exclusively borrowed and accepts all bit patterns.
+        // The validated transfer blocks until OpenCL has stopped writing to it.
         let rc = unsafe {
             (self.api.clEnqueueReadBuffer)(
-                self.queue,
-                buf.mem,
+                self.queue.raw,
+                buf.handle.raw,
                 CL_TRUE,
                 0,
                 bytes,
@@ -554,23 +460,24 @@ impl GpuContext {
         Ok(())
     }
 
-    fn create_kernel(&self, name: &str) -> crate::error::Result<Kernel> {
+    fn create_kernel(&self, name: &str) -> crate::error::Result<Kernel<'_>> {
         let cname = CString::new(name).map_err(|e| e.to_string())?;
-        let mut err = 0 as ClInt;
-        let k = unsafe { (self.api.clCreateKernel)(self.program, cname.as_ptr(), &mut err) };
-        if err != CL_SUCCESS || k.is_null() {
-            return Err(crate::Error::Backend(format!("clCreateKernel({name}) failed ({err})")));
-        }
-        Ok(Kernel { raw: k, release: self.api.clReleaseKernel })
+        let mut err = 0;
+        // SAFETY: program is built, cname lives for the call and err is writable.
+        let raw = unsafe { (self.api.clCreateKernel)(self.program.raw, cname.as_ptr(), &mut err) };
+        let handle = Handle::created(raw, err, self.api.clReleaseKernel, "clCreateKernel")?;
+        Ok(Kernel { handle, _owner: self })
     }
 
     fn set_arg_buf(&self, k: &Kernel, idx: u32, buf: &GpuBuffer) -> crate::error::Result<()> {
+        buf.validate(self, 0)?;
+        // SAFETY: The call copies one cl_mem handle. The caller keeps buf alive through enqueue.
         let rc = unsafe {
             (self.api.clSetKernelArg)(
-                k.raw,
+                k.handle.raw,
                 idx,
                 std::mem::size_of::<ClMem>(),
-                &buf.mem as *const ClMem as *const c_void,
+                &buf.handle.raw as *const ClMem as *const c_void,
             )
         };
         if rc != CL_SUCCESS {
@@ -579,9 +486,15 @@ impl GpuContext {
         Ok(())
     }
 
-    fn set_arg_val<T>(&self, k: &Kernel, idx: u32, val: &T) -> crate::error::Result<()> {
+    fn set_arg_val<T: DeviceValue>(&self, k: &Kernel, idx: u32, val: &T) -> crate::error::Result<()> {
+        // SAFETY: DeviceValue excludes padding and references. The API copies val during the call.
         let rc = unsafe {
-            (self.api.clSetKernelArg)(k.raw, idx, std::mem::size_of::<T>(), val as *const T as *const c_void)
+            (self.api.clSetKernelArg)(
+                k.handle.raw,
+                idx,
+                std::mem::size_of::<T>(),
+                val as *const T as *const c_void,
+            )
         };
         if rc != CL_SUCCESS {
             return Err(crate::Error::Backend(format!("clSetKernelArg(val {idx}) failed ({rc})")));
@@ -590,58 +503,67 @@ impl GpuContext {
     }
 
     fn run_1d(&self, k: &Kernel, global: usize) -> crate::error::Result<()> {
-        let local = 128usize.min(self.info.max_work_group.max(1));
-        let g = global.div_ceil(local) * local;
-        let rc = unsafe {
-            (self.api.clEnqueueNDRangeKernel)(
-                self.queue,
-                k.raw,
-                1,
-                ptr::null(),
-                &g,
-                &local,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            )
-        };
-        if rc != CL_SUCCESS {
-            return Err(crate::Error::Backend(format!("clEnqueueNDRangeKernel(1D) failed ({rc})")));
-        }
-        Ok(())
+        let local = 128.min(self.info.max_work_group).min(self.item_limits[0]);
+        self.enqueue(k, [global], [local])
     }
 
     fn run_2d(&self, k: &Kernel, gx: usize, gy: usize) -> crate::error::Result<()> {
-        let lx = 16usize;
-        let ly = 16usize;
-        let g = [gx.div_ceil(lx) * lx, gy.div_ceil(ly) * ly];
-        let l = [lx, ly];
+        let limit = self.info.max_work_group;
+        let x = 16.min(self.item_limits[0]).min(limit);
+        let y = 16.min(self.item_limits[1]).min(limit / x.max(1));
+        self.enqueue(k, [gx, gy], [x, y])
+    }
+
+    fn enqueue<const D: usize>(
+        &self,
+        k: &Kernel,
+        mut global: [usize; D],
+        local: [usize; D],
+    ) -> crate::error::Result<()> {
+        for (g, &l) in global.iter_mut().zip(&local) {
+            if *g == 0 || l == 0 {
+                return Err(backend("empty OpenCL range or work group"));
+            }
+            // All embedded kernels narrow get_global_id to a signed int, including padded threads.
+            *g = g
+                .div_ceil(l)
+                .checked_mul(l)
+                .filter(|&n| n <= c_int::MAX as usize)
+                .ok_or_else(|| backend("OpenCL range exceeds kernel index width"))?;
+        }
+        // SAFETY: Both arrays have D nonzero entries, padded to exact multiples.
+        // The kernel and all argument buffers are live, and no events are requested.
         let rc = unsafe {
             (self.api.clEnqueueNDRangeKernel)(
-                self.queue,
-                k.raw,
-                2,
+                self.queue.raw,
+                k.handle.raw,
+                D as ClUint,
                 ptr::null(),
-                g.as_ptr(),
-                l.as_ptr(),
+                global.as_ptr(),
+                local.as_ptr(),
                 0,
                 ptr::null(),
                 ptr::null_mut(),
             )
         };
-        if rc != CL_SUCCESS {
-            return Err(crate::Error::Backend(format!("clEnqueueNDRangeKernel(2D) failed ({rc})")));
-        }
-        Ok(())
+        check(rc, "clEnqueueNDRangeKernel")
     }
 
     fn finish(&self) -> crate::error::Result<()> {
-        let rc = unsafe { (self.api.clFinish)(self.queue) };
-        if rc != CL_SUCCESS {
-            return Err(crate::Error::Backend(format!("clFinish failed ({rc})")));
-        }
-        Ok(())
+        // SAFETY: The owned queue remains live while previous commands complete.
+        check(unsafe { (self.api.clFinish)(self.queue.raw) }, "clFinish")
     }
+}
+
+fn kernel_int(value: usize) -> crate::error::Result<c_int> {
+    value.try_into().map_err(|_| backend("value exceeds OpenCL int range"))
+}
+
+fn buffer_bytes<T>(count: usize) -> crate::error::Result<usize> {
+    count
+        .checked_mul(std::mem::size_of::<T>())
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| backend("buffer exceeds addressable range"))
 }
 
 mod benchmark;
@@ -671,7 +593,9 @@ impl PmViewJob<'_> {
     fn validate(&self, texels: usize) -> crate::error::Result<()> {
         // The kernel uses signed 32-bit indices into six-channel packed images.
         let fits = |offset: usize, w: usize, h: usize| {
-            w.checked_mul(h).and_then(|n| offset.checked_add(n)).is_some_and(|end| end <= texels / 6)
+            w != 0
+                && h != 0
+                && w.checked_mul(h).and_then(|n| offset.checked_add(n)).is_some_and(|end| end <= texels / 6)
         };
         if texels > i32::MAX as usize
             || texels % 6 != 0
@@ -680,11 +604,23 @@ impl PmViewJob<'_> {
         {
             return Err("invalid reference image or plane extent".into());
         }
-        if self.n_src.checked_mul(18) != Some(self.src_params.len()) {
+        buffer_bytes::<[f32; 4]>(self.rw * self.rh)?;
+        // The device samples +/- 2*dil from any reference coordinate.
+        if self.dil <= 0
+            || self.dil > (i32::MAX - kernel_int(self.rw.max(self.rh))?) / 2
+            || self.init_steps < 0
+            || self.iters < 0
+            || self.rfocal <= 0.
+            || ![self.rfocal, self.rcx, self.rcy, self.d_min, self.d_max].iter().all(|x| x.is_finite())
+        {
+            return Err("invalid PatchMatch camera or search parameters".into());
+        }
+        if self.n_src > 8 || self.n_src.checked_mul(18) != Some(self.src_params.len()) {
             return Err("expected 18 parameters per source image".into());
         }
         for src in self.src_params.chunks_exact(18) {
-            if src[15..].iter().any(|&v| !v.is_finite() || v < 0. || v.fract() != 0.)
+            if !src.iter().all(|v| v.is_finite())
+                || src[15..].iter().any(|&v| v < 0. || v.fract() != 0. || v >= 2147483648.)
                 || src[15] < 1.
                 || src[16] < 1.
                 || !fits(src[17] as usize, src[15] as usize, src[16] as usize)
@@ -716,7 +652,7 @@ impl GpuContext {
         let mut results = Vec::with_capacity(jobs.len());
         for job in jobs {
             let n_pix = job.rw * job.rh;
-            if job.n_src == 0 || n_pix == 0 || !(job.d_max).gt(&(job.d_min)) {
+            if job.n_src == 0 || !(job.d_max).gt(&(job.d_min)) {
                 results.push((vec![[0.0, 0.0, 0.0, 1.0]; n_pix], vec![2.0; n_pix]));
                 continue;
             }
@@ -728,7 +664,7 @@ impl GpuContext {
             let b_costs = self.alloc_copy(&init_c, CL_MEM_READ_WRITE)?;
 
             let (ns_i, ro_i, rw_i, rh_i) =
-                (job.n_src as c_int, job.ref_off as c_int, job.rw as c_int, job.rh as c_int);
+                (kernel_int(job.n_src)?, kernel_int(job.ref_off)?, kernel_int(job.rw)?, kernel_int(job.rh)?);
             self.set_arg_buf(&k_init, 0, &b_tex)?;
             self.set_arg_buf(&k_init, 1, &b_src)?;
             self.set_arg_val(&k_init, 2, &ns_i)?;
@@ -763,9 +699,9 @@ impl GpuContext {
             self.set_arg_buf(&k_cb, 15, &b_planes)?;
             self.set_arg_buf(&k_cb, 16, &b_costs)?;
             for it in 0..job.iters {
-                for parity in 0..2 {
-                    self.set_arg_val(&k_cb, 11, &(parity as c_int))?;
-                    self.set_arg_val(&k_cb, 12, &(it as c_int))?;
+                for parity in 0i32..2 {
+                    self.set_arg_val(&k_cb, 11, &parity)?;
+                    self.set_arg_val(&k_cb, 12, &it)?;
                     self.run_2d(&k_cb, job.rw, job.rh)?;
                 }
             }
@@ -775,7 +711,7 @@ impl GpuContext {
             if do_planar_fill {
                 let b_planes2 = self.alloc_empty(n_pix * 16, CL_MEM_READ_WRITE)?;
                 let b_costs2 = self.alloc_empty(n_pix * 4, CL_MEM_READ_WRITE)?;
-                let fill_rad: c_int = ((job.rw.max(job.rh) / 14) as c_int).clamp(16, 48);
+                let fill_rad: c_int = (rw_i.max(rh_i) / 14).clamp(16, 48);
                 self.set_arg_buf(&k_fill, 0, &b_tex)?;
                 self.set_arg_val(&k_fill, 1, &ro_i)?;
                 self.set_arg_val(&k_fill, 2, &rw_i)?;
@@ -804,5 +740,7 @@ impl GpuContext {
     }
 }
 
+#[cfg(test)]
+mod faults;
 #[cfg(test)]
 mod tests;

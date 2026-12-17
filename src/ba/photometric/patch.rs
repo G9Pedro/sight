@@ -78,6 +78,13 @@ pub(super) fn extract_patch_template_stride(
     stride: f64,
     w: &[f64; PATCH_N],
 ) -> Option<PatchTemplate> {
+    if g.w.checked_mul(g.h) != Some(g.v.len())
+        || !stride.is_finite()
+        || stride <= 0.
+        || !u.iter().all(|x| x.is_finite())
+    {
+        return None;
+    }
     let margin = PATCH_R as f64 * stride + 2.0;
     if u[0] < margin || u[1] < margin || u[0] > g.w as f64 - 1.0 - margin || u[1] > g.h as f64 - 1.0 - margin
     {
@@ -156,7 +163,14 @@ pub(super) fn sample_warped_patch_norm(
 ) -> Option<[f64; PATCH_N]> {
     let rx = PATCH_R as f64 * stride * (a[0].abs() + a[1].abs()) + 2.0;
     let ry = PATCH_R as f64 * stride * (a[2].abs() + a[3].abs()) + 2.0;
-    if u[0] < rx || u[1] < ry || u[0] > g.w as f64 - 1.0 - rx || u[1] > g.h as f64 - 1.0 - ry {
+    // Positive comparisons reject NaN, infinity and a non-finite warped footprint.
+    if !(stride > 0.
+        && u[0] >= rx
+        && u[1] >= ry
+        && u[0] <= g.w as f64 - 1.0 - rx
+        && u[1] <= g.h as f64 - 1.0 - ry
+        && g.w.checked_mul(g.h) == Some(g.v.len()))
+    {
         return None;
     }
     let scalar = || {
@@ -173,14 +187,9 @@ pub(super) fn sample_warped_patch_norm(
         s
     };
     #[cfg(target_arch = "x86_64")]
-    let mut s = if is_x86_feature_detected!("avx2")
-        && g.v.len() <= i32::MAX as usize
-        && stride > 0.
-        && rx.is_finite()
-        && ry.is_finite()
-        && u.iter().all(|v| v.is_finite())
-    {
-        // SAFETY: AVX2 is available, indices fit i32, footprint checked above.
+    let mut s = if is_x86_feature_detected!("avx2") && g.v.len() <= i32::MAX as usize {
+        // SAFETY: AVX2 detected. The dense image fits signed lanes, and the
+        // entire warp has two pixels of margin for the four-tap bicubic reads.
         unsafe { avx::sample(g, u, a, stride) }
     } else {
         scalar()
@@ -322,4 +331,21 @@ pub fn align_patch_iclk(
         TemplateGradients { tmpl, gx, gy, inv_h, w },
         AlignmentLimits { max_shift, min_zncc0, min_zncc_final, iters, check_peak },
     )
+}
+
+#[test]
+fn rejects_invalid_warped_patch_storage_and_geometry() {
+    use crate::features::Gray;
+    let weights = patch_weights();
+    let mut g = Gray { w: 17, h: 17, v: vec![0.; 17 * 17 - 1] };
+    let sample =
+        |image: &Gray, u, stride| sample_warped_patch_norm(image, u, [1., 0., 0., 1.], stride, &weights);
+    assert!(sample(&g, [8.; 2], 1.).is_none());
+    g.v.push(0.);
+    for bad in [0., -1., f64::INFINITY, f64::NAN, f64::MAX] {
+        assert!(sample(&g, [8.; 2], bad).is_none());
+        assert!(sample(&g, [bad; 2], 1.).is_none());
+    }
+    g.w = usize::MAX;
+    assert!(sample(&g, [8.; 2], 1.).is_none());
 }

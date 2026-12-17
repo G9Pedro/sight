@@ -15,6 +15,21 @@ pub(super) fn full_patch<const MONO: bool>(
     [u0, v0]: [f32; 2],
     [j00, j01, j10, j11]: [f32; 4],
 ) -> f32 {
+    if image.width < 2
+        || image.height < 2
+        || image.width.checked_mul(image.height) != Some(image.tex.len())
+        || !(u0 >= 0. && v0 >= 0. && u0 < (image.width - 1) as f32 && v0 < (image.height - 1) as f32)
+        || pd.count == 0
+        || pd.count > PATCH.len()
+    {
+        return super::MAX_COST;
+    }
+    if !is_x86_feature_detected!("sse2")
+        || pd.count != PATCH.len()
+        || image.width.max(image.height) > i32::MAX as usize
+    {
+        return super::interior_cost::<MONO>(image, pd, min_variance, [u0, v0], [j00, j01, j10, j11]);
+    }
     let t0 = image.sample_texel_fast(u0, v0);
     let s0 = pd.samples[0];
     let w = s0.weight;
@@ -27,11 +42,10 @@ pub(super) fn full_patch<const MONO: bool>(
     let mut gab = w * (s0.gx * gsx0 + s0.gy * gsy0);
     let mut census_acc = 0.;
     let (mut bc1, mut bc2) = (w * t0.c1, w * t0.c2);
-    debug_assert_eq!(pd.count, PATCH.len());
     debug_assert!(!MONO || image.achromatic);
-    // SAFETY: x86-64 guarantees SSE2. Every texel comes from a checked
-    // two-element slice. Its repr(C) prefix is four f32 values. All loads
-    // are unaligned, and the remaining vector conversions preserve 128 bits.
+    // SAFETY: SSE2 detected, 13 taps present. Each integer lane is checked
+    // before indexing dense rows. Texel's repr(C) prefix and chroma each
+    // contain four f32s. Loads are unaligned and bit casts preserve all 128 bits.
     unsafe {
         let splat = |x| _mm_set1_ps(x);
         let add = |x, y| _mm_add_ps(x, y);
@@ -61,6 +75,15 @@ pub(super) fn full_patch<const MONO: bool>(
             let v = add(add(splat(v0), mul(splat(j10), dx)), mul(splat(j11), dy));
             let x = _mm_cvttps_epi32(u);
             let y = _mm_cvttps_epi32(v);
+            // A negative lane (including cvtt overflow) or missing +1 neighbor
+            // makes the entire patch invalid. Check all four lanes together.
+            let xmax = _mm_set1_epi32(image.width as i32 - 2);
+            let ymax = _mm_set1_epi32(image.height as i32 - 2);
+            let past_end = _mm_or_si128(_mm_cmpgt_epi32(x, xmax), _mm_cmpgt_epi32(y, ymax));
+            let invalid = _mm_or_si128(past_end, _mm_or_si128(x, y));
+            if _mm_movemask_ps(_mm_castsi128_ps(invalid)) != 0 {
+                return super::MAX_COST;
+            }
             let fx = sub(u, _mm_cvtepi32_ps(x));
             let fy = sub(v, _mm_cvtepi32_ps(y));
             let w00 = mul(sub(one, fx), sub(one, fy));
@@ -164,6 +187,38 @@ mod tests {
             unmasked_full: true,
             achromatic: MONO,
         };
+        let patch = build_patch(&image, 8, 8, 1);
+        for width in [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33] {
+            let height = width + 1;
+            let n = width * height;
+            let small = Level {
+                width,
+                height,
+                tex: image.tex[..n].to_vec(),
+                valid: vec![1; n],
+                edge_dist: vec![6; n],
+                bilinear: vec![],
+                focal: 1.,
+                cx: 0.,
+                cy: 0.,
+                unmasked_full: true,
+                achromatic: MONO,
+            };
+            let center = [(width as f32 - 1.) * 0.5, (height as f32 - 1.) * 0.5];
+            let scale = (width as f32 / 16.).min(1.);
+            let jac = [scale, 0., 0., scale];
+            let packed = full_patch::<MONO>(&small, &patch, 1e-5, center, jac);
+            let scalar = if width < 2 {
+                super::super::MAX_COST
+            } else {
+                interior_cost::<MONO>(&small, &patch, 1e-5, center, jac)
+            };
+            assert_eq!(packed.to_bits(), scalar.to_bits());
+            assert_eq!(
+                full_patch::<MONO>(&small, &patch, 1e-5, center, [f32::MAX; 4]),
+                super::super::MAX_COST
+            );
+        }
         for i in 0..4096 {
             let patch = build_patch(&image, 8 + i % 47, 8 + i % 25, 1 + (i % 2) as i32);
             let center = [31. + next() * 42., 20. + next() * 20.];

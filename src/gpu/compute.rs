@@ -35,7 +35,7 @@ impl GpuContext {
 
         let k = self.create_kernel("match_128_rows")?;
         // Pass 1: A -> B (rows)
-        let (na_i, nb_i, zero_i) = (na as c_int, nb as c_int, 0 as c_int);
+        let (na_i, nb_i, zero_i) = (kernel_int(na)?, kernel_int(nb)?, 0i32);
         self.set_arg_buf(&k, 0, &buf_a)?;
         self.set_arg_buf(&k, 1, &buf_b)?;
         self.set_arg_val(&k, 2, &na_i)?;
@@ -82,17 +82,7 @@ impl GpuContext {
         pairs: &[(usize, usize)],
     ) -> crate::error::Result<Vec<DescriptorMatches>> {
         let _guard = self.lock.lock().map_err(|_| "gpu lock poisoned")?;
-        let mut bufs: Vec<Option<GpuBuffer>> = Vec::with_capacity(descs.len());
-        let mut counts: Vec<usize> = Vec::with_capacity(descs.len());
-        for d in descs {
-            let n = descriptor_count(d)?;
-            counts.push(n);
-            if n > 0 {
-                bufs.push(Some(self.alloc_copy(d, CL_MEM_READ_ONLY)?));
-            } else {
-                bufs.push(None);
-            }
-        }
+        let counts = descs.iter().map(|d| descriptor_count(d)).collect::<crate::error::Result<Vec<_>>>()?;
         // Each pair occupies two consecutive ranges in the output buffers.
         let mut offsets: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(pairs.len());
         let mut total_out = 0usize;
@@ -117,9 +107,15 @@ impl GpuContext {
             return Ok(vec![(vec![], vec![]); pairs.len()]);
         }
 
-        let b_s1 = self.alloc_empty(total_out * 4, CL_MEM_WRITE_ONLY)?;
-        let b_s2 = self.alloc_empty(total_out * 4, CL_MEM_WRITE_ONLY)?;
-        let b_j = self.alloc_empty(total_out * 4, CL_MEM_WRITE_ONLY)?;
+        let bytes = buffer_bytes::<f32>(total_out)?;
+        buffer_bytes::<(f32, f32, u32)>(total_out)?;
+        let bufs = descs
+            .iter()
+            .map(|d| (!d.is_empty()).then(|| self.alloc_copy(d, CL_MEM_READ_ONLY)).transpose())
+            .collect::<crate::error::Result<Vec<_>>>()?;
+        let b_s1 = self.alloc_empty(bytes, CL_MEM_WRITE_ONLY)?;
+        let b_s2 = self.alloc_empty(bytes, CL_MEM_WRITE_ONLY)?;
+        let b_j = self.alloc_empty(bytes, CL_MEM_WRITE_ONLY)?;
         let k = self.create_kernel("match_128_rows")?;
         self.set_arg_buf(&k, 5, &b_s1)?;
         self.set_arg_buf(&k, 6, &b_s2)?;
@@ -132,8 +128,8 @@ impl GpuContext {
             }
             let ba = bufs[i].as_ref().ok_or("missing first descriptor buffer")?;
             let bb = bufs[j].as_ref().ok_or("missing second descriptor buffer")?;
-            let (na_i, nb_i) = (na as c_int, nb as c_int);
-            let (roff_i, coff_i) = (roff as c_int, coff as c_int);
+            let (na_i, nb_i) = (kernel_int(na)?, kernel_int(nb)?);
+            let (roff_i, coff_i) = (kernel_int(roff)?, kernel_int(coff)?);
 
             self.set_arg_buf(&k, 0, ba)?;
             self.set_arg_buf(&k, 1, bb)?;
@@ -191,6 +187,9 @@ impl GpuContext {
         seed: u32,
         init_planes: Option<&[[f32; 4]]>,
     ) -> crate::error::Result<PlaneCostMap> {
+        if n_src > 8 || src_params.len() != n_src * 18 {
+            return Err("expected up to eight sources of 18 parameters each".into());
+        }
         let job = PmViewJob {
             ref_off,
             rw,
@@ -254,7 +253,7 @@ impl GpuContext {
         {
             return Err("invalid Gaussian attribute lengths".into());
         }
-        if let Some(target) = target_rgb {
+        let t_pow = if let Some(target) = target_rgb {
             if target.len() != pixel_channels
                 || m_col.len() != 3 * n
                 || v_col.len() != 3 * n
@@ -262,15 +261,22 @@ impl GpuContext {
             {
                 return Err("invalid target image or optimizer lengths".into());
             }
-        }
+            kernel_int(step_idx)?.checked_add(1).ok_or("optimizer step overflow")?
+        } else {
+            0
+        };
+        // 3*n and 3*w*h fit signed kernel indices above. The host also
+        // materializes four-channel results, including on 32-bit targets.
+        let geom_bytes = buffer_bytes::<[f32; 4]>(n)?;
+        let image_bytes = buffer_bytes::<[f32; 4]>(w * h)?;
         let b_pos = self.alloc_copy(pos_xyz, CL_MEM_READ_ONLY)?;
         let b_scl = self.alloc_copy(scales, CL_MEM_READ_WRITE)?;
         let b_opa = self.alloc_copy(opacities, CL_MEM_READ_WRITE)?;
         let b_col = self.alloc_copy(colors, CL_MEM_READ_WRITE)?;
-        let b_pg = self.alloc_empty(n * 16, CL_MEM_READ_WRITE)?;
-        let b_pc = self.alloc_empty(n * 16, CL_MEM_READ_WRITE)?;
+        let b_pg = self.alloc_empty(geom_bytes, CL_MEM_READ_WRITE)?;
+        let b_pc = self.alloc_empty(geom_bytes, CL_MEM_READ_WRITE)?;
 
-        let (n_i, w_i, h_i) = (n as c_int, w as c_int, h as c_int);
+        let (n_i, w_i, h_i) = (kernel_int(n)?, kernel_int(w)?, kernel_int(h)?);
         let k_proj = self.create_kernel("gs_project")?;
         self.set_arg_buf(&k_proj, 0, &b_pos)?;
         self.set_arg_buf(&k_proj, 1, &b_scl)?;
@@ -300,9 +306,10 @@ impl GpuContext {
         let tiles_x = w.div_ceil(16);
         let tiles_y = h.div_ceil(16);
         let n_tiles = tiles_x * tiles_y;
+        buffer_bytes::<Vec<(f32, u32)>>(n_tiles)?;
         let mut bins: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n_tiles];
         for (i, g) in pg.iter().enumerate() {
-            if g[2] <= 0.0 || g[3] <= 0.0 {
+            if g[2] <= 0.0 || g[3] <= 0.0 || !g.iter().all(|v| v.is_finite()) {
                 continue;
             }
             let rad = (1.0 / g[3]).sqrt() * 2.5;
@@ -325,16 +332,18 @@ impl GpuContext {
             if bin.len() > 640 {
                 bin.truncate(640);
             }
+            let end = sorted_ids.len().checked_add(bin.len()).ok_or("tile index overflow")?;
+            buffer_bytes::<u32>(end)?;
+            tile_offsets.push(u32::try_from(end).map_err(|_| "tile index exceeds OpenCL uint")?);
             sorted_ids.extend(bin.iter().map(|&(_, id)| id));
-            tile_offsets.push(sorted_ids.len() as u32);
         }
 
         let b_ids = self.alloc_copy(&sorted_ids, CL_MEM_READ_ONLY)?;
         let b_off = self.alloc_copy(&tile_offsets, CL_MEM_READ_ONLY)?;
-        let b_img = self.alloc_empty(w * h * 16, CL_MEM_READ_WRITE)?;
+        let b_img = self.alloc_empty(image_bytes, CL_MEM_READ_WRITE)?;
 
         let k_ren = self.create_kernel("gs_render_tiles")?;
-        let tx_i = tiles_x as c_int;
+        let tx_i = kernel_int(tiles_x)?;
         self.set_arg_buf(&k_ren, 0, &b_pg)?;
         self.set_arg_buf(&k_ren, 1, &b_pc)?;
         self.set_arg_buf(&k_ren, 2, &b_ids)?;
@@ -367,7 +376,6 @@ impl GpuContext {
             self.set_arg_buf(&k_bw, 9, &b_gscl)?;
             self.run_1d(&k_bw, n)?;
 
-            let t_pow = (step_idx + 1) as i32;
             let (beta1, beta2) = (0.9f32, 0.999f32);
             let bc1 = 1.0 - beta1.powi(t_pow);
             let bc2 = 1.0 - beta2.powi(t_pow);
@@ -376,7 +384,7 @@ impl GpuContext {
             // Update colors (3*N)
             let b_mc = self.alloc_copy(m_col, CL_MEM_READ_WRITE)?;
             let b_vc = self.alloc_copy(v_col, CL_MEM_READ_WRITE)?;
-            let n3_i = (n * 3) as c_int;
+            let n3_i = kernel_int(n * 3)?;
             self.set_arg_buf(&k_adam, 0, &b_col)?;
             self.set_arg_buf(&k_adam, 1, &b_gcol)?;
             self.set_arg_buf(&k_adam, 2, &b_mc)?;

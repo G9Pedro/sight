@@ -54,6 +54,7 @@ impl GpuContext {
         if !(1..=8192).contains(&n) {
             return Err("GPU benchmark requires 1 to 8192 descriptors".into());
         }
+        // The fixed limit bounds every synthetic descriptor index and the warm-up slice.
         let mut a = vec![0.0f32; n * 128];
         let mut b = vec![0.0f32; n * 128];
         for i in 0..n {

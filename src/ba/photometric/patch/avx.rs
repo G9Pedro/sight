@@ -29,6 +29,9 @@ const fn offsets(axis: usize) -> [f64; PATCH_N] {
     v
 }
 
+/// # Safety
+/// Requires AVX2 and a dense image fitting i32 indices. The caller checks
+/// the warped patch lies inside the image with two pixels of margin.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn sample(g: &Gray, u: [f64; 2], a: [f64; 4], stride: f64) -> [f64; PATCH_N] {
     const X: [f64; PATCH_N] = offsets(1);
@@ -94,7 +97,34 @@ fn warped_grid_matches_scalar_interpolation() {
                 )
             });
             // SAFETY: AVX2 detected above and every patch has a full margin.
-            assert_eq!(unsafe { sample(&g, u, a, stride) }, expected);
+            let actual = unsafe { sample(&g, u, a, stride) };
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
         }
+    }
+}
+
+#[test]
+fn edge_sizes_and_odd_rows_match_scalar_bicubic() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let weights = super::patch_weights();
+    for w in [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33] {
+        let h = w + 2;
+        let g = Gray { w, h, v: (0..w * h).map(|k| (k % 37) as f32 / 37.).collect() };
+        let a = [1., 0., 0., 1.];
+        let u = [w as f64 - 6., h as f64 - 6.];
+        let result = super::sample_warped_patch_norm(&g, u, a, 1., &weights);
+        if w < 11 {
+            assert!(result.is_none());
+            continue;
+        }
+        assert!(result.is_some());
+        let expected = std::array::from_fn(|k| {
+            g.sample_bicubic(u[0] + (k % 7) as f64 - 3., u[1] + (k / 7) as f64 - 3.).to_bits()
+        });
+        // SAFETY: AVX2 detected, exact dense rows, and the last sample is two pixels from each far edge.
+        let actual = unsafe { sample(&g, u, a, 1.) };
+        assert_eq!(actual.map(f64::to_bits), expected);
     }
 }

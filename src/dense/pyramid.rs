@@ -303,25 +303,39 @@ impl Level {
 
     #[inline(always)]
     pub(super) fn can_sample(&self, u: f32, v: f32) -> bool {
-        if u < 0.0 || v < 0.0 {
+        if !(u >= 0.0 && v >= 0.0) {
             return false;
         }
         let x0 = u as usize;
         let y0 = v as usize;
-        if x0 + 1 >= self.width || y0 + 1 >= self.height {
+        if x0 >= self.width.saturating_sub(1) || y0 >= self.height.saturating_sub(1) {
             return false;
         }
-        self.bilinear[y0 * self.width + x0] != 0
+        self.width.checked_mul(self.height) == Some(self.tex.len())
+            && self.bilinear.get(y0 * self.width + x0).is_some_and(|&mode| mode != 0)
     }
 
     #[inline(always)]
     pub(super) fn sample_texel_fast(&self, u: f32, v: f32) -> Texel {
+        self.interpolate::<true>(u, v)
+    }
+
+    #[inline(always)]
+    fn interpolate<const SIMD: bool>(&self, u: f32, v: f32) -> Texel {
+        // Fold to a constant on baseline x86-64. Tests force the scalar branch too.
+        #[cfg(target_arch = "x86_64")]
+        let packed = SIMD && is_x86_feature_detected!("sse2");
+        let scalar_weights = || {
+            let (x, y) = (u as usize, v as usize);
+            let (fx, fy) = (u - x as f32, v - y as f32);
+            (x, y, [(1. - fx) * (1. - fy), fx * (1. - fy), (1. - fx) * fy, fx * fy])
+        };
         // Compute both coordinates and all four bilinear weights together.
         #[cfg(target_arch = "x86_64")]
-        let (x0, y0, [w00, w10, w01, w11]) = {
+        let (x0, y0, [w00, w10, w01, w11]) = if packed {
             use std::arch::x86_64::*;
-            // SAFETY: SSE2 is baseline on x86-64. The conversion produces
-            // integers only. All memory accesses below remain bounds checked.
+            // SAFETY: SSE2 checked above. storeu writes exactly four weights into
+            // the four-float local array. No image pointer is used here.
             unsafe {
                 let uv = _mm_setr_ps(u, v, 0., 0.);
                 let xy = _mm_cvttps_epi32(_mm_max_ps(uv, _mm_setzero_ps()));
@@ -336,22 +350,34 @@ impl Level {
                 _mm_storeu_ps(w.as_mut_ptr(), weights);
                 (x as usize, y as usize, w)
             }
+        } else {
+            scalar_weights()
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let (x0, y0, [w00, w10, w01, w11]) = {
-            let (x, y) = (u as usize, v as usize);
-            let (fx, fy) = (u - x as f32, v - y as f32);
-            (x, y, [(1. - fx) * (1. - fy), fx * (1. - fy), (1. - fx) * fy, fx * fy])
-        };
+        let (x0, y0, [w00, w10, w01, w11]) = scalar_weights();
+        if x0 >= self.width.saturating_sub(1)
+            || y0 >= self.height.saturating_sub(1)
+            || self.width.checked_mul(self.height) != Some(self.tex.len())
+        {
+            return Texel::default();
+        }
         let i = y0 * self.width + x0;
         let j = i + self.width;
         let [t00, t10] = &self.tex[i..i + 2] else { unreachable!() };
         let [t01, t11] = &self.tex[j..j + 2] else { unreachable!() };
+        let scalar_channels = || {
+            [
+                w00 * t00.y + w10 * t10.y + w01 * t01.y + w11 * t11.y,
+                w00 * t00.gx + w10 * t10.gx + w01 * t01.gx + w11 * t11.gx,
+                w00 * t00.gy + w10 * t10.gy + w01 * t01.gy + w11 * t11.gy,
+                w00 * t00.c1 + w10 * t10.c1 + w01 * t01.c1 + w11 * t11.c1,
+            ]
+        };
         // SIMD across channels, never across the ordered patch reduction.
         #[cfg(target_arch = "x86_64")]
-        let [y, gx, gy, c1] = {
+        let [y, gx, gy, c1] = if packed {
             use std::arch::x86_64::*;
-            // SAFETY: SSE2 is baseline on x86-64. Each checked Texel reference
+            // SAFETY: SSE2 checked above. Each checked Texel reference
             // starts with four contiguous f32 fields (repr(C)), and the output
             // holds exactly four floats. Neither load nor store needs alignment.
             unsafe {
@@ -364,31 +390,31 @@ impl Level {
                 _mm_storeu_ps(out.as_mut_ptr(), sum);
                 out
             }
+        } else {
+            scalar_channels()
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let [y, gx, gy, c1] = [
-            w00 * t00.y + w10 * t10.y + w01 * t01.y + w11 * t11.y,
-            w00 * t00.gx + w10 * t10.gx + w01 * t01.gx + w11 * t11.gx,
-            w00 * t00.gy + w10 * t10.gy + w01 * t01.gy + w11 * t11.gy,
-            w00 * t00.c1 + w10 * t10.c1 + w01 * t01.c1 + w11 * t11.c1,
-        ];
+        let [y, gx, gy, c1] = scalar_channels();
         let c2 = w00 * t00.c2 + w10 * t10.c2 + w01 * t01.c2 + w11 * t11.c2;
         Texel { y, gx, gy, c1, c2 }
     }
 
     #[inline(always)]
     pub(super) fn sample_texel(&self, u: f32, v: f32) -> Option<Texel> {
-        if u < 0.0 || v < 0.0 {
+        if !(u >= 0.0 && v >= 0.0) {
             return None;
         }
         let x0 = u as usize;
         let y0 = v as usize;
-        if x0 + 1 >= self.width || y0 + 1 >= self.height {
+        if x0 >= self.width.saturating_sub(1) || y0 >= self.height.saturating_sub(1) {
+            return None;
+        }
+        if self.width.checked_mul(self.height) != Some(self.tex.len()) {
             return None;
         }
         let i = y0 * self.width + x0;
-        let mode = self.bilinear[i];
-        if mode == 0 {
+        let mode = *self.bilinear.get(i)?;
+        if mode == 0 || (mode != 2 && self.valid.len() != self.tex.len()) {
             return None;
         }
         if mode == 2 {
@@ -476,5 +502,45 @@ fn interior_bilinear_matches_ordered_scalar_channels() {
             (1. - dx) * (1. - dy) * a[j] + dx * (1. - dy) * b[j] + (1. - dx) * dy * c[j] + dx * dy * d[j]
         });
         assert_eq!(lanes(l.sample_texel_fast(x, y)), expected);
+    }
+}
+
+#[test]
+fn bilinear_tiny_and_odd_extents_match_scalar_bits() {
+    let sizes = [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33];
+    let bits = |t: Texel| [t.y, t.gx, t.gy, t.c1, t.c2].map(f32::to_bits);
+    for width in sizes {
+        for height in sizes {
+            let n = width * height;
+            let mut image = Level {
+                width,
+                height,
+                focal: 1.,
+                cx: 0.,
+                cy: 0.,
+                tex: (0..n)
+                    .map(|i| {
+                        let x = (i % 29) as f32 / 31.;
+                        Texel { y: x, gx: -x, gy: x * 0.3, c1: 1. - x, c2: x + 0.2 }
+                    })
+                    .collect(),
+                valid: vec![1; n],
+                edge_dist: vec![],
+                bilinear: vec![2; n],
+                unmasked_full: true,
+                achromatic: false,
+            };
+            for (x, y) in [(0., 0.), (width as f32 - 1.1, height as f32 - 1.7), (0.375, 0.125)] {
+                assert_eq!(bits(image.interpolate::<false>(x, y)), bits(image.sample_texel_fast(x, y)));
+                assert_eq!(image.sample_texel(x, y).is_some(), width >= 2 && height >= 2);
+            }
+            for invalid in [-1., f32::NAN, f32::MAX, f32::INFINITY, width as f32] {
+                assert!(!image.can_sample(invalid, 0.));
+                assert!(image.sample_texel(invalid, 0.).is_none());
+            }
+            image.tex.pop();
+            assert!(image.sample_texel(0., 0.).is_none());
+            assert_eq!(bits(image.sample_texel_fast(0., 0.)), [0; 5]);
+        }
     }
 }

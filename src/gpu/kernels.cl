@@ -118,7 +118,7 @@ static inline float eval_photo_cost_src(
     int rad = 2 * dil;
     float du_max = (float)rad * (fabs(j00) + fabs(j01));
     float dv_max = (float)rad * (fabs(j10) + fabs(j11));
-    if (u0 - du_max < 1.0f || v0 - dv_max < 1.0f || u0 + du_max >= (float)(sw - 2) || v0 + dv_max >= (float)(sh - 2)) {
+    if (sw < 2 || sh < 2 || u0 - du_max < 1.0f || v0 - dv_max < 1.0f || u0 + du_max >= (float)(sw - 2) || v0 + dv_max >= (float)(sh - 2)) {
         return 2.0f;
     }
 
@@ -134,9 +134,11 @@ static inline float eval_photo_cost_src(
     float census = 0.0f;
 
     // Sample center in source for Census
-    int su0 = (int)floor(u0), sv0 = (int)floor(v0);
+    // A floating footprint may round at an edge. Saturate conversion and bound
+    // the integer addresses of both 2x2 reads independently of the fractions.
+    int su0 = convert_int_sat_rtn(u0), sv0 = convert_int_sat_rtn(v0);
     float fu0 = u0 - (float)su0, fv0 = v0 - (float)sv0;
-    int s00 = (src_off + sv0 * sw + su0) * 6;
+    int s00 = (src_off + clamp(sv0, 0, sh - 2) * sw + clamp(su0, 0, sw - 2)) * 6;
     float sy0_val =
         (texels[s00] * (1.0f - fu0) + texels[s00 + 6] * fu0) * (1.0f - fv0) +
         (texels[s00 + sw * 6] * (1.0f - fu0) + texels[s00 + (sw + 1) * 6] * fu0) * fv0;
@@ -160,9 +162,9 @@ static inline float eval_photo_cost_src(
             float fy_off = (float)(dy * dil);
             float u = u0 + j00 * fx_off + j01 * fy_off;
             float v = v0 + j10 * fx_off + j11 * fy_off;
-            int iu = (int)floor(u), iv = (int)floor(v);
+            int iu = convert_int_sat_rtn(u), iv = convert_int_sat_rtn(v);
             float fu = u - (float)iu, fv = v - (float)iv;
-            int b00 = (src_off + iv * sw + iu) * 6;
+            int b00 = (src_off + clamp(iv, 0, sh - 2) * sw + clamp(iu, 0, sw - 2)) * 6;
             int b10 = b00 + 6;
             int b01 = b00 + sw * 6;
             int b11 = b01 + 6;
@@ -382,7 +384,7 @@ __kernel void pm_checkerboard(
 
     // Random multi-scale depth + normal refinement
     if (best_p.x > 0.0f) {
-        uint rng = seed ^ ((uint)(idx * 31 + iter * 997 + parity * 131));
+        uint rng = seed ^ ((uint)idx * 31u + (uint)iter * 997u + (uint)parity * 131u);
         float span = (d_max - d_min) * (iter == 0 ? 0.12f : (iter == 1 ? 0.04f : 0.015f));
         float nspan = (iter == 0 ? 0.30f : (iter == 1 ? 0.14f : 0.06f));
         for (int r = 0; r < 2; ++r) {
@@ -605,11 +607,11 @@ __kernel void gs_backward_gauss(
     }
     float4 col = proj_col[i];
     float rad = rsqrt(g.w);
-    int r_pix = min((int)ceil(rad * 2.5f), 28);
-    int x0 = max(0, (int)floor(g.x) - r_pix);
-    int x1 = min(w - 1, (int)ceil(g.x) + r_pix);
-    int y0 = max(0, (int)floor(g.y) - r_pix);
-    int y1 = min(h - 1, (int)ceil(g.y) + r_pix);
+    int r_pix = clamp(convert_int_sat_rtp(rad * 2.5f), 0, 28);
+    int x0 = max(0, sub_sat(convert_int_sat_rtn(g.x), r_pix));
+    int x1 = min(w - 1, add_sat(convert_int_sat_rtp(g.x), r_pix));
+    int y0 = max(0, sub_sat(convert_int_sat_rtn(g.y), r_pix));
+    int y1 = min(h - 1, add_sat(convert_int_sat_rtp(g.y), r_pix));
 
     float3 gc = (float3)(0.0f);
     float go = 0.0f;

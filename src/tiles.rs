@@ -359,6 +359,7 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
 pub fn peak_memory_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
+        #[derive(Default)]
         #[repr(C)]
         struct Counters {
             cb: u32,
@@ -381,9 +382,13 @@ pub fn peak_memory_bytes() -> Option<u64> {
                 cb: u32,
             ) -> i32;
         }
-        let mut c: Counters = unsafe { std::mem::zeroed() };
-        c.cb = std::mem::size_of::<Counters>() as u32;
-        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        const SIZE: u32 = std::mem::size_of::<Counters>() as u32;
+        const _: () = assert!(SIZE as usize == 8 + 8 * std::mem::size_of::<usize>());
+        let mut c = Counters { cb: SIZE, ..Counters::default() };
+        // SAFETY: GetCurrentProcess returns a valid pseudo-handle requiring no close.
+        // Counters matches PROCESS_MEMORY_COUNTERS (two DWORDs, eight SIZE_Ts).
+        // The API writes at most SIZE bytes synchronously into this exclusive borrow.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, SIZE) };
         return (ok != 0).then_some(c.peak_working_set_size as u64);
     }
     #[cfg(target_os = "linux")]
@@ -882,3 +887,11 @@ pub use decode::{decode_node, read_tileset, DecodedNode, TileNode, Tileset};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[test]
+fn process_peak_memory_is_positive_and_monotone() {
+    let before = peak_memory_bytes().unwrap();
+    assert!(before > 0);
+    assert!(peak_memory_bytes().unwrap() >= before);
+}

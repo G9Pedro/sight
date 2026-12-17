@@ -46,6 +46,82 @@ fn rejects_invalid_patchmatch_offsets_before_dispatch() {
         assert!(job.validate(48).is_err());
     }
     job.src_params[17] = 4.;
-    job.rw = usize::MAX;
+    for (w, h) in [(0, 2), (2, 0), (usize::MAX, 0), (usize::MAX, 2), (2, usize::MAX)] {
+        (job.rw, job.rh) = (w, h);
+        assert!(job.validate(48).is_err());
+    }
+    (job.rw, job.rh) = (2, 2);
+    for len in [0, 23, 47, 49, usize::MAX] {
+        assert!(job.validate(len).is_err());
+    }
+    for dil in [0, -1, i32::MAX] {
+        job.dil = dil;
+        assert!(job.validate(48).is_err());
+    }
+    job.dil = 1;
+    job.init_planes = Some(&[[0.; 4]; 3]);
     assert!(job.validate(48).is_err());
+    job.init_planes = None;
+    for invalid in [0., -1., 0.5, f32::INFINITY, f32::MAX, i32::MAX as f32] {
+        job.src_params[15] = invalid;
+        assert!(job.validate(48).is_err());
+    }
+    job.src_params[15] = 2.;
+    job.src_params = job.src_params.repeat(9);
+    job.n_src = 9;
+    assert!(job.validate(48).is_err());
+    job.n_src = usize::MAX;
+    assert!(job.validate(48).is_err());
+}
+
+#[test]
+fn odd_image_patchmatch_and_splat_dispatches() {
+    let Some(gpu) = GpuContext::global() else { return };
+    let (w, h) = (17, 15);
+    let rotation = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    let mut src = rotation.to_vec();
+    src.extend([0., 0., 0., 12., 8., 7., w as f32, h as f32, 0.]);
+    let texels: Vec<_> =
+        (0..w * h).flat_map(|i| [((i * 71) % 103) as f32 / 103., 0., 0., 0., 0., 1.]).collect();
+    let (planes, costs) =
+        gpu.solve_patchmatch_view(&texels, 0, w, h, 12., 8., 7., &src, 1, 0.1, 1., 3, 1, 1, 7, None).unwrap();
+    assert_eq!((planes.len(), costs.len()), (w * h, w * h));
+    assert!(planes.iter().flatten().chain(&costs).all(|x| x.is_finite()));
+    assert!(costs[7 * w + 8] < 0.1);
+    let pixels = gpu
+        .splat_render_and_optionally_step(
+            &[0., 0., 1.],
+            &mut [-1.],
+            &mut [1.],
+            &mut [0.; 3],
+            &mut [0.; 3],
+            &mut [0.; 3],
+            &mut [0.],
+            &mut [0.],
+            &mut [0.],
+            &mut [0.],
+            &rotation,
+            &[0.; 3],
+            12.,
+            12.,
+            8.,
+            7.,
+            w,
+            h,
+            Some(&vec![0.; w * h * 3]),
+            0,
+            0.01,
+        )
+        .unwrap();
+    assert_eq!(pixels.len(), w * h);
+    assert!(pixels.iter().flatten().all(|x| x.is_finite()));
+    assert!(pixels[7 * w + 8][3] < 1.);
+}
+
+#[test]
+fn explicit_cpu_preference_skips_gpu_probe() {
+    if !gpu_enabled() {
+        assert!(GpuContext::global().is_none());
+        assert_eq!(GpuContext::probe_status()["disabledBy"], "SIGHT_DEVICE=cpu");
+    }
 }
