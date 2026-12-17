@@ -95,7 +95,7 @@ fn telemetry(codec: [u8; 4], config: Vec<u8>, body: &[u8]) -> R<Telemetry> {
         samples: vec![Sample { size: body.len(), offset: 0, pts: 1., duration: 0.5, sync: true }],
     };
     let mut m = Movie {
-        seek: AvcSeek::default(),
+        seek: VideoSeek::default(),
         coded: vec![],
         presentation: vec![],
         source: Cursor::new(body),
@@ -252,7 +252,7 @@ fn motion_budget_and_whole_interval_fallback() {
         data.extend(bytes);
     }
     let mut m = Movie {
-        seek: AvcSeek::default(),
+        seek: VideoSeek::default(),
         coded: vec![],
         presentation: vec![],
         source: Cursor::new(data),

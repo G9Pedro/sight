@@ -8,6 +8,8 @@ use std::{
 };
 mod avc;
 mod fragments;
+mod hevc;
+mod mpeg4;
 pub(crate) use avc::decode as decode_idr;
 mod selection;
 pub use selection::{MotionSelection, PictureMotion};
@@ -93,18 +95,41 @@ pub struct Track {
     pub config: Vec<u8>,
     pub rotation: u16,
 }
+enum Decoder {
+    Avc(Box<avc::Decoder>),
+    Hevc(Box<hevc::Decoder>),
+    Mpeg4(Box<mpeg4::Decoder>),
+}
+impl Decoder {
+    fn new(track: &Track) -> R<Self> {
+        Ok(match &track.codec {
+            b"avc1" | b"avc3" => Self::Avc(Box::new(avc::Decoder::new(&track.config)?)),
+            b"hvc1" | b"hev1" => Self::Hevc(Box::new(hevc::Decoder::new(&track.config)?)),
+            b"mp4v" => Self::Mpeg4(Box::new(mpeg4::Decoder::new(&track.config)?)),
+            _ => return Err("unsupported predictive video codec".into()),
+        })
+    }
+    fn decode(&mut self, data: &[u8], export: bool) -> R<Option<Yuv420>> {
+        match self {
+            Self::Avc(d) => d.decode(data, export, true),
+            Self::Hevc(d) => d.decode(data, export),
+            Self::Mpeg4(d) => d.decode(data, export),
+        }
+    }
+}
+
 // The container's sample order is decode order. Edits can hide reference
 // pictures, and composition offsets can reorder them before presentation.
 #[derive(Default)]
-struct AvcSeek {
-    decoder: Option<avc::Decoder>,
+struct VideoSeek {
+    decoder: Option<Decoder>,
     next: usize,
     pending: Vec<(usize, Yuv420)>,
 }
 pub struct Movie<T> {
     coded: Vec<Sample>,
     presentation: Vec<usize>,
-    seek: AvcSeek,
+    seek: VideoSeek,
     source: T,
     pub video: Track,
     pub metadata: Vec<Track>,
@@ -184,6 +209,10 @@ fn track(t: &[u8], movie: f64, ranges: &[(u64, u64)], remaining: &mut usize) -> 
     let (codec, entry) = entries[0];
     let config = if matches!(&codec, b"avc1" | b"avc3") {
         get(entry.get(78..).ok_or("short video entry")?, b"avcC")?.to_vec()
+    } else if matches!(&codec, b"hvc1" | b"hev1") {
+        get(entry.get(78..).ok_or("short HEVC entry")?, b"hvcC")?.to_vec()
+    } else if &codec == b"mp4v" {
+        mpeg4::config(get(entry.get(78..).ok_or("short MPEG-4 entry")?, b"esds")?)?
     } else if !video {
         entry.to_vec()
     } else {
@@ -386,7 +415,7 @@ impl<T: Read + Seek> Movie<T> {
             .collect();
         let duration = video.samples.iter().map(|x| x.pts + x.duration).fold(0., f64::max);
         check(duration > 0., "empty video track")?;
-        Ok(Self { source, video, metadata, duration, coded, presentation, seek: AvcSeek::default() })
+        Ok(Self { source, video, metadata, duration, coded, presentation, seek: VideoSeek::default() })
     }
     pub fn sample_data(&mut self, s: &Sample) -> R<Vec<u8>> {
         read_at(&mut self.source, s.offset, s.size)
@@ -406,7 +435,10 @@ impl<T: Read + Seek> Movie<T> {
             .filter(|(_, s)| s.sync && s.pts >= start && s.pts < end)
             .map(|(i, _)| i)
             .collect();
-        if inter && ids.len() < want && matches!(&self.video.codec, b"avc1" | b"avc3") {
+        if inter
+            && ids.len() < want
+            && matches!(&self.video.codec, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v")
+        {
             ids = samples
                 .iter()
                 .enumerate()
@@ -443,55 +475,79 @@ impl<T: Read + Seek> Movie<T> {
         Ok(out)
     }
     fn decode_range(&self, index: usize) -> R<std::ops::RangeInclusive<usize>> {
-        let target = *self.presentation.get(index).ok_or("video sample index")?;
-        let start = self.coded[..=target].iter().rposition(|s| s.sync).ok_or("no preceding sync sample")?;
-        Ok(start..=target)
+        let last = *self.presentation.get(index).ok_or("video sample index")?;
+        // Leading pictures associated with a CRA can need the previous GOP.
+        let first = self.coded[..=last]
+            .iter()
+            .rposition(|s| s.sync && s.pts <= self.coded[last].pts)
+            .ok_or("no sync sample before requested picture")?;
+        Ok(first..=last)
     }
-    pub fn decode_yuv(&mut self, index: usize) -> R<Yuv420> {
-        check(matches!(&self.video.codec, b"avc1" | b"avc3"), "expected AVC video")?;
+
+    fn predictive_yuv(&mut self, index: usize) -> R<Yuv420> {
         let range = self.decode_range(index)?;
         let target = *range.end();
-        if self.coded[target].sync {
-            let sample = &self.coded[target];
-            return avc::decode(&self.video.config, &read_at(&mut self.source, sample.offset, sample.size)?);
-        }
-        // A reference needed before its presentation time may already have
-        // been decoded while seeking to a B picture. Keep at most one DPB
-        // worth of reordered output. A backward seek restarts at the sync.
         if let Some(i) = self.seek.pending.iter().position(|(idx, _)| *idx == target) {
             return Ok(self.seek.pending.swap_remove(i).1);
         }
+        // Take the cursor out until the whole seek succeeds. A failed access
+        // unit must never leave partially reconstructed references in the DPB.
         let mut state = std::mem::take(&mut self.seek);
         if !range.contains(&state.next) || state.decoder.is_none() {
-            state = AvcSeek {
-                decoder: Some(avc::Decoder::new(&self.video.config)?),
+            state = VideoSeek {
+                decoder: Some(Decoder::new(&self.video)?),
                 next: *range.start(),
                 pending: vec![],
             };
         }
-        let decoder = state.decoder.as_mut().ok_or("missing AVC decoder")?;
+        let decoder = state.decoder.as_mut().ok_or("missing video decoder")?;
         let pts = self.coded[target].pts;
         state.pending.retain(|(d, _)| self.coded[*d].pts > pts);
+        // B pictures require future anchors. Save bounded reordered output
+        // separately from the reference store to avoid replaying the GOP.
+        let mut bytes: usize =
+            state.pending.iter().map(|(_, p)| p.planes.iter().map(Vec::len).sum::<usize>()).sum();
         for d in state.next..=target {
             let sample = &self.coded[d];
             let data = read_at(&mut self.source, sample.offset, sample.size)?;
-            let export = d == target || sample.pts > pts && state.pending.len() < 16;
+            let export = d == target || sample.pts > pts && state.pending.len() < 16 && bytes < LIMIT;
             if let Some(yuv) =
-                decoder.decode(&data, export, true).map_err(|e| e.context(format!("AVC sample {d}")))?
+                decoder.decode(&data, export).map_err(|e| e.context(format!("coded sample {d}")))?
             {
                 if d == target {
                     state.next = d + 1;
                     self.seek = state;
                     return Ok(yuv);
                 }
-                state.pending.push((d, yuv));
+                bytes += yuv.planes.iter().map(Vec::len).sum::<usize>();
+                if bytes <= LIMIT {
+                    state.pending.push((d, yuv));
+                }
             }
         }
-        Err("missing AVC output".into())
+        Err("missing decoded picture".into())
+    }
+
+    pub fn decode_yuv(&mut self, index: usize) -> R<Yuv420> {
+        if matches!(&self.video.codec, b"avc1" | b"avc3") {
+            let target = *self.presentation.get(index).ok_or("video sample index")?;
+            if self.coded[target].sync {
+                let sample = &self.coded[target];
+                return avc::decode(
+                    &self.video.config,
+                    &read_at(&mut self.source, sample.offset, sample.size)?,
+                );
+            }
+            return self.predictive_yuv(index);
+        }
+        if matches!(&self.video.codec, b"hvc1" | b"hev1" | b"mp4v") {
+            return self.predictive_yuv(index);
+        }
+        Err("expected AVC, HEVC, or MPEG-4 video".into())
     }
     pub fn decode(&mut self, index: usize, max_height: Option<u32>) -> R<Img> {
         let img = match &self.video.codec {
-            b"avc1" | b"avc3" => self.decode_yuv(index)?.rgb(),
+            b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" => self.decode_yuv(index)?.rgb(),
             b"jpeg" | b"png " => {
                 let s = self.video.samples.get(index).ok_or("video sample index")?.clone();
                 check(s.sync, "inter-frame decode unsupported")?;
