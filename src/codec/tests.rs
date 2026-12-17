@@ -7,15 +7,19 @@ const PNG: &[u8] = include_bytes!("fixtures/adam7.png");
 const GRAY16: &[u8] = include_bytes!("fixtures/gray16.png");
 
 #[test]
-fn progressive_matches_reference_and_preserves_fractional_y() {
+fn progressive_matches_reference_and_uses_the_same_pixels_for_features() {
     let (img, luma) = decode(JPEG, true).unwrap();
     assert_eq!((img.w, img.h), (19, 17));
     let reference = include_bytes!("fixtures/progressive.rgb");
     let errors: Vec<_> = img.px.iter().zip(reference).map(|(a, b)| a.abs_diff(*b) as usize).collect();
     assert!(errors.iter().all(|&e| e <= 3));
-    assert!(errors.iter().sum::<usize>() < reference.len());
+    assert!(errors.iter().sum::<usize>() < reference.len() / 10);
     assert!(luma.iter().all(|v| (0.0..=1.0).contains(v)));
     assert!(luma.iter().any(|&v| (v * 255.).fract() > 0.1));
+    for (rgb, y) in img.px.chunks_exact(3).zip(luma) {
+        let expected = (0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32) / 255.;
+        assert_eq!(y, expected);
+    }
     let (plain, none) = decode(JPEG, false).unwrap();
     assert_eq!(img.px, plain.px);
     assert!(none.is_empty());

@@ -29,6 +29,40 @@ fn idct_matches_double_precision_basis() {
 }
 
 #[test]
+fn component_idct_rounds_like_the_legacy_decoder_and_bounds_extremes() {
+    // The second sample is close enough to a half level that rounding a
+    // floating-point IDCT would give 2 instead of the Q12 decoder's 3.
+    let mut block = [0; 64];
+    block[1] = 17;
+    assert_eq!(samples::idct(&block, &[1; 64]), [[3., 3., 2., 1., -1., -2., -2., -3.]; 8]);
+    for (dc, expected) in [(-4, 0.), (4, 1.), (-2048, -128.), (2048, 127.)] {
+        let mut block = [0; 64];
+        block[0] = dc;
+        assert_eq!(samples::idct(&block, &[1; 64]), [[expected; 8]; 8]);
+    }
+    for (coefficient, quantizer) in [(2048, 1), (i16::MIN, u16::MAX)] {
+        let samples = samples::idct(&[coefficient; 64], &[quantizer; 64]);
+        assert!(samples.iter().flatten().all(|x| (-128.0..=127.0).contains(x) && x.fract() == 0.));
+    }
+}
+
+#[test]
+fn ycbcr_matches_integer_color_conversion_and_rgb_luma() {
+    for cb in -128..128 {
+        for cr in -128..128 {
+            for y in [0, 128, 255] {
+                let channel = |v: i32| (y + ((v + 32768) >> 16)).clamp(0, 255) as u8;
+                let rgb = [channel(91881 * cr), channel(-22554 * cb - 46802 * cr), channel(116130 * cb)];
+                let (word, luma) = samples::pixel((y - 128) as f32, cb as f32, cr as f32);
+                assert_eq!(word.to_le_bytes()[..3], rgb);
+                let [r, g, b] = rgb.map(f32::from);
+                assert_eq!(luma, (0.299 * r + 0.587 * g + 0.114 * b) / 255.);
+            }
+        }
+    }
+}
+
+#[test]
 fn channel_rounding_and_saturation() {
     for i in -1..=256 {
         let half = i as f32 + 0.5;

@@ -1,6 +1,7 @@
 //! Eight-bit Huffman JPEG. Store coefficients in natural order for contiguous IDCT loads.
 use super::*;
 mod encode;
+mod samples;
 pub use encode::encode;
 const ZZ: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7,
@@ -223,7 +224,7 @@ struct Component {
     stride: usize,
     blocks: Vec<[i16; 64]>,
     precision: [u8; 64],
-    quant: Option<[f32; 64]>,
+    quant: Option<[u16; 64]>,
 }
 struct Scan<'a> {
     dc: Option<&'a Huff>,
@@ -492,7 +493,7 @@ impl Frame {
             }
             c.precision[start..=end].fill(low);
             if c.quant.is_none() {
-                c.quant = Some(self.quant[c.q].ok_or("missing JPEG quantization table")?.map(f32::from))
+                c.quant = Some(self.quant[c.q].ok_or("missing JPEG quantization table")?)
             }
             if n == 1 {
                 cols = (self.w * c.h).div_ceil(8 * self.mh);
@@ -585,6 +586,7 @@ impl Rows {
             map,
         }
     }
+    #[inline(always)]
     fn row(&mut self, c: &Component, f: &Frame, y: usize, dst: &mut [f32]) -> Result<()> {
         let (a, b, t) = coord(y, self.height, c.v, f.mv);
         for r in [a / 8, b / 8] {
@@ -594,7 +596,12 @@ impl Rows {
             self.tag[r % 2] = r;
             for j in 0..self.width.div_ceil(8) {
                 let block = c.blocks.get(r * c.stride + j).ok_or("incomplete JPEG component")?;
-                let vals = idct(block, c.quant.as_ref().ok_or("missing JPEG quantizer")?);
+                let quant = c.quant.as_ref().ok_or("missing JPEG quantizer")?;
+                let vals = if f.comps.len() == 3 && !f.rgb {
+                    samples::idct(block, quant)
+                } else {
+                    idct(block, &quant.map(f32::from))
+                };
                 for (line, src) in self.data[r % 2].chunks_exact_mut(self.width.next_multiple_of(8)).zip(vals)
                 {
                     line[j * 8..j * 8 + 8].copy_from_slice(&src)
@@ -609,16 +616,21 @@ impl Rows {
         if c.h * 2 == f.mh {
             // Centered 2:1 chroma. Reuse each vertically interpolated value
             // for its left and right output pixels.
+            let fancy = c.v * 2 == f.mv && f.comps.len() == 3 && !f.rgb;
             let mut a = u[0] + t * (v[0] - u[0]);
-            dst[0] = a;
+            dst[0] = if fancy { (a + 0.5).floor() } else { a };
             for (pair, (&x, &y)) in dst[1..].chunks_exact_mut(2).zip(u[1..].iter().zip(&v[1..])) {
                 let b = x + t * (y - x);
-                pair[0] = a * 0.75 + b * 0.25;
-                pair[1] = a * 0.25 + b * 0.75;
+                let left = a * 0.75 + b * 0.25;
+                let right = a * 0.25 + b * 0.75;
+                // The 4:2:0 triangle filter has weights 9:3:3:1. Round
+                // once, alternating the half-way tie as in fancy upsampling.
+                pair[0] = if fancy { (left + 7. / 16.).floor() } else { left };
+                pair[1] = if fancy { (right + 0.5).floor() } else { right };
                 a = b
             }
             if dst.len() % 2 == 0 {
-                dst[dst.len() - 1] = a
+                dst[dst.len() - 1] = if fancy { (a + 7. / 16.).floor() } else { a };
             }
         } else if self.map.is_empty() && t == 0. {
             dst.copy_from_slice(u)
@@ -729,26 +741,45 @@ fn render_rows(f: &Frame, first: usize, px: &mut [u8], luma: &mut [f32]) -> Resu
     let w = f.w;
     let h = px.len() / (3 * w);
     let with_luma = !luma.is_empty();
-    let mut caches: Vec<_> = f.comps.iter().map(|c| Rows::new(c, f)).collect();
+    // Some cameras and encoders store monochrome pictures as YCbCr. A
+    // component with no coefficients contributes zero at every sampling ratio.
+    let mut caches: Vec<_> = f
+        .comps
+        .iter()
+        .map(|c| c.blocks.iter().any(|block| *block != [0; 64]).then(|| Rows::new(c, f)))
+        .collect();
     let mut rows: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; w]);
     let mut channels = vec![0u32; w];
     for y in 0..h {
         for (i, c) in f.comps.iter().enumerate() {
-            caches[i].row(c, f, first + y, &mut rows[i])?
+            if let Some(cache) = &mut caches[i] {
+                cache.row(c, f, first + y, &mut rows[i])?;
+            }
         }
         if !(f.rgb && f.comps.len() == 3) {
             let [a, b, c] = &rows;
-            if with_luma {
-                for (l, &v) in luma[y * w..(y + 1) * w].iter_mut().zip(a) {
-                    *l = (v + 128.).clamp(0., 255.) / 255.;
-                }
-            }
             let out = &mut px[y * w * 3..(y + 1) * w * 3];
-            for (((p, &a), &b), &c) in channels.iter_mut().zip(a).zip(b).zip(c) {
-                let a = a + 128.;
-                *p = channel(a + 1.402 * c) as u32
-                    | (channel(a - 0.344136 * b - 0.714136 * c) as u32) << 8
-                    | (channel(a + 1.772 * b) as u32) << 16;
+            if f.comps.len() == 1 {
+                for (p, &v) in channels.iter_mut().zip(a) {
+                    *p = u32::from(channel(v + 128.)) * 0x010101;
+                }
+                if with_luma {
+                    for (l, &v) in luma[y * w..(y + 1) * w].iter_mut().zip(a) {
+                        *l = (v + 128.).clamp(0., 255.) / 255.;
+                    }
+                }
+            } else {
+                let pixels = a.iter().zip(b).zip(c).map(|((&a, &b), &c)| samples::pixel(a, b, c));
+                if with_luma {
+                    for ((p, l), pixel) in channels.iter_mut().zip(&mut luma[y * w..(y + 1) * w]).zip(pixels)
+                    {
+                        (*p, *l) = pixel;
+                    }
+                } else {
+                    for (p, (rgb, _)) in channels.iter_mut().zip(pixels) {
+                        *p = rgb;
+                    }
+                }
             }
             // Pack four 24-bit pixels into three little-endian words.
             for (dst, p) in out.chunks_exact_mut(12).zip(channels.chunks_exact(4)) {

@@ -27,9 +27,12 @@ def main():
         root = Path(tmp)
         packet = root / "input"
         reference.render(packet, truth, args.seed, False, focals=focals)
-        # A supplied intrinsics contract fixes the lens and disables model selection.
         contract = packet / "intrinsics.json"
         fixed = json.loads(contract.read_bytes())
+        # Compare two fixed calibrations on identical tagged JPEGs. Without
+        # this lock, automatic drift selection can use the measured series
+        # even in the nominal arm. optics_replay.py tests that selection.
+        fixed["fixed"] = True
         contract.unlink()
         for path in sorted((packet / "frames").glob("*.png")):
             with Image.open(path) as im:
@@ -55,6 +58,16 @@ def main():
                 cmd.append("--frame-lenses")
             subprocess.run(cmd, stdout=subprocess.DEVNULL, check=True, timeout=900)
             result = json.loads((out / "result.json").read_bytes())
+            if mode in ("nominal", "measured"):
+                diagnostics = result["runtime"]["captureDiagnostics"]
+                if diagnostics["opticalDriftAdjusted"] or not diagnostics["fixedIntrinsicsAssumed"]:
+                    raise ValueError(f"{mode} did not keep the calibration locked")
+                lenses = {int(v["id"]): v["lens"] for v in diagnostics["views"]}
+                for i in truth:
+                    expected = focals[i] if mode == "measured" else fixed["focal"]
+                    fx, fy = lenses[i]["focalPx"]
+                    if not (math.isclose(fx, expected) and math.isclose(fy, expected)):
+                        raise ValueError(f"{mode} used the wrong focal length for frame {i}")
             poses, cloud = reference.read_reconstruction(out, expected_quality=args.quality)
             score, align = reference.align(poses, truth, True)
             score.update(reference.surface(align(cloud)))
