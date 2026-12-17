@@ -37,10 +37,10 @@ impl<T: Read + Seek> Movie<T> {
     /// Counts cover probes only. Any missing measurement invalidates the entire
     /// motion pass, preserving timestamp selection and reporting the reason.
     pub fn select_motion(&mut self, start: f64, end: f64, want: usize) -> R<MotionSelection> {
-        let ids = self.select(start, end, usize::MAX)?;
+        let ids = self.select_samples(start, end, usize::MAX, false)?;
         let mut out = MotionSelection { indices: vec![], p_frames: 0, b_frames: 0, fallback: None };
         if ids.len() <= want {
-            out.indices = ids;
+            out.indices = self.select(start, end, want)?;
             return Ok(out);
         }
         if want <= 2 {

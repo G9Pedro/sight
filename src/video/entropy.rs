@@ -92,7 +92,7 @@ impl<'a> Entropy<'a> {
             check(offset < 510, "CABAC initial offset")?
         }
         let state = table.map(|(m, n)| {
-            let v = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126) as usize;
+            let v = (((m as i32 * qp.clamp(0, 51)) >> 4) + n as i32).clamp(1, 126) as usize;
             if v <= 63 {
                 (63 - v, 0)
             } else {
@@ -218,7 +218,7 @@ impl<'a> Entropy<'a> {
         let mut k = 1;
         while self.flag(if k == 1 { 62 } else { 63 })? != 0 {
             k += 1;
-            check(k <= 52, "invalid QP code")?
+            check(k <= 64, "invalid QP code")?
         }
         Ok(if k % 2 == 0 { -k / 2 } else { (k + 1) / 2 })
     }
@@ -294,7 +294,7 @@ impl<'a> Entropy<'a> {
             } else {
                 ones += 1
             }
-            check(level <= 4096, "excessive AVC level")?;
+            check(level <= 32768, "excessive AVC level")?;
             v[i] = if self.bypass()? == 0 { level } else { -level };
         }
         Ok(v)
@@ -356,7 +356,7 @@ impl<'a> Entropy<'a> {
             if i == trailing && trailing < 3 {
                 code += 2
             }
-            check(code < 8192, "excessive coefficient")?;
+            check(code < 65536, "excessive coefficient")?;
             *x = (code / 2 + 1) as i32 * if code % 2 == 0 { 1 } else { -1 };
             suffix = suffix.max(1);
             if suffix < 6 && x.abs() > 3 << (suffix - 1) {

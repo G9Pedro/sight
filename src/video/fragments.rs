@@ -14,7 +14,7 @@ struct Defaults {
 struct Timeline {
     defaults: Defaults,
     time: f64,
-    edit: (f64, f64, f64),
+    shift: f64,
     next: Option<u64>,
     samples: Vec<Sample>,
 }
@@ -99,29 +99,28 @@ impl Timeline {
                     .ok_or("fragment offset overflow")?;
             }
             let first = fields.optional(mask & 4, default_flags)?;
-            let (shift, start, end) = self.edit;
+
             for i in 0..count {
                 let dt = fields.optional(mask & 0x100, duration)?;
                 let bytes = fields.optional(mask & 0x200, size)?;
                 let sf = fields.optional(mask & 0x400, if i == 0 { first } else { default_flags })?;
                 let cts = fields.optional(mask & 0x800, 0)?;
                 let offset = if mask >> 24 == 1 { cts as i32 as f64 } else { cts as f64 };
-                let pts = (tick as f64 + offset) / self.time + shift;
+                let pts = (tick as f64 + offset + self.shift * self.time) / self.time;
                 let limit = ranges
                     .get(ranges.partition_point(|&(_, hi)| hi <= at))
                     .filter(|&&(lo, _)| at >= lo)
                     .ok_or("fragment outside media data")?
                     .1;
                 check(bytes as u64 <= limit - at && dt > 0, "invalid fragment size or duration")?;
-                if pts + 1e-9 >= start && pts < end - 1e-9 {
-                    self.samples.push(Sample {
-                        offset: at,
-                        size: bytes,
-                        pts: pts.max(start),
-                        duration: (dt as f64 / self.time).min(end - pts),
-                        sync: sf & 0x10000 == 0 && (sf >> 24) & 3 != 1,
-                    });
-                }
+
+                self.samples.push(Sample {
+                    offset: at,
+                    size: bytes,
+                    pts,
+                    duration: dt as f64 / self.time,
+                    sync: sf & 0x10000 == 0 && (sf >> 24) & 3 != 1,
+                });
                 tick = tick.checked_add(dt as u64).ok_or("fragment timestamp overflow")?;
                 at += bytes as u64;
             }
@@ -160,8 +159,8 @@ pub(super) fn index<T: Read + Seek>(
         let key = id(t)?;
         let Some(&defaults) = defaults.get(&key) else { continue };
         let time = scale(get(get(t, b"mdia")?, b"mdhd")?)?;
-        let edit = edits(t, movie, time)?;
-        let track = Timeline { defaults, time, edit, next: None, samples: Vec::new() };
+        let (shift, _, _) = edits(t, movie, time)?;
+        let track = Timeline { defaults, time, shift, next: None, samples: Vec::new() };
         check(tracks.insert(key, track).is_none(), "duplicate fragment track")?;
     }
     for &(pos, header, len) in fragments {
@@ -186,7 +185,7 @@ pub(super) fn attach(t: &[u8], tr: &mut Track, indexed: &mut BTreeMap<usize, Vec
             "mixed regular and fragmented tracks unsupported",
         )?;
         tr.samples.extend(samples);
-        tr.samples.sort_by(|a, b| a.pts.total_cmp(&b.pts));
+        // Movie::read preserves decode order before sorting by PTS.
     }
     Ok(())
 }

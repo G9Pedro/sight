@@ -1,5 +1,4 @@
-//! P-slice syntax only. Keep two rows of neighbours for prediction and
-//! residual contexts. No reference pixels, inverse transforms or deblocking.
+//! Motion syntax and prediction shared by reconstruction and the two-row P probe.
 use super::super::PictureMotion;
 use super::*;
 
@@ -33,76 +32,13 @@ pub(in crate::video) fn probe(cfg: &[u8], mut data: &[u8]) -> R<Option<PictureMo
         let id = b.ue()?;
         let p = pics.iter().rev().find(|p| p.id == id).ok_or("missing PPS")?;
         let s = sets.iter().rev().find(|s| s.id == p.sps).ok_or("missing SPS")?;
-        let num = b.read(s.frame)?;
-        let poc = b.read(s.poc)?;
-        if s.poc > 0 && p.bottom {
-            b.se()?;
-        }
-        if s.delta {
-            b.se()?;
-            if p.bottom {
-                b.se()?;
-            }
-        }
-        let k = (id, num, poc);
+        let h = Slice::read(&mut b, Kind::P, nal[0], s, p)?;
+        let k = (id, h.num, h.lsb);
         check(key.is_none_or(|old| old == k), "mixed P pictures")?;
         key = Some(k);
-        if p.redundant {
-            check(b.ue()? == 0, "redundant slice")?;
-        }
-        let refs = if b.bit()? != 0 { b.ue()? + 1 } else { p.refs };
-        check(refs <= 32, "invalid reference count")?;
-        if b.bit()? != 0 {
-            for i in 0..=refs {
-                let op = b.ue()?;
-                if op == 3 {
-                    break;
-                }
-                check(i < refs && op < 3, "invalid list modification")?;
-                b.ue()?;
-            }
-        }
-        if p.weighted {
-            check(b.ue()? <= 7 && b.ue()? <= 7, "invalid weight denominator")?;
-            for _ in 0..refs {
-                for n in [2, 4] {
-                    if b.bit()? != 0 {
-                        for _ in 0..n {
-                            b.se()?;
-                        }
-                    }
-                }
-            }
-        }
-        if nal[0] & 96 != 0 && b.bit()? != 0 {
-            for i in 0..=66 {
-                let op = b.ue()?;
-                if op == 0 {
-                    break;
-                }
-                check(i < 66 && op <= 6, "invalid memory management operation")?;
-                if op != 5 {
-                    b.ue()?;
-                }
-                if op == 3 {
-                    b.ue()?;
-                }
-            }
-        }
-        let init = if p.cabac { b.ue()? } else { 0 };
-        let qp = p.qp + b.se()?;
-        check(init < 3 && (0..=51).contains(&qp), "invalid P slice initialization")?;
-        if p.deblock {
-            let f = b.ue()?;
-            check(f <= 2, "invalid filter")?;
-            if f != 1 {
-                b.se()?;
-                b.se()?;
-            }
-        }
         let f = frame.get_or_insert_with(|| Field::new(s));
         check(f.next == first, "missing or out-of-order P slice")?;
-        f.slice(Entropy::init(b, p.cabac, qp, &tables::P_INIT[init])?, refs, p.eight)?;
+        f.slice(h.entropy(b, p)?, h.refs[0], p.eight)?;
     }
     if is_b {
         return Ok(None);
@@ -114,7 +50,9 @@ pub(in crate::video) fn probe(cfg: &[u8], mut data: &[u8]) -> R<Option<PictureMo
 
 // Reference tags distinguish unavailable (0), intra (1), and list index + 2.
 #[derive(Clone, Copy, Default)]
-struct Cell {
+pub(super) struct Cell {
+    id: u32,
+    direct: bool,
     tag: u8,
     mv: [i16; 2],
     diff: [u8; 2],
@@ -174,24 +112,24 @@ impl Field {
             let mut allow = eight;
             if kind < 5 {
                 // Local 4x4 lattice with one column on either side and one row above.
-                let mut grid = [Cell::default(); 30];
+                let mut grid = [[Cell::default(); 30]; 2];
                 if let Some(l) = a {
                     for j in 0..4 {
-                        grid[6 + j * 6] = l.cells[j * 4 + 3];
+                        grid[0][6 + j * 6] = l.cells[j * 4 + 3];
                     }
                 }
                 if let Some(t) = b {
-                    grid[1..5].copy_from_slice(&t.cells[12..]);
+                    grid[0][1..5].copy_from_slice(&t.cells[12..]);
                 }
                 if x > 0 && i > first + w {
-                    grid[0] = at(i - w - 1).cells[15];
+                    grid[0][0] = at(i - w - 1).cells[15];
                 }
                 if x + 1 < w && i + 1 >= first + w {
-                    grid[5] = at(i + 1 - w).cells[12];
+                    grid[0][5] = at(i + 1 - w).cells[12];
                 }
-                allow &= predict(&mut e, &mut grid, kind, refs, skip)?;
+                allow &= predict(&mut e, &mut grid, kind, [refs, 0], skip, None, i)?;
                 for j in 0..4 {
-                    block.cells[4 * j..4 * j + 4].copy_from_slice(&grid[7 + 6 * j..11 + 6 * j]);
+                    block.cells[4 * j..4 * j + 4].copy_from_slice(&grid[0][7 + 6 * j..11 + 6 * j]);
                 }
             } else {
                 block.cells.fill(Cell { tag: 1, ..Default::default() });
@@ -226,7 +164,7 @@ impl Field {
     }
 }
 impl Entropy<'_> {
-    fn p_kind(&mut self) -> R<usize> {
+    pub(super) fn p_kind(&mut self) -> R<usize> {
         if !self.cabac {
             return self.bits.ue();
         }
@@ -253,7 +191,7 @@ impl Entropy<'_> {
                 self.bits.ue()?
             }
         } else {
-            let mut ctx = (a.tag > 2) as usize + 2 * (b.tag > 2) as usize;
+            let mut ctx = (a.tag > 2 && !a.direct) as usize + 2 * (b.tag > 2 && !b.direct) as usize;
             let mut r = 0;
             while self.flag(54 + ctx)? != 0 {
                 r += 1;
@@ -293,102 +231,10 @@ impl Entropy<'_> {
     }
 }
 
-fn predict(e: &mut Entropy, g: &mut [Cell; 30], kind: usize, refs: usize, skip: bool) -> R<bool> {
-    let (w, h) = match kind {
-        0 => (4, 4),
-        1 => (4, 2),
-        2 => (2, 4),
-        _ => (2, 2),
-    };
-    let count = 16 / (w * h);
-    let mut parts = [(w, h); 4];
-    if kind >= 3 {
-        for part in &mut parts {
-            let code = if !e.cabac {
-                e.bits.ue()?
-            } else if e.flag(21)? != 0 {
-                0
-            } else if e.flag(22)? == 0 {
-                1
-            } else {
-                3 - e.flag(23)?
-            };
-            *part = match code {
-                0 => (2, 2),
-                1 => (2, 1),
-                2 => (1, 2),
-                3 => (1, 1),
-                _ => return Err("invalid subpartition".into()),
-            };
-        }
-    }
-    let base = |i: usize| 7 + i % (4 / w) * w + i / (4 / w) * h * 6;
-    // ref_idx precedes all MVD syntax. Keep pending references out of
-    // the predictor until their corresponding partition is available.
-    let mut tags = [2; 4];
-    if !skip && kind != 4 && refs > 1 {
-        for i in 0..count {
-            let k = base(i);
-            let mut a = g[k - 1];
-            let mut b = g[k - 6];
-            if i % (4 / w) > 0 {
-                a.tag = tags[i - 1];
-            }
-            if i >= 4 / w {
-                b.tag = tags[i - 4 / w];
-            }
-            tags[i] = e.reference(refs, a, b)?;
-        }
-    }
-    for i in 0..count {
-        let (pw, ph) = parts[i];
-        let tag = tags[i];
-        for y in (0..h).step_by(ph) {
-            for x in (0..w).step_by(pw) {
-                let k = base(i) + x + 6 * y;
-                let a = g[k - 1];
-                let b = g[k - 6];
-                let mut c = g[k - 6 + pw];
-                if c.tag == 0 {
-                    c = g[k - 7];
-                }
-                let zero = |n: Cell| n.tag == 0 || n.tag == 2 && n.mv == [0; 2];
-                let mut cell = Cell { tag, ..Default::default() };
-                if !(skip && (zero(a) || zero(b))) {
-                    let preferred = match (kind, i) {
-                        (1, 0) => b,
-                        (1, 1) | (2, 0) => a,
-                        (2, 1) => c,
-                        _ => Cell::default(),
-                    };
-                    let matches = [a, b, c].map(|n| n.tag == tag);
-                    for j in 0..2 {
-                        let p = if preferred.tag == tag {
-                            preferred.mv[j]
-                        } else if b.tag == 0 && c.tag == 0 {
-                            a.mv[j]
-                        } else {
-                            match matches {
-                                [true, false, false] => a.mv[j],
-                                [false, true, false] => b.mv[j],
-                                [false, false, true] => c.mv[j],
-                                _ => c.mv[j].clamp(a.mv[j].min(b.mv[j]), a.mv[j].max(b.mv[j])),
-                            }
-                        };
-                        let delta = if skip { 0 } else { e.difference(j, a, b)? };
-                        check(delta.unsigned_abs() <= 65535, "invalid motion difference")?;
-                        cell.mv[j] = p.wrapping_add(delta as i16);
-                        cell.diff[j] = delta.unsigned_abs().min(33) as u8;
-                    }
-                }
-                for row in 0..ph {
-                    g[k + row * 6..k + row * 6 + pw].fill(cell);
-                }
-            }
-        }
-    }
-    Ok(parts.iter().all(|&(x, y)| x >= 2 && y >= 2))
-}
+pub(super) const INTER: [usize; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39,
+    43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
+];
 impl Block {
     fn residual(
         &mut self,
@@ -399,10 +245,6 @@ impl Block {
         b: Option<&Block>,
         last: bool,
     ) -> R<bool> {
-        const INTER: [usize; 48] = [
-            0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36,
-            40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
-        ];
         let intra = kind >= 5;
         let l = a.map(|m| m.mb);
         let t = b.map(|m| m.mb);
@@ -434,7 +276,7 @@ impl Block {
             return Ok(false);
         }
         let delta = e.delta(last)?;
-        check((-26..=25).contains(&delta), "invalid P delta QP")?;
+        check((-32..=31).contains(&delta), "invalid P delta QP")?;
         let cabac = e.cabac;
         let mut read = |cat: usize, c: usize, x: usize, y: usize, nz: &mut [u8; 24], mb: &mut Mb| -> R<()> {
             let w = if c == 0 { 4 } else { 2 };
@@ -497,4 +339,421 @@ impl Block {
         }
         Ok(delta != 0)
     }
+}
+
+impl Entropy<'_> {
+    pub(super) fn b_kind(&mut self, a: Option<Mb>, b: Option<Mb>) -> R<usize> {
+        if !self.cabac {
+            return self.bits.ue();
+        }
+        let ctx = 27 + a.is_some_and(|m| !m.direct) as usize + b.is_some_and(|m| !m.direct) as usize;
+        if self.flag(ctx)? == 0 {
+            return Ok(0);
+        }
+        if self.flag(30)? == 0 {
+            return Ok(1 + self.flag(32)?);
+        }
+        let code = self.flag(31)? * 8 + self.flag(32)? * 4 + self.flag(32)? * 2 + self.flag(32)?;
+        Ok(match code {
+            0..=7 => 3 + code,
+            13 => {
+                if self.flag(32)? == 0 {
+                    return Ok(23);
+                }
+                check(!self.done()?, "unsupported B PCM")?;
+                let mut k = 24 + 12 * self.flag(33)?;
+                if self.flag(34)? != 0 {
+                    k += 4 + 4 * self.flag(34)?;
+                }
+                k + 2 * self.flag(35)? + self.flag(35)?
+            }
+            14 => 11,
+            15 => 22,
+            _ => 2 * code + self.flag(32)? - 4,
+        })
+    }
+    fn sub(&mut self, b: bool) -> R<usize> {
+        if !self.cabac {
+            return self.bits.ue();
+        }
+        if b {
+            if self.flag(36)? == 0 {
+                return Ok(0);
+            }
+            if self.flag(37)? == 0 {
+                return Ok(1 + self.flag(39)?);
+            }
+            let group = if self.flag(38)? == 0 {
+                3
+            } else if self.flag(39)? == 0 {
+                7
+            } else {
+                return Ok(11 + self.flag(39)?);
+            };
+            Ok(group + 2 * self.flag(39)? + self.flag(39)?)
+        } else if self.flag(21)? != 0 {
+            Ok(0)
+        } else if self.flag(22)? == 0 {
+            Ok(1)
+        } else {
+            Ok(3 - self.flag(23)?)
+        }
+    }
+}
+
+pub(super) type Motion = [[Cell; 16]; 2];
+type Grid = [[Cell; 30]; 2];
+
+impl Frame {
+    pub(super) fn inter(
+        &mut self,
+        e: &mut Entropy,
+        pred: &Prediction,
+        kind: usize,
+        skip: bool,
+        first: usize,
+    ) -> R<bool> {
+        let w = self.w / 16;
+        let i = self.next;
+        let x = i % w;
+        if self.motion.is_empty() {
+            self.motion.resize(self.mb.len(), Default::default());
+        }
+        let mut grid = Grid::default();
+        for (j, g) in grid.iter_mut().enumerate() {
+            let at = |index: usize, k: usize| {
+                if self.mb[index].intra {
+                    Cell { tag: 1, ..Default::default() }
+                } else {
+                    self.motion[index][j][k]
+                }
+            };
+            if x > 0 && i > first {
+                for y in 0..4 {
+                    g[6 + 6 * y] = at(i - 1, y * 4 + 3);
+                }
+            }
+            if i >= first + w {
+                for u in 0..4 {
+                    g[1 + u] = at(i - w, 12 + u);
+                }
+            }
+            if x > 0 && i > first + w {
+                g[0] = at(i - w - 1, 15);
+            }
+            if x + 1 < w && i + 1 >= first + w {
+                g[5] = at(i + 1 - w, 12);
+            }
+        }
+        let allow = predict(e, &mut grid, kind, pred.header.refs, skip, Some(pred), i)?;
+        for (j, g) in grid.iter().enumerate() {
+            for y in 0..4 {
+                self.motion[i][j][4 * y..4 * y + 4].copy_from_slice(&g[7 + 6 * y..11 + 6 * y]);
+            }
+        }
+        for k in 0..16 {
+            let pair = [self.motion[i][0][k], self.motion[i][1][k]];
+            pred.compensate(&mut self.planes, pair, x * 16 + k % 4 * 4, i / w * 16 + k / 4 * 4)?;
+        }
+        Ok(allow)
+    }
+}
+
+fn neighbours(g: &[Cell; 30], k: usize, pw: usize) -> [Cell; 3] {
+    let c = g[k - 6 + pw];
+    [g[k - 1], g[k - 6], if c.tag == 0 { g[k - 7] } else { c }]
+}
+
+fn predictor([a, b, c]: [Cell; 3], tag: u8, preferred: Cell) -> [i16; 2] {
+    if preferred.tag == tag {
+        return preferred.mv;
+    }
+    if b.tag == 0 && c.tag == 0 {
+        return a.mv;
+    }
+    match [a, b, c].map(|n| n.tag == tag) {
+        [true, false, false] => a.mv,
+        [false, true, false] => b.mv,
+        [false, false, true] => c.mv,
+        _ => std::array::from_fn(|j| c.mv[j].clamp(a.mv[j].min(b.mv[j]), a.mv[j].max(b.mv[j]))),
+    }
+}
+
+fn distance_scale(poc: i64, past: i64, future: i64) -> Option<i32> {
+    let td = (future - past).clamp(-128, 127) as i32;
+    if td == 0 {
+        return None;
+    }
+    let tb = (poc - past).clamp(-128, 127) as i32;
+    let tx = (16384 + (td / 2).abs()) / td;
+    Some(((tb * tx + 32) >> 6).clamp(-1024, 1023))
+}
+
+impl Prediction<'_> {
+    fn direct(&self, g: &Grid, index: usize) -> R<Motion> {
+        let future = self.lists[1].first().ok_or("missing direct AVC reference")?;
+        let mut out = Motion::default();
+        let mut spatial = [Cell::default(); 2];
+        if self.header.spatial {
+            for j in 0..2 {
+                let n = neighbours(&g[j], 7, 4);
+                let tag = n.iter().map(|x| x.tag).filter(|&x| x >= 2).min().unwrap_or(1);
+                spatial[j].tag = tag;
+                if tag >= 2 {
+                    spatial[j].mv = predictor(n, tag, Cell::default());
+                }
+            }
+            if spatial.iter().all(|c| c.tag == 1) {
+                for c in &mut spatial {
+                    c.tag = 2;
+                }
+            }
+        }
+        let [l0, l1] = &mut out;
+        for (k, (a, b)) in l0.iter_mut().zip(l1).enumerate() {
+            // direct_8x8_inference_flag selects the corner 4x4 of each 8x8.
+            let u = if self.direct8 { (k / 8) * 12 + (k % 4 / 2) * 3 } else { k };
+            let col = future
+                .motion
+                .get(index)
+                .map(|m| if m[0][u].tag >= 2 { m[0][u] } else { m[1][u] })
+                .unwrap_or_default();
+            let mut pair = spatial;
+            if self.header.spatial {
+                if future.long.is_none() && col.tag == 2 && col.mv.iter().all(|x| x.unsigned_abs() <= 1) {
+                    for c in &mut pair {
+                        if c.tag == 2 {
+                            c.mv = [0; 2];
+                        }
+                    }
+                }
+            } else {
+                let idx = if col.tag < 2 {
+                    0
+                } else {
+                    self.lists[0]
+                        .iter()
+                        .position(|r| r.id == col.id)
+                        .ok_or("missing temporal AVC reference")?
+                };
+                let past = self.lists[0].get(idx).ok_or("missing past AVC picture")?;
+                pair[0].tag = idx as u8 + 2;
+                pair[1].tag = 2;
+                let scale = if past.long.is_some() {
+                    256
+                } else {
+                    distance_scale(self.poc, past.poc, future.poc).unwrap_or(256)
+                };
+                pair[0].mv = col.mv.map(|x| ((scale * x as i32 + 128) >> 8) as i16);
+                pair[1].mv = std::array::from_fn(|j| pair[0].mv[j].wrapping_sub(col.mv[j]));
+            }
+            for (j, cell) in pair.iter_mut().enumerate() {
+                cell.direct = true;
+                if cell.tag >= 2 {
+                    cell.id = self.reference(j, cell.tag)?.id;
+                }
+            }
+            [*a, *b] = pair;
+        }
+        Ok(out)
+    }
+    fn reference(&self, j: usize, tag: u8) -> R<&Picture> {
+        self.lists[j].get((tag - 2) as usize).copied().ok_or("unavailable AVC reference".into())
+    }
+    fn compensate(&self, planes: &mut [Plane; 3], pair: [Cell; 2], x: usize, y: usize) -> R<()> {
+        let mut refs = [None; 2];
+        for (j, c) in pair.iter().enumerate() {
+            if c.tag >= 2 {
+                refs[j] = Some(self.reference(j, c.tag)?);
+            }
+        }
+        let both = refs.iter().all(Option::is_some);
+        let implicit = if let [Some(a), Some(b)] = refs {
+            if self.implicit && a.long.is_none() && b.long.is_none() {
+                distance_scale(self.poc, a.poc, b.poc).map(|s| s >> 2).filter(|w| (-64..=128).contains(w))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        for (c, plane) in planes.iter_mut().enumerate() {
+            let mut weights = [Weight { factor: 1, offset: 0 }; 2];
+            let mut shift = self.header.denom[c];
+            if let Some(w) = implicit {
+                shift = 5;
+                weights[0].factor = 64 - w;
+                weights[1].factor = w;
+            } else {
+                for j in 0..2 {
+                    if refs[j].is_some() && !self.header.weights[j].is_empty() {
+                        weights[j] = self.header.weights[j][(pair[j].tag - 2) as usize][c];
+                    }
+                }
+            }
+            shift += both as usize;
+            let round = (1 << shift) >> 1;
+            let offset = (weights[0].offset + weights[1].offset + both as i32) >> (both as i32);
+            let div = if c == 0 { 1 } else { 2 };
+            let (u, v) = (x / div, y / div);
+            for r in 0..4 / div {
+                for t in 0..4 / div {
+                    let mut sum = round;
+                    for (j, pic) in refs.iter().enumerate() {
+                        if let Some(pic) = pic {
+                            let [dx, dy] = pair[j].mv.map(i32::from);
+                            let a = (u + t) as i32 * 4 * div as i32 + dx;
+                            let b = (v + r) as i32 * 4 * div as i32 + dy;
+                            let src = &pic.planes[c];
+                            let sample = if c == 0 { src.qpel(a, b) } else { src.chroma(a, b) };
+                            sum += sample * weights[j].factor;
+                        }
+                    }
+                    plane.p[(v + r) * plane.w + u + t] =
+                        ((sum >> shift) + offset).clamp(0, (1 << plane.depth) - 1) as u16;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Partition dimensions in units of 4x4. Mask bit j selects list j, zero means direct.
+fn predict(
+    e: &mut Entropy,
+    g: &mut Grid,
+    kind: usize,
+    refs: [usize; 2],
+    skip: bool,
+    pred: Option<&Prediction>,
+    index: usize,
+) -> R<bool> {
+    let b = refs[1] > 0;
+    let sub = if b { kind == 22 } else { kind >= 3 };
+    let (w, h) = if sub {
+        (2, 2)
+    } else if b && kind <= 3 || !b && kind == 0 {
+        (4, 4)
+    } else if kind % 2 == 1 && !b || kind % 2 == 0 && b {
+        (4, 2)
+    } else {
+        (2, 4)
+    };
+    let count = 16 / (w * h);
+    let mut parts = [(w, h, 1usize); 4];
+    if sub {
+        for part in &mut parts {
+            let code = e.sub(b)?;
+            *part = if b {
+                match code {
+                    0..=3 => (2, 2, code),
+                    4 | 6 | 8 => (2, 1, (code - 2) / 2),
+                    5 | 7 | 9 => (1, 2, (code - 3) / 2),
+                    10..=12 => (1, 1, code - 9),
+                    _ => return Err("invalid B subpartition".into()),
+                }
+            } else {
+                match code {
+                    0 => (2, 2, 1),
+                    1 => (2, 1, 1),
+                    2 => (1, 2, 1),
+                    3 => (1, 1, 1),
+                    _ => return Err("invalid P subpartition".into()),
+                }
+            };
+        }
+    } else if b {
+        if kind <= 3 {
+            parts[0].2 = kind;
+        } else {
+            let masks =
+                [[1, 1], [2, 2], [1, 2], [2, 1], [1, 3], [2, 3], [3, 1], [3, 2], [3, 3]][(kind - 4) / 2];
+            parts[0].2 = masks[0];
+            parts[1].2 = masks[1];
+        }
+    }
+    let direct = if parts[..count].iter().any(|p| p.2 == 0) {
+        Some(pred.ok_or("missing AVC prediction context")?.direct(g, index)?)
+    } else {
+        None
+    };
+    let base = |i: usize| 7 + i % (4 / w) * w + i / (4 / w) * h * 6;
+    let mut tags = [[1; 4]; 2];
+    for j in 0..2 {
+        for i in 0..count {
+            if parts[i].2 & (1 << j) == 0 {
+                continue;
+            }
+            let k = base(i);
+            let mut a = g[j][k - 1];
+            let mut t = g[j][k - 6];
+            if i % (4 / w) > 0 {
+                a = Cell { tag: tags[j][i - 1], ..Default::default() };
+            }
+            if i >= 4 / w {
+                t = Cell { tag: tags[j][i - 4 / w], ..Default::default() };
+            }
+            tags[j][i] = if skip || !b && kind == 4 { 2 } else { e.reference(refs[j], a, t)? };
+        }
+    }
+    for j in 0..2 {
+        for i in 0..count {
+            let (pw, ph, mask) = parts[i];
+            let tag = tags[j][i];
+            if mask == 0 {
+                let direct = direct.as_ref().ok_or("missing AVC direct motion")?;
+                for r in 0..h {
+                    for t in 0..w {
+                        let k = base(i) + 6 * r + t;
+                        g[j][k] = direct[j][(k / 6 - 1) * 4 + k % 6 - 1];
+                    }
+                }
+                continue;
+            }
+            for y in (0..h).step_by(ph) {
+                for x in (0..w).step_by(pw) {
+                    let k = base(i) + x + 6 * y;
+                    let n = neighbours(&g[j], k, pw);
+                    let [a, t, c] = n;
+                    let zero = |n: Cell| n.tag == 0 || n.tag == 2 && n.mv == [0; 2];
+                    let mut cell = Cell { tag, ..Default::default() };
+                    if tag >= 2 {
+                        if let Some(pred) = pred {
+                            cell.id = pred.reference(j, tag)?.id;
+                        }
+                        if !(skip && (zero(a) || zero(t))) {
+                            let preferred = match (w, h, i) {
+                                (4, 2, 0) => t,
+                                (4, 2, 1) | (2, 4, 0) => a,
+                                (2, 4, 1) => c,
+                                _ => Cell::default(),
+                            };
+                            cell.mv = predictor(n, tag, preferred);
+                            if !skip {
+                                for d in 0..2 {
+                                    let delta = e.difference(d, a, t)?;
+                                    check(delta.unsigned_abs() <= 65535, "invalid motion difference")?;
+                                    cell.mv[d] = cell.mv[d].wrapping_add(delta as i16);
+                                    cell.diff[d] = delta.unsigned_abs().min(33) as u8;
+                                }
+                            }
+                        }
+                    }
+                    for r in 0..ph {
+                        g[j][k + 6 * r..k + 6 * r + pw].fill(cell);
+                    }
+                }
+            }
+        }
+    }
+    Ok(parts[..count]
+        .iter()
+        .all(|&(x, y, m)| x >= 2 && y >= 2 && (m != 0 || pred.is_some_and(|p| p.direct8))))
+}
+
+pub(super) fn different(a: &Motion, i: usize, b: &Motion, j: usize) -> bool {
+    let equal =
+        |x: Cell, y: Cell| x.id == y.id && x.mv[0].abs_diff(y.mv[0]) < 4 && x.mv[1].abs_diff(y.mv[1]) < 4;
+    !(equal(a[0][i], b[0][j]) && equal(a[1][i], b[1][j])
+        || equal(a[0][i], b[1][j]) && equal(a[1][i], b[0][j]))
 }

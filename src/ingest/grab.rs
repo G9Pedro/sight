@@ -83,7 +83,7 @@ pub(super) fn parse_res_height(res: Option<&str>) -> crate::error::Result<Option
     }
 }
 
-/// Extract the closest sync frame and record its actual presentation timestamp.
+/// Extract the closest frame and record its actual presentation timestamp.
 pub fn run_grab_cli(
     source: &str,
     flags: &crate::json::IndexMap<String, Option<String>>,
@@ -123,9 +123,9 @@ pub fn run_grab_cli(
         return Err(crate::Error::InvalidInput(remote_error(source)));
     }
     let mut movie = Movie::open(Path::new(source)).map_err(|e| format!("sight grab: {source}: {e}"))?;
-    let sync = movie.select(0., movie.duration, usize::MAX)?;
-    if sync.is_empty() {
-        return Err("movie has no sync frames".into());
+    let samples = movie.select(0., movie.duration, usize::MAX)?;
+    if samples.is_empty() {
+        return Err("movie has no frames".into());
     }
     let frames_dir = out_dir.join("frames");
     std::fs::create_dir_all(&frames_dir).map_err(|e| crate::Error::io(&frames_dir, e))?;
@@ -144,17 +144,17 @@ pub fn run_grab_cli(
             warnings.push(format!("requested {ts:.3}s is beyond the movie"));
             continue;
         }
-        let idx = sync.partition_point(|&i| movie.video.samples[i].pts < ts);
-        let sample = sync[idx.saturating_sub(1)..=(idx.min(sync.len() - 1))]
+        let idx = samples.partition_point(|&i| movie.video.samples[i].pts < ts);
+        let sample = samples[idx.saturating_sub(1)..=(idx.min(samples.len() - 1))]
             .iter()
             .copied()
             .min_by(|&a, &b| {
                 (movie.video.samples[a].pts - ts).abs().total_cmp(&(movie.video.samples[b].pts - ts).abs())
             })
-            .ok_or("empty sync sample interval")?;
+            .ok_or("empty video sample interval")?;
         let actual = movie.video.samples[sample].pts;
         if (actual - ts).abs() > 0.0005 {
-            warnings.push(format!("requested {ts:.3}s, closest sync frame is at {actual:.3}s"));
+            warnings.push(format!("requested {ts:.3}s, closest frame is at {actual:.3}s"));
         }
         let img = movie.decode(sample, max_height)?;
         let loaded = analyse_image(&img);

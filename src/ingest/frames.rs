@@ -136,9 +136,14 @@ pub(super) fn video_frames(
         let share = budget as f64 * movie.duration / total;
         let want =
             ((share * 5.0).ceil() as usize).clamp(40, 400).max((share.ceil() as usize).saturating_mul(2));
-        let selection = movie
-            .select_motion(start_s.unwrap_or(0.), end_s.unwrap_or(movie.duration), want)
-            .map_err(|e| format!("{}: {e}", video.display()))?;
+        let start = start_s.unwrap_or(0.);
+        let end = end_s.unwrap_or(movie.duration);
+        let sync_count =
+            movie.video.samples.iter().filter(|s| s.sync && s.pts >= start && s.pts < end).count();
+        // Prefer sync-only oversampling whenever it satisfies the actual budget.
+        let want = if sync_count >= share.ceil() as usize { want.min(sync_count) } else { want };
+        let selection =
+            movie.select_motion(start, end, want).map_err(|e| format!("{}: {e}", video.display()))?;
         if let Some(reason) = selection.fallback {
             warnings.push(format!("video {}: timestamp selection ({reason})", video.display()));
         } else if selection.p_frames != 0 {
@@ -154,7 +159,8 @@ pub(super) fn video_frames(
         // Read once in sample order. IDR pictures have no reference dependency,
         // so reconstruction and scoring can overlap without sharing a seek cursor.
         // Probe the first frame serially to limit simultaneous large rasters.
-        let avc = matches!(&movie.video.codec, b"avc1" | b"avc3");
+        let sync_only = indices.iter().all(|&i| movie.video.samples[i].sync);
+        let avc = sync_only && matches!(&movie.video.codec, b"avc1" | b"avc3");
         let mut batch_size = 1;
         let mut pending = indices.as_slice();
         while !pending.is_empty() {
@@ -211,8 +217,9 @@ pub(super) fn video_frames(
             k += 1;
         }
         warnings.push(format!(
-            "video {stem}: decoded {} sync candidates from {} samples in {}",
+            "video {stem}: decoded {} {} candidates from {} samples in {}",
             c.len(),
+            if sync_only { "sync" } else { "presentation" },
             movie.video.samples.len(),
             video.display()
         ));

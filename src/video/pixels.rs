@@ -18,6 +18,7 @@ pub(super) struct BlockContext {
     pub(super) left: bool,
     pub(super) top: bool,
     pub(super) category: usize,
+    pub(super) intra: bool,
     pub(super) left_mb: Option<Mb>,
     pub(super) top_mb: Option<Mb>,
 }
@@ -25,8 +26,9 @@ pub(super) struct BlockContext {
 use super::{check, Entropy, Mb, R};
 pub(super) struct Plane {
     pub w: usize,
-    pub p: Vec<u8>,
-    pub nz: Vec<usize>,
+    pub p: Vec<u16>,
+    pub depth: usize,
+    pub nz: Vec<u8>,
     pub cache: [[i32; 16]; 4],
 }
 const SCAN: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
@@ -51,12 +53,17 @@ fn transform<const N: usize>(a: &mut [i32], f: impl Fn([i32; N]) -> [i32; N]) {
         }
     }
 }
+// Bound hostile level/QP combinations before the two inverse transform
+// passes. Legal 10-bit residuals are well inside this range.
+fn scaled(value: i64) -> i32 {
+    value.clamp(-(1 << 24), 1 << 24) as i32
+}
 pub(super) fn hadamard(v: &mut [i32; 16], q: i32, chroma: bool) {
     let scale = SCALE[q as usize % 6][0] << (q / 6);
     if chroma {
         transform(&mut v[..4], |[a, b]| [a + b, a - b]);
         for x in &mut v[..4] {
-            *x = ((*x as i64 * scale as i64) >> 1) as i32
+            *x = scaled((*x as i64 * scale as i64) >> 1)
         }
     } else {
         let z = *v;
@@ -65,18 +72,18 @@ pub(super) fn hadamard(v: &mut [i32; 16], q: i32, chroma: bool) {
         }
         transform(v, |[a, b, c, d]| [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d]);
         for x in v {
-            *x = (((*x as i64 * scale as i64) + 2) >> 2) as i32
+            *x = scaled(((*x as i64 * scale as i64) + 2) >> 2)
         }
     }
 }
 impl Plane {
-    pub fn new(w: usize, h: usize) -> Self {
-        Self { w, p: vec![0; w * h], nz: vec![0; w * h / 16], cache: [[0; 16]; 4] }
+    pub fn new(w: usize, h: usize, depth: usize) -> Self {
+        Self { w, depth, p: vec![0; w * h], nz: vec![0; w * h / 16], cache: [[0; 16]; 4] }
     }
     pub fn block(
         &mut self,
         e: &mut Entropy,
-        BlockContext { x, y, left: l, top: t, category: cat, left_mb: a, top_mb: b }: BlockContext,
+        BlockContext { x, y, left: l, top: t, category: cat, intra, left_mb: a, top_mb: b }: BlockContext,
         c: usize,
     ) -> R<[i32; 16]> {
         let pos = y / 4 * (self.w / 4) + x / 4;
@@ -88,27 +95,45 @@ impl Plane {
         };
         let dc = cat == 0 || cat == 3;
         let ctx = if dc {
-            a.is_none_or(|m| m.dc[c]) as usize + 2 * b.is_none_or(|m| m.dc[c]) as usize
+            a.map_or(intra, |m| m.dc[c]) as usize + 2 * b.map_or(intra, |m| m.dc[c]) as usize
         } else {
-            usize::from(left != Some(0)) + 2 * usize::from(top != Some(0))
+            usize::from(left.map_or(intra, |v| v != 0)) + 2 * usize::from(top.map_or(intra, |v| v != 0))
         };
-        let coeff = e.residual(cat, ctx, nc)?;
+        let coeff = e.residual(cat, ctx, nc as usize)?;
         if !dc {
-            self.nz[pos] = coeff.iter().filter(|&&v| v != 0).count()
+            self.nz[pos] = coeff.iter().filter(|&&v| v != 0).count() as u8
         }
         coeff.first_chunk::<16>().copied().ok_or("truncated residual block".into())
     }
     fn apply(&mut self, x: usize, y: usize, n: usize, v: &[i32]) {
         for (i, &d) in v.iter().enumerate() {
             let a = &mut self.p[(y + i / n) * self.w + x + i % n];
-            *a = (*a as i32 + ((d + 32) >> 6)).clamp(0, 255) as u8
+            *a = (*a as i32 + ((d + 32) >> 6)).clamp(0, (1 << self.depth) - 1) as u16
         }
     }
     pub fn add(&mut self, x: usize, y: usize, coeff: [i32; 16], qp: i32, dc: bool) {
+        // With no AC terms the inverse transform adds one constant.
+        // The largest 4x4 multiplier is 29 << 10, so even the decoder's
+        // maximum coefficient magnitude (32768) fits an i32 product.
+        if coeff[1..].iter().all(|&v| v == 0) {
+            let d = if dc { coeff[0] } else { (coeff[0] * SCALE[qp as usize % 6][0]) << (qp / 6) };
+            let delta = (d + 32) >> 6;
+            if delta != 0 {
+                let max = (1 << self.depth) - 1;
+                for j in 0..4 {
+                    let pos = (y + j) * self.w + x;
+                    for p in &mut self.p[pos..pos + 4] {
+                        *p = (*p as i32 + delta).clamp(0, max) as u16;
+                    }
+                }
+            }
+            return;
+        }
+        let levels = SCALE[qp as usize % 6].map(|x| x << (qp / 6));
         let mut v = [0; 16];
         for (i, &j) in SCAN.iter().enumerate() {
-            let scale = SCALE[qp as usize % 6][(j & 1) + ((j >> 2) & 1)];
-            v[j] = if dc && i == 0 { coeff[0] } else { (coeff[i] * scale) << (qp / 6) };
+            let scale = levels[(j & 1) + ((j >> 2) & 1)];
+            v[j] = if dc && i == 0 { coeff[0] } else { (coeff[i] * scale).clamp(-(1 << 24), 1 << 24) };
         }
         transform(&mut v, |[a, b, c, d]| {
             let (p, r, s, t) = (a + c, a - c, (b >> 1) - d, b + (d >> 1));
@@ -134,7 +159,7 @@ impl Plane {
         let mut v = [0; 64];
         for (i, &j) in ZZ.iter().enumerate() {
             let scale = S[qp as usize % 6][IDX[j % 4 + 4 * ((j / 8) % 4)]];
-            v[j] = (((coeff[i] * scale) << (qp / 6)) + 2) >> 2;
+            v[j] = scaled((((coeff[i] as i64 * scale as i64) << (qp / 6)) + 2) >> 2);
         }
         transform(&mut v, |[a, b, c, d, e, f, g, h]| {
             let (a0, a2, a4, a6) = (a + e, a - e, (c >> 1) - g, c + (g >> 1));
@@ -168,7 +193,22 @@ impl Plane {
             "unavailable AVC prediction neighbour",
         )?;
         let base = y * self.w + x;
-        let mut line = [128i32; 65];
+        // Unfiltered vertical and horizontal modes can copy their source
+        // directly. Intra8x8 must still smooth its neighbours first.
+        if !eight && mode <= 1 {
+            for j in 0..n {
+                let at = base + j * self.w;
+                if mode == 0 {
+                    self.p.copy_within(base - self.w..base - self.w + n, at);
+                } else {
+                    let value = self.p[at - 1];
+                    self.p[at..at + n].fill(value);
+                }
+            }
+            return Ok(());
+        }
+        let neutral = 1i32 << (self.depth - 1);
+        let mut line = [neutral; 65];
         let mid = 24;
         if tl {
             line[mid] = self.p[base - self.w - 1] as i32
@@ -229,9 +269,17 @@ impl Plane {
             if count > 0 {
                 (sum + count as i32 / 2) / count as i32
             } else {
-                128
+                neutral
             }
         };
+        if mode == 2 && !(n == 8 && big) {
+            let value = avg(0, 0) as u16;
+            for j in 0..n {
+                let at = base + j * self.w;
+                self.p[at..at + n].fill(value);
+            }
+            return Ok(());
+        }
         let mut dc = [avg(0, 0); 4];
         if n == 8 && big {
             dc = [dc[0], avg(4, 0), avg(0, 4), avg(4, 4)]
@@ -274,7 +322,7 @@ impl Plane {
                         }
                     }
                 };
-                self.p[base + j * self.w + i] = value.clamp(0, 255) as u8;
+                self.p[base + j * self.w + i] = value.clamp(0, (1 << self.depth) - 1) as u16;
             }
         }
         Ok(())
@@ -286,7 +334,7 @@ impl Plane {
     pub fn edge(
         &mut self,
         EdgeSpan { base, stride: d, along, length: n }: EdgeSpan,
-        strong: bool,
+        strengths: [usize; 4],
         q: i32,
         off: [i32; 2],
     ) {
@@ -298,17 +346,32 @@ impl Plane {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
             9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
         ];
-        const CLIP: [i32; 52] = [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
-            3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25,
+        const CLIP: [[i32; 52]; 3] = [
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+            ],
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
+            ],
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
+                3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25,
+            ],
         ];
         let ia = (q + off[0]).clamp(0, 51) as usize;
-        let alpha = ALPHA[ia];
-        let beta = BETA[(q + off[1]).clamp(0, 51) as usize];
+        let scale = 1 << (self.depth - 8);
+        let alpha = ALPHA[ia] * scale;
+        let beta = BETA[(q + off[1]).clamp(0, 51) as usize] * scale;
         if alpha == 0 || beta == 0 {
             return;
         }
         for j in 0..n {
+            let bs = strengths[j * 4 / n];
+            if bs == 0 {
+                continue;
+            }
             let pos = base + j * along;
             let [p3, p2, p1, p0, q0, q1, q2, q3] =
                 std::array::from_fn(|i| self.p[pos - 4 * d + i * d] as i32);
@@ -318,36 +381,77 @@ impl Plane {
             }
             let ap = n == 16 && (p2 - p0).abs() < beta;
             let aq = n == 16 && (q2 - q0).abs() < beta;
-            if strong {
+            if bs == 4 {
                 let near = gap < (alpha >> 2) + 2;
                 if near && ap {
-                    self.p[pos - d] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-                    self.p[pos - 2 * d] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
-                    self.p[pos - 3 * d] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+                    self.p[pos - d] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u16;
+                    self.p[pos - 2 * d] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u16;
+                    self.p[pos - 3 * d] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u16;
                 } else {
-                    self.p[pos - d] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8
+                    self.p[pos - d] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16
                 }
                 if near && aq {
-                    self.p[pos] = ((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3) as u8;
-                    self.p[pos + d] = ((q2 + q1 + q0 + p0 + 2) >> 2) as u8;
-                    self.p[pos + 2 * d] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+                    self.p[pos] = ((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3) as u16;
+                    self.p[pos + d] = ((q2 + q1 + q0 + p0 + 2) >> 2) as u16;
+                    self.p[pos + 2 * d] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u16;
                 } else {
-                    self.p[pos] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8
+                    self.p[pos] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16
                 }
             } else {
-                let c = CLIP[ia];
+                let c = CLIP[bs - 1][ia] * scale;
                 let tc = c + if n == 8 { 1 } else { ap as i32 + aq as i32 };
                 let delta = ((4 * (q0 - p0) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
-                self.p[pos - d] = (p0 + delta).clamp(0, 255) as u8;
-                self.p[pos] = (q0 - delta).clamp(0, 255) as u8;
+                self.p[pos - d] = (p0 + delta).clamp(0, (1 << self.depth) - 1) as u16;
+                self.p[pos] = (q0 - delta).clamp(0, (1 << self.depth) - 1) as u16;
                 let midpoint = (p0 + q0 + 1) >> 1;
                 if ap {
-                    self.p[pos - 2 * d] = (p1 + ((p2 + midpoint - 2 * p1) >> 1).clamp(-c, c)) as u8
+                    self.p[pos - 2 * d] = (p1 + ((p2 + midpoint - 2 * p1) >> 1).clamp(-c, c)) as u16
                 }
                 if aq {
-                    self.p[pos + d] = (q1 + ((q2 + midpoint - 2 * q1) >> 1).clamp(-c, c)) as u8
+                    self.p[pos + d] = (q1 + ((q2 + midpoint - 2 * q1) >> 1).clamp(-c, c)) as u16
                 }
             }
+        }
+    }
+}
+
+// 8.4.2.2. Edge extension is applied before the six-tap filter. Keep the
+// intermediate horizontal results unrounded for the diagonal half sample.
+impl Plane {
+    #[inline]
+    fn get(&self, x: i32, y: i32) -> i32 {
+        let x = x.clamp(0, self.w as i32 - 1) as usize;
+        let y = y.clamp(0, (self.p.len() / self.w) as i32 - 1) as usize;
+        self.p[y * self.w + x] as i32
+    }
+    pub fn chroma(&self, a: i32, b: i32) -> i32 {
+        let (x, y, dx, dy) = (a >> 3, b >> 3, a & 7, b & 7);
+        let line = |y| (8 - dx) * self.get(x, y) + dx * self.get(x + 1, y);
+        ((8 - dy) * line(y) + dy * line(y + 1) + 32) >> 6
+    }
+    pub fn qpel(&self, a: i32, b: i32) -> i32 {
+        let (x, y, dx, dy) = (a >> 2, b >> 2, a & 3, b & 3);
+        if dx == 0 && dy == 0 {
+            return self.get(x, y);
+        }
+        let clip = |z: i32| z.clamp(0, (1 << self.depth) - 1);
+        fn filter(f: impl Fn(i32) -> i32) -> i32 {
+            f(-2) + f(3) - 5 * (f(-1) + f(2)) + 20 * (f(0) + f(1))
+        }
+        let row = |y| filter(|i| self.get(x + i, y));
+        let h = || clip((row(y + (dy >> 1)) + 16) >> 5);
+        let v = || clip((filter(|j| self.get(x + (dx >> 1), y + j)) + 16) >> 5);
+        let d = || clip((filter(|j| row(y + j)) + 512) >> 10);
+        let avg = |u, v| (u + v + 1) >> 1;
+        match (dx, dy) {
+            (2, 0) => h(),
+            (0, 2) => v(),
+            (2, 2) => d(),
+            (_, 0) => avg(h(), self.get(x + (dx >> 1), y)),
+            (0, _) => avg(v(), self.get(x, y + (dy >> 1))),
+            (2, _) => avg(d(), h()),
+            (_, 2) => avg(d(), v()),
+            _ => avg(h(), v()),
         }
     }
 }

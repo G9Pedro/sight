@@ -93,7 +93,18 @@ pub struct Track {
     pub config: Vec<u8>,
     pub rotation: u16,
 }
+// The container's sample order is decode order. Edits can hide reference
+// pictures, and composition offsets can reorder them before presentation.
+#[derive(Default)]
+struct AvcSeek {
+    decoder: Option<avc::Decoder>,
+    next: usize,
+    pending: Vec<(usize, Yuv420)>,
+}
 pub struct Movie<T> {
+    coded: Vec<Sample>,
+    presentation: Vec<usize>,
+    seek: AvcSeek,
     source: T,
     pub video: Track,
     pub metadata: Vec<Track>,
@@ -152,7 +163,13 @@ fn rotation(t: &[u8]) -> R<u16> {
         _ => Err("unsupported video display matrix".into()),
     }
 }
-fn track(t: &[u8], movie: f64, ranges: &[(u64, u64)], remaining: &mut usize) -> R<Option<(bool, Track)>> {
+struct IndexedTrack {
+    video: bool,
+    track: Track,
+    start: f64,
+    end: f64,
+}
+fn track(t: &[u8], movie: f64, ranges: &[(u64, u64)], remaining: &mut usize) -> R<Option<IndexedTrack>> {
     let m = get(t, b"mdia")?;
     let handler = bytes::<4>(get(m, b"hdlr")?, 8)?;
     let video = &handler == b"vide";
@@ -199,7 +216,7 @@ fn track(t: &[u8], movie: f64, ranges: &[(u64, u64)], remaining: &mut usize) -> 
             samples.push(Sample {
                 offset: 0,
                 size: 0,
-                pts: tick as f64 / time + shift,
+                pts: tick as f64,
                 duration: dt as f64 / time,
                 sync: ss.is_none(),
             });
@@ -216,7 +233,7 @@ fn track(t: &[u8], movie: f64, ranges: &[(u64, u64)], remaining: &mut usize) -> 
             let d = num(r, 4)?;
             let offset = if c[0] == 1 { d as i32 as f64 } else { d as f64 };
             for x in &mut samples[i..i + count] {
-                x.pts += offset / time
+                x.pts += offset
             }
             i += count;
         }
@@ -267,17 +284,15 @@ fn track(t: &[u8], movie: f64, ranges: &[(u64, u64)], remaining: &mut usize) -> 
         }
     }
     check(i == n && runs.next().is_none(), "incomplete chunk mapping")?;
-    samples.retain(|x| x.pts + 1e-9 >= start && x.pts < end - 1e-9);
     for sample in &mut samples {
-        if sample.pts < start {
-            sample.pts = start
-        }
-        if video {
-            sample.duration = sample.duration.min(end - sample.pts)
-        }
+        sample.pts = (sample.pts + shift * time) / time;
     }
-    samples.sort_by(|a, b| a.pts.total_cmp(&b.pts));
-    Ok(Some((video, Track { codec, config, samples, rotation: if video { rotation(t)? } else { 0 } })))
+    Ok(Some(IndexedTrack {
+        video,
+        start,
+        end,
+        track: Track { codec, config, samples, rotation: if video { rotation(t)? } else { 0 } },
+    }))
 }
 impl Movie<File> {
     pub fn open(path: &Path) -> R<Self> {
@@ -335,43 +350,75 @@ impl<T: Read + Seek> Movie<T> {
         };
         for (k, t) in boxes(&moov)? {
             if &k == b"trak" {
-                if let Some((v, mut tr)) = track(t, movie, &ranges, &mut remaining)? {
+                if let Some(IndexedTrack { video: v, track: mut tr, start, end }) =
+                    track(t, movie, &ranges, &mut remaining)?
+                {
                     if let Some(index) = &mut indexed {
                         fragments::attach(t, &mut tr, index)?;
                     }
                     if !v {
+                        tr.samples.retain(|s| s.pts + 1e-9 >= start && s.pts < end - 1e-9);
+                        for sample in &mut tr.samples {
+                            sample.pts = sample.pts.max(start);
+                        }
+                        tr.samples.sort_by(|a, b| a.pts.total_cmp(&b.pts));
                         metadata.push(tr)
                     } else if video.is_none() {
-                        video = Some(tr)
+                        video = Some((tr, start, end))
                     }
                 }
             }
         }
-        let video = video.ok_or("no video track")?;
+        let (mut video, start, end) = video.ok_or("no video track")?;
+        let coded = std::mem::take(&mut video.samples);
+        // Decode hidden preroll and postroll when visible samples reference them.
+        let mut presentation: Vec<_> =
+            (0..coded.len()).filter(|&i| coded[i].pts + 1e-9 >= start && coded[i].pts < end - 1e-9).collect();
+        presentation.sort_by(|&a, &b| coded[a].pts.total_cmp(&coded[b].pts));
+        video.samples = presentation
+            .iter()
+            .map(|&i| {
+                let mut sample = coded[i].clone();
+                sample.pts = sample.pts.max(start);
+                sample.duration = sample.duration.min(end - sample.pts);
+                sample
+            })
+            .collect();
         let duration = video.samples.iter().map(|x| x.pts + x.duration).fold(0., f64::max);
         check(duration > 0., "empty video track")?;
-        Ok(Self { source, video, metadata, duration })
+        Ok(Self { source, video, metadata, duration, coded, presentation, seek: AvcSeek::default() })
     }
     pub fn sample_data(&mut self, s: &Sample) -> R<Vec<u8>> {
         read_at(&mut self.source, s.offset, s.size)
     }
     pub fn select(&self, start: f64, end: f64, want: usize) -> R<Vec<usize>> {
+        self.select_samples(start, end, want, true)
+    }
+    fn select_samples(&self, start: f64, end: f64, want: usize, inter: bool) -> R<Vec<usize>> {
         check(
             start.is_finite() && end.is_finite() && start >= 0. && start < end && want > 0,
             "invalid video interval or budget",
         )?;
         let samples = &self.video.samples;
-        let ids: Vec<_> = samples
+        let mut ids: Vec<_> = samples
             .iter()
             .enumerate()
             .filter(|(_, s)| s.sync && s.pts >= start && s.pts < end)
             .map(|(i, _)| i)
             .collect();
-        check(!ids.is_empty(), "no sync frames in interval")?;
+        if inter && ids.len() < want && matches!(&self.video.codec, b"avc1" | b"avc3") {
+            ids = samples
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.pts >= start && s.pts < end)
+                .map(|(i, _)| i)
+                .collect();
+        }
+        check(!ids.is_empty() || !inter, "no video frames in interval")?;
         if ids.len() <= want {
             return Ok(ids);
         }
-        // Anchor each time target to a distinct sync sample, preferring larger
+        // Anchor each time target to a distinct sample, preferring larger
         // access units only as a tie-breaker. Byte count is not a blur estimate.
         let mut out = Vec::with_capacity(want);
         let mut lo = 0;
@@ -389,26 +436,67 @@ impl<T: Read + Seek> Movie<T> {
                     let b = &samples[ids[b]];
                     (a.pts - target).abs().total_cmp(&(b.pts - target).abs()).then(b.size.cmp(&a.size))
                 })
-                .ok_or("empty sync sample interval")?;
+                .ok_or("empty video sample interval")?;
             out.push(ids[best]);
             lo = best + 1;
         }
         Ok(out)
     }
+    fn decode_range(&self, index: usize) -> R<std::ops::RangeInclusive<usize>> {
+        let target = *self.presentation.get(index).ok_or("video sample index")?;
+        let start = self.coded[..=target].iter().rposition(|s| s.sync).ok_or("no preceding sync sample")?;
+        Ok(start..=target)
+    }
     pub fn decode_yuv(&mut self, index: usize) -> R<Yuv420> {
         check(matches!(&self.video.codec, b"avc1" | b"avc3"), "expected AVC video")?;
-        let s = self.video.samples.get(index).ok_or("video sample index")?.clone();
-        check(s.sync, "inter-frame decode unsupported")?;
-        let data = self.sample_data(&s)?;
-        avc::decode(&self.video.config, &data)
+        let range = self.decode_range(index)?;
+        let target = *range.end();
+        if self.coded[target].sync {
+            let sample = &self.coded[target];
+            return avc::decode(&self.video.config, &read_at(&mut self.source, sample.offset, sample.size)?);
+        }
+        // A reference needed before its presentation time may already have
+        // been decoded while seeking to a B picture. Keep at most one DPB
+        // worth of reordered output. A backward seek restarts at the sync.
+        if let Some(i) = self.seek.pending.iter().position(|(idx, _)| *idx == target) {
+            return Ok(self.seek.pending.swap_remove(i).1);
+        }
+        let mut state = std::mem::take(&mut self.seek);
+        if !range.contains(&state.next) || state.decoder.is_none() {
+            state = AvcSeek {
+                decoder: Some(avc::Decoder::new(&self.video.config)?),
+                next: *range.start(),
+                pending: vec![],
+            };
+        }
+        let decoder = state.decoder.as_mut().ok_or("missing AVC decoder")?;
+        let pts = self.coded[target].pts;
+        state.pending.retain(|(d, _)| self.coded[*d].pts > pts);
+        for d in state.next..=target {
+            let sample = &self.coded[d];
+            let data = read_at(&mut self.source, sample.offset, sample.size)?;
+            let export = d == target || sample.pts > pts && state.pending.len() < 16;
+            if let Some(yuv) =
+                decoder.decode(&data, export, true).map_err(|e| e.context(format!("AVC sample {d}")))?
+            {
+                if d == target {
+                    state.next = d + 1;
+                    self.seek = state;
+                    return Ok(yuv);
+                }
+                state.pending.push((d, yuv));
+            }
+        }
+        Err("missing AVC output".into())
     }
     pub fn decode(&mut self, index: usize, max_height: Option<u32>) -> R<Img> {
-        let s = self.video.samples.get(index).ok_or("video sample index")?.clone();
-        check(s.sync, "inter-frame decode unsupported")?;
-        let data = self.sample_data(&s)?;
         let img = match &self.video.codec {
-            b"avc1" | b"avc3" => avc::decode(&self.video.config, &data)?.rgb(),
-            b"jpeg" | b"png " => crate::codec::decode(&data, false)?.0,
+            b"avc1" | b"avc3" => self.decode_yuv(index)?.rgb(),
+            b"jpeg" | b"png " => {
+                let s = self.video.samples.get(index).ok_or("video sample index")?.clone();
+                check(s.sync, "inter-frame decode unsupported")?;
+                crate::codec::decode(&self.sample_data(&s)?, false)?.0
+            }
             other => {
                 return Err(crate::Error::Format(format!(
                     "unsupported video codec {}",
