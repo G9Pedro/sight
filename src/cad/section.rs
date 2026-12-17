@@ -3,7 +3,7 @@ use super::outline::simplify_open;
 use super::{BoxPrim, CylinderPrim, PlanePrim, Polyline, Primitive, Section, SpherePrim};
 use crate::auto_types::DensePoint;
 use crate::geom::{add, cross, dot, norm, sub, unit, V2, V3};
-use rayon::prelude::*;
+use crate::scheduler::prelude::*;
 use std::collections::HashMap;
 
 pub struct Cut {
@@ -12,11 +12,18 @@ pub struct Cut {
     pub normal: V3,
 }
 
-pub fn parse_cut(spec: &str, up: Option<(&V3, &V3)>) -> Result<Cut, String> {
-    let (axis, value) = spec.split_once('=').ok_or_else(|| format!("--section \"{spec}\": write axis=value, e.g. z=1.5"))?;
+pub fn parse_cut(spec: &str, up: Option<(&V3, &V3)>) -> crate::error::Result<Cut> {
+    let (axis, value) =
+        spec.split_once('=').ok_or_else(|| format!("--section \"{spec}\": write axis=value, e.g. z=1.5"))?;
     let numbers: Result<Vec<f64>, _> = value.split(',').map(|v| v.trim().parse::<f64>()).collect();
     let numbers = numbers.map_err(|_| format!("--section \"{spec}\": \"{value}\" is not a number"))?;
-    let one = || if numbers.len() == 1 && numbers[0].is_finite() { Ok(numbers[0]) } else { Err(format!("--section \"{spec}\": give one value")) };
+    let one = || {
+        if numbers.len() == 1 && numbers[0].is_finite() {
+            Ok(numbers[0])
+        } else {
+            Err(format!("--section \"{spec}\": give one value"))
+        }
+    };
     let label = spec.to_string();
     match axis.trim() {
         "x" => Ok(Cut { label, point: [one()?, 0., 0.], normal: [1., 0., 0.] }),
@@ -27,14 +34,19 @@ pub fn parse_cut(spec: &str, up: Option<(&V3, &V3)>) -> Result<Cut, String> {
             Ok(Cut { label, point: add(origin, normal, one()?), normal: *normal })
         }
         "n" => {
-            if numbers.len() != 4 || numbers.iter().any(|v| !v.is_finite()) || norm(&[numbers[0], numbers[1], numbers[2]]) < 1e-9 {
-                return Err(format!("--section \"{spec}\": give n=nx,ny,nz,d"));
+            if numbers.len() != 4
+                || numbers.iter().any(|v| !v.is_finite())
+                || norm(&[numbers[0], numbers[1], numbers[2]]) < 1e-9
+            {
+                return Err(crate::Error::InvalidInput(format!("--section \"{spec}\": give n=nx,ny,nz,d")));
             }
             let len = norm(&[numbers[0], numbers[1], numbers[2]]);
             let normal = [numbers[0] / len, numbers[1] / len, numbers[2] / len];
             Ok(Cut { label, point: add(&[0.; 3], &normal, numbers[3] / len), normal })
         }
-        other => Err(format!("--section \"{spec}\": unknown axis \"{other}\" (x, y, z, up or n)")),
+        other => Err(crate::Error::InvalidInput(format!(
+            "--section \"{spec}\": unknown axis \"{other}\" (x, y, z, up or n)"
+        ))),
     }
 }
 
@@ -63,9 +75,17 @@ fn centroids(points: &[V2], cell: f64, min_count: usize) -> Vec<V2> {
     keys.iter().map(|k| [sums[k].0 / sums[k].2 as f64, sums[k].1 / sums[k].2 as f64]).collect()
 }
 
-fn near<'a>(grid: &'a HashMap<(i64, i64), Vec<u32>>, p: &V2, cell: f64, reach: i64) -> impl Iterator<Item = u32> + 'a {
+fn near<'a>(
+    grid: &'a HashMap<(i64, i64), Vec<u32>>,
+    p: &V2,
+    cell: f64,
+    reach: i64,
+) -> impl Iterator<Item = u32> + 'a {
     let c = cell_of(p, cell);
-    (-reach..=reach).flat_map(move |dx| (-reach..=reach).filter_map(move |dy| grid.get(&(c.0 + dx, c.1 + dy)))).flatten().copied()
+    (-reach..=reach)
+        .flat_map(move |dx| (-reach..=reach).filter_map(move |dy| grid.get(&(c.0 + dx, c.1 + dy))))
+        .flatten()
+        .copied()
 }
 
 fn thin(points: &[V2], cell: f64) -> Vec<V2> {
@@ -112,7 +132,14 @@ fn chain(nodes: &[V2], cell: f64) -> Vec<(Vec<V2>, bool)> {
     let grid = bin(nodes, cell);
     let reach = 2.3 * cell;
     let mut used = vec![false; nodes.len()];
-    let degree: Vec<usize> = nodes.iter().map(|p| near(&grid, p, cell, 3).filter(|j| (nodes[*j as usize][0] - p[0]).hypot(nodes[*j as usize][1] - p[1]) <= reach).count()).collect();
+    let degree: Vec<usize> = nodes
+        .iter()
+        .map(|p| {
+            near(&grid, p, cell, 3)
+                .filter(|j| (nodes[*j as usize][0] - p[0]).hypot(nodes[*j as usize][1] - p[1]) <= reach)
+                .count()
+        })
+        .collect();
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by_key(|i| degree[*i]);
     let step = |from: usize, dir: Option<V2>, used: &[bool]| -> Option<usize> {
@@ -133,7 +160,7 @@ fn chain(nodes: &[V2], cell: f64) -> Vec<(Vec<V2>, bool)> {
                 continue;
             }
             let cost = len / cell + 1.5 * (1. - turn);
-            if best.map_or(true, |b| cost < b.0) {
+            if best.is_none_or(|b| cost < b.0) {
                 best = Some((cost, j));
             }
         }
@@ -187,7 +214,14 @@ fn chain(nodes: &[V2], cell: f64) -> Vec<(Vec<V2>, bool)> {
     lines
 }
 
-pub fn cut_cloud(points: &[DensePoint], cut: &Cut, u: &V3, v: &V3, cell: f64, half_thickness: f64) -> Vec<(Vec<V2>, bool)> {
+pub fn cut_cloud(
+    points: &[DensePoint],
+    cut: &Cut,
+    u: &V3,
+    v: &V3,
+    cell: f64,
+    half_thickness: f64,
+) -> Vec<(Vec<V2>, bool)> {
     let flat: Vec<V2> = points
         .par_iter()
         .filter_map(|p| {
@@ -241,7 +275,10 @@ fn plane_cut(pl: &PlanePrim, cut: &Cut) -> Vec<(Vec<V3>, bool)> {
         }
     }
     hits.sort_unstable_by(f64::total_cmp);
-    hits.chunks_exact(2).filter(|c| c[1] - c[0] > 1e-9).map(|c| (vec![add(&origin, &dir, c[0]), add(&origin, &dir, c[1])], false)).collect()
+    hits.chunks_exact(2)
+        .filter(|c| c[1] - c[0] > 1e-9)
+        .map(|c| (vec![add(&origin, &dir, c[0]), add(&origin, &dir, c[1])], false))
+        .collect()
 }
 
 fn cylinder_cut(c: &CylinderPrim, cut: &Cut) -> Vec<(Vec<V3>, bool)> {
@@ -258,7 +295,11 @@ fn cylinder_cut(c: &CylinderPrim, cut: &Cut) -> Vec<(Vec<V3>, bool)> {
         let foot = |angle: f64| add(&add(&c.base, &e1, c.radius * angle.cos()), &e2, c.radius * angle.sin());
         let (a, b) = (foot(phase + open), foot(phase - open));
         let (a2, b2) = (add(&a, &c.axis, c.height), add(&b, &c.axis, c.height));
-        return if c.solid { vec![(vec![a, a2, b2, b], true)] } else { vec![(vec![a, a2], false), (vec![b, b2], false)] };
+        return if c.solid {
+            vec![(vec![a, a2, b2, b], true)]
+        } else {
+            vec![(vec![a, a2], false), (vec![b, b2], false)]
+        };
     }
     let steps = 144;
     let height_at = |i: usize| {
@@ -305,7 +346,13 @@ fn sphere_cut(s: &SpherePrim, cut: &Cut, u: &V3, v: &V3) -> Vec<(Vec<V3>, bool)>
     }
     let r = (s.radius * s.radius - delta * delta).sqrt();
     let centre = add(&s.center, &cut.normal, -delta);
-    vec![((0..96).map(|i| i as f64 / 96. * std::f64::consts::TAU).map(|a| add(&add(&centre, u, r * a.cos()), v, r * a.sin())).collect(), true)]
+    vec![(
+        (0..96)
+            .map(|i| i as f64 / 96. * std::f64::consts::TAU)
+            .map(|a| add(&add(&centre, u, r * a.cos()), v, r * a.sin()))
+            .collect(),
+        true,
+    )]
 }
 
 fn box_cut(b: &BoxPrim, cut: &Cut, u: &V3, v: &V3) -> Vec<(Vec<V3>, bool)> {
@@ -341,11 +388,24 @@ fn box_cut(b: &BoxPrim, cut: &Cut, u: &V3, v: &V3) -> Vec<(Vec<V3>, bool)> {
     vec![(hits, true)]
 }
 
-pub fn section(index: usize, cut: &Cut, points: &[DensePoint], primitives: &[Primitive], cell: f64, half_thickness: f64) -> Section {
+pub fn section(
+    index: usize,
+    cut: &Cut,
+    points: &[DensePoint],
+    primitives: &[Primitive],
+    cell: f64,
+    half_thickness: f64,
+) -> Section {
     let (u, v) = frame(&cut.normal);
     let mut polylines = vec![];
     for (line, closed) in cut_cloud(points, cut, &u, &v, cell, half_thickness) {
-        polylines.push(Polyline { source: "cloud".into(), primitive: None, closed, points: line.iter().map(|p| lift(cut, &u, &v, p)).collect(), uv: line });
+        polylines.push(Polyline {
+            source: "cloud".into(),
+            primitive: None,
+            closed,
+            points: line.iter().map(|p| lift(cut, &u, &v, p)).collect(),
+            uv: line,
+        });
     }
     for prim in primitives {
         let (id, lines) = match prim {
@@ -356,9 +416,25 @@ pub fn section(index: usize, cut: &Cut, points: &[DensePoint], primitives: &[Pri
             Primitive::Box(b) => (&b.id, box_cut(b, cut, &u, &v)),
         };
         for (line, closed) in lines {
-            let uv = line.iter().map(|p| [dot(&sub(p, &cut.point), &u), dot(&sub(p, &cut.point), &v)]).collect();
-            polylines.push(Polyline { source: "model".into(), primitive: Some(id.clone()), closed, points: line, uv });
+            let uv =
+                line.iter().map(|p| [dot(&sub(p, &cut.point), &u), dot(&sub(p, &cut.point), &v)]).collect();
+            polylines.push(Polyline {
+                source: "model".into(),
+                primitive: Some(id.clone()),
+                closed,
+                points: line,
+                uv,
+            });
         }
     }
-    Section { id: format!("section-{}", index + 1), label: cut.label.clone(), point: cut.point, normal: cut.normal, u, v, thickness: 2. * half_thickness, polylines }
+    Section {
+        id: format!("section-{}", index + 1),
+        label: cut.label.clone(),
+        point: cut.point,
+        normal: cut.normal,
+        u,
+        v,
+        thickness: 2. * half_thickness,
+        polylines,
+    }
 }

@@ -1,6 +1,6 @@
 use super::metrics::{icp, quantile_sorted, spread_stats, thin, umeyama, KdTree, Sim};
 use crate::geom::{norm, sub, V3};
-use serde_json::{json, Map, Value};
+use crate::json::{json, Map, Value};
 use std::collections::HashMap;
 
 pub struct Half {
@@ -11,7 +11,9 @@ pub struct Half {
 fn path_at(path: &HashMap<usize, V3>, j: usize) -> Option<V3> {
     let (a, b) = (path.get(&j.checked_sub(1)?)?, path.get(&(j + 1))?);
     match (j.checked_sub(3).and_then(|i| path.get(&i)), path.get(&(j + 3))) {
-        (Some(p0), Some(p3)) => Some(std::array::from_fn(|k| (-p0[k] + 9.0 * a[k] + 9.0 * b[k] - p3[k]) / 16.0)),
+        (Some(p0), Some(p3)) => {
+            Some(std::array::from_fn(|k| (-p0[k] + 9.0 * a[k] + 9.0 * b[k] - p3[k]) / 16.0))
+        }
         _ => Some(std::array::from_fn(|k| 0.5 * (a[k] + b[k]))),
     }
 }
@@ -28,11 +30,17 @@ fn put(m: &mut Map<String, Value>, k: &str, v: f64) {
     m.insert(k.into(), if v.is_finite() { json!(v) } else { Value::Null });
 }
 
-pub fn score_halves(a: &Half, b: &Half, focal_px: f64, thresholds_px: &[f64]) -> Result<Map<String, Value>, String> {
+pub fn score_halves(
+    a: &Half,
+    b: &Half,
+    focal_px: f64,
+    thresholds_px: &[f64],
+) -> crate::error::Result<Map<String, Value>> {
     let path: HashMap<usize, V3> = a.cams.iter().cloned().collect();
-    let (src, dst): (Vec<V3>, Vec<V3>) = b.cams.iter().filter_map(|(j, c)| path_at(&path, *j).map(|p| (*c, p))).unzip();
+    let (src, dst): (Vec<V3>, Vec<V3>) =
+        b.cams.iter().filter_map(|(j, c)| path_at(&path, *j).map(|p| (*c, p))).unzip();
     if src.len() < 4 {
-        return Err(format!("only {} cameras of one half fall between registered cameras of the other: the halves cannot be aligned", src.len()));
+        return Err(crate::Error::InvalidInput(format!("only {} cameras of one half fall between registered cameras of the other: the halves cannot be aligned", src.len())));
     }
     if a.cloud.len() < 100 || b.cloud.len() < 100 {
         return Err("a half has no dense cloud to compare".into());
@@ -54,7 +62,8 @@ pub fn score_halves(a: &Half, b: &Half, focal_px: f64, thresholds_px: &[f64]) ->
         .cams
         .iter()
         .map(|(_, c)| {
-            let mut d: Vec<f64> = look.iter().map(|p| norm(&sub(&[p[0] as f64, p[1] as f64, p[2] as f64], c))).collect();
+            let mut d: Vec<f64> =
+                look.iter().map(|p| norm(&sub(&[p[0] as f64, p[1] as f64, p[2] as f64], c))).collect();
             d.sort_by(|x, y| x.total_cmp(y));
             quantile_sorted(&d, 0.5)
         })
@@ -97,19 +106,33 @@ mod tests {
         let samples = sc.surface_samples(0.12);
         let frame_b = Sim { s: 2.3, r: rodrigues(&[0.5, -0.2, 1.9]), t: [-7.0, 3.0, 11.0] };
         let inv = |p: &V3| -> V3 {
-            let d = [(p[0] - frame_b.t[0]) / frame_b.s, (p[1] - frame_b.t[1]) / frame_b.s, (p[2] - frame_b.t[2]) / frame_b.s];
+            let d = [
+                (p[0] - frame_b.t[0]) / frame_b.s,
+                (p[1] - frame_b.t[1]) / frame_b.s,
+                (p[2] - frame_b.t[2]) / frame_b.s,
+            ];
             crate::geom::mv3(&crate::geom::tr3(&frame_b.r), &d)
         };
         let half = |parity: usize, noise: f64, own_frame: bool| {
             let mut rng = Rng::new(40 + parity as u64);
             let fix = |p: V3| if own_frame { inv(&p) } else { p };
-            let cams = sc.cams.iter().enumerate().filter(|(i, _)| i % 2 == parity).map(|(i, c)| (i, fix(c.center))).collect();
+            let cams = sc
+                .cams
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == parity)
+                .map(|(i, c)| (i, fix(c.center)))
+                .collect();
             let cloud = samples
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| i % 2 == parity)
                 .map(|(_, s)| {
-                    let p = fix([s.p[0] as f64 + noise * rng.gauss(), s.p[1] as f64 + noise * rng.gauss(), s.p[2] as f64 + noise * rng.gauss()]);
+                    let p = fix([
+                        s.p[0] as f64 + noise * rng.gauss(),
+                        s.p[1] as f64 + noise * rng.gauss(),
+                        s.p[2] as f64 + noise * rng.gauss(),
+                    ]);
                     [p[0] as f32, p[1] as f32, p[2] as f32]
                 })
                 .collect();
@@ -118,7 +141,11 @@ mod tests {
         let focal = sc.intr.f * 1920.0 / 320.0;
         let clean = score_halves(&half(0, 0.0, false), &half(1, 0.0, true), focal, &[2.0, 5.0]).unwrap();
         let get = |m: &Map<String, Value>, k: &str| m[k].as_f64().unwrap();
-        assert!((get(&clean, "halvesScaleRatio") - 2.3).abs() < 0.01, "scale {}", get(&clean, "halvesScaleRatio"));
+        assert!(
+            (get(&clean, "halvesScaleRatio") - 2.3).abs() < 0.01,
+            "scale {}",
+            get(&clean, "halvesScaleRatio")
+        );
         assert!(get(&clean, "pathResidualPermille") < 5.0, "path {}", get(&clean, "pathResidualPermille"));
         assert!(get(&clean, "mutualCompleteness@5px") > 0.9);
         let noisy = score_halves(&half(0, 0.0, false), &half(1, 0.3, true), focal, &[2.0, 5.0]).unwrap();

@@ -1,6 +1,6 @@
 use crate::auto_types::DensePoint;
 use crate::geom::{add, dot, norm, sub, unit, V3};
-use rayon::prelude::*;
+use crate::scheduler::prelude::*;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
@@ -65,6 +65,9 @@ impl Work {
     pub fn len(&self) -> usize {
         self.p.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.p.is_empty()
+    }
     pub fn find(&self, c: [i32; 3]) -> Option<u32> {
         if !in_grid(c) {
             return None;
@@ -87,23 +90,27 @@ pub fn eig3(m: [[f64; 3]; 3]) -> ([f64; 3], [V3; 3]) {
                 continue;
             }
             let theta = (a[q][q] - a[p][p]) / (2. * a[p][q]);
-            let t = if theta == 0. { 1. } else { theta.signum() / (theta.abs() + (theta * theta + 1.).sqrt()) };
+            let t =
+                if theta == 0. { 1. } else { theta.signum() / (theta.abs() + (theta * theta + 1.).sqrt()) };
             let c = 1. / (t * t + 1.).sqrt();
             let s = t * c;
-            for k in 0..3 {
-                let (akp, akq) = (a[k][p], a[k][q]);
-                a[k][p] = c * akp - s * akq;
-                a[k][q] = s * akp + c * akq;
+            for row in &mut a {
+                let (akp, akq) = (row[p], row[q]);
+                row[p] = c * akp - s * akq;
+                row[q] = s * akp + c * akq;
             }
-            for k in 0..3 {
-                let (apk, aqk) = (a[p][k], a[q][k]);
-                a[p][k] = c * apk - s * aqk;
-                a[q][k] = s * apk + c * aqk;
+            {
+                let (before, rest) = a.split_at_mut(q);
+                for (left, right) in before[p].iter_mut().zip(&mut rest[0]) {
+                    let (apk, aqk) = (*left, *right);
+                    *left = c * apk - s * aqk;
+                    *right = s * apk + c * aqk;
+                }
             }
-            for k in 0..3 {
-                let (vkp, vkq) = (v[k][p], v[k][q]);
-                v[k][p] = c * vkp - s * vkq;
-                v[k][q] = s * vkp + c * vkq;
+            for row in &mut v {
+                let (vkp, vkq) = (row[p], row[q]);
+                row[p] = c * vkp - s * vkq;
+                row[q] = s * vkp + c * vkq;
             }
         }
     }
@@ -206,10 +213,13 @@ fn voxelise(points: &[DensePoint], origin: &V3, hi: &V3, cell: f64) -> Voxels {
     v
 }
 
-pub fn build(points: &[DensePoint], voxel: Option<f64>, max_points: usize) -> Result<Work, String> {
+pub fn build(points: &[DensePoint], voxel: Option<f64>, max_points: usize) -> crate::error::Result<Work> {
     let finite: Vec<&DensePoint> = points.iter().filter(|p| p.xyz.iter().all(|v| v.is_finite())).collect();
     if finite.len() < 50 {
-        return Err(format!("cloud has {} finite points; at least 50 are needed", finite.len()));
+        return Err(crate::Error::InvalidInput(format!(
+            "cloud has {} finite points; at least 50 are needed",
+            finite.len()
+        )));
     }
     let stride = (finite.len() / 200_000).max(1);
     let (mut lo, mut hi) = ([0.; 3], [0.; 3]);
@@ -219,13 +229,17 @@ pub fn build(points: &[DensePoint], voxel: Option<f64>, max_points: usize) -> Re
         hi[k] = quantile(&mut axis, 0.995);
     }
     let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0., f64::max);
-    if !(extent > 0.) {
+    if extent.is_nan() || extent <= 0. {
         return Err("cloud has no spatial extent".into());
     }
     let pad = 0.5 * extent;
     let origin = [lo[0] - pad, lo[1] - pad, lo[2] - pad];
     let top = [hi[0] + pad, hi[1] + pad, hi[2] + pad];
-    let with_normals = finite.iter().step_by(stride).filter(|p| p.normal.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() > 0.25).count();
+    let with_normals = finite
+        .iter()
+        .step_by(stride)
+        .filter(|p| p.normal.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() > 0.25)
+        .count();
     let oriented = with_normals * 2 > finite.len() / stride;
     let mut cell = voxel.filter(|v| *v > 0.).unwrap_or(extent / 256.).max(extent * 4. / GRID_MAX as f64);
     let mut vox = voxelise(points, &origin, &top, cell);
@@ -278,7 +292,7 @@ pub fn build(points: &[DensePoint], voxel: Option<f64>, max_points: usize) -> Re
                     normal = [-normal[0], -normal[1], -normal[2]];
                 }
             }
-            if !(norm(&normal) > 0.5) {
+            if !(norm(&normal)).gt(&(0.5)) {
                 return None;
             }
             Some((unit(&normal), (vals[0].max(0.) / m as f64).sqrt()))
@@ -313,127 +327,16 @@ pub fn build(points: &[DensePoint], voxel: Option<f64>, max_points: usize) -> Re
         rough.push(*r);
     }
     if w.p.len() < 30 {
-        return Err(format!("only {} voxels survive the density filter at cell size {cell:.4}; the cloud is too sparse", w.p.len()));
+        return Err(crate::Error::InvalidInput(format!(
+            "only {} voxels survive the density filter at cell size {cell:.4}; the cloud is too sparse",
+            w.p.len()
+        )));
     }
     w.noise = quantile(&mut rough, 0.5);
     Ok(w)
 }
 
-fn scalar_size(kind: &str) -> Option<usize> {
-    Some(match kind {
-        "char" | "uchar" | "int8" | "uint8" => 1,
-        "short" | "ushort" | "int16" | "uint16" => 2,
-        "int" | "uint" | "float" | "int32" | "uint32" | "float32" => 4,
-        "double" | "float64" => 8,
-        _ => return None,
-    })
-}
-
-fn scalar_at(bytes: &[u8], kind: &str) -> f64 {
-    match kind {
-        "char" | "int8" => bytes[0] as i8 as f64,
-        "uchar" | "uint8" => bytes[0] as f64,
-        "short" | "int16" => i16::from_le_bytes([bytes[0], bytes[1]]) as f64,
-        "ushort" | "uint16" => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
-        "int" | "int32" => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
-        "uint" | "uint32" => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
-        "float" | "float32" => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
-        _ => f64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
-    }
-}
-
-const FIELDS: [&str; 9] = ["x", "y", "z", "nx", "ny", "nz", "red", "green", "blue"];
-
-pub fn read_ply(path: &Path) -> Result<Vec<DensePoint>, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let marker = b"end_header";
-    let at = data.windows(marker.len()).position(|w| w == marker).ok_or_else(|| format!("{}: not a PLY file (no end_header)", path.display()))?;
-    let body_start = data[at..].iter().position(|b| *b == b'\n').map(|i| at + i + 1).ok_or("PLY header is not terminated")?;
-    let header = String::from_utf8_lossy(&data[..at]);
-    if !header.starts_with("ply") {
-        return Err(format!("{}: not a PLY file", path.display()));
-    }
-    let mut binary = None;
-    let mut vertices = None;
-    let mut props: Vec<(String, String)> = vec![];
-    let mut in_vertex = false;
-    let mut elements = 0;
-    for line in header.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            ["format", "binary_little_endian", ..] => binary = Some(true),
-            ["format", "ascii", ..] => binary = Some(false),
-            ["format", other, ..] => return Err(format!("PLY format {other} is not supported (binary_little_endian or ascii)")),
-            ["element", name, count] => {
-                elements += 1;
-                in_vertex = *name == "vertex";
-                if in_vertex {
-                    if elements != 1 {
-                        return Err("PLY vertex element must come first".into());
-                    }
-                    vertices = Some(count.parse::<usize>().map_err(|_| "PLY vertex count is not a number")?);
-                }
-            }
-            ["property", "list", ..] if in_vertex => return Err("PLY vertex list properties are not supported".into()),
-            ["property", kind, name] if in_vertex => {
-                scalar_size(kind).ok_or_else(|| format!("PLY property type {kind} is not supported"))?;
-                props.push((name.to_string(), kind.to_string()));
-            }
-            _ => {}
-        }
-    }
-    let binary = binary.ok_or("PLY header has no format line")?;
-    let count = vertices.ok_or("PLY file has no vertex element")?;
-    let slot: Vec<Option<usize>> = props.iter().map(|(name, _)| FIELDS.iter().position(|f| f == name)).collect();
-    if (0..3).any(|k| !slot.contains(&Some(k))) {
-        return Err("PLY vertex element needs x, y and z".into());
-    }
-    let make = |v: [f64; 9]| DensePoint {
-        xyz: [v[0] as f32, v[1] as f32, v[2] as f32],
-        normal: [v[3] as f32, v[4] as f32, v[5] as f32],
-        rgb: [v[6] as u8, v[7] as u8, v[8] as u8],
-        sigma_m: 0.,
-    };
-    let blank = || {
-        let mut v = [0.; 9];
-        v[6..].fill(160.);
-        v
-    };
-    if binary {
-        let mut offsets = vec![];
-        let mut stride = 0;
-        for (_, kind) in &props {
-            offsets.push(stride);
-            stride += scalar_size(kind).unwrap_or(0);
-        }
-        let body = &data[body_start..];
-        if body.len() < stride * count {
-            return Err(format!("PLY body is truncated: {} bytes for {count} vertices of {stride} bytes", body.len()));
-        }
-        Ok(body[..stride * count]
-            .par_chunks(stride)
-            .map(|rec| {
-                let mut v = blank();
-                for (i, (_, kind)) in props.iter().enumerate() {
-                    if let Some(s) = slot[i] {
-                        v[s] = scalar_at(&rec[offsets[i]..], kind);
-                    }
-                }
-                make(v)
-            })
-            .collect())
-    } else {
-        let text = String::from_utf8_lossy(&data[body_start..]);
-        let mut out = Vec::with_capacity(count);
-        for line in text.lines().take(count) {
-            let mut v = blank();
-            for (i, word) in line.split_whitespace().enumerate().take(props.len()) {
-                if let Some(s) = slot[i] {
-                    v[s] = word.parse::<f64>().map_err(|_| format!("PLY vertex value \"{word}\" is not a number"))?;
-                }
-            }
-            out.push(make(v));
-        }
-        Ok(out)
-    }
+pub fn read_ply(path: &Path) -> crate::error::Result<Vec<DensePoint>> {
+    let bytes = std::fs::read(path).map_err(|e| crate::Error::io(path, e))?;
+    Ok(crate::mesh_io::cad_points(&bytes).map_err(|e| format!("{}: {e}", path.display()))?)
 }

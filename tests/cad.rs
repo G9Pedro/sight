@@ -1,7 +1,9 @@
 use sight::auto_types::DensePoint;
 use sight::cad::dxf::{check_dxf, write_dxf};
 use sight::cad::step::{check_step, write_step};
-use sight::cad::{dxf_lines, export, fit_cloud, section_dxf_lines, to_json, CadFit, CadOptions, ExportOptions, Primitive};
+use sight::cad::{
+    dxf_lines, export, fit_cloud, section_dxf_lines, to_json, CadFit, CadOptions, ExportOptions, Primitive,
+};
 use sight::geom::{add, cross, dot, mv3, norm, rodrigues, sub, unit, Rng, M3, V3};
 
 const NOISE: f64 = 0.002;
@@ -15,7 +17,12 @@ struct Scene {
 
 impl Scene {
     fn new(seed: u64) -> Scene {
-        Scene { points: vec![], rng: Rng::new(seed), rot: rodrigues(&[0.3, -0.2, 0.5]), shift: [2., -1., 0.5] }
+        Scene {
+            points: vec![],
+            rng: Rng::new(seed),
+            rot: rodrigues(&[0.3, -0.2, 0.5]),
+            shift: [2., -1., 0.5],
+        }
     }
     fn place(&self, p: &V3) -> V3 {
         add(&mv3(&self.rot, p), &self.shift, 1.)
@@ -26,14 +33,22 @@ impl Scene {
     fn push(&mut self, p: V3, n: V3) {
         let p = add(&p, &n, NOISE * self.rng.gauss());
         let (p, n) = (self.place(&p), self.turn(&n));
-        self.points.push(DensePoint { xyz: [p[0] as f32, p[1] as f32, p[2] as f32], normal: [n[0] as f32, n[1] as f32, n[2] as f32], rgb: [180, 170, 160], sigma_m: 0. });
+        self.points.push(DensePoint {
+            xyz: [p[0] as f32, p[1] as f32, p[2] as f32],
+            normal: [n[0] as f32, n[1] as f32, n[2] as f32],
+            rgb: [180, 170, 160],
+            sigma_m: 0.,
+        });
     }
     fn patch(&mut self, origin: V3, a: V3, b: V3, step: f64, skip: impl Fn(&V3) -> bool) {
         let n = unit(&cross(&a, &b));
         let (na, nb) = ((norm(&a) / step) as usize, (norm(&b) / step) as usize);
         for i in 0..na {
             for j in 0..nb {
-                let (s, t) = ((i as f64 + self.rng.next_f64()) / na as f64, (j as f64 + self.rng.next_f64()) / nb as f64);
+                let (s, t) = (
+                    (i as f64 + self.rng.next_f64()) / na as f64,
+                    (j as f64 + self.rng.next_f64()) / nb as f64,
+                );
                 let p = add(&add(&origin, &a, s), &b, t);
                 if !skip(&p) {
                     self.push(p, n);
@@ -43,7 +58,8 @@ impl Scene {
     }
     fn outliers(&mut self, count: usize, lo: V3, hi: V3) {
         for _ in 0..count {
-            let p = [self.rng.range(lo[0], hi[0]), self.rng.range(lo[1], hi[1]), self.rng.range(lo[2], hi[2])];
+            let p =
+                [self.rng.range(lo[0], hi[0]), self.rng.range(lo[1], hi[1]), self.rng.range(lo[2], hi[2])];
             let n = unit(&[self.rng.gauss(), self.rng.gauss(), self.rng.gauss()]);
             self.push(p, n);
         }
@@ -51,13 +67,22 @@ impl Scene {
 }
 
 fn fit(scene: &Scene, sections: &[&str]) -> CadFit {
-    let opts = CadOptions { sections: sections.iter().map(|s| s.to_string()).collect(), units: "m".into(), frame_kind: "local".into(), ..Default::default() };
+    let opts = CadOptions {
+        sections: sections.iter().map(|s| s.to_string()).collect(),
+        units: "m".into(),
+        frame_kind: "local".into(),
+        ..Default::default()
+    };
     fit_cloud(&scene.points, &opts).expect("fit")
 }
 
 fn within(what: &str, got: f64, want: f64, sigma: f64, k: f64) {
     assert!(sigma > 0. && sigma.is_finite(), "{what}: sigma {sigma}");
-    assert!((got - want).abs() <= k * sigma, "{what}: got {got}, want {want}, stated sigma {sigma} ({:.1} sigma off)", (got - want).abs() / sigma);
+    assert!(
+        (got - want).abs() <= k * sigma,
+        "{what}: got {got}, want {want}, stated sigma {sigma} ({:.1} sigma off)",
+        (got - want).abs() / sigma
+    );
 }
 
 fn angle_deg(a: &V3, b: &V3) -> f64 {
@@ -83,7 +108,12 @@ fn box_scene() -> Scene {
 fn box_on_ground_is_recovered_within_its_sigmas() {
     let scene = box_scene();
     let f = fit(&scene, &[]);
-    let boxes: Vec<_> = f.model.primitives.iter().filter_map(|p| if let Primitive::Box(b) = p { Some(b) } else { None }).collect();
+    let boxes: Vec<_> = f
+        .model
+        .primitives
+        .iter()
+        .filter_map(|p| if let Primitive::Box(b) = p { Some(b) } else { None })
+        .collect();
     assert_eq!(boxes.len(), 1, "{:?}", f.model.primitives.iter().map(|p| p.id()).collect::<Vec<_>>());
     let b = boxes[0];
     for (m, want) in [1.0, 0.6, 0.4].iter().enumerate() {
@@ -91,16 +121,32 @@ fn box_on_ground_is_recovered_within_its_sigmas() {
         assert!(b.sigma.size[m] < 0.01, "sigma {m} is {}", b.sigma.size[m]);
     }
     let centre = scene.place(&[0.5, 0.3, 0.2]);
-    assert!(norm(&sub(&b.center, &centre)) <= 4. * b.sigma.center + 1e-4, "centre off by {}, sigma {}", norm(&sub(&b.center, &centre)), b.sigma.center);
+    assert!(
+        norm(&sub(&b.center, &centre)) <= 4. * b.sigma.center + 1e-4,
+        "centre off by {}, sigma {}",
+        norm(&sub(&b.center, &centre)),
+        b.sigma.center
+    );
     assert!(angle_deg(&b.axes[2], &scene.turn(&[0., 0., 1.])) < 0.5);
     assert!(angle_deg(&b.axes[0], &scene.turn(&[1., 0., 0.])) < 0.5);
     assert!(b.squareness_deg < 0.5 && b.rms < 2. * NOISE);
     assert_eq!(b.faces.len(), 5);
     assert!(b.bounds[2][0].starts_with("support:"), "{:?}", b.bounds);
-    let ground = f.model.primitives.iter().find_map(|p| if let Primitive::Plane(p) = p { p.part_of.is_none().then_some(p) } else { None }).expect("ground");
+    let ground = f
+        .model
+        .primitives
+        .iter()
+        .find_map(|p| if let Primitive::Plane(p) = p { p.part_of.is_none().then_some(p) } else { None })
+        .expect("ground");
     assert_eq!(ground.outline.holes.len(), 1);
     assert!((ground.area - (16. - 0.6)).abs() < 0.3, "ground area {}", ground.area);
-    within("ground offset", ground.offset, dot(&ground.normal, &scene.place(&[0., 0., 0.])), ground.sigma.offset, 4.);
+    within(
+        "ground offset",
+        ground.offset,
+        dot(&ground.normal, &scene.place(&[0., 0., 0.])),
+        ground.sigma.offset,
+        4.,
+    );
     assert!(angle_deg(&ground.normal, &scene.turn(&[0., 0., 1.])) <= 4. * ground.sigma.normal_deg);
     let kinds: Vec<&str> = f.model.dimensions.iter().map(|d| d.kind.as_str()).collect();
     for kind in ["boxLength", "boxWidth", "boxHeight"] {
@@ -139,14 +185,24 @@ fn cylinder_scene() -> Scene {
 fn cylinder_on_plane_is_recovered_within_its_sigmas() {
     let scene = cylinder_scene();
     let f = fit(&scene, &["up=0.75"]);
-    let cylinders: Vec<_> = f.model.primitives.iter().filter_map(|p| if let Primitive::Cylinder(c) = p { Some(c) } else { None }).collect();
+    let cylinders: Vec<_> = f
+        .model
+        .primitives
+        .iter()
+        .filter_map(|p| if let Primitive::Cylinder(c) = p { Some(c) } else { None })
+        .collect();
     assert_eq!(cylinders.len(), 1, "{:?}", f.model.primitives.iter().map(|p| p.id()).collect::<Vec<_>>());
     let c = cylinders[0];
     within("radius", c.radius, 0.5, c.sigma.radius, 4.);
     assert!(c.sigma.radius < 0.002, "radius sigma {}", c.sigma.radius);
     within("height", c.height, 1.5, c.sigma.height, 4.);
     let axis = scene.turn(&[0., 0., 1.]);
-    assert!(angle_deg(&c.axis, &axis) <= 4. * c.sigma.axis_deg, "axis off {} deg, sigma {}", angle_deg(&c.axis, &axis), c.sigma.axis_deg);
+    assert!(
+        angle_deg(&c.axis, &axis) <= 4. * c.sigma.axis_deg,
+        "axis off {} deg, sigma {}",
+        angle_deg(&c.axis, &axis),
+        c.sigma.axis_deg
+    );
     let d = sub(&c.center, &scene.place(&[0., 0., 0.75]));
     let across = norm(&add(&d, &axis, -dot(&d, &axis)));
     assert!(across <= 4. * c.sigma.position, "axis position off {across}, sigma {}", c.sigma.position);
@@ -156,7 +212,11 @@ fn cylinder_on_plane_is_recovered_within_its_sigmas() {
     within("diameter", diameter.value, 1.0, diameter.sigma, 4.);
 
     let s = &f.model.sections[0];
-    let model: Vec<_> = s.polylines.iter().filter(|l| l.source == "model" && l.primitive.as_deref() == Some(c.id.as_str())).collect();
+    let model: Vec<_> = s
+        .polylines
+        .iter()
+        .filter(|l| l.source == "model" && l.primitive.as_deref() == Some(c.id.as_str()))
+        .collect();
     assert_eq!(model.len(), 1);
     assert!(model[0].closed);
     let centre = scene.place(&[0., 0., 0.75]);
@@ -164,9 +224,18 @@ fn cylinder_on_plane_is_recovered_within_its_sigmas() {
         assert!((norm(&sub(p, &centre)) - 0.5).abs() < 0.005);
     }
     let cloud: Vec<_> = s.polylines.iter().filter(|l| l.source == "cloud" && l.closed).collect();
-    assert_eq!(cloud.len(), 1, "{} cloud polylines", s.polylines.iter().filter(|l| l.source == "cloud").count());
+    assert_eq!(
+        cloud.len(),
+        1,
+        "{} cloud polylines",
+        s.polylines.iter().filter(|l| l.source == "cloud").count()
+    );
     for p in &cloud[0].points {
-        assert!((norm(&sub(p, &centre)) - 0.5).abs() < 0.02, "cloud section point {} from the axis", norm(&sub(p, &centre)));
+        assert!(
+            (norm(&sub(p, &centre)) - 0.5).abs() < 0.02,
+            "cloud section point {} from the axis",
+            norm(&sub(p, &centre))
+        );
     }
 
     let text = write_step(&f.model, "cylinder");
@@ -198,7 +267,12 @@ fn sphere_scene() -> Scene {
 fn sphere_is_recovered_within_its_sigmas() {
     let scene = sphere_scene();
     let f = fit(&scene, &[]);
-    let spheres: Vec<_> = f.model.primitives.iter().filter_map(|p| if let Primitive::Sphere(s) = p { Some(s) } else { None }).collect();
+    let spheres: Vec<_> = f
+        .model
+        .primitives
+        .iter()
+        .filter_map(|p| if let Primitive::Sphere(s) = p { Some(s) } else { None })
+        .collect();
     assert_eq!(spheres.len(), 1, "{:?}", f.model.primitives.iter().map(|p| p.id()).collect::<Vec<_>>());
     let s = spheres[0];
     within("radius", s.radius, 0.7, s.sigma.radius, 4.);
@@ -223,7 +297,11 @@ fn clutter_is_rejected_not_fitted() {
         s.push(add(&[3., 0., 0.], &n, r), n);
     }
     let f = fit(&s, &[]);
-    assert!(f.model.primitives.is_empty(), "{:?}", f.model.primitives.iter().map(|p| p.id()).collect::<Vec<_>>());
+    assert!(
+        f.model.primitives.is_empty(),
+        "{:?}",
+        f.model.primitives.iter().map(|p| p.id()).collect::<Vec<_>>()
+    );
     assert!(f.model.unassigned_fraction > 0.999);
     check_step(&write_step(&f.model, "empty")).expect("step");
     check_dxf(&write_dxf(&dxf_lines(&f.model))).expect("dxf");
@@ -236,7 +314,8 @@ fn exported_files_are_well_formed() {
     let dir = std::env::temp_dir().join(format!("sight-cad-test-{}", std::process::id()));
     export(&mut f, &dir, &ExportOptions { step: true, dxf: true, ply: true }).expect("export");
 
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("cad.json")).unwrap()).unwrap();
+    let v: sight::json::Value =
+        sight::json::from_str(&std::fs::read_to_string(dir.join("cad.json")).unwrap()).unwrap();
     assert_eq!(v["schema"], "sight.cad/1");
     assert_eq!(v["units"], "m");
     assert_eq!(v["frame"]["kind"], "local");
@@ -251,7 +330,10 @@ fn exported_files_are_well_formed() {
         assert!(p["sigma"].is_object());
         if p["type"] == "plane" {
             assert!(p["outline"]["outer"].as_array().unwrap().len() >= 3);
-            assert_eq!(p["outline"]["outer"].as_array().unwrap().len(), p["outline3d"]["outer"].as_array().unwrap().len());
+            assert_eq!(
+                p["outline"]["outer"].as_array().unwrap().len(),
+                p["outline3d"]["outer"].as_array().unwrap().len()
+            );
         }
     }
     for r in v["relationships"].as_array().unwrap() {
@@ -263,32 +345,48 @@ fn exported_files_are_well_formed() {
         assert!(d["sigma"].as_f64().unwrap() > 0.);
     }
     assert_eq!(v["sections"].as_array().unwrap().len(), 2);
-    let cut = v["sections"][0]["polylines"].as_array().unwrap().iter().find(|l| l["primitive"] == "box-1").expect("box cut");
+    let cut = v["sections"][0]["polylines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["primitive"] == "box-1")
+        .expect("box cut");
     assert_eq!(cut["closed"], true);
     assert_eq!(cut["points"].as_array().unwrap().len(), 4);
-    assert_eq!(v["primitives"].as_array().unwrap().len(), to_json(&f.model).unwrap()["primitives"].as_array().unwrap().len());
+    assert_eq!(
+        v["primitives"].as_array().unwrap().len(),
+        to_json(&f.model).unwrap()["primitives"].as_array().unwrap().len()
+    );
 
     let step = std::fs::read_to_string(dir.join("cad.step")).unwrap();
     let check = check_step(&step).expect("step");
     assert_eq!(check.solids, 1);
     assert_eq!(v["exports"]["step"]["entities"], check.entities);
     let last = check.entities;
-    assert!(check_step(&step.replacen("#1)", &format!("#{})", last + 50), 1)).unwrap_err().contains("not defined"));
+    assert!(check_step(&step.replacen("#1)", &format!("#{})", last + 50), 1))
+        .unwrap_err()
+        .to_string()
+        .contains("not defined"));
     let edge_loop = step.lines().find(|l| l.contains("EDGE_LOOP")).unwrap();
     let first = edge_loop.split("',(").nth(1).unwrap().split(',').next().unwrap();
     let broken = edge_loop.replacen(first, "#1", 1);
     assert!(check_step(&step.replace(edge_loop, &broken)).is_err());
     let dropped = edge_loop.replacen(&format!("{first},"), "", 1);
-    assert!(check_step(&step.replace(edge_loop, &dropped)).unwrap_err().contains("not closed"));
+    assert!(check_step(&step.replace(edge_loop, &dropped)).unwrap_err().to_string().contains("not closed"));
     assert!(check_step(&step.replace("ENDSEC;\nEND-ISO-10303-21;", "END-ISO-10303-21;")).is_err());
 
     let dxf = std::fs::read_to_string(dir.join("cad.dxf")).unwrap();
     let check = check_dxf(&dxf).expect("dxf");
-    assert!(check.polylines >= 8 && check.layers.contains_key("BOX-1") && check.layers.contains_key("SECTION-1-MODEL"));
+    assert!(
+        check.polylines >= 8
+            && check.layers.contains_key("BOX-1")
+            && check.layers.contains_key("SECTION-1-MODEL")
+    );
     assert!(check_dxf(&dxf.replacen("SEQEND", "VERTEX", 1)).is_err());
     assert!(check_dxf(&dxf[..dxf.len() - 8]).is_err());
     for s in v["exports"]["sectionDxf"].as_array().unwrap() {
-        check_dxf(&std::fs::read_to_string(dir.join(s["path"].as_str().unwrap())).unwrap()).expect("section dxf");
+        check_dxf(&std::fs::read_to_string(dir.join(s["path"].as_str().unwrap())).unwrap())
+            .expect("section dxf");
     }
     let ply = std::fs::read(dir.join("cad-segments.ply")).unwrap();
     assert!(ply.starts_with(b"ply"));

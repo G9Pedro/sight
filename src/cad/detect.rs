@@ -1,7 +1,12 @@
 use super::cloud::{in_grid, morton, KeyMap, Work};
 use super::fit::{cylinder_from, fit_plane, frame, plane_from, refit, sphere_from, Fit, Shape};
 use crate::geom::{dot, sub, Rng, V3};
-use rayon::prelude::*;
+use crate::scheduler::prelude::*;
+
+mod footprint;
+mod fragments;
+pub(super) use footprint::footprints;
+mod recovery;
 
 pub const KINDS: [&str; 3] = ["plane", "cylinder", "sphere"];
 
@@ -12,6 +17,7 @@ const FACET_RATIO: f64 = 0.6;
 
 const MAX_NORMAL_SPREAD_DEG: f64 = 18.;
 
+#[derive(Clone, Copy)]
 pub struct Params {
     pub tol: f64,
     pub min_inliers: usize,
@@ -101,7 +107,7 @@ fn positions(w: &Work, idx: &[u32]) -> Vec<V3> {
 }
 
 fn inflation(rho: f64, n: usize) -> f64 {
-    if !(rho > 0.) {
+    if rho.is_nan() || rho <= 0. {
         return 1.;
     }
     let rho = rho.min(0.985);
@@ -137,7 +143,7 @@ fn lag_correlation(w: &Work, idx: &[u32], shape: &Shape) -> f64 {
             }
         }
     }
-    if pairs < 20 || !(total > 0.) {
+    if pairs < 20 || (total.is_nan() || total <= 0.) {
         return 0.;
     }
     ((cross / pairs as f64) / (total / idx.len() as f64)).clamp(-1., 1.)
@@ -167,7 +173,7 @@ fn contrast(w: &Work, idx: &[u32], shape: &Shape, tol: f64) -> f64 {
             let d = shape.at(&w.p[i]).0.abs();
             ((d <= tol) as usize, (d <= 3. * tol) as usize)
         })
-        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        .sum_counts();
     if wide == 0 {
         0.
     } else {
@@ -204,13 +210,23 @@ fn quadric_rms(w: &Work, idx: &[u32], fit: &Fit) -> Option<f64> {
 fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (String, usize, f64)> {
     let fail = |why: String| Err((why, idx.len(), fit.rms));
     if idx.len() < par.min_inliers {
-        return fail(format!("{} inliers after refinement, fewer than the minimum {}", idx.len(), par.min_inliers));
+        return fail(format!(
+            "{} inliers after refinement, fewer than the minimum {}",
+            idx.len(),
+            par.min_inliers
+        ));
     }
     let limit = if fit.shape.kind() == 0 { 0.5 } else { 0.42 };
     if fit.rms > limit * par.tol {
         return fail(format!("RMS residual {:.4} is over {limit} of the tolerance {:.4}: the points fill the tolerance band instead of lying on a surface", fit.rms, par.tol));
     }
-    let normal_spread = (idx.iter().map(|i| dot(&fit.shape.at(&w.p[*i as usize]).1, &w.n[*i as usize]).abs().min(1.).acos().powi(2)).sum::<f64>() / idx.len() as f64).sqrt().to_degrees();
+    let normal_spread = (idx
+        .iter()
+        .map(|i| dot(&fit.shape.at(&w.p[*i as usize]).1, &w.n[*i as usize]).abs().min(1.).acos().powi(2))
+        .sum::<f64>()
+        / idx.len() as f64)
+        .sqrt()
+        .to_degrees();
     if normal_spread > MAX_NORMAL_SPREAD_DEG {
         return fail(format!("local normals scatter {normal_spread:.0} deg about the fitted surface (limit {MAX_NORMAL_SPREAD_DEG}): rough or lumpy, not this surface"));
     }
@@ -248,12 +264,15 @@ fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (S
                 return fail(format!("covers {coverage:.0} deg of arc; 100 deg are needed to fix a radius"));
             }
             if r * (1. - (coverage.to_radians() / 4.).cos()) < 2. * par.tol && coverage < 180. {
-                return fail("arc is too shallow against the tolerance to tell a cylinder from a plane".into());
+                return fail(
+                    "arc is too shallow against the tolerance to tell a cylinder from a plane".into(),
+                );
             }
             if hi - lo < 3. * w.cell {
                 return fail(format!("only {:.4} long along the axis, under 3 voxels", hi - lo));
             }
-            let (sigma_r, sigma_axis) = (fit.sigma_size * inflation, (fit.sigma_angle * inflation).to_degrees());
+            let (sigma_r, sigma_axis) =
+                (fit.sigma_size * inflation, (fit.sigma_angle * inflation).to_degrees());
             if sigma_r > MAX_RADIUS_SIGMA * r || sigma_axis > MAX_AXIS_SIGMA_DEG {
                 return fail(format!("radius {r:.4} +- {sigma_r:.4} and axis +- {sigma_axis:.2} deg are not pinned down: a radius must be known to {:.0}% and an axis to {MAX_AXIS_SIGMA_DEG} deg", MAX_RADIUS_SIGMA * 100.));
             }
@@ -273,26 +292,52 @@ fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (S
             }
             coverage = bins.iter().filter(|b| **b >= 2).count() as f64 / 128.;
             if coverage < 0.12 {
-                return fail(format!("covers {:.0}% of the sphere; 12% is needed to fix a radius", coverage * 100.));
+                return fail(format!(
+                    "covers {:.0}% of the sphere; 12% is needed to fix a radius",
+                    coverage * 100.
+                ));
             }
             let sigma_r = fit.sigma_size * inflation;
             if sigma_r > MAX_RADIUS_SIGMA * r {
-                return fail(format!("radius {r:.4} +- {sigma_r:.4} is not pinned down: a radius must be known to {:.0}%", MAX_RADIUS_SIGMA * 100.));
+                return fail(format!(
+                    "radius {r:.4} +- {sigma_r:.4} is not pinned down: a radius must be known to {:.0}%",
+                    MAX_RADIUS_SIGMA * 100.
+                ));
             }
         }
     }
     let contrast = contrast(w, &idx, &fit.shape, par.tol);
     if contrast < 0.6 {
-        return fail(format!("only {:.0}% of the nearby points within 3 tolerances lie within 1: rough ground, not a surface", contrast * 100.));
+        return fail(format!(
+            "only {:.0}% of the nearby points within 3 tolerances lie within 1: rough ground, not a surface",
+            contrast * 100.
+        ));
     }
     Ok(Found { fit, idx, correlation, inflation, contrast, coverage, span, normal_spread })
 }
 
 fn collect(w: &Work, pool: &[u32], banned: &[bool], shape: &Shape, tol: f64, cos_min: f64) -> Vec<u32> {
-    pool.par_iter().copied().filter(|i| !banned[*i as usize] && shape.fits(&w.p[*i as usize], &w.n[*i as usize], tol, cos_min)).collect()
+    pool.par_iter()
+        .copied()
+        .filter(|i| !banned[*i as usize] && shape.fits(&w.p[*i as usize], &w.n[*i as usize], tol, cos_min))
+        .collect()
 }
 
 pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
+    detect_inner(w, par, Tolerance::Explicit)
+}
+
+pub(super) fn detect_automatic(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
+    detect_inner(w, par, Tolerance::Automatic)
+}
+
+#[derive(Clone, Copy)]
+enum Tolerance {
+    Explicit,
+    Automatic,
+}
+
+fn detect_inner(w: &Work, par: &Params, mode: Tolerance) -> (Vec<Found>, Vec<Rejected>) {
     let n = w.len();
     let mut active = vec![true; n];
     let mut banned = [vec![false; n], vec![false; n], vec![false; n]];
@@ -308,7 +353,11 @@ pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
             break;
         }
         let pick = |rng: &mut Rng, len: usize| ((rng.next_f64() * len as f64) as usize).min(len - 1);
-        let sample: Vec<u32> = if pool.len() <= 12_000 { pool.clone() } else { (0..12_000).map(|_| pool[pick(&mut rng, pool.len())]).collect() };
+        let sample: Vec<u32> = if pool.len() <= 12_000 {
+            pool.clone()
+        } else {
+            (0..12_000).map(|_| pool[pick(&mut rng, pool.len())]).collect()
+        };
         let scale = pool.len() as f64 / sample.len() as f64;
         let mut candidates: Vec<Shape> = vec![];
         for _ in 0..2500 * (1 + stall) {
@@ -342,12 +391,36 @@ pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
                 candidates.extend(sphere_from(p, nr, par.tol, par.cos_strict, radii));
             }
         }
+        // Gather each random sample once per round instead of chasing two
+        // indices and a ban mask for every hypothesis. Repeated draws retain
+        // their weight. The original sample length still sets the threshold.
+        let draws: [Vec<(V3, V3)>; 3] = std::array::from_fn(|kind| {
+            if !candidates.iter().any(|shape| shape.kind() == kind) {
+                return Vec::new();
+            }
+            sample
+                .iter()
+                .filter_map(|&id| {
+                    let i = id as usize;
+                    (!banned[kind][i]).then(|| (w.p[i], w.n[i]))
+                })
+                .collect()
+        });
         let mut scored: Vec<(usize, usize)> = candidates
             .par_iter()
             .enumerate()
             .map(|(c, shape)| {
-                let ban = &banned[shape.kind()];
-                (sample.iter().filter(|i| !ban[**i as usize] && shape.fits(&w.p[**i as usize], &w.n[**i as usize], par.tol, par.cos_strict)).count(), c)
+                let points = &draws[shape.kind()];
+                let score = match shape {
+                    Shape::Plane { n, d } => points
+                        .iter()
+                        .filter(|(p, normal)| {
+                            ((dot(n, p) - d).abs() <= par.tol) & (dot(n, normal).abs() >= par.cos_strict)
+                        })
+                        .count(),
+                    _ => points.iter().filter(|(p, n)| shape.fits(p, n, par.tol, par.cos_strict)).count(),
+                };
+                (score, c)
             })
             .filter(|(score, _)| *score as f64 * scale >= 0.4 * par.min_inliers as f64 && *score >= 6)
             .collect();
@@ -368,7 +441,7 @@ pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
                 let first = collect(w, &pool, ban, shape, par.tol, par.cos_strict);
                 let better = refit(shape, &positions(w, &first)).map_or(*shape, |f| f.shape);
                 let patch = largest_component(w, &collect(w, &pool, ban, &better, par.tol, par.cos_strict));
-                (patch.len() >= par.min_inliers).then(|| (patch.len(), better, patch))
+                (patch.len() >= par.min_inliers).then_some((patch.len(), better, patch))
             })
             .collect();
         let best_of = |kind: usize| measured.iter().filter(|m| m.1.kind() == kind).max_by_key(|m| m.0);
@@ -391,7 +464,8 @@ pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
         for _ in 0..4 {
             let Some(fit) = refit(&shape, &positions(w, &patch)) else { break };
             shape = fit.shape;
-            let next = largest_component(w, &collect(w, &pool, &banned[kind], &shape, par.tol, par.cos_loose));
+            let next =
+                largest_component(w, &collect(w, &pool, &banned[kind], &shape, par.tol, par.cos_loose));
             if next.len() < 10 {
                 break;
             }
@@ -403,11 +477,14 @@ pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
         }
         let verdict = match last {
             Some(fit) => {
-                let final_patch = largest_component(w, &collect(w, &pool, &banned[kind], &fit.shape, par.tol, par.cos_loose));
+                let final_patch = largest_component(
+                    w,
+                    &collect(w, &pool, &banned[kind], &fit.shape, par.tol, par.cos_loose),
+                );
                 match refit(&fit.shape, &positions(w, &final_patch)) {
                     Some(f) => {
                         patch = final_patch;
-                        validate(w, par, f, patch.clone())
+                        recovery::validate_patch(mode, w, par, &pool, &banned[kind], f, &patch)
                     }
                     None => Err(("least-squares refinement failed".to_string(), patch.len(), fit.rms)),
                 }
@@ -429,5 +506,6 @@ pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
             }
         }
     }
+    fragments::merge(w, par, &mut found);
     (found, rejected)
 }

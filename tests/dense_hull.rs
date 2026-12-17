@@ -1,8 +1,7 @@
 use sight::auto_types::{
-    mask_candidates, CameraPose, FrameEntry, IngestedPacket, Intrinsics, MaskImage, SparseModel,
-    Track3D,
+    mask_candidates, CameraPose, FrameEntry, IngestedPacket, Intrinsics, MaskImage, SparseModel, Track3D,
 };
-use sight::dense::{DenseQuality, reconstruct_dense};
+use sight::dense::{reconstruct_dense, DenseQuality};
 use sight::geom::{add, cross, dot, mul3, mv3, norm, rodrigues, sub, tr3, unit, V3};
 use sight::hull::solve_silhouette_poses_and_hull;
 use sight::image::{load, save_png, Img};
@@ -29,22 +28,13 @@ fn pose(frame: usize, center: V3, target: V3, f: f64, cx: f64, cy: f64) -> Camer
 }
 
 fn frame_entry(camera: &CameraPose, width: u32, height: u32) -> FrameEntry {
-    FrameEntry {
-        id: camera.id.clone(),
-        width,
-        height,
-        ..FrameEntry::default()
-    }
+    FrameEntry { id: camera.id.clone(), width, height, ..FrameEntry::default() }
 }
 
 fn ray(camera: &CameraPose, x: u32, y: u32) -> V3 {
     mv3(
         &tr3(&camera.r_w2c),
-        &[
-            (f64::from(x) - camera.cx) / camera.focal,
-            (f64::from(y) - camera.cy) / camera.focal,
-            1.0,
-        ],
+        &[(f64::from(x) - camera.cx) / camera.focal, (f64::from(y) - camera.cy) / camera.focal, 1.0],
     )
 }
 
@@ -100,29 +90,16 @@ fn masked_ring(
                 .flat_map(|y| (0..w).map(move |x| (x, y)))
                 .map(|(x, y)| u8::from(hit(center, ray(camera, x, y))))
                 .collect();
-            Some(MaskImage {
-                width: w,
-                height: h,
-                foreground,
-            })
+            Some(MaskImage { width: w, height: h, foreground })
         })
         .collect();
     let packet = IngestedPacket {
-        frames: cameras
-            .iter()
-            .map(|camera| frame_entry(camera, w, h))
-            .collect(),
+        frames: cameras.iter().map(|camera| frame_entry(camera, w, h)).collect(),
         masks,
         has_masks: true,
         ..IngestedPacket::default()
     };
-    (
-        packet,
-        SparseModel {
-            poses: cameras,
-            ..SparseModel::default()
-        },
-    )
+    (packet, SparseModel { poses: cameras, ..SparseModel::default() })
 }
 
 fn envelope(cloud: &sight::auto_types::DenseCloud) -> (f64, f64) {
@@ -164,47 +141,27 @@ fn silhouette_only_orbit_recovers_sphere() {
             .collect(),
         ..SparseModel::default()
     };
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None).unwrap().unwrap();
     assert_eq!(estimated.registered_count(), expected.poses.len());
     let origin = expected.poses[0].center();
     assert!(norm(&estimated.poses[0].center()) < 1e-9);
     for (result, truth) in estimated.poses.iter().zip(&expected.poses) {
         let center_error = norm(&sub(&result.center(), &sub(&truth.center(), &origin)));
-        let trace: f64 = result
-            .r_w2c
-            .iter()
-            .zip(&truth.r_w2c)
-            .map(|(a, b)| a * b)
-            .sum();
+        let trace: f64 = result.r_w2c.iter().zip(&truth.r_w2c).map(|(a, b)| a * b).sum();
         let degrees = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
-        assert!(
-            center_error < 0.012 && degrees < 1.0,
-            "{}: {center_error}, {degrees}",
-            result.frame_idx
-        );
+        assert!(center_error < 0.012 && degrees < 1.0, "{}: {center_error}, {degrees}", result.frame_idx);
     }
     let (height, span) = envelope(&hull.cloud);
     assert!((height / (radius * 2.0) - 1.0).abs() < 0.01, "{height}");
     assert!((span / (radius * 2.0) - 1.0).abs() < 0.01, "{span}");
     assert!(hull.silhouette_iou > 0.95, "{}", hull.silhouette_iou);
-    assert!(
-        hull.cloud.points.len() >= 50_000,
-        "{}",
-        hull.cloud.points.len()
-    );
+    assert!(hull.cloud.points.len() >= 50_000, "{}", hull.cloud.points.len());
     let center = [0.0, 0.0, -1.0];
     assert!(
         hull.cloud
             .points
             .iter()
-            .filter(|p| {
-                dot(
-                    &sub(&p.xyz.map(f64::from), &center),
-                    &p.normal.map(f64::from),
-                ) > 0.0
-            })
+            .filter(|p| { dot(&sub(&p.xyz.map(f64::from), &center), &p.normal.map(f64::from),) > 0.0 })
             .count()
             > hull.cloud.points.len() * 98 / 100
     );
@@ -231,25 +188,16 @@ fn calibrated_box_with_small_mask_damage_keeps_crisp_dimensions() {
         }
     }
     let before = model.poses.clone();
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().unwrap();
     for (actual, expected) in model.poses.iter().zip(&before) {
         assert_eq!(actual.r_w2c, expected.r_w2c);
         assert_eq!(actual.center(), expected.center());
     }
     let (height, span) = envelope(&hull.cloud);
     assert!((height / (2.0 * half[1]) - 1.0).abs() < 0.01, "{height}");
-    assert!(
-        (span / (2.0 * half[0].hypot(half[2])) - 1.0).abs() < 0.01,
-        "{span}"
-    );
+    assert!((span / (2.0 * half[0].hypot(half[2])) - 1.0).abs() < 0.01, "{span}");
     assert!(hull.silhouette_iou > 0.95, "{}", hull.silhouette_iou);
-    assert!(
-        hull.cloud.points.len() >= 50_000,
-        "{}",
-        hull.cloud.points.len()
-    );
+    assert!(hull.cloud.points.len() >= 50_000, "{}", hull.cloud.points.len());
 }
 
 struct Scratch(PathBuf);
@@ -278,11 +226,7 @@ fn partially_registered_orbit_aligns_recovered_views_to_sfm_frame() {
         .map(|p| {
             let center = add(&shift, &mv3(&turn, &p.center()), scale);
             let r_w2c = mul3(&p.r_w2c, &tr3(&turn));
-            CameraPose {
-                t_w2c: mv3(&r_w2c, &center).map(|v| -v),
-                r_w2c,
-                ..p.clone()
-            }
+            CameraPose { t_w2c: mv3(&r_w2c, &center).map(|v| -v), r_w2c, ..p.clone() }
         })
         .collect();
     let missing = [5, 6, 7, 19, 20, 31, 32];
@@ -306,32 +250,19 @@ fn partially_registered_orbit_aligns_recovered_views_to_sfm_frame() {
             .collect(),
         ..SparseModel::default()
     };
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None).unwrap().unwrap();
     assert_eq!(estimated.registered_count(), moved.len());
     for (result, expected) in estimated.poses.iter().zip(&moved) {
         let center_error = norm(&sub(&result.center(), &expected.center())) / scale;
         let degrees = rotation_degrees(result, expected);
         if missing.contains(&result.frame_idx) {
-            assert!(
-                center_error < 0.02 && degrees < 1.5,
-                "{}: {center_error}, {degrees}",
-                result.frame_idx
-            );
+            assert!(center_error < 0.02 && degrees < 1.5, "{}: {center_error}, {degrees}", result.frame_idx);
         } else {
-            assert!(
-                center_error < 1e-9 && degrees < 1e-6,
-                "{}: {center_error}, {degrees}",
-                result.frame_idx
-            );
+            assert!(center_error < 1e-9 && degrees < 1e-6, "{}: {center_error}, {degrees}", result.frame_idx);
         }
     }
     assert!(hull.silhouette_iou > 0.95, "{}", hull.silhouette_iou);
-    assert!(estimated
-        .notes
-        .iter()
-        .any(|n| n.starts_with("hull audit: 100.0%")));
+    assert!(estimated.notes.iter().any(|n| n.starts_with("hull audit: 100.0%")));
 }
 
 #[test]
@@ -353,9 +284,7 @@ fn silhouette_only_tilted_orbit_keeps_its_elevation() {
             .collect(),
         ..SparseModel::default()
     };
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut estimated, None).unwrap().unwrap();
     assert_eq!(estimated.registered_count(), expected.poses.len());
     let centers: Vec<_> = estimated.poses.iter().map(|p| p.center()).collect();
     let mut normal = [0.0; 3];
@@ -363,19 +292,12 @@ fn silhouette_only_tilted_orbit_keeps_its_elevation() {
         let a = sub(&centers[k], &centers[0]);
         let b = sub(&centers[(k + 9) % centers.len()], &centers[0]);
         let n = cross(&a, &b);
-        let n = if dot(&n, &normal) < 0.0 {
-            n.map(|v| -v)
-        } else {
-            n
-        };
+        let n = if dot(&n, &normal) < 0.0 { n.map(|v| -v) } else { n };
         normal = add(&normal, &n, 1.0);
     }
     let normal = unit(&normal);
-    let mut elevations: Vec<_> = estimated
-        .poses
-        .iter()
-        .map(|p| dot(&row_of(&p.r_w2c, 2), &normal).abs().asin())
-        .collect();
+    let mut elevations: Vec<_> =
+        estimated.poses.iter().map(|p| dot(&row_of(&p.r_w2c, 2), &normal).abs().asin()).collect();
     elevations.sort_unstable_by(f64::total_cmp);
     let median = elevations[elevations.len() / 2];
     assert!((median - tilt).abs() < 0.1, "{median}");
@@ -390,21 +312,11 @@ fn row_of(m: &[f64; 9], k: usize) -> V3 {
 fn patchmatch_recovers_masked_slanted_plane() {
     let tmp = Scratch(std::env::temp_dir().join(format!("sight-stereo-{}", std::process::id())));
     std::fs::create_dir_all(&tmp.0).unwrap();
-    let mut packet = IngestedPacket {
-        has_masks: true,
-        ..IngestedPacket::default()
-    };
+    let mut packet = IngestedPacket { has_masks: true, ..IngestedPacket::default() };
     let mut model = SparseModel::default();
     let (w, h) = (150, 116);
     for (i, center_x) in [-0.38, 0.0, 0.41].into_iter().enumerate() {
-        let camera = pose(
-            i,
-            [center_x, 0.0, 0.0],
-            [center_x, 0.0, 1.0],
-            160.0,
-            75.3,
-            55.2,
-        );
+        let camera = pose(i, [center_x, 0.0, 0.0], [center_x, 0.0, 1.0], 160.0, 75.3, 55.2);
         let center = camera.center();
         let mut image = Img::new(w as usize, h as usize, [90; 3]);
         let mut foreground = vec![0; w as usize * h as usize];
@@ -420,26 +332,15 @@ fn patchmatch_recovers_masked_slanted_plane() {
                         + 28.0 * (v * 38.0 - u * 10.0).cos()
                         + 40.0 * (u * 14.0 + v * 22.0).sin()
                         + 24.0 * ((u * u + v * v) * 90.0).cos();
-                    image.set(
-                        i64::from(x),
-                        i64::from(y),
-                        [luminance.clamp(0.0, 255.0) as u8; 3],
-                    );
+                    image.set(i64::from(x), i64::from(y), [luminance.clamp(0.0, 255.0) as u8; 3]);
                     foreground[(y * w + x) as usize] = 1;
                 }
             }
         }
         let path = tmp.0.join(format!("{i}.png"));
         save_png(&image, path.to_str().unwrap()).unwrap();
-        packet.frames.push(FrameEntry {
-            path,
-            ..frame_entry(&camera, w, h)
-        });
-        packet.masks.push(Some(MaskImage {
-            width: w,
-            height: h,
-            foreground,
-        }));
+        packet.frames.push(FrameEntry { path, ..frame_entry(&camera, w, h) });
+        packet.masks.push(Some(MaskImage { width: w, height: h, foreground }));
         model.poses.push(camera);
     }
     for j in 0..8 {
@@ -459,25 +360,14 @@ fn patchmatch_recovers_masked_slanted_plane() {
             assert!(p.sigma_m.is_finite() && p.sigma_m > 0.0);
             for (pose, mask) in model.poses.iter().zip(&packet.masks) {
                 let [u, v] = pose.project(&p.xyz.map(f64::from)).unwrap();
-                assert!(mask
-                    .as_ref()
-                    .unwrap()
-                    .is_foreground(u.round() as i64, v.round() as i64));
+                assert!(mask.as_ref().unwrap().is_foreground(u.round() as i64, v.round() as i64));
             }
             (f64::from(p.xyz[2]) - 3.0 - 0.16 * f64::from(p.xyz[0])).abs()
         })
         .collect();
     errors.sort_unstable_by(f64::total_cmp);
-    assert!(
-        errors[errors.len() / 2] < 0.012,
-        "{}",
-        errors[errors.len() / 2]
-    );
-    assert!(
-        errors[errors.len() * 9 / 10] < 0.035,
-        "{}",
-        errors[errors.len() * 9 / 10]
-    );
+    assert!(errors[errors.len() / 2] < 0.012, "{}", errors[errors.len() / 2]);
+    assert!(errors[errors.len() * 9 / 10] < 0.035, "{}", errors[errors.len() * 9 / 10]);
 }
 
 #[test]
@@ -491,30 +381,22 @@ fn dev_specimen() {
 
 fn check_specimen(root: &Path) {
     let raw = std::fs::read(root.join("intrinsics.json")).unwrap();
-    let intrinsics =
-        Intrinsics::from_contract_json(&serde_json::from_slice(&raw).unwrap()).unwrap();
+    let intrinsics = Intrinsics::from_contract_json(&sight::json::from_slice(&raw).unwrap()).unwrap();
     let mut paths: Vec<_> = std::fs::read_dir(root.join("frames"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| {
-            p.extension()
-                .and_then(|v| v.to_str())
-                .is_some_and(|v| matches!(v, "png" | "jpg" | "jpeg"))
+            p.extension().and_then(|v| v.to_str()).is_some_and(|v| matches!(v, "png" | "jpg" | "jpeg"))
         })
         .collect();
     paths.sort_unstable();
-    let mut packet = IngestedPacket {
-        has_masks: true,
-        intrinsics: Some(intrinsics.clone()),
-        ..IngestedPacket::default()
-    };
+    let mut packet =
+        IngestedPacket { has_masks: true, intrinsics: Some(intrinsics.clone()), ..IngestedPacket::default() };
     let mut model = SparseModel::default();
     for (i, path) in paths.into_iter().enumerate() {
         let id = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let mask = mask_candidates(&root.join("masks"), &path)
-            .into_iter()
-            .find(|p| p.is_file())
-            .map(|path| {
+        let mask =
+            mask_candidates(&root.join("masks"), &path).into_iter().find(|p| p.is_file()).map(|path| {
                 let img = load(path.to_str().unwrap()).unwrap();
                 MaskImage {
                     width: img.w as u32,
@@ -534,16 +416,10 @@ fn check_specimen(root: &Path) {
             ..FrameEntry::default()
         });
         packet.masks.push(mask);
-        model.poses.push(CameraPose {
-            frame_idx: i,
-            id,
-            ..CameraPose::default()
-        });
+        model.poses.push(CameraPose { frame_idx: i, id, ..CameraPose::default() });
     }
     let start = Instant::now();
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
-        .unwrap()
-        .expect("no hull");
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().expect("no hull");
     let wall = start.elapsed().as_secs_f64();
     let (height, span) = envelope(&hull.cloud);
     println!(
@@ -557,10 +433,7 @@ fn check_specimen(root: &Path) {
         height,
         span,
     );
-    assert_eq!(
-        model.registered_count(),
-        packet.masks.iter().filter(|m| m.is_some()).count()
-    );
+    assert_eq!(model.registered_count(), packet.masks.iter().filter(|m| m.is_some()).count());
     assert!(hull.cloud.points.len() >= 50_000);
     if std::env::var_os("SIGHT_DEV_STEREO").is_some() {
         let start = Instant::now();

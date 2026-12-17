@@ -75,7 +75,10 @@ fn snaps_synthetic_corners_to_a_tenth_of_a_pixel() {
             let mut ppm = format!("P6\n{} {}\n255\n", c.img.w, c.img.h).into_bytes();
             ppm.extend_from_slice(&c.img.px);
             std::fs::write(format!("{d}/c{i}.ppm"), ppm).unwrap();
-            truth.push(format!("{{\"i\":{i},\"apex\":[{},{}],\"pick\":[{},{}]}}", c.apex[0], c.apex[1], c.pick[0], c.pick[1]));
+            truth.push(format!(
+                "{{\"i\":{i},\"apex\":[{},{}],\"pick\":[{},{}]}}",
+                c.apex[0], c.apex[1], c.pick[0], c.pick[1]
+            ));
         }
     }
     if let Some(d) = &dump {
@@ -99,10 +102,18 @@ fn solves_snap_picks_to_corners_unless_told_not_to() {
     let frame = dir.join("a.png");
     sight::image::save_png(&c.img, &frame.to_string_lossy()).unwrap();
     let mut sc = sight::scene::Scene::default();
-    sc.views.insert("a".into(), sight::scene::ViewSpec { frame: Some(frame.to_string_lossy().into_owned()), ..Default::default() });
-    let pick = serde_json::json!([c.pick[0], c.pick[1]]);
+    sc.views.insert(
+        "a".into(),
+        sight::scene::ViewSpec { frame: Some(frame.to_string_lossy().into_owned()), ..Default::default() },
+    );
+    let pick = sight::json::json!([c.pick[0], c.pick[1]]);
     sc.points.insert("p".into(), [("a".to_string(), pick.clone())].into_iter().collect());
-    sc.points.insert("q".into(), [("a".to_string(), pick.clone()), ("snap".to_string(), serde_json::json!(false))].into_iter().collect());
+    sc.points.insert(
+        "q".into(),
+        [("a".to_string(), pick.clone()), ("snap".to_string(), sight::json::json!(false))]
+            .into_iter()
+            .collect(),
+    );
     let scene_path = dir.join("scene.json").to_string_lossy().into_owned();
     let (solved, summary) = sight::snap::auto(&sc, &scene_path);
     let p = solved.point_pixel("p", "a").unwrap();

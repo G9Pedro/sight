@@ -1,5 +1,3 @@
-use std::io::BufReader;
-
 #[derive(Clone)]
 pub struct Img {
     pub w: usize,
@@ -37,8 +35,9 @@ impl Img {
     pub fn blend(&mut self, x: i64, y: i64, c: [u8; 3], a: f64) {
         if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
             let i = (y as usize * self.w + x as usize) * 3;
-            for k in 0..3 {
-                self.px[i + k] = (self.px[i + k] as f64 * (1.0 - a) + c[k] as f64 * a).round().clamp(0.0, 255.0) as u8;
+            for (k, &channel) in c.iter().enumerate() {
+                self.px[i + k] =
+                    (self.px[i + k] as f64 * (1.0 - a) + channel as f64 * a).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -52,7 +51,10 @@ impl Img {
             let c = self.get(x, y);
             0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64
         };
-        g(x0, y0) * (1.0 - fx) * (1.0 - fy) + g(x1, y0) * fx * (1.0 - fy) + g(x0, y1) * (1.0 - fx) * fy + g(x1, y1) * fx * fy
+        g(x0, y0) * (1.0 - fx) * (1.0 - fy)
+            + g(x1, y0) * fx * (1.0 - fy)
+            + g(x0, y1) * (1.0 - fx) * fy
+            + g(x1, y1) * fx * fy
     }
     pub fn sample(&self, x: f64, y: f64) -> [u8; 3] {
         let x = x.clamp(0.0, (self.w - 1) as f64);
@@ -63,7 +65,12 @@ impl Img {
         let mut out = [0u8; 3];
         let (a, b, c, d) = (self.get(x0, y0), self.get(x1, y0), self.get(x0, y1), self.get(x1, y1));
         for k in 0..3 {
-            out[k] = (a[k] as f64 * (1.0 - fx) * (1.0 - fy) + b[k] as f64 * fx * (1.0 - fy) + c[k] as f64 * (1.0 - fx) * fy + d[k] as f64 * fx * fy).round().clamp(0.0, 255.0) as u8;
+            out[k] = (a[k] as f64 * (1.0 - fx) * (1.0 - fy)
+                + b[k] as f64 * fx * (1.0 - fy)
+                + c[k] as f64 * (1.0 - fx) * fy
+                + d[k] as f64 * fx * fy)
+                .round()
+                .clamp(0.0, 255.0) as u8;
         }
         out
     }
@@ -75,21 +82,22 @@ impl Img {
         let wm = (self.w - 1) as isize;
         let hm = (self.h - 1) as isize;
         let mut rows = [[0.0f64; 3]; 4];
-        for r in 0..4 {
+        for (r, row) in rows.iter_mut().enumerate() {
             let yy = (iy + r as isize - 1).clamp(0, hm) as usize;
             let mut cols = [[0.0f64; 3]; 4];
-            for c in 0..4 {
+            for (c, column) in cols.iter_mut().enumerate() {
                 let xx = (ix + c as isize - 1).clamp(0, wm) as usize;
                 let p = self.get(xx, yy);
-                cols[c] = [p[0] as f64, p[1] as f64, p[2] as f64];
+                *column = [p[0] as f64, p[1] as f64, p[2] as f64];
             }
             for k in 0..3 {
-                rows[r][k] = catmull_rom(cols[0][k], cols[1][k], cols[2][k], cols[3][k], fx);
+                row[k] = catmull_rom(cols[0][k], cols[1][k], cols[2][k], cols[3][k], fx);
             }
         }
         let mut out = [0u8; 3];
         for k in 0..3 {
-            out[k] = catmull_rom(rows[0][k], rows[1][k], rows[2][k], rows[3][k], fy).round().clamp(0.0, 255.0) as u8;
+            out[k] = catmull_rom(rows[0][k], rows[1][k], rows[2][k], rows[3][k], fy).round().clamp(0.0, 255.0)
+                as u8;
         }
         out
     }
@@ -116,56 +124,49 @@ impl Img {
     }
 }
 
-pub fn load(path: &str) -> Result<Img, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if bytes.starts_with(b"\x89PNG") {
-        let mut dec = png::Decoder::new(BufReader::new(std::io::Cursor::new(&bytes)));
-        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut r = dec.read_info().map_err(|e| format!("{path}: {e}"))?;
-        let mut buf = vec![0; r.output_buffer_size().ok_or("png too large")?];
-        let info = r.next_frame(&mut buf).map_err(|e| format!("{path}: {e}"))?;
-        let (w, h) = (info.width as usize, info.height as usize);
-        let ch = match info.color_type {
-            png::ColorType::Grayscale => 1,
-            png::ColorType::GrayscaleAlpha => 2,
-            png::ColorType::Rgb => 3,
-            png::ColorType::Rgba => 4,
-            _ => return Err(format!("{path}: unsupported PNG colour type")),
-        };
-        let mut px = Vec::with_capacity(w * h * 3);
-        for i in 0..w * h {
-            let s = &buf[i * ch..i * ch + ch];
-            if ch < 3 {
-                px.extend_from_slice(&[s[0], s[0], s[0]]);
-            } else {
-                px.extend_from_slice(&s[..3]);
-            }
-        }
-        return Ok(Img { w, h, px });
-    }
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        let opts = zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGB);
-        let mut d = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(&bytes), opts);
-        let px = d.decode().map_err(|e| format!("{path}: {e:?}"))?;
-        let (w, h) = d.dimensions().ok_or_else(|| format!("{path}: no JPEG size"))?;
-        return Ok(Img { w, h, px });
-    }
-    Err(format!("{path}: not a PNG or JPEG"))
+pub fn load(path: &str) -> crate::error::Result<Img> {
+    read_image(std::path::Path::new(path), false).map(|(img, _)| img)
 }
 
-pub fn save_png(img: &Img, path: &str) -> Result<(), String> {
+pub fn load_with_luma(path: &std::path::Path) -> crate::error::Result<(Img, Vec<f32>)> {
+    read_image(path, true)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FocalHint {
+    pub pixels: f64,
+    pub calibrated: bool,
+}
+
+/// Parse the lens tags from the same bytes used to build the feature pyramid.
+pub(crate) fn feature_input(
+    path: &std::path::Path,
+) -> crate::error::Result<(Img, Vec<f32>, Option<FocalHint>)> {
+    let bytes = std::fs::read(path).map_err(|e| crate::Error::io(path, e))?;
+    let (img, gray) = crate::codec::decode(&bytes, true)
+        .map_err(|e| crate::Error::Format(format!("{}: {e}", path.display())))?;
+    let scale = img.w.max(img.h) as f64;
+    let metadata = crate::codec::metadata(&bytes);
+    let focal = metadata
+        .focal_px(img.w, img.h)
+        .filter(|f| (0.1..=50.0).contains(&(f / scale)))
+        .map(|pixels| FocalHint { pixels, calibrated: metadata.calibrated_focal_px.is_some() });
+    Ok((img, gray, focal))
+}
+
+fn read_image(path: &std::path::Path, luma: bool) -> crate::error::Result<(Img, Vec<f32>)> {
+    let bytes = std::fs::read(path).map_err(|e| crate::Error::io(path, e))?;
+    crate::codec::decode(&bytes, luma).map_err(|e| crate::Error::Format(format!("{}: {e}", path.display())))
+}
+
+pub fn save_png(img: &Img, path: &str) -> crate::error::Result<()> {
     if let Some(d) = std::path::Path::new(path).parent() {
         if !d.as_os_str().is_empty() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(d)?;
         }
     }
-    let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut e = png::Encoder::new(std::io::BufWriter::new(f), img.w as u32, img.h as u32);
-    e.set_color(png::ColorType::Rgb);
-    e.set_depth(png::BitDepth::Eight);
-    e.set_compression(png::Compression::Fast);
-    let mut wr = e.write_header().map_err(|e| e.to_string())?;
-    wr.write_image_data(&img.px).map_err(|e| e.to_string())
+    let bytes = crate::codec::encode_png(&img.px, img.w, img.h, 3)?;
+    Ok(std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?)
 }
 
 const GLYPHS: &[(char, [u8; 5])] = &[
@@ -268,7 +269,12 @@ pub fn line(img: &mut Img, a: [f64; 2], b: [f64; 2], c: [u8; 3], alpha: f64) {
     let n = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()).ceil() as usize).max(1);
     for i in 0..=n {
         let t = i as f64 / n as f64;
-        img.blend((a[0] + (b[0] - a[0]) * t).round() as i64, (a[1] + (b[1] - a[1]) * t).round() as i64, c, alpha);
+        img.blend(
+            (a[0] + (b[0] - a[0]) * t).round() as i64,
+            (a[1] + (b[1] - a[1]) * t).round() as i64,
+            c,
+            alpha,
+        );
     }
 }
 
@@ -335,6 +341,12 @@ pub fn ellipse_outline(img: &mut Img, center: [f64; 2], rx: f64, ry: f64, c: [u8
     for i in 0..segs {
         let a = i as f64 / segs as f64 * std::f64::consts::TAU;
         let b = (i + 1) as f64 / segs as f64 * std::f64::consts::TAU;
-        line(img, [center[0] + rx * a.cos(), center[1] + ry * a.sin()], [center[0] + rx * b.cos(), center[1] + ry * b.sin()], c, alpha);
+        line(
+            img,
+            [center[0] + rx * a.cos(), center[1] + ry * a.sin()],
+            [center[0] + rx * b.cos(), center[1] + ry * b.sin()],
+            c,
+            alpha,
+        );
     }
 }

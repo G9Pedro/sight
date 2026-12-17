@@ -1,7 +1,7 @@
 use sight::auto_types::{
     CameraPose, DenseCloud, FrameEntry, IngestedPacket, MaskImage, SparseModel, Track3D,
 };
-use sight::dense::{DenseQuality, reconstruct_dense, reconstruct_dense_with_hull};
+use sight::dense::{reconstruct_dense, reconstruct_dense_with_hull, DenseQuality};
 use sight::geom::{cross, dot, mv3, norm, sub, tr3, unit, V3};
 use sight::hull::solve_silhouette_poses_and_hull;
 use sight::image::{save_png, Img};
@@ -87,10 +87,7 @@ fn texture([x, y, z]: V3) -> [u8; 3] {
 
 fn render(surface: Surface, size: (usize, usize), root: &Scratch) -> (IngestedPacket, SparseModel) {
     let has_masks = matches!(surface, Surface::Sphere);
-    let mut packet = IngestedPacket {
-        has_masks,
-        ..IngestedPacket::default()
-    };
+    let mut packet = IngestedPacket { has_masks, ..IngestedPacket::default() };
     let mut model = SparseModel::default();
     let scale = (size.0 - 1) as f64 / 479.0;
     for (i, (x, y)) in [
@@ -114,11 +111,7 @@ fn render(surface: Surface, size: (usize, usize), root: &Scratch) -> (IngestedPa
             for x in 0..size.0 {
                 let ray = mv3(
                     &inverse,
-                    &[
-                        (x as f64 - camera.cx) / camera.focal,
-                        (y as f64 - camera.cy) / camera.focal,
-                        1.0,
-                    ],
+                    &[(x as f64 - camera.cx) / camera.focal, (y as f64 - camera.cy) / camera.focal, 1.0],
                 );
                 if let Some(point) = surface.hit(center, ray) {
                     image.set(x as i64, y as i64, texture(point));
@@ -143,10 +136,7 @@ fn render(surface: Surface, size: (usize, usize), root: &Scratch) -> (IngestedPa
         model.poses.push(camera);
     }
     if !has_masks {
-        for (i, x) in [-0.76, -0.58, -0.31, -0.13, 0.14, 0.34, 0.58, 0.76]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, x) in [-0.76, -0.58, -0.31, -0.13, 0.14, 0.34, 0.58, 0.76].into_iter().enumerate() {
             let y = 0.26 * if i % 2 == 0 { 1.0 } else { -1.0 };
             model.tracks.push(Track3D {
                 xyz: [x, y, 2.7 + 0.23 * x - 0.13 * y],
@@ -164,11 +154,7 @@ fn accuracy(
     packet: &IngestedPacket,
     model: &SparseModel,
 ) -> (f64, f64) {
-    assert!(
-        cloud.points.len() > 500,
-        "only {} points",
-        cloud.points.len()
-    );
+    assert!(cloud.points.len() > 500, "only {} points", cloud.points.len());
     let mut errors = Vec::with_capacity(cloud.points.len());
     for p in &cloud.points {
         assert!(p.sigma_m.is_finite() && p.sigma_m > 0.0);
@@ -179,9 +165,7 @@ fn accuracy(
                 let mask = mask.as_ref().unwrap();
                 if let Some([u, v]) = pose.project(&xyz) {
                     let (x, y) = (u.round() as i64, v.round() as i64);
-                    if (0..i64::from(mask.width)).contains(&x)
-                        && (0..i64::from(mask.height)).contains(&y)
-                    {
+                    if (0..i64::from(mask.width)).contains(&x) && (0..i64::from(mask.height)).contains(&y) {
                         assert!(mask.is_foreground(x, y));
                     }
                 }
@@ -194,8 +178,7 @@ fn accuracy(
 }
 
 fn compare(surface: Surface, name: &str, p90_limit: f64) {
-    let root =
-        Scratch(std::env::temp_dir().join(format!("sight-mvs-{name}-{}", std::process::id())));
+    let root = Scratch(std::env::temp_dir().join(format!("sight-mvs-{name}-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let (coarse_packet, coarse_model) = render(surface, (160, 128), &root);
     let coarse = reconstruct_dense(&coarse_packet, &coarse_model, DenseQuality::Standard).unwrap();
@@ -203,18 +186,9 @@ fn compare(surface: Surface, name: &str, p90_limit: f64) {
     let full = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
     let a = accuracy(&coarse, surface, &coarse_packet, &coarse_model);
     let b = accuracy(&full, surface, &packet, &model);
-    eprintln!(
-        "{name}, coarse {} {:?}, full {} {:?}",
-        coarse.points.len(),
-        a,
-        full.points.len(),
-        b
-    );
+    eprintln!("{name}, coarse {} {:?}, full {} {:?}", coarse.points.len(), a, full.points.len(), b);
     assert!(full.points.len() > coarse.points.len() * 2);
-    assert!(
-        b.0 < a.0 && b.1 < a.1 && b.1 < p90_limit,
-        "coarse {a:?}, full {b:?}"
-    );
+    assert!(b.0 < a.0 && b.1 < a.1 && b.1 < p90_limit, "coarse {a:?}, full {b:?}");
 }
 
 #[test]
@@ -292,10 +266,7 @@ fn bowl_hit(center: V3, ray: V3) -> Option<(V3, bool)> {
         }
     }
     if best_t.is_finite() {
-        Some((
-            std::array::from_fn(|k| center[k] + best_t * ray[k]),
-            best_cav,
-        ))
+        Some((std::array::from_fn(|k| center[k] + best_t * ray[k]), best_cav))
     } else {
         None
     }
@@ -322,15 +293,9 @@ fn dome_camera(frame_idx: usize, az: f64, elev: f64, size: (usize, usize)) -> Ca
     }
 }
 
-fn render_specimen(
-    root: &Scratch,
-    textured: bool,
-) -> (IngestedPacket, SparseModel) {
+fn render_specimen(root: &Scratch, textured: bool) -> (IngestedPacket, SparseModel) {
     let size = (360usize, 300usize);
-    let mut packet = IngestedPacket {
-        has_masks: true,
-        ..IngestedPacket::default()
-    };
+    let mut packet = IngestedPacket { has_masks: true, ..IngestedPacket::default() };
     let mut model = SparseModel::default();
     let mut idx = 0usize;
     for elev in [0.35_f64, 0.85_f64] {
@@ -343,20 +308,10 @@ fn render_specimen(
             let mut foreground = vec![0u8; size.0 * size.1];
             for y in 0..size.1 {
                 for x in 0..size.0 {
-                    let ray = mv3(
-                        &inv,
-                        &[
-                            (x as f64 - cam.cx) / cam.focal,
-                            (y as f64 - cam.cy) / cam.focal,
-                            1.0,
-                        ],
-                    );
+                    let ray =
+                        mv3(&inv, &[(x as f64 - cam.cx) / cam.focal, (y as f64 - cam.cy) / cam.focal, 1.0]);
                     if let Some((pt, _)) = bowl_hit(center, ray) {
-                        let rgb = if textured {
-                            texture(pt.map(|v| v * 3.0))
-                        } else {
-                            [110, 110, 110]
-                        };
+                        let rgb = if textured { texture(pt.map(|v| v * 3.0)) } else { [110, 110, 110] };
                         image.set(x as i64, y as i64, rgb);
                         foreground[y * size.0 + x] = 1;
                     }
@@ -371,11 +326,7 @@ fn render_specimen(
                 height: size.1 as u32,
                 ..FrameEntry::default()
             });
-            packet.masks.push(Some(MaskImage {
-                width: size.0 as u32,
-                height: size.1 as u32,
-                foreground,
-            }));
+            packet.masks.push(Some(MaskImage { width: size.0 as u32, height: size.1 as u32, foreground }));
             model.poses.push(cam);
             idx += 1;
         }
@@ -385,15 +336,10 @@ fn render_specimen(
 
 #[test]
 fn specimen_hull_guided_mvs_recovers_textured_concavity() {
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "sight-specimen-cavity-{}",
-        std::process::id()
-    )));
+    let root = Scratch(std::env::temp_dir().join(format!("sight-specimen-cavity-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let (packet, mut model) = render_specimen(&root, true);
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().unwrap();
     let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     assert!(!note.is_empty());
     assert!(cloud.points.len() > 2_000, "only {} points", cloud.points.len());
@@ -456,15 +402,10 @@ fn specimen_hull_guided_mvs_recovers_textured_concavity() {
 
 #[test]
 fn specimen_hull_guided_mvs_falls_back_on_textureless_object() {
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "sight-specimen-fallback-{}",
-        std::process::id()
-    )));
+    let root = Scratch(std::env::temp_dir().join(format!("sight-specimen-fallback-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let (packet, mut model) = render_specimen(&root, false);
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().unwrap();
     let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     assert_eq!(parse_specimen_fallback(&note), hull.cloud.points.len());
     assert_eq!(hull.cloud.kind, "visual hull");
@@ -478,20 +419,13 @@ fn rgb_texture([x, y, z]: V3) -> [u8; 3] {
         + 22.0 * (47.0 * x + 19.0 * y + 41.0 * z).sin()
         + 24.0 * (21.0 * x - 37.0 * y + 29.0 * z).cos()
         + 14.0 * (97.0 * (x * x + 0.7 * y * y + 0.3 * z * z)).sin();
-    let r = lum
-        + 34.0 * (31.0 * x - 53.0 * y + 17.0 * z).sin()
-        + 18.0 * (63.0 * x + 23.0 * y - 11.0 * z).cos();
-    let g = lum
-        + 32.0 * (27.0 * x + 43.0 * y - 35.0 * z).cos()
-        + 16.0 * (-41.0 * x + 59.0 * y + 19.0 * z).sin();
-    let b = lum
-        - 30.0 * (37.0 * x + 13.0 * y + 49.0 * z).sin()
-        + 20.0 * (53.0 * x - 29.0 * y + 31.0 * z).cos();
-    [
-        r.clamp(8.0, 248.0) as u8,
-        g.clamp(8.0, 248.0) as u8,
-        b.clamp(8.0, 248.0) as u8,
-    ]
+    let r =
+        lum + 34.0 * (31.0 * x - 53.0 * y + 17.0 * z).sin() + 18.0 * (63.0 * x + 23.0 * y - 11.0 * z).cos();
+    let g =
+        lum + 32.0 * (27.0 * x + 43.0 * y - 35.0 * z).cos() + 16.0 * (-41.0 * x + 59.0 * y + 19.0 * z).sin();
+    let b =
+        lum - 30.0 * (37.0 * x + 13.0 * y + 49.0 * z).sin() + 20.0 * (53.0 * x - 29.0 * y + 31.0 * z).cos();
+    [r.clamp(8.0, 248.0) as u8, g.clamp(8.0, 248.0) as u8, b.clamp(8.0, 248.0) as u8]
 }
 
 fn cloud_diagonal(cloud: &DenseCloud) -> f64 {
@@ -509,18 +443,10 @@ fn cloud_diagonal(cloud: &DenseCloud) -> f64 {
 
 fn parse_specimen_fallback(note: &str) -> usize {
     let after_plus = note.split(" + ").nth(1).unwrap_or("");
-    after_plus
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(usize::MAX)
+    after_plus.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(usize::MAX)
 }
 
-fn silhouette_consistency(
-    cloud: &DenseCloud,
-    packet: &IngestedPacket,
-    model: &SparseModel,
-) -> f64 {
+fn silhouette_consistency(cloud: &DenseCloud, packet: &IngestedPacket, model: &SparseModel) -> f64 {
     let mut ok = 0usize;
     for p in &cloud.points {
         let xyz = p.xyz.map(f64::from);
@@ -554,13 +480,7 @@ fn silhouette_consistency(
     ok as f64 / cloud.points.len().max(1) as f64
 }
 
-fn dome_camera_focal(
-    frame_idx: usize,
-    az: f64,
-    elev: f64,
-    size: (usize, usize),
-    focal: f64,
-) -> CameraPose {
+fn dome_camera_focal(frame_idx: usize, az: f64, elev: f64, size: (usize, usize), focal: f64) -> CameraPose {
     let mut cam = dome_camera(frame_idx, az, elev, size);
     cam.focal = focal;
     cam
@@ -568,10 +488,7 @@ fn dome_camera_focal(
 
 #[test]
 fn sub_inch_steep_slanted_plane_precision() {
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "sight-subinch-plane-{}",
-        std::process::id()
-    )));
+    let root = Scratch(std::env::temp_dir().join(format!("sight-subinch-plane-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let size = (480usize, 384usize);
     let sx = 0.58_f64;
@@ -613,14 +530,7 @@ fn sub_inch_steep_slanted_plane_precision() {
         let mut image = Img::new(size.0, size.1, [16, 24, 32]);
         for y in 0..size.1 {
             for x in 0..size.0 {
-                let ray = mv3(
-                    &inv,
-                    &[
-                        (x as f64 - cam.cx) / cam.focal,
-                        (y as f64 - cam.cy) / cam.focal,
-                        1.0,
-                    ],
-                );
+                let ray = mv3(&inv, &[(x as f64 - cam.cx) / cam.focal, (y as f64 - cam.cy) / cam.focal, 1.0]);
                 let denom = ray[2] - sx * ray[0] - sy * ray[1];
                 if denom.abs() > 1e-9 {
                     let depth = (z0 + sx * center[0] + sy * center[1] - center[2]) / denom;
@@ -643,10 +553,7 @@ fn sub_inch_steep_slanted_plane_precision() {
         packet.masks.push(None);
         model.poses.push(cam);
     }
-    for (i, x) in [-0.72, -0.52, -0.32, -0.12, 0.12, 0.32, 0.52, 0.72]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, x) in [-0.72, -0.52, -0.32, -0.12, 0.12, 0.32, 0.52, 0.72].into_iter().enumerate() {
         let y = 0.28 * if i % 2 == 0 { 1.0 } else { -1.0 };
         model.tracks.push(Track3D {
             xyz: [x, y, z0 + sx * x + sy * y],
@@ -655,11 +562,7 @@ fn sub_inch_steep_slanted_plane_precision() {
         });
     }
     let cloud = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
-    assert!(
-        cloud.points.len() > 80_000,
-        "only {} points",
-        cloud.points.len()
-    );
+    assert!(cloud.points.len() > 80_000, "only {} points", cloud.points.len());
     let diag = cloud_diagonal(&cloud);
     let mut dists = Vec::with_capacity(cloud.points.len());
     let mut angles = Vec::with_capacity(cloud.points.len());
@@ -688,18 +591,12 @@ fn sub_inch_steep_slanted_plane_precision() {
 
 #[test]
 fn sub_inch_curved_surface_zero_shrinkage() {
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "sight-subinch-sphere-{}",
-        std::process::id()
-    )));
+    let root = Scratch(std::env::temp_dir().join(format!("sight-subinch-sphere-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let size = (480usize, 384usize);
     let s_center = [0.0, 0.0, 2.6];
     let s_radius = 0.80_f64;
-    let mut packet = IngestedPacket {
-        has_masks: true,
-        ..IngestedPacket::default()
-    };
+    let mut packet = IngestedPacket { has_masks: true, ..IngestedPacket::default() };
     let mut model = SparseModel::default();
     for (i, (cx, cy)) in [
         (-0.62, 0.09),
@@ -734,14 +631,7 @@ fn sub_inch_curved_surface_zero_shrinkage() {
         let mut foreground = vec![0u8; size.0 * size.1];
         for y in 0..size.1 {
             for x in 0..size.0 {
-                let ray = mv3(
-                    &inv,
-                    &[
-                        (x as f64 - cam.cx) / cam.focal,
-                        (y as f64 - cam.cy) / cam.focal,
-                        1.0,
-                    ],
-                );
+                let ray = mv3(&inv, &[(x as f64 - cam.cx) / cam.focal, (y as f64 - cam.cy) / cam.focal, 1.0]);
                 let off = sub(&center, &s_center);
                 let a = dot(&ray, &ray);
                 let b = dot(&off, &ray);
@@ -765,19 +655,11 @@ fn sub_inch_curved_surface_zero_shrinkage() {
             height: size.1 as u32,
             ..FrameEntry::default()
         });
-        packet.masks.push(Some(MaskImage {
-            width: size.0 as u32,
-            height: size.1 as u32,
-            foreground,
-        }));
+        packet.masks.push(Some(MaskImage { width: size.0 as u32, height: size.1 as u32, foreground }));
         model.poses.push(cam);
     }
     let cloud = reconstruct_dense(&packet, &model, DenseQuality::Standard).unwrap();
-    assert!(
-        cloud.points.len() > 60_000,
-        "only {} points",
-        cloud.points.len()
-    );
+    assert!(cloud.points.len() > 60_000, "only {} points", cloud.points.len());
     let mut abs_errs = Vec::with_capacity(cloud.points.len());
     let mut signed_errs = Vec::with_capacity(cloud.points.len());
     let mut angles = Vec::with_capacity(cloud.points.len());
@@ -790,13 +672,7 @@ fn sub_inch_curved_surface_zero_shrinkage() {
         let err = r - s_radius;
         abs_errs.push(err.abs());
         signed_errs.push(err);
-        angles.push(
-            dot(&n, &unit(&rel))
-                .abs()
-                .clamp(0.0, 1.0)
-                .acos()
-                .to_degrees(),
-        );
+        angles.push(dot(&n, &unit(&rel)).abs().clamp(0.0, 1.0).acos().to_degrees());
     }
     abs_errs.sort_unstable_by(f64::total_cmp);
     signed_errs.sort_unstable_by(f64::total_cmp);
@@ -814,26 +690,17 @@ fn sub_inch_curved_surface_zero_shrinkage() {
     assert!(med_abs / diam < 0.0003, "med_abs/diam={}", med_abs / diam);
     assert!(med_abs < 0.0005, "med_abs={med_abs}");
     assert!(p90_abs < 0.0012, "p90_abs={p90_abs}");
-    assert!(
-        med_signed.abs() < 0.00035,
-        "radial shrinkage bias {med_signed}"
-    );
+    assert!(med_signed.abs() < 0.00035, "radial shrinkage bias {med_signed}");
     assert!(med_ang < 2.0, "med_ang={med_ang}");
 }
 
 #[test]
 fn sub_inch_concave_bowl_precision() {
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "sight-subinch-bowl-{}",
-        std::process::id()
-    )));
+    let root = Scratch(std::env::temp_dir().join(format!("sight-subinch-bowl-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let size = (420usize, 350usize);
     let focal = 620.0_f64;
-    let mut packet = IngestedPacket {
-        has_masks: true,
-        ..IngestedPacket::default()
-    };
+    let mut packet = IngestedPacket { has_masks: true, ..IngestedPacket::default() };
     let mut model = SparseModel::default();
     let mut idx = 0usize;
     for elev in [0.35_f64, 0.85_f64] {
@@ -846,14 +713,8 @@ fn sub_inch_concave_bowl_precision() {
             let mut foreground = vec![0u8; size.0 * size.1];
             for y in 0..size.1 {
                 for x in 0..size.0 {
-                    let ray = mv3(
-                        &inv,
-                        &[
-                            (x as f64 - cam.cx) / cam.focal,
-                            (y as f64 - cam.cy) / cam.focal,
-                            1.0,
-                        ],
-                    );
+                    let ray =
+                        mv3(&inv, &[(x as f64 - cam.cx) / cam.focal, (y as f64 - cam.cy) / cam.focal, 1.0]);
                     if let Some((pt, _)) = bowl_hit(center, ray) {
                         image.set(x as i64, y as i64, rgb_texture(pt.map(|v| v * 3.2)));
                         foreground[y * size.0 + x] = 1;
@@ -869,18 +730,12 @@ fn sub_inch_concave_bowl_precision() {
                 height: size.1 as u32,
                 ..FrameEntry::default()
             });
-            packet.masks.push(Some(MaskImage {
-                width: size.0 as u32,
-                height: size.1 as u32,
-                foreground,
-            }));
+            packet.masks.push(Some(MaskImage { width: size.0 as u32, height: size.1 as u32, foreground }));
             model.poses.push(cam);
             idx += 1;
         }
     }
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().unwrap();
     let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     let fallback = parse_specimen_fallback(&note);
     let r_out = 0.24_f64;
@@ -1014,8 +869,7 @@ fn lattice_hit(center: V3, ray: V3, boxes: &[Aabb]) -> Option<V3> {
             }
         }
     }
-    best.is_finite()
-        .then(|| std::array::from_fn(|k| center[k] + best * ray[k]))
+    best.is_finite().then(|| std::array::from_fn(|k| center[k] + best * ray[k]))
 }
 
 fn lattice_surface_error(p: V3, boxes: &[Aabb]) -> f64 {
@@ -1047,10 +901,8 @@ fn lattice_surface_error(p: V3, boxes: &[Aabb]) -> f64 {
                 }
                 let mut q = p;
                 q[axis] = face;
-                let occluded = boxes
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| j != idx && other.contains_strict(q, 1e-6));
+                let occluded =
+                    boxes.iter().enumerate().any(|(j, other)| j != idx && other.contains_strict(q, 1e-6));
                 if !occluded {
                     best = d;
                 }
@@ -1062,18 +914,12 @@ fn lattice_surface_error(p: V3, boxes: &[Aabb]) -> f64 {
 
 #[test]
 fn sub_inch_thin_open_lattice_precision() {
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "sight-subinch-lattice-{}",
-        std::process::id()
-    )));
+    let root = Scratch(std::env::temp_dir().join(format!("sight-subinch-lattice-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let boxes = lattice_boxes();
     let size = (420usize, 350usize);
     let focal = 620.0_f64;
-    let mut packet = IngestedPacket {
-        has_masks: true,
-        ..IngestedPacket::default()
-    };
+    let mut packet = IngestedPacket { has_masks: true, ..IngestedPacket::default() };
     let mut model = SparseModel::default();
     let mut idx = 0usize;
     for elev in [0.28_f64, 0.78_f64] {
@@ -1086,14 +932,8 @@ fn sub_inch_thin_open_lattice_precision() {
             let mut foreground = vec![0u8; size.0 * size.1];
             for y in 0..size.1 {
                 for x in 0..size.0 {
-                    let ray = mv3(
-                        &inv,
-                        &[
-                            (x as f64 - cam.cx) / cam.focal,
-                            (y as f64 - cam.cy) / cam.focal,
-                            1.0,
-                        ],
-                    );
+                    let ray =
+                        mv3(&inv, &[(x as f64 - cam.cx) / cam.focal, (y as f64 - cam.cy) / cam.focal, 1.0]);
                     if let Some(pt) = lattice_hit(center, ray, &boxes) {
                         image.set(x as i64, y as i64, rgb_texture(pt.map(|v| v * 3.5)));
                         foreground[y * size.0 + x] = 1;
@@ -1109,18 +949,12 @@ fn sub_inch_thin_open_lattice_precision() {
                 height: size.1 as u32,
                 ..FrameEntry::default()
             });
-            packet.masks.push(Some(MaskImage {
-                width: size.0 as u32,
-                height: size.1 as u32,
-                foreground,
-            }));
+            packet.masks.push(Some(MaskImage { width: size.0 as u32, height: size.1 as u32, foreground }));
             model.poses.push(cam);
             idx += 1;
         }
     }
-    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None)
-        .unwrap()
-        .unwrap();
+    let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().unwrap();
     let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
     let fallback = parse_specimen_fallback(&note);
     let void_half = 0.145_f64;

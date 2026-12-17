@@ -1,8 +1,10 @@
-use indexmap::IndexMap;
-use serde_json::json;
-use sight::connect::{apply_homography, match_images_wide, predict_correspondences, validate_scene_correspondences};
+use sight::connect::{
+    apply_homography, match_images_wide, predict_correspondences, validate_scene_correspondences,
+};
 use sight::geom::{dist2, mv3, norm, rodrigues, sub, Camera, Rng, V2, V3};
 use sight::image::{save_png, Img};
+use sight::json::json;
+use sight::json::IndexMap;
 use sight::look::{look, look_plate, ortho, overlay, rectify};
 use sight::priors::Priors;
 use sight::problem::{Compiled, Problem};
@@ -11,7 +13,7 @@ use sight::snap::{snap_edge_intersect, snap_point, snap_rim};
 use sight::solve;
 use std::f64::consts::{PI, TAU};
 
-fn make_pick_map(obs: &[(&str, V2)], sigma: Option<f64>) -> IndexMap<String, serde_json::Value> {
+fn make_pick_map(obs: &[(&str, V2)], sigma: Option<f64>) -> IndexMap<String, sight::json::Value> {
     let mut m = IndexMap::new();
     for (v, q) in obs {
         m.insert((*v).to_string(), json!([q[0], q[1]]));
@@ -54,7 +56,8 @@ fn analytical_jacobian_matches_central_finite_differences_across_all_constraints
         ("ind0", [2.5, 1.5, 1.2]),
         ("ind1", [4.8, 3.1, 2.1]),
     ];
-    let mut sc = Scene { version: Some(1), click_px: Some(0.5), robust: Some("none".into()), ..Default::default() };
+    let mut sc =
+        Scene { version: Some(1), click_px: Some(0.5), robust: Some("none".into()), ..Default::default() };
     let mut szs = IndexMap::new();
     for (idx, (vn, cam, sz)) in cams.iter().take(3).enumerate() {
         let mut vs = ViewSpec {
@@ -89,7 +92,10 @@ fn analytical_jacobian_matches_central_finite_differences_across_all_constraints
     }
     let mut rim_map = IndexMap::new();
     rim_map.insert("ground_a".into(), level_rim);
-    sc.circles.insert("tank".into(), CircleSpec { rim: rim_map, diameter: Some(json!(2.2)), sigma: Some(0.02), orientation: None });
+    sc.circles.insert(
+        "tank".into(),
+        CircleSpec { rim: rim_map, diameter: Some(json!(2.2)), sigma: Some(0.02), orientation: None },
+    );
     let mut vert_rim = vec![];
     for k in 0..10 {
         let t = k as f64 / 10.0 * TAU;
@@ -98,20 +104,85 @@ fn analytical_jacobian_matches_central_finite_differences_across_all_constraints
     }
     let mut vrim_map = IndexMap::new();
     vrim_map.insert("ground_a".into(), vert_rim);
-    sc.circles.insert("wheel".into(), CircleSpec { rim: vrim_map, diameter: Some(json!(0.8)), sigma: Some(0.01), orientation: Some("vertical".into()) });
-    sc.level.insert("ground".into(), LevelSpec::Full { points: vec!["c0".into(), "c1".into(), "c2".into(), "c3".into()], sigma: Some(0.02), z: Some(0.0), z_sigma: Some(0.05) });
+    sc.circles.insert(
+        "wheel".into(),
+        CircleSpec {
+            rim: vrim_map,
+            diameter: Some(json!(0.8)),
+            sigma: Some(0.01),
+            orientation: Some("vertical".into()),
+        },
+    );
+    sc.level.insert(
+        "ground".into(),
+        LevelSpec::Full {
+            points: vec!["c0".into(), "c1".into(), "c2".into(), "c3".into()],
+            sigma: Some(0.02),
+            z: Some(0.0),
+            z_sigma: Some(0.05),
+        },
+    );
     sc.vertical.push(VerticalSpec::Pair(["c0".into(), "c4".into()]));
-    sc.bars.push(BarSpec { name: Some("len".into()), a: "c0".into(), b: "c1".into(), length: json!("container-20.length"), sigma: Some(0.01) });
-    sc.rects.push(RectSpec { name: Some("box_base".into()), points: ["c0".into(), "c1".into(), "c2".into(), "c3".into()], width: json!(6.058), height: json!(2.438), orientation: Some("horizontal".into()), sigma: Some(0.01) });
-    sc.rects.push(RectSpec { name: Some("box_front".into()), points: ["c0".into(), "c1".into(), "c5".into(), "c4".into()], width: json!(6.058), height: json!(2.591), orientation: Some("vertical".into()), sigma: Some(0.01) });
-    sc.coplanar.push(CoplanarSpec { name: Some("roof".into()), points: vec!["s0".into(), "s1".into(), "s2".into(), "s3".into()], sigma: Some(0.02) });
+    sc.bars.push(BarSpec {
+        name: Some("len".into()),
+        a: "c0".into(),
+        b: "c1".into(),
+        length: json!("container-20.length"),
+        sigma: Some(0.01),
+    });
+    sc.rects.push(RectSpec {
+        name: Some("box_base".into()),
+        points: ["c0".into(), "c1".into(), "c2".into(), "c3".into()],
+        width: json!(6.058),
+        height: json!(2.438),
+        orientation: Some("horizontal".into()),
+        sigma: Some(0.01),
+    });
+    sc.rects.push(RectSpec {
+        name: Some("box_front".into()),
+        points: ["c0".into(), "c1".into(), "c5".into(), "c4".into()],
+        width: json!(6.058),
+        height: json!(2.591),
+        orientation: Some("vertical".into()),
+        sigma: Some(0.01),
+    });
+    sc.coplanar.push(CoplanarSpec {
+        name: Some("roof".into()),
+        points: vec!["s0".into(), "s1".into(), "s2".into(), "s3".into()],
+        sigma: Some(0.02),
+    });
     sc.right_angles.push(["c1".into(), "c0".into(), "c3".into()]);
     sc.right_angles_3d.push(["c1".into(), "c0".into(), "c4".into()]);
-    sc.planes.push(PlaneSpec { name: Some("wall".into()), through: "w0".into(), along: ["w0".into(), "w1".into()], points: vec!["w2".into()], sigma: Some(0.02) });
-    sc.parallel.push(PairSpec { name: Some("par".into()), a: ["c0".into(), "c1".into()], b: ["c3".into(), "c2".into()], sigma: Some(1.0) });
-    sc.equal.push(PairSpec { name: Some("eq".into()), a: ["c0".into(), "c4".into()], b: ["c1".into(), "c5".into()], sigma: Some(0.02) });
+    sc.planes.push(PlaneSpec {
+        name: Some("wall".into()),
+        through: "w0".into(),
+        along: ["w0".into(), "w1".into()],
+        points: vec!["w2".into()],
+        sigma: Some(0.02),
+    });
+    sc.parallel.push(PairSpec {
+        name: Some("par".into()),
+        a: ["c0".into(), "c1".into()],
+        b: ["c3".into(), "c2".into()],
+        sigma: Some(1.0),
+    });
+    sc.equal.push(PairSpec {
+        name: Some("eq".into()),
+        a: ["c0".into(), "c4".into()],
+        b: ["c1".into(), "c5".into()],
+        sigma: Some(0.02),
+    });
     sc.datums.insert("map".into(), 0.5);
-    sc.control.push(ControlSpec { point: "c0".into(), xy: Some([0.0, 0.0]), datum: Some("map".into()), lng_lat: None, z: Some(0.0), sigma: 0.2, z_sigma: Some(0.2), source: None });
+    sc.control.push(ControlSpec {
+        point: "c0".into(),
+        xy: Some([0.0, 0.0]),
+        datum: Some("map".into()),
+        lng_lat: None,
+        z: Some(0.0),
+        sigma: 0.2,
+        z_sigma: Some(0.2),
+        source: None,
+    });
 
     let priors = Priors::load(&[]).unwrap();
     let c = Compiled::new(&sc, &szs, &priors).unwrap();
@@ -165,11 +236,20 @@ fn analytical_jacobian_matches_central_finite_differences_across_all_constraints
             let rel = diff / scale;
             if rel > max_err {
                 max_err = rel;
-                worst_info = format!("row {i} ({:?} {}) col {k} ({}): ana={ana_d:.8} num={num_d:.8}", labels[i].class, labels[i].item, prob.param_label(&c, k));
+                worst_info = format!(
+                    "row {i} ({:?} {}) col {k} ({}): ana={ana_d:.8} num={num_d:.8}",
+                    labels[i].class,
+                    labels[i].item,
+                    prob.param_label(&c, k)
+                );
             }
         }
     }
-    println!("analytical Jacobian max relative diff vs central FD across {}x{}: {max_err:.3e} ({worst_info})", rows.len(), prob.p);
+    println!(
+        "analytical Jacobian max relative diff vs central FD across {}x{}: {max_err:.3e} ({worst_info})",
+        rows.len(),
+        prob.p
+    );
     assert!(max_err < 1e-5, "Jacobian mismatch: {max_err:.3e} at {worst_info}");
 }
 
@@ -210,7 +290,13 @@ fn sub_inch_cross_media_known_object_calibration_and_calibrated_error_m() {
     let mut cov_2s = 0usize;
 
     for _trial in 0..trials {
-        let mut sc = Scene { version: Some(1), click_px: Some(pixel_sigma), snap: Some(false), robust: Some("huber".into()), ..Default::default() };
+        let mut sc = Scene {
+            version: Some(1),
+            click_px: Some(pixel_sigma),
+            snap: Some(false),
+            robust: Some("huber".into()),
+            ..Default::default()
+        };
         let mut szs = IndexMap::new();
         for (vn, cam, sz) in &cams {
             sc.views.insert(
@@ -257,12 +343,30 @@ fn sub_inch_cross_media_known_object_calibration_and_calibrated_error_m() {
             orientation: Some("vertical".into()),
             sigma: Some(0.005),
         });
-        sc.level.insert("ground".into(), LevelSpec::List(vec!["k0".into(), "k1".into(), "k2".into(), "k3".into(), "b0".into(), "b1".into(), "t0".into()]));
+        sc.level.insert(
+            "ground".into(),
+            LevelSpec::List(vec![
+                "k0".into(),
+                "k1".into(),
+                "k2".into(),
+                "k3".into(),
+                "b0".into(),
+                "b1".into(),
+                "t0".into(),
+            ]),
+        );
         sc.vertical.push(VerticalSpec::Pair(["b1".into(), "b2".into()]));
         sc.vertical.push(VerticalSpec::Pair(["t0".into(), "t1".into()]));
         for &(mname, a, b, truth) in &truths {
             let kind = if mname.contains("rise") || mname.contains("height") { "rise" } else { "distance" };
-            sc.measures.push(MeasureSpec { name: Some(mname.into()), kind: kind.into(), a: a.into(), b: Some(b.into()), c: None, truth: Some(truth) });
+            sc.measures.push(MeasureSpec {
+                name: Some(mname.into()),
+                kind: kind.into(),
+                a: a.into(),
+                b: Some(b.into()),
+                c: None,
+                truth: Some(truth),
+            });
         }
         let rep = solve::report(&sc, &szs, &priors, false).unwrap();
         let ms = rep.json["measures"].as_array().unwrap();
@@ -308,14 +412,29 @@ fn sparse_schur_large_bundle_handles_outliers_and_sub_inch_recovery() {
         let az = i as f64 * TAU / n_views as f64 + 0.2;
         let elev = if i % 2 == 0 { 22.0f64 } else { 42.0f64 }.to_radians();
         let rad = 14.0;
-        let eye = [3.0 + rad * elev.cos() * az.cos(), 2.0 + rad * elev.cos() * az.sin(), 1.5 + rad * elev.sin()];
+        let eye =
+            [3.0 + rad * elev.cos() * az.cos(), 2.0 + rad * elev.cos() * az.sin(), 1.5 + rad * elev.sin()];
         cams.push((format!("v{i}"), Camera::look_at(eye, [3.0, 2.0, 1.5], f, sz[0] / 2.0, sz[1] / 2.0)));
     }
     let mut rng = Rng::new(404);
-    let mut sc = Scene { version: Some(1), click_px: Some(0.4), snap: Some(false), robust: Some("auto".into()), ..Default::default() };
+    let mut sc = Scene {
+        version: Some(1),
+        click_px: Some(0.4),
+        snap: Some(false),
+        robust: Some("auto".into()),
+        ..Default::default()
+    };
     let mut szs = IndexMap::new();
     for (vn, cam) in &cams {
-        sc.views.insert(vn.clone(), ViewSpec { size: Some(sz), fov_deg: Some(cam.hfov_deg(sz[0])), fov_sigma_deg: Some(1.5), ..Default::default() });
+        sc.views.insert(
+            vn.clone(),
+            ViewSpec {
+                size: Some(sz),
+                fov_deg: Some(cam.hfov_deg(sz[0])),
+                fov_sigma_deg: Some(1.5),
+                ..Default::default()
+            },
+        );
         szs.insert(vn.clone(), sz);
     }
     let anchors: Vec<(&str, V3)> = vec![
@@ -360,9 +479,19 @@ fn sparse_schur_large_bundle_handles_outliers_and_sub_inch_recovery() {
         orientation: Some("horizontal".into()),
         sigma: Some(0.008),
     });
-    sc.level.insert("ground".into(), LevelSpec::List(vec!["a0".into(), "a1".into(), "a2".into(), "a3".into(), "m0".into()]));
+    sc.level.insert(
+        "ground".into(),
+        LevelSpec::List(vec!["a0".into(), "a1".into(), "a2".into(), "a3".into(), "m0".into()]),
+    );
     let truth_d = norm(&sub(&[6.250, 4.5, 2.400], &[1.0, 4.5, 0.0]));
-    sc.measures.push(MeasureSpec { name: Some("span".into()), kind: "distance".into(), a: "m0".into(), b: Some("m1".into()), c: None, truth: Some(truth_d) });
+    sc.measures.push(MeasureSpec {
+        name: Some("span".into()),
+        kind: "distance".into(),
+        a: "m0".into(),
+        b: Some("m1".into()),
+        c: None,
+        truth: Some(truth_d),
+    });
 
     let t0 = std::time::Instant::now();
     let rep = solve::report(&sc, &szs, &priors, false).unwrap();
@@ -415,7 +544,11 @@ fn mirror_order_validator_catches_p1_p9_vs_d9_d1_and_swaps() {
     sc_swap.points.get_mut("P7").unwrap().insert("b".into(), json!([qb2[0], qb2[1]]));
     let val_swap = validate_scene_correspondences(&sc_swap);
     assert!(!val_swap.ok, "failed to catch swapped ties P2/P7!");
-    assert!(val_swap.issues.iter().any(|i| i.kind == "swapped_tie_pair" || i.kind == "epipolar_outlier"), "{:?}", val_swap.issues);
+    assert!(
+        val_swap.issues.iter().any(|i| i.kind == "swapped_tie_pair" || i.kind == "epipolar_outlier"),
+        "{:?}",
+        val_swap.issues
+    );
 }
 
 fn textured_facade(w: usize, h: usize) -> Img {
@@ -475,7 +608,12 @@ fn wide_baseline_affine_connect_stitches_extreme_viewpoint_warp() {
         }
     }
     let res = match_images_wide(&img_a, &img_b, true, 24);
-    assert!(res.ties.len() >= 10, "expected >= 10 wide-baseline ties, got {} (model={})", res.ties.len(), res.model);
+    assert!(
+        res.ties.len() >= 10,
+        "expected >= 10 wide-baseline ties, got {} (model={})",
+        res.ties.len(),
+        res.model
+    );
     let mut true_errs = vec![];
     for &(qa, qb, _) in &res.ties {
         let ra = cam_a.ray(&qa);
@@ -487,7 +625,11 @@ fn wide_baseline_affine_connect_stitches_extreme_viewpoint_warp() {
     }
     true_errs.sort_by(|a, b| a.total_cmp(b));
     let med = true_errs[true_errs.len() / 2];
-    println!("wide-baseline 55-deg affine stitch: ties={}, model={}, median_gt_err={med:.3} px", res.ties.len(), res.model);
+    println!(
+        "wide-baseline 55-deg affine stitch: ties={}, model={}, median_gt_err={med:.3} px",
+        res.ties.len(),
+        res.model
+    );
     assert!(med < 1.8, "wide-baseline median error {med:.3} px");
     if let Some(h) = res.h {
         let test_pt = [320.0, 240.0];
@@ -631,7 +773,9 @@ fn visual_suite_look_overlay_rectify_ortho_predict_and_priors() {
     assert!(priors.objects.len() >= 70, "expected >= 70 priors, got {}", priors.objects.len());
     assert!((priors.length(&json!("36in")).unwrap().meters - 0.9144).abs() < 1e-6);
     assert!((priors.length(&json!("1200mm")).unwrap().meters - 1.2).abs() < 1e-6);
-    assert!((priors.length(&json!("pickup-f150-supercrew-55.wheelbase")).unwrap().meters - 3.693).abs() < 1e-6);
+    assert!(
+        (priors.length(&json!("pickup-f150-supercrew-55.wheelbase")).unwrap().meters - 3.693).abs() < 1e-6
+    );
 
     let dir = std::env::temp_dir().join(format!("sight-viz-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -649,7 +793,8 @@ fn visual_suite_look_overlay_rectify_ortho_predict_and_priors() {
                     if ty > 0.0 {
                         let p = [o[0] + ty * d[0], 0.0, o[2] + ty * d[2]];
                         if p[0] >= 0.0 && p[0] <= 4.0 && p[2] >= 0.0 && p[2] <= 2.5 {
-                            let chk = ((p[0] * 4.0).floor() as i64 + (p[2] * 4.0).floor() as i64).rem_euclid(2);
+                            let chk =
+                                ((p[0] * 4.0).floor() as i64 + (p[2] * 4.0).floor() as i64).rem_euclid(2);
                             let c = if chk == 0 { [220, 215, 200] } else { [55, 65, 80] };
                             im.set(x as i64, y as i64, c);
                             continue;
@@ -675,8 +820,26 @@ fn visual_suite_look_overlay_rectify_ortho_predict_and_priors() {
     save_png(&render(&cam_b), &fb.to_string_lossy()).unwrap();
     let scene_path = dir.join("scene.json").to_string_lossy().into_owned();
     let mut sc = Scene { version: Some(1), click_px: Some(0.5), snap: Some(false), ..Default::default() };
-    sc.views.insert("a".into(), ViewSpec { frame: Some("a.png".into()), size: Some([640.0, 480.0]), fov_deg: Some(cam_a.hfov_deg(640.0)), fov_sigma_deg: Some(1.0), ..Default::default() });
-    sc.views.insert("b".into(), ViewSpec { frame: Some("b.png".into()), size: Some([640.0, 480.0]), fov_deg: Some(cam_b.hfov_deg(640.0)), fov_sigma_deg: Some(1.0), ..Default::default() });
+    sc.views.insert(
+        "a".into(),
+        ViewSpec {
+            frame: Some("a.png".into()),
+            size: Some([640.0, 480.0]),
+            fov_deg: Some(cam_a.hfov_deg(640.0)),
+            fov_sigma_deg: Some(1.0),
+            ..Default::default()
+        },
+    );
+    sc.views.insert(
+        "b".into(),
+        ViewSpec {
+            frame: Some("b.png".into()),
+            size: Some([640.0, 480.0]),
+            fov_deg: Some(cam_b.hfov_deg(640.0)),
+            fov_sigma_deg: Some(1.0),
+            ..Default::default()
+        },
+    );
     let pts: Vec<(&str, V3)> = vec![
         ("p0", [0.0, 0.0, 0.0]),
         ("p1", [4.0, 0.0, 0.0]),
@@ -692,18 +855,48 @@ fn visual_suite_look_overlay_rectify_ortho_predict_and_priors() {
         let obs: Vec<(&str, V2)> = if *nm == "mid" { vec![("a", qa)] } else { vec![("a", qa), ("b", qb)] };
         sc.points.insert((*nm).to_string(), make_pick_map(&obs, Some(0.5)));
     }
-    sc.rects.push(RectSpec { name: Some("facade".into()), points: ["p0".into(), "p1".into(), "p2".into(), "p3".into()], width: json!(4.0), height: json!(2.5), orientation: Some("vertical".into()), sigma: Some(0.005) });
-    sc.level.insert("ground".into(), LevelSpec::List(vec!["p0".into(), "p1".into(), "g0".into(), "g1".into()]));
-    sc.planes.push(PlaneSpec { name: Some("wall".into()), through: "p0".into(), along: ["p0".into(), "p1".into()], points: vec!["p2".into(), "p3".into(), "mid".into()], sigma: Some(0.01) });
-    sc.measures.push(MeasureSpec { name: Some("diag".into()), kind: "distance".into(), a: "p0".into(), b: Some("p2".into()), c: None, truth: Some(4.0f64.hypot(2.5)) });
+    sc.rects.push(RectSpec {
+        name: Some("facade".into()),
+        points: ["p0".into(), "p1".into(), "p2".into(), "p3".into()],
+        width: json!(4.0),
+        height: json!(2.5),
+        orientation: Some("vertical".into()),
+        sigma: Some(0.005),
+    });
+    sc.level
+        .insert("ground".into(), LevelSpec::List(vec!["p0".into(), "p1".into(), "g0".into(), "g1".into()]));
+    sc.planes.push(PlaneSpec {
+        name: Some("wall".into()),
+        through: "p0".into(),
+        along: ["p0".into(), "p1".into()],
+        points: vec!["p2".into(), "p3".into(), "mid".into()],
+        sigma: Some(0.01),
+    });
+    sc.measures.push(MeasureSpec {
+        name: Some("diag".into()),
+        kind: "distance".into(),
+        a: "p0".into(),
+        b: Some("p2".into()),
+        c: None,
+        truth: Some(4.0f64.hypot(2.5)),
+    });
 
-    let szs: IndexMap<String, [f64; 2]> = [("a".into(), [640.0, 480.0]), ("b".into(), [640.0, 480.0])].into_iter().collect();
+    let szs: IndexMap<String, [f64; 2]> =
+        [("a".into(), [640.0, 480.0]), ("b".into(), [640.0, 480.0])].into_iter().collect();
     let rep = solve::report(&sc, &szs, &priors, false).unwrap();
     sc.state = Some(rep.state);
 
     let lk = look(&sc, &scene_path, "a", None, None, None).unwrap();
     assert!(std::path::Path::new(lk["image"].as_str().unwrap()).exists());
-    let pl = look_plate(&sc, &scene_path, "a", &[("p0".into(), cam_a.project(&[0.0, 0.0, 0.0]).0), ("p2".into(), cam_a.project(&[4.0, 0.0, 2.5]).0)], 24.0, None).unwrap();
+    let pl = look_plate(
+        &sc,
+        &scene_path,
+        "a",
+        &[("p0".into(), cam_a.project(&[0.0, 0.0, 0.0]).0), ("p2".into(), cam_a.project(&[4.0, 0.0, 2.5]).0)],
+        24.0,
+        None,
+    )
+    .unwrap();
     assert!(std::path::Path::new(pl["image"].as_str().unwrap()).exists());
     let ov = overlay(&sc, &scene_path, "a", &priors, None, Some(10.0)).unwrap();
     assert!(std::path::Path::new(ov["image"].as_str().unwrap()).exists());

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sight / Measurement lab</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:24px;max-width:1080px;color:#e7ebef;background:#101519;font:15px/1.5 system-ui}
+header,nav,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}
+header strong{font-size:20px;letter-spacing:.18em}small,label,summary,#time{font:12px/1.7 ui-monospace,monospace;color:#aabcc5}
+h1{font-size:clamp(24px,4vw,42px);letter-spacing:-.04em;margin:24px 0 16px}
+nav{gap:4px;margin:14px 0}button,select{font:inherit;border:1px solid #41515a;background:#192228;color:inherit;border-radius:6px;padding:8px 13px;cursor:pointer}
+button[aria-pressed=true],button:hover,#run{background:#a5f4db;color:#0e3029}
+main{display:grid;grid-template-columns:1.4fr 1fr;gap:18px}section,aside,details{border:1px solid #324149;border-radius:10px;padding:16px;min-width:0}
+#stage{position:relative;background:#0a1014;overflow:hidden;border-radius:6px}canvas,video{display:block;width:100%}video{position:absolute;inset:0;object-fit:contain;height:100%}canvas{position:relative;touch-action:manipulation}
+h2{font-size:24px;letter-spacing:-.03em;margin:4px 0 14px}p{color:#b8c7ce;margin:10px 0}
+b{font-variant-numeric:tabular-nums}.bar{background:#29353b;height:6px;margin:5px 0 14px}.bar i{display:block;height:100%;background:#91e7d0}
+.row{display:flex;gap:8px;justify-content:space-between;border-top:1px solid #2d3c44;padding:10px 0;overflow-wrap:anywhere}
+.warn{color:#ffbf88}input[type=range]{width:100%;accent-color:#a5f4db}textarea,pre{font:13px/1.6 monospace;background:#0b1115;color:inherit;width:100%;height:240px;padding:12px;overflow:auto;border:0}summary{cursor:pointer}details{margin-top:14px}#time{margin-left:auto}#message{color:#ffbf88} [hidden]{display:none!important}
+@media(max-width:720px){body{padding:12px}main{grid-template-columns:1fr}button{font-size:14px}section,aside{padding:12px}}
+</style>
+<header><strong>SIGHT</strong><small>LOCAL WASM &nbsp; / &nbsp; NO UPLOADS</small></header>
+<h1>What can the images support?</h1>
+<nav><button data-cmd="prove">01 &nbsp; Test a claim</button><button data-cmd="capture">02 &nbsp; Plan a view</button><button data-cmd="motion">03 &nbsp; Track motion</button></nav>
+<main><section><div id="stage"><video muted playsinline></video><canvas width="1280" height="960"></canvas></div>
+<p id="caption"></p><div id="controls"><label for="length">Proposed span &nbsp; <b id="value"></b></label><input id="length" type="range" min="2.8" max="3.2" step=".001" value="3.14"></div>
+<div id="live" hidden><button id="camera">Open camera</button> <button id="freeze" disabled>Freeze frame</button> <button id="undo" disabled>Undo pick</button><p id="pick"></p></div>
+</section><aside aria-live="polite"><small id="mode"></small><div id="result"></div><p id="message"></p></aside></main>
+<details><summary>Input JSON · Paste your own observations</summary><textarea spellcheck="false" aria-label="Input JSON"></textarea></details>
+<div class="line" style="margin-top:14px"><button id="run">Run kernel</button><button id="reset">Reset example</button><span id="time"></span></div>
+<details><summary>Audit record · JSON</summary><pre></pre></details>
+<p>Examples use synthetic observations. Intervals assume the supplied scale, lens model and observation uncertainty. They do not certify physical accuracy.</p>
+<script type="text/plain" id="worker">/*WORKER*/</script>
+<script>
+const {fixtures,initial}=__INPUTS__, $=s=>document.querySelector(s), canvas=$('canvas'), ctx=canvas.getContext('2d'), editor=$('textarea'), video=$('video')
+let cmd, worker, stream, current, plan, frozen, picks=[], timer, example=true, generation=0
+const fmt=x=>x.toFixed(2), mm=x=>fmt(1000*x)+' mm'
+function stop(){
+  generation++
+  stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;frozen=null;picks=[]
+  $('#freeze').disabled=true;$('#undo').disabled=true;$('#camera').textContent='Open camera';$('#pick').textContent=''
+}
+function start(command){
+  cmd=command;example=true;stop()
+  for(const b of document.querySelectorAll('[data-cmd]'))b.setAttribute('aria-pressed',b.dataset.cmd===cmd)
+  editor.value=JSON.stringify(fixtures[cmd],null,2)
+  $('#length').value=3.14;$('#value').textContent='3.140 m'
+  clearTimeout(timer);worker?.terminate()
+  $('#live').hidden=true;$('#controls').hidden=cmd!=='prove'
+  $('#result').replaceChildren();$('#message').textContent=''
+  $('#mode').textContent='SYNTHETIC EXAMPLE';$('#time').textContent='Built with this Wasm module'
+  $('pre').textContent=JSON.stringify(initial[cmd],null,2)
+  show(initial[cmd],fixtures[cmd])
+}
+function draw(){
+  const {a:scale}=ctx.getTransform(),w=canvas.width/scale,h=canvas.height/scale
+  ctx.clearRect(0,0,w,h)
+  if(frozen)ctx.drawImage(frozen,0,0,w,h)
+  ctx.lineWidth=2;ctx.strokeStyle='#8ea7b52b'
+  for(let i=1;i<12;i++){ctx.beginPath();ctx.moveTo(w*i/12,0);ctx.lineTo(w*i/12,h);ctx.moveTo(0,h*i/12);ctx.lineTo(w,h*i/12);ctx.stroke()}
+  const dot=(x,y,text,color='#99f5d6')=>{
+    ctx.beginPath();ctx.arc(x,y,10,0,Math.PI*2);ctx.strokeStyle=color;ctx.lineWidth=4;ctx.stroke()
+    ctx.font='bold 36px monospace';ctx.fillStyle=color;ctx.fillText(text,x+17,y+(text==='p6'?36:-10))
+  }
+  const line=(a,b,color)=>{ctx.strokeStyle=color;ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke()}
+  if(cmd==='motion'){
+    const t=current.tracks[0],xs=t.knots.map(k=>k.positionM[0]),lo=Math.min(...xs),hi=Math.max(...xs)
+    const pts=xs.map((x,i)=>[110+950*(x-lo)/Math.max(hi-lo,.0001),240+480*i/(xs.length-1)])
+    pts.forEach((p,i)=>{if(i)line(pts[i-1],p,'#a5f4db');dot(...p,fmt(xs[i])+' m')})
+    return
+  }
+  if(cmd==='capture'){
+    for(const {point,xy} of plan.reticle)dot(...xy,point)
+    picks.forEach((xy,i)=>dot(...xy,plan.reticle[i].point,'#ffbd82'))
+    return
+  }
+  const s=current.scene, view=example?'b':Object.keys(s.views)[0], points=Object.fromEntries(Object.entries(s.points).filter(([,v])=>v[view]).map(([id,v])=>[id,v[view].xy||v[view]]))
+  // Fit the selected overlay to the measured landmarks.
+  const coords=Object.values(points)
+  if(coords.length){
+    const x=coords.map(p=>p[0]), y=coords.map(p=>p[1])
+    const zoom=Math.min(w*.72/Math.max(1,Math.max(...x)-Math.min(...x)),h*.72/Math.max(1,Math.max(...y)-Math.min(...y)))
+    for(const [id,[u,v]] of Object.entries(points)){
+      points[id]=[w/2+zoom*(u-(Math.min(...x)+Math.max(...x))/2),h/2+zoom*(v-(Math.min(...y)+Math.max(...y))/2)]
+    }
+  }
+  const link=(a,b,c)=>{if(points[a]&&points[b])line(points[a],points[b],c)}
+  for(const r of s.rects||[])r.points.forEach((a,i)=>link(a,r.points[(i+1)%4],'#658895'))
+  for(const v of s.vertical||[])link(...(v.points||v),'#658895')
+  for(const p of s.measures||[])link(p.a,p.b,'#a5f4db')
+  for(const p of current.proposals||[])if(p.kind==='length')link(p.a,p.b,'#ffbd82')
+  for(const [id,xy] of Object.entries(points))dot(...xy,id)
+}
+function show(r,input){
+  const box=$('#result')
+  const add=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;box.append(e);return e}
+  const row=(a,b)=>{const e=add('div',a);e.className='row';const t=document.createElement('b');t.textContent=b;e.append(t);return t}
+  if(r.error||r.status==='unavailable'){add('h2','Unavailable');add('p',r.error||r.reason);return}
+  if(cmd==='prove'){
+    current=input
+    add('h2',r.reference.rays+' reference rays')
+    const m=r.measurements[0]
+    if(m){row(m.measure,m.value.toFixed(5)+' '+m.unit);row('Modeled ±2σ',m.unit==='m'?mm(m.twoSigma):fmt(m.twoSigma)+'°');if(m.decision)row('Tolerance',m.decision).className='warn'}
+    for(const v of r.witnesses){row(v.id,v.status).className=v.status==='rejected'?'warn':'';add('small','Mahalanobis distance '+fmt(v.mahalanobis)+' / '+r.threshold)}
+    $('#caption').textContent=(example?'View b':'First view')+' · Amber marks proposed lengths. Mint marks the measurement.'
+  }else if(cmd==='capture'){
+    plan=r;current=input;$('#live').hidden=example
+    add('h2','Forecast · ±2σ')
+    for(const [label,x] of [['Current',r.now2SigmaM],['Repeat view',r.repeat2SigmaM],['Target view',r.predicted2SigmaM]]){
+      if(x==null)continue
+      row(label,mm(x));const bar=add('div','');bar.className='bar';const i=document.createElement('i');i.style.width=100*x/r.now2SigmaM+'%';bar.append(i)
+    }
+    add('p',r.instruction);add('small',r.note)
+    $('#caption').textContent='Target pixels · Supply a real scene to enable the camera. Only fresh picks enter the next solve.'
+  }else{
+    current=r;const t=r.tracks[0];add('h2',t.id+' · first segment')
+    row('Speed',fmt(t.segments[0].speedMps)+' m/s')
+    t.segments[0].deltaM.forEach((x,i)=>row('Δ'+'XYZ'[i],mm(x)+' ± '+mm(2*t.segments[0].deltaSigmaM[i])))
+    $('#caption').textContent='Horizontal position X versus knot index, increasing downward. Intervals are ±2σ.'
+  }
+  const size=cmd==='capture'?plan.size:cmd==='motion'?[1280,960]:Object.values(input.scene.views)[0].size
+  const scale=Math.min(1280/size[0],4096/size[1]);canvas.width=Math.round(size[0]*scale);canvas.height=Math.round(size[1]*scale);ctx.setTransform(scale,0,0,scale,0,0)
+  draw()
+}
+function run(){
+  clearTimeout(timer);stop();worker?.terminate()
+  $('#live').hidden=true;$('#controls').hidden=cmd!=='prove'||!example
+  $('#result').replaceChildren();$('pre').textContent='';$('#message').textContent='';$('#caption').textContent='';canvas.width=1280
+  $('#mode').textContent=example?'SYNTHETIC EXAMPLE':'CUSTOM INPUT'
+  let input
+  try{input=JSON.parse(editor.value)}catch(e){$('#message').textContent=e.message;return}
+  $('#time').textContent='Solving…'
+  const url=URL.createObjectURL(new Blob([$('#worker').textContent],{type:'text/javascript'}))
+  worker=new Worker(url);URL.revokeObjectURL(url)
+  worker.onmessage=({data:{result,ms}})=>{$('#time').textContent=ms==null?'':fmt(ms)+' ms · compute';$('pre').textContent=JSON.stringify(result,null,2);show(result,input)}
+  worker.postMessage({command:cmd,input})
+  worker.onerror=e=>{$('#time').textContent='Worker unavailable';$('#message').textContent=e.message}
+}
+for(const b of document.querySelectorAll('[data-cmd]'))b.onclick=()=>start(b.dataset.cmd)
+$('#run').onclick=run;$('#reset').onclick=()=>start(cmd)
+editor.oninput=()=>{
+  example=false;clearTimeout(timer);worker?.terminate();stop()
+  $('#controls').hidden=true;$('#live').hidden=true;$('#time').textContent='Run to apply edits'
+  $('#mode').textContent='UNSOLVED INPUT';$('#result').replaceChildren()
+  $('pre').textContent='';$('#caption').textContent='';canvas.width=1280
+}
+$('#length').oninput=e=>{
+  const x=Number(e.target.value);$('#value').textContent=x.toFixed(3)+' m'
+  const input=structuredClone(fixtures.prove);input.proposals[0].lengthM=x;editor.value=JSON.stringify(input,null,2)
+  clearTimeout(timer);timer=setTimeout(run,100)
+}
+$('#camera').onclick=async()=>{
+  if(stream||frozen){stop();draw();return}
+  try{
+    const before=++generation
+    const granted=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',aspectRatio:plan.size[0]/plan.size[1]},audio:false})
+    if(before!==generation){granted.getTracks().forEach(t=>t.stop());return}
+    stream=granted;video.srcObject=stream;await video.play()
+    if(before!==generation)return
+    if(Math.abs(video.videoWidth/video.videoHeight-plan.size[0]/plan.size[1])>.005)throw Error('Match the camera aspect ratio to the source calibration.')
+    $('#camera').textContent='Stop camera';$('#freeze').disabled=false
+  }catch(e){stop();$('#message').textContent=e.message}
+}
+$('#freeze').onclick=()=>{
+  frozen=document.createElement('canvas');frozen.width=video.videoWidth;frozen.height=video.videoHeight
+  frozen.getContext('2d').drawImage(video,0,0)
+  stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null
+  $('#freeze').disabled=true;$('#camera').textContent='Discard';ask()
+}
+function ask(){
+  draw();$('#undo').disabled=!picks.length
+  const next=plan.reticle[picks.length]
+  $('#pick').textContent=next?'Tap the observed position of '+next.point:'Check the orange picks before refitting.'
+  if(!next){
+    const b=document.createElement('button');b.textContent='Refit observations'
+    b.onclick=()=>{
+      const req=structuredClone(current),s=req.scene
+      let id='capture';while(Object.hasOwn(s.views,id))id+='_'
+      s.views[id]={size:plan.size,k1:'auto'}
+      picks.forEach((xy,i)=>s.points[plan.reticle[i].point][id]=xy)
+      delete s.state;req.from=id;editor.value=JSON.stringify(req,null,2);example=false;run()
+    }
+    $('#pick').append(b)
+  }
+}
+canvas.onclick=e=>{
+  if(!frozen||picks.length===plan.reticle.length)return
+  const rect=canvas.getBoundingClientRect()
+  picks.push([(e.clientX-rect.left)*plan.size[0]/rect.width,(e.clientY-rect.top)*plan.size[1]/rect.height]);ask()
+}
+$('#undo').onclick=()=>{picks.pop();ask()}
+window.addEventListener('pagehide',stop)
+start('prove')
+</script></html>

@@ -188,7 +188,11 @@ fn project_cylinder_limbs(cam: &Camera, axis_xy: [f64; 2], radius_m: f64, z: f64
     ];
     let (ql, _) = cam.project(&pl);
     let (qr, _) = cam.project(&pr);
-    if ql[0] <= qr[0] { (ql, qr) } else { (qr, ql) }
+    if ql[0] <= qr[0] {
+        (ql, qr)
+    } else {
+        (qr, ql)
+    }
 }
 
 #[test]
@@ -250,8 +254,14 @@ fn require_two_supported_signed_edges_even_in_noise() {
         let valid = fit(&bar, EdgePolarity::Auto).unwrap();
         assert!((valid.separation_px - 20.0).abs() <= 3.0 * valid.sigma_px);
         assert!(measure_cylinder_limbs(
-            &single, [110.0, 40.0], [130.0, 40.0], [110.0, 200.0], [130.0, 200.0], 5.0
-        ).is_err());
+            &single,
+            [110.0, 40.0],
+            [130.0, 40.0],
+            [110.0, 200.0],
+            [130.0, 200.0],
+            5.0
+        )
+        .is_err());
     }
 }
 
@@ -265,18 +275,15 @@ fn unrelated_edges_without_shared_support_do_not_measure_a_width() {
             }
         }
     }
-    assert!(edge_pair_from_bar(
-        &img, [110.0, 120.0], [130.0, 120.0], 160.0, 5.0, EdgePolarity::Auto
-    ).is_err());
+    assert!(edge_pair_from_bar(&img, [110.0, 120.0], [130.0, 120.0], 160.0, 5.0, EdgePolarity::Auto).is_err());
 }
 
 #[test]
 fn oversized_search_is_rejected_before_allocating() {
     let img = Img::new(64, 64, [120; 3]);
     for (radius, samples) in [(f64::MAX, 64), (3.0, usize::MAX)] {
-        let query = EdgePairQuery::from_bar(
-            [20.0, 32.0], [40.0, 32.0], 32.0, radius, samples, EdgePolarity::Auto,
-        );
+        let query =
+            EdgePairQuery::from_bar([20.0, 32.0], [40.0, 32.0], 32.0, radius, samples, EdgePolarity::Auto);
         assert!(fit_edge_pair(&img, &query).is_err());
     }
 }
@@ -312,7 +319,11 @@ fn rotated_twin_rail_sub_003_px_and_calibrated_sigma() {
     assert_eq!(fit.polarity, EdgePolarity::Same);
     assert!(err < 0.03, "twin rail error {err:.4} px >= 0.03 px");
     assert!(fit.sigma_px < 0.05, "twin rail sigma {:.4} px >= 0.05 px", fit.sigma_px);
-    assert!(err <= 3.0 * fit.sigma_px, "uncalibrated sigma: err={err:.4} > 3*sigma={:.4}", 3.0 * fit.sigma_px);
+    assert!(
+        err <= 3.0 * fit.sigma_px,
+        "uncalibrated sigma: err={err:.4} > 3*sigma={:.4}",
+        3.0 * fit.sigma_px
+    );
 
     let q_auto = EdgePairQuery::from_centerline(
         [center[0] - 95.0 * t[0], center[1] - 95.0 * t[1]],
@@ -336,14 +347,8 @@ fn opposite_polarity_bright_bar_sub_003_px() {
     let ang = angle_deg.to_radians();
     let t = [ang.cos(), ang.sin()];
     let n = [-t[1], t[0]];
-    let p0 = [
-        center[0] - (0.5 * true_w - 1.4) * n[0],
-        center[1] - (0.5 * true_w - 1.4) * n[1],
-    ];
-    let p1 = [
-        center[0] + (0.5 * true_w + 1.2) * n[0],
-        center[1] + (0.5 * true_w + 1.2) * n[1],
-    ];
+    let p0 = [center[0] - (0.5 * true_w - 1.4) * n[0], center[1] - (0.5 * true_w - 1.4) * n[1]];
+    let p1 = [center[0] + (0.5 * true_w + 1.2) * n[0], center[1] + (0.5 * true_w + 1.2) * n[1]];
     let fit = edge_pair_from_bar(&img, p0, p1, 180.0, 5.0, EdgePolarity::Auto).unwrap();
     let err = (fit.separation_px - true_w).abs();
     println!(
@@ -394,7 +399,11 @@ fn cylinder_telephoto_4900m_rocket_hull_diameter() {
     );
     assert!(err < 0.05, "telephoto diameter err {err:.4} m >= 0.05 m");
     assert!(err_cam < 0.05, "telephoto camera diameter err {err_cam:.4} m >= 0.05 m");
-    assert!(err <= 3.0 * sol.diameter_sigma_m, "uncalibrated telephoto sigma: err={err:.4} > 3*{:.4}", sol.diameter_sigma_m);
+    assert!(
+        err <= 3.0 * sol.diameter_sigma_m,
+        "uncalibrated telephoto sigma: err={err:.4} > 3*{:.4}",
+        sol.diameter_sigma_m
+    );
 }
 
 #[test]
@@ -438,7 +447,11 @@ fn cylinder_close_wide_angle_30m_tank_exact_sin_theta() {
     );
     assert!(naive_err > 0.09, "test geometry should exhibit strong sin vs tan difference");
     assert!(err < 0.02, "wide-angle tank diameter err {err:.4} m >= 0.02 m");
-    assert!(err <= 3.0 * sol.diameter_sigma_m, "uncalibrated wide tank sigma: err={err:.4} > 3*{:.4}", sol.diameter_sigma_m);
+    assert!(
+        err <= 3.0 * sol.diameter_sigma_m,
+        "uncalibrated wide tank sigma: err={err:.4} > 3*{:.4}",
+        sol.diameter_sigma_m
+    );
 
     let cam_off = Camera::look_at([0.0, 0.0, 7.5], [0.0, range_m, 7.5], f_px, cx, cy);
     let ax_off = [5.5, (range_m * range_m - 5.5 * 5.5).sqrt()];
@@ -453,9 +466,18 @@ fn cylinder_close_wide_angle_30m_tank_exact_sin_theta() {
         CylinderConstraint::KnownRange { range_m, range_sigma_m: 0.0 },
     )
     .unwrap();
-    let sol2_cam = solve_vertical_cylinder_limbs_from_camera(&obs2, &cam_off, [ax_off[0], ax_off[1], 7.5]).unwrap();
-    assert!((sol2.diameter_m - true_diam_m).abs() < 0.02, "off-axis tank err {:.4} m", (sol2.diameter_m - true_diam_m).abs());
-    assert!((sol2_cam.diameter_m - true_diam_m).abs() < 0.02, "off-axis cam tank err {:.4} m", (sol2_cam.diameter_m - true_diam_m).abs());
+    let sol2_cam =
+        solve_vertical_cylinder_limbs_from_camera(&obs2, &cam_off, [ax_off[0], ax_off[1], 7.5]).unwrap();
+    assert!(
+        (sol2.diameter_m - true_diam_m).abs() < 0.02,
+        "off-axis tank err {:.4} m",
+        (sol2.diameter_m - true_diam_m).abs()
+    );
+    assert!(
+        (sol2_cam.diameter_m - true_diam_m).abs() < 0.02,
+        "off-axis cam tank err {:.4} m",
+        (sol2_cam.diameter_m - true_diam_m).abs()
+    );
 }
 
 #[test]
@@ -469,7 +491,8 @@ fn cylinder_known_diameter_range_and_tilted_camera_taper() {
     let eye_z = 2.0;
     let look_z = eye_z + true_range_m * true_tilt_deg.to_radians().tan();
     let cam = Camera::look_at([0.0, 0.0, eye_z], [0.0, true_range_m, look_z], f_px, cx, cy);
-    let img = render_vertical_cylinder(w, h, &cam, [0.0, true_range_m], 0.5 * true_diam_m, 0.0, 34.0, 4.0, 912);
+    let img =
+        render_vertical_cylinder(w, h, &cam, [0.0, true_range_m], 0.5 * true_diam_m, 0.0, 34.0, 4.0, 912);
     let (tl, tr) = project_cylinder_limbs(&cam, [0.0, true_range_m], 0.5 * true_diam_m, 29.0);
     let (bl, br) = project_cylinder_limbs(&cam, [0.0, true_range_m], 0.5 * true_diam_m, 3.0);
     let obs = measure_cylinder_limbs(
@@ -490,7 +513,7 @@ fn cylinder_known_diameter_range_and_tilted_camera_taper() {
     .unwrap();
     let range_err = (sol.range_m - true_range_m).abs();
     let tilt_err = (sol.tilt_deg - true_tilt_deg).abs();
-    let restored = serde_json::from_str(&serde_json::to_string(&obs).unwrap()).unwrap();
+    let restored = sight::json::from_str(&sight::json::to_string(&obs).unwrap()).unwrap();
     let post = solve_vertical_cylinder_limbs(
         &restored,
         f_px,
@@ -509,8 +532,16 @@ fn cylinder_known_diameter_range_and_tilted_camera_taper() {
     assert!(obs.taper_px_per_px > 0.0);
     assert!(range_err < 0.12, "range error {range_err:.4} m >= 0.12 m");
     assert!(tilt_err < 0.25, "tilt error {tilt_err:.4} deg >= 0.25 deg");
-    assert!(range_err <= 3.0 * sol.range_sigma_m, "uncalibrated range sigma: err={range_err:.4} > 3*{:.4}", sol.range_sigma_m);
-    assert!(tilt_err <= 3.0 * sol.tilt_sigma_deg, "uncalibrated tilt sigma: err={tilt_err:.4} > 3*{:.4}", sol.tilt_sigma_deg);
+    assert!(
+        range_err <= 3.0 * sol.range_sigma_m,
+        "uncalibrated range sigma: err={range_err:.4} > 3*{:.4}",
+        sol.range_sigma_m
+    );
+    assert!(
+        tilt_err <= 3.0 * sol.tilt_sigma_deg,
+        "uncalibrated tilt sigma: err={tilt_err:.4} > 3*{:.4}",
+        sol.tilt_sigma_deg
+    );
 }
 
 #[test]

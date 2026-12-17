@@ -59,11 +59,7 @@ pub(crate) fn principal(points: &[V3]) -> (V3, [V3; 3], V3) {
         }
     }
     let (vals, vecs) = sym_eig(&cov);
-    (
-        center,
-        std::array::from_fn(|i| [vecs[i][0], vecs[i][1], vecs[i][2]]),
-        [vals[0], vals[1], vals[2]],
-    )
+    (center, std::array::from_fn(|i| [vecs[i][0], vecs[i][1], vecs[i][2]]), [vals[0], vals[1], vals[2]])
 }
 
 pub(crate) fn tolerance(points: &[V3], sigma: f64) -> f64 {
@@ -121,11 +117,7 @@ pub(crate) fn planes(points: &[V3], tol: f64) -> Vec<Plane> {
         let mut tangent = [[0.; 3]; 2];
         let mut center = [0.; 3];
         for _ in 0..3 {
-            inliers = remaining
-                .iter()
-                .copied()
-                .filter(|p| (dot(p, &n) - d).abs() <= tol)
-                .collect();
+            inliers = remaining.iter().copied().filter(|p| (dot(p, &n) - d).abs() <= tol).collect();
             if inliers.len() < minimum {
                 break;
             }
@@ -156,13 +148,9 @@ pub(crate) fn planes(points: &[V3], tol: f64) -> Vec<Plane> {
         if inner < (inliers.len() / 30).max(1) {
             continue;
         }
-        let residual = (inliers.iter().map(|p| (dot(&n, p) - d).powi(2)).sum::<f64>() / inliers.len() as f64).sqrt();
-        fitted.push(Plane {
-            normal: n,
-            center,
-            points: inliers,
-            residual,
-        });
+        let residual =
+            (inliers.iter().map(|p| (dot(&n, p) - d).powi(2)).sum::<f64>() / inliers.len() as f64).sqrt();
+        fitted.push(Plane { normal: n, center, points: inliers, residual });
     }
     fitted
 }
@@ -204,14 +192,8 @@ fn horizontal_extents(hull: &[V2]) -> Option<(Extent, Extent)> {
     }
     let n = hull.len();
     let mut opposite = 1;
-    let mut span = Extent {
-        length: 0.,
-        axis: [1., 0.],
-    };
-    let mut width = Extent {
-        length: f64::INFINITY,
-        axis: [0., 1.],
-    };
+    let mut span = Extent { length: 0., axis: [1., 0.] };
+    let mut width = Extent { length: f64::INFINITY, axis: [0., 1.] };
     for i in 0..n {
         let a = hull[i];
         let b = hull[(i + 1) % n];
@@ -222,20 +204,14 @@ fn horizontal_extents(hull: &[V2]) -> Option<(Extent, Extent)> {
         let edge = dist2(&a, &b);
         let separation = area(opposite) / edge;
         if separation < width.length {
-            width = Extent {
-                length: separation,
-                axis: [(a[1] - b[1]) / edge, (b[0] - a[0]) / edge],
-            };
+            width = Extent { length: separation, axis: [(a[1] - b[1]) / edge, (b[0] - a[0]) / edge] };
         }
         for k in [opposite, opposite + 1] {
             let p = hull[k % n];
             for q in [a, b] {
                 let d = dist2(&p, &q);
                 if d > span.length {
-                    span = Extent {
-                        length: d,
-                        axis: [(p[0] - q[0]) / d, (p[1] - q[1]) / d],
-                    };
+                    span = Extent { length: d, axis: [(p[0] - q[0]) / d, (p[1] - q[1]) / d] };
                 }
             }
         }
@@ -248,11 +224,8 @@ pub(crate) fn calipers(hull: &[V2]) -> Option<(f64, f64)> {
 }
 
 pub(crate) fn rig_up(model: &SparseModel) -> Option<V3> {
-    let cameras: Vec<_> = model
-        .poses
-        .iter()
-        .filter(|p| p.registered && norm(&row(&p.r_w2c, 1)) > 0.9)
-        .collect();
+    let cameras: Vec<_> =
+        model.poses.iter().filter(|p| p.registered && norm(&row(&p.r_w2c, 1)) > 0.9).collect();
     let mut up = [0.; 3];
     for cam in &cameras {
         up = add(&up, &row(&cam.r_w2c, 1), -1.);
@@ -348,10 +321,7 @@ fn circle_three(a: V2, b: V2, c: V2) -> Option<(V2, f64)> {
     if det.abs() < 1e-8 * (xx + yy) {
         return None;
     }
-    let center = [
-        a[0] + (xx * y[1] - yy * x[1]) / det,
-        a[1] + (yy * x[0] - xx * y[0]) / det,
-    ];
+    let center = [a[0] + (xx * y[1] - yy * x[1]) / det, a[1] + (yy * x[0] - xx * y[0]) / det];
     Some((center, dist2(&a, &center)))
 }
 
@@ -417,11 +387,8 @@ fn cylinder(points: &[V3], up: V3, tol: f64) -> Option<Cylinder> {
         let (u, v) = basis(&axis);
         let c = [dot(&center, &u), dot(&center, &v)];
         let proj: Vec<_> = points.iter().map(|p| [dot(p, &u), dot(p, &v)]).collect();
-        let inliers: Vec<_> = proj
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| (dist2(p, &c) - r).abs() <= tol)
-            .collect();
+        let inliers: Vec<_> =
+            proj.iter().enumerate().filter(|(_, p)| (dist2(p, &c) - r).abs() <= tol).collect();
         if inliers.len() < min_support {
             continue;
         }
@@ -440,19 +407,14 @@ fn cylinder(points: &[V3], up: V3, tol: f64) -> Option<Cylinder> {
         if coverage.iter().any(|bins| bins.iter().filter(|v| **v).count() < 14) {
             continue;
         }
-        let residual =
-            (inliers.iter().map(|(_, p)| (dist2(p, &c) - r).powi(2)).sum::<f64>() / inliers.len() as f64).sqrt();
-        if best
-            .is_none_or(|old| inliers.len() > old.support || (inliers.len() == old.support && residual < old.residual))
-        {
+        let residual = (inliers.iter().map(|(_, p)| (dist2(p, &c) - r).powi(2)).sum::<f64>()
+            / inliers.len() as f64)
+            .sqrt();
+        if best.is_none_or(|old| {
+            inliers.len() > old.support || (inliers.len() == old.support && residual < old.residual)
+        }) {
             let center = add(&add(&axis.map(|x| x * (lo + hi) * 0.5), &u, c[0]), &v, c[1]);
-            best = Some(Cylinder {
-                axis,
-                center,
-                radius: r,
-                support: inliers.len(),
-                residual,
-            });
+            best = Some(Cylinder { axis, center, radius: r, support: inliers.len(), residual });
         }
     }
     best
@@ -484,12 +446,7 @@ fn box_center(fits: &[Plane], up: &V3) -> Option<V3> {
             if dot(&a.normal, &b.normal).abs() > 0.998 {
                 let axis = unit(&add(&a.normal, up, -dot(&a.normal, up)));
                 let (x, y) = (dot(&axis, &a.center), dot(&axis, &b.center));
-                pairs.push(Pair {
-                    sides: [a, b],
-                    axis,
-                    mid: 0.5 * (x + y),
-                    half: 0.5 * (x - y).abs(),
-                });
+                pairs.push(Pair { sides: [a, b], axis, mid: 0.5 * (x + y), half: 0.5 * (x - y).abs() });
             }
         }
     }
@@ -554,31 +511,21 @@ fn request_type(request: &MeasurementRequest) -> Option<(Quantity, Option<u32>)>
     let section = if let Some(rest) = id.strip_prefix("section-") {
         Some(rest.split('-').next()?.parse::<f64>().ok()?)
     } else if let Some((before, _)) = def.split_once('%') {
-        Some(
-            before
-                .trim_end()
-                .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
-                .next()?
-                .parse()
-                .ok()?,
-        )
+        Some(before.trim_end().rsplit(|c: char| !c.is_ascii_digit() && c != '.').next()?.parse().ok()?)
     } else {
         None
     };
     if section.is_some_and(|s| !(0.0..=100.).contains(&s)) {
         return None;
     }
-    Some((
-        parse(&id).or_else(|| parse(&def))?,
-        section.map(|s| (s * 1000.).round() as u32),
-    ))
+    Some((parse(&id).or_else(|| parse(&def))?, section.map(|s| (s * 1000.).round() as u32)))
 }
 
 pub fn measure_model(
     packet: &IngestedPacket,
     model: &SparseModel,
     cloud: &DenseCloud,
-) -> Result<(Vec<AutoElement>, Vec<AutoDimension>), String> {
+) -> crate::error::Result<(Vec<AutoElement>, Vec<AutoDimension>)> {
     let points: Vec<_> = cloud
         .points
         .iter()
@@ -589,14 +536,7 @@ pub fn measure_model(
     if sampled.len() < 3 {
         return Ok((vec![], vec![]));
     }
-    let sigma = median(
-        cloud
-            .points
-            .iter()
-            .map(|p| p.sigma_m as f64)
-            .filter(|s| *s >= 0.)
-            .collect(),
-    );
+    let sigma = median(cloud.points.iter().map(|p| p.sigma_m as f64).filter(|s| *s >= 0.).collect());
     let tol = tolerance(&sampled, sigma);
     let original = planes(&sampled, tol);
     let metric = model.frame != FrameKind::ArbitraryScale;
@@ -615,11 +555,7 @@ pub fn measure_model(
     let tube = cylinder(&sampled, up, tol);
     let fits = if let Some(c) = tube {
         planes(
-            &sampled
-                .iter()
-                .copied()
-                .filter(|p| (radial(p, &c) - c.radius).abs() > tol)
-                .collect::<Vec<_>>(),
+            &sampled.iter().copied().filter(|p| (radial(p, &c) - c.radius).abs() > tol).collect::<Vec<_>>(),
             tol,
         )
     } else {
@@ -635,7 +571,9 @@ pub fn measure_model(
     };
     let grade = fits
         .iter()
-        .filter(|p| dot(&p.normal, &up).abs() > 0.97 && dot(&p.center, &up) <= lo + 0.1 * (hi - lo) + 2. * tol)
+        .filter(|p| {
+            dot(&p.normal, &up).abs() > 0.97 && dot(&p.center, &up) <= lo + 0.1 * (hi - lo) + 2. * tol
+        })
         .min_by(|a, b| dot(&a.center, &up).total_cmp(&dot(&b.center, &up)));
     for fit in &fits {
         let kind = if grade.is_some_and(|g| std::ptr::eq(g, fit)) {
@@ -694,12 +632,7 @@ pub fn measure_model(
                 .collect(),
         )
     };
-    let residual = median(
-        fits.iter()
-            .map(|p| p.residual)
-            .chain(tube.iter().map(|c| c.residual))
-            .collect(),
-    );
+    let residual = median(fits.iter().map(|p| p.residual).chain(tube.iter().map(|c| c.residual)).collect());
     let point_sigma = sigma.max(residual);
     let closed_box = box_mid.is_some()
         && fits.len() == 6
@@ -744,14 +677,11 @@ pub fn measure_model(
                 let value_m = 2. * c.radius * scale;
                 let (a, b) = basis(&c.axis);
                 let error = (scale
-                    * (pose_variance(&a) + pose_variance(&b) + 4. * point_sigma.powi(2) / c.support as f64).sqrt())
+                    * (pose_variance(&a) + pose_variance(&b) + 4. * point_sigma.powi(2) / c.support as f64)
+                        .sqrt())
                 .hypot(value_m * relative_sigma)
                 .max(gsd);
-                dimensions.push(AutoDimension {
-                    id: request.id.clone(),
-                    value_m,
-                    error_m: Some(error),
-                });
+                dimensions.push(AutoDimension { id: request.id.clone(), value_m, error_m: Some(error) });
                 continue;
             }
         }
@@ -788,11 +718,7 @@ pub fn measure_model(
             .hypot(value_m * relative_sigma)
             .max(gsd);
         if value_m.is_finite() && value_m >= 0. && error.is_finite() {
-            dimensions.push(AutoDimension {
-                id: request.id.clone(),
-                value_m,
-                error_m: Some(error),
-            });
+            dimensions.push(AutoDimension { id: request.id.clone(), value_m, error_m: Some(error) });
         }
     }
     Ok((elements, dimensions))

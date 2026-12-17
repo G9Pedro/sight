@@ -1,16 +1,18 @@
-
 use crate::geom::{Camera, V2, V3};
-use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use crate::json::IndexMap;
+use crate::json::Value;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug)]
 pub struct EdgePick {
     pub xy: V2,
     pub normal: V2,
     pub sigma_normal_px: f64,
 }
+crate::json::record!(both EdgePick {
+    xy: "xy" field always,
+    normal: "normal" field always,
+    sigma_normal_px: "sigmaNormalPx" field always,
+});
 
 impl EdgePick {
     pub fn from_fit(pick: V2, midpoint: V2, normal: V2, sigma_normal_px: f64) -> Self {
@@ -20,64 +22,90 @@ impl EdgePick {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct ViewSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<[f64; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub t: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub utc: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub range_m: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub range_sigma: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub fov_deg: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub fov_sigma_deg: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tilt_deg: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tilt_sigma_deg: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub up: Option<[V2; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub horizon: Option<Vec<V2>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub horizon_sigma_deg: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub lens: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub lens_sigma: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub k1: Option<Value>,
 }
+crate::json::record!(both ViewSpec {
+    frame: "frame" optional some,
+    size: "size" optional some,
+    video: "video" optional some,
+    t: "t" optional some,
+    utc: "utc" optional some,
+    range_m: "rangeM" optional some,
+    range_sigma: "rangeSigma" optional some,
+    fov_deg: "fovDeg" optional some,
+    fov_sigma_deg: "fovSigmaDeg" optional some,
+    tilt_deg: "tiltDeg" optional some,
+    tilt_sigma_deg: "tiltSigmaDeg" optional some,
+    up: "up" optional some,
+    horizon: "horizon" optional some,
+    horizon_sigma_deg: "horizonSigmaDeg" optional some,
+    lens: "lens" optional some,
+    lens_sigma: "lensSigma" optional some,
+    k1: "k1" optional some,
+});
 
 impl ViewSpec {
     pub fn firm_fov(&self) -> Option<f64> {
-        self.fov_deg.filter(|f| self.fov_sigma_deg.map_or(true, |s| s / f < 0.3))
+        self.fov_deg.filter(|f| self.fov_sigma_deg.is_none_or(|s| s / f < 0.3))
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug)]
 pub enum LevelSpec {
     List(Vec<String>),
-    Full {
-        points: Vec<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sigma: Option<f64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        z: Option<f64>,
-        #[serde(rename = "zSigma", skip_serializing_if = "Option::is_none")]
-        z_sigma: Option<f64>,
-    },
+    Full { points: Vec<String>, sigma: Option<f64>, z: Option<f64>, z_sigma: Option<f64> },
+}
+impl crate::json::Encode for LevelSpec {
+    fn encode(&self) -> Value {
+        match self {
+            Self::List(p) => p.encode(),
+            Self::Full { points, sigma, z, z_sigma } => {
+                let mut out = crate::json!({"points": points});
+                if sigma.is_some() {
+                    out["sigma"] = sigma.encode();
+                }
+                if z.is_some() {
+                    out["z"] = z.encode();
+                }
+                if z_sigma.is_some() {
+                    out["zSigma"] = z_sigma.encode();
+                }
+                out
+            }
+        }
+    }
+}
+impl crate::json::Decode for LevelSpec {
+    fn decode(v: &Value) -> crate::json::Result<Self> {
+        if v.is_array() {
+            return crate::json::Decode::decode(v).map(Self::List);
+        }
+        let m = crate::json::object(v)?;
+        Ok(Self::Full {
+            points: crate::json::field(m, "points")?,
+            sigma: crate::json::optional(m, "sigma")?,
+            z: crate::json::optional(m, "z")?,
+            z_sigma: crate::json::optional(m, "zSigma")?,
+        })
+    }
 }
 impl LevelSpec {
     pub fn points(&self) -> &Vec<String> {
@@ -94,15 +122,33 @@ impl LevelSpec {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug)]
 pub enum VerticalSpec {
     Pair([String; 2]),
-    Full {
-        points: [String; 2],
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sigma: Option<f64>,
-    },
+    Full { points: [String; 2], sigma: Option<f64> },
+}
+impl crate::json::Encode for VerticalSpec {
+    fn encode(&self) -> Value {
+        match self {
+            Self::Pair(p) => p.encode(),
+            Self::Full { points, sigma } => {
+                let mut out = crate::json!({"points": points});
+                if sigma.is_some() {
+                    out["sigma"] = sigma.encode();
+                }
+                out
+            }
+        }
+    }
+}
+impl crate::json::Decode for VerticalSpec {
+    fn decode(v: &Value) -> crate::json::Result<Self> {
+        if v.is_array() {
+            return crate::json::Decode::decode(v).map(Self::Pair);
+        }
+        let m = crate::json::object(v)?;
+        Ok(Self::Full { points: crate::json::field(m, "points")?, sigma: crate::json::optional(m, "sigma")? })
+    }
 }
 impl VerticalSpec {
     pub fn pair(&self) -> (&String, &String, Option<f64>) {
@@ -113,157 +159,197 @@ impl VerticalSpec {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CircleSpec {
     pub rim: IndexMap<String, Vec<V2>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub diameter: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
 }
+crate::json::record!(both CircleSpec {
+    rim: "rim" field always,
+    diameter: "diameter" optional some,
+    sigma: "sigma" optional some,
+    orientation: "orientation" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct RectSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub points: [String; 4],
     pub width: Value,
     pub height: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
 }
+crate::json::record!(both RectSpec {
+    name: "name" optional some,
+    points: "points" field always,
+    width: "width" field always,
+    height: "height" field always,
+    orientation: "orientation" optional some,
+    sigma: "sigma" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct CoplanarSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub points: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
 }
+crate::json::record!(both CoplanarSpec {
+    name: "name" optional some,
+    points: "points" field always,
+    sigma: "sigma" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct BarSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub a: String,
     pub b: String,
     pub length: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
 }
+crate::json::record!(both BarSpec {
+    name: "name" optional some,
+    a: "a" field always,
+    b: "b" field always,
+    length: "length" field always,
+    sigma: "sigma" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct PlaneSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub through: String,
     pub along: [String; 2],
     pub points: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
 }
+crate::json::record!(both PlaneSpec {
+    name: "name" optional some,
+    through: "through" field always,
+    along: "along" field always,
+    points: "points" field always,
+    sigma: "sigma" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct PairSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub a: [String; 2],
     pub b: [String; 2],
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
 }
+crate::json::record!(both PairSpec {
+    name: "name" optional some,
+    a: "a" field always,
+    b: "b" field always,
+    sigma: "sigma" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct ControlSpec {
     pub point: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xy: Option<V2>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub lng_lat: Option<V2>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub z: Option<f64>,
     pub sigma: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub z_sigma: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
+crate::json::record!(both ControlSpec {
+    point: "point" field always,
+    xy: "xy" optional some,
+    datum: "datum" optional some,
+    lng_lat: "lngLat" optional some,
+    z: "z" optional some,
+    sigma: "sigma" field always,
+    z_sigma: "zSigma" optional some,
+    source: "source" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct ShadowSpec {
     pub top: String,
     pub tip: String,
     pub view: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma_deg: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
 }
+crate::json::record!(both ShadowSpec {
+    top: "top" field always,
+    tip: "tip" field always,
+    view: "view" field always,
+    sigma_deg: "sigmaDeg" optional some,
+    group: "group" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct CurveSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub kind: String,
     pub points: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<[String; 3]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
 }
+crate::json::record!(both CurveSpec {
+    name: "name" optional some,
+    kind: "kind" field always,
+    points: "points" field always,
+    plane: "plane" optional some,
+    sigma: "sigma" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct BaySpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub points: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indices: Option<Vec<f64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
 }
+crate::json::record!(both BaySpec {
+    name: "name" optional some,
+    points: "points" field always,
+    indices: "indices" optional some,
+    pitch: "pitch" optional some,
+    sigma: "sigma" optional some,
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct CylinderSpec {
     pub limbs: IndexMap<String, [[V2; 2]; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diameter: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sigma: Option<f64>,
-    #[serde(default, alias = "axis_point", skip_serializing_if = "Option::is_none")]
     pub axis_point: Option<String>,
 }
+crate::json::record!(both CylinderSpec {
+    limbs: "limbs" field always,
+    diameter: "diameter" optional some,
+    sigma: "sigma" optional some,
+    axis_point: "axisPoint" alias some "axis_point",
+});
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct MeasureSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub kind: String,
     pub a: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub b: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub c: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub truth: Option<f64>,
 }
+crate::json::record!(both MeasureSpec {
+    name: "name" optional some,
+    kind: "kind" field always,
+    a: "a" field always,
+    b: "b" optional some,
+    c: "c" optional some,
+    truth: "truth" optional some,
+});
 impl MeasureSpec {
     pub fn label(&self) -> String {
         self.name.clone().unwrap_or_else(|| match (&self.b, &self.c) {
@@ -274,107 +360,113 @@ impl MeasureSpec {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct Scene {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub click_px: Option<f64>,
-    #[serde(default)]
     pub views: IndexMap<String, ViewSpec>,
-    #[serde(default)]
     pub points: IndexMap<String, IndexMap<String, Value>>,
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub circles: IndexMap<String, CircleSpec>,
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub level: IndexMap<String, LevelSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vertical: Vec<VerticalSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bars: Vec<BarSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rects: Vec<RectSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coplanar: Vec<CoplanarSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub right_angles: Vec<[String; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub right_angles_3d: Vec<[String; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_sigma_deg: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planes: Vec<PlaneSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parallel: Vec<PairSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub equal: Vec<PairSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control: Vec<ControlSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snap: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadows: Vec<ShadowSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curves: Vec<CurveSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bays: Vec<BaySpec>,
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub cylinders: IndexMap<String, CylinderSpec>,
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub datums: IndexMap<String, f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geo_origin: Option<V2>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_axis: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measures: Vec<MeasureSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub robust: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
 }
+crate::json::record!(both Scene {
+    version: "version" optional some,
+    site: "site" optional some,
+    note: "note" optional some,
+    click_px: "clickPx" optional some,
+    views: "views" optional always,
+    points: "points" optional always,
+    circles: "circles" optional nonempty,
+    level: "level" optional nonempty,
+    vertical: "vertical" optional nonempty,
+    bars: "bars" optional nonempty,
+    rects: "rects" optional nonempty,
+    coplanar: "coplanar" optional nonempty,
+    right_angles: "rightAngles" optional nonempty,
+    right_angles_3d: "rightAngles3d" optional nonempty,
+    angle_sigma_deg: "angleSigmaDeg" optional some,
+    planes: "planes" optional nonempty,
+    parallel: "parallel" optional nonempty,
+    equal: "equal" optional nonempty,
+    control: "control" optional nonempty,
+    reject: "reject" optional some,
+    snap: "snap" optional some,
+    shadows: "shadows" optional nonempty,
+    curves: "curves" optional nonempty,
+    bays: "bays" optional nonempty,
+    cylinders: "cylinders" optional nonempty,
+    datums: "datums" optional nonempty,
+    geo_origin: "geoOrigin" optional some,
+    origin: "origin" optional some,
+    datum: "datum" optional some,
+    x_axis: "xAxis" optional some,
+    measures: "measures" optional nonempty,
+    robust: "robust" optional some,
+    state: "state" optional some,
+});
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct MeasureState {
     pub value: f64,
     pub error_m: f64,
-    #[serde(default)]
     pub history: Vec<[f64; 3]>,
 }
+crate::json::record!(both MeasureState {
+    value: "value" field always,
+    error_m: "errorM" field always,
+    history: "history" optional always,
+});
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct State {
     pub solves: u64,
-    #[serde(default)]
     pub cameras: IndexMap<String, Camera>,
-    #[serde(default)]
     pub positions: IndexMap<String, V3>,
-    #[serde(default)]
     pub radii: IndexMap<String, f64>,
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub circle_azimuths: IndexMap<String, f64>,
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub reproj_sigma_px: IndexMap<String, IndexMap<String, [f64; 2]>>,
-    #[serde(default)]
     pub measures: IndexMap<String, MeasureState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geo: Option<Value>,
-    #[serde(default)]
     pub journal: Vec<String>,
 }
+crate::json::record!(both State {
+    solves: "solves" field always,
+    cameras: "cameras" optional always,
+    positions: "positions" optional always,
+    radii: "radii" optional always,
+    circle_azimuths: "circleAzimuths" optional nonempty,
+    reproj_sigma_px: "reprojSigmaPx" optional nonempty,
+    measures: "measures" optional always,
+    geo: "geo" optional some,
+    journal: "journal" optional always,
+});
 
 impl Scene {
     pub fn click(&self) -> f64 {
@@ -383,9 +475,9 @@ impl Scene {
     pub fn point_pixel(&self, name: &str, view: &str) -> Option<V2> {
         let v = self.points.get(name)?.get(view)?;
         if v.is_object() {
-            return serde_json::from_value::<EdgePick>(v.clone()).ok().map(|p| p.xy);
+            return crate::json::from_value::<EdgePick>(v.clone()).ok().map(|p| p.xy);
         }
-        serde_json::from_value(v.clone()).ok()
+        crate::json::from_value(v.clone()).ok()
     }
     pub fn has_ref(&self, n: &str) -> bool {
         self.points.contains_key(n)

@@ -25,7 +25,31 @@ cargo install --locked sight-cli  # from source, Rust 1.85 or later
 npm install -g sight-cli          # Node.js 18 or later
 ```
 
-Video input requires `ffmpeg` on PATH. Install `ffprobe` for duration detection. The [distribution guide](packaging/README.md) covers every package, WinGet and release archives. These commands work once the release is published.
+The CLI and WebAssembly kernel have no Cargo dependencies. See [native media and calibration](docs/native-media.md) for supported formats, build flags and measurement limits. The [distribution guide](packaging/README.md) covers every package, WinGet and release archives. These commands work once the release is published.
+
+## Scripting and reliability
+
+Use `sight cad --help` for export flags, or `sight cad --help --json` for the command schema. The standalone CAD command needs explicit export switches.
+
+```sh
+sight cad run --out parts --step --dxf
+sight solve scene.json --dry --strict > fit.json
+sight explain scene.json --strict
+sight auto --input capture --out run --strict
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Command completed |
+| 1 | Command failed, returned `ok: false`, or a requested output failed |
+| 2 | Computation unavailable |
+| 3 | Strict reliability check stopped the pipeline |
+
+JSON remains on stdout on failures. An edit may still save the scene while waiting for more evidence. Use `--no-solve` to collect observations without requesting a fit. MCP reports computation failures with `isError` and preserves structured results when available.
+
+For solve, explain and auto, inspect `reliability.status`, `blockers`, `cautions` and `action`. A blocked fit suppresses readiness. Review indicates a warning or incomplete evidence. Conditional means these checks found no issue. Precision remains conditional on the lens, scale and noise model. A small `errorM` cannot verify an object identity. The optional `--strict` flag exits 3 on review or blocked results, even when the numerical computation completed. Check the requested tolerance separately.
+
+An extreme-scale warning compares a metric result against the largest known bar or rectangle side. A ratio above 10,000 prompts review and disables readiness for that result. This heuristic can flag legitimate large surveys. Automatic reconstruction also reports missing metric scale, partial registration, optical residual patterns and repeated texture when detected. A wrong reconstruction can still fit its observations.
 
 ## Reconstruct an image sequence
 
@@ -52,6 +76,21 @@ The result estimates separation in pixels. Choose edges that correspond to the p
 Geometry in an `arbitrary_scale` frame has no fixed conversion to meters. A known length or other metric constraint is needed for physical measurements. Where reported, `errorM` estimates one standard deviation under the model assumptions. Pixel residuals, point density and silhouette overlap alone cannot establish sub-inch accuracy. Verify against independent dimensions at the working distance and resolution.
 
 The same build and input give the same cameras, points and planes on every run, at any thread count. That is repeatability, not accuracy: a slightly different set of photos can still change which planes are found.
+
+## Audit a measurement from a source build
+
+```sh
+sight prove web/prove.json
+sight capture web/capture.json
+sight motion web/motion.json
+sight auto --input capture --out comparison --frame-lenses
+```
+
+[Prove and the offline Wasm lab](docs/proof.md) test proposed lengths, angles and correspondences against independent observations. [Capture](docs/guide.md) forecasts a six-axis camera move. [Motion](docs/motion.md) fits time-indexed tracks and camera timing. [Edge CAD](docs/edge_cad.md) fits a calibrated rectangular extrusion with an optional centered through-bore directly to image gradients. See the [solver map](docs/solver.md) for module boundaries and tests.
+
+`solve` and `explain` share the same fit and uncertainty envelope. Invalid covariance gives a null error and a reason. Check warnings, `scaleResiduals` and rank diagnostics even when reprojection errors look small. Two claims about the same distance separated by more than five combined standard deviations stop the solve. A single incorrect reference may leave no pixel evidence.
+
+Inspect `runtime.captureDiagnostics` for per-view lens values, residual patterns and repetitive features. For unmasked captures, Sight tests focal drift and optical-center shifts after subpixel alignment. The default treats supplied intrinsics as nominal. Set `"fixed": true` in `intrinsics.json` to lock them. The optional `--frame-lenses` flag (MCP `frameLenses`) also tests joint focal and center changes earlier in the solve on uncalibrated inputs. A selected adjustment triggers a review warning. See [calibration selection and its limits](docs/native-media.md#automatic-lens-drift-checks).
 
 ## Benchmark against known geometry
 
@@ -92,10 +131,9 @@ Errors come from `python bench/reference.py target/release/sight --seed 589 --sc
 sight auto --video castle.mp4 --out scene --pretty
 sight auto --video take1.mp4 --video take2.mp4 --out scene     # each file is a take
 sight auto --video clips/ --out scene                          # every video in a directory
-sight auto --video https://example.com/watch?v=ID --out scene  # fetched with yt-dlp
 ```
 
-`--video` needs `ffmpeg` and `ffprobe` on PATH, and `yt-dlp` for URLs (downloads land in `<out>/video/`, capped at 1080p; `--video-height 2160` raises the cap for downloads and decoding).
+Use local MP4/MOV files. URL downloads are unsupported. The decoder selects independently coded samples, so an exact requested timestamp may fall between available frames.
 
 `--max-frames N` is the keyframe budget (default 72). Each take gets a share of it by how far its picture moves, is cut into that many slots, and gives the sharpest frame of each slot. Frames that barely differ from the one before (hovering, a static shot) are dropped, and hard cuts inside one video split it into takes (`clip-t01`, `clip-t02`). `warnings` in `result.json` says what was decoded, kept and dropped.
 
@@ -127,3 +165,105 @@ sight bench --bin main=old/sight --bin new=target/release/sight
 ```
 
 This renders scenes with a known surface, runs both binaries on them and marks each difference as better, worse or within noise. The [comparison guide](docs/bench.md) covers laser-scanned scenes and photo sequences.
+
+## Agent-native spatial intelligence
+
+Every `sight` command emits structured JSON and is designed for both headless AI agents and interactive engineering workflows:
+
+### Built-in MCP server (zero dependencies)
+
+Wire `sight` into any MCP-compatible agent (Claude Code, Codex, Antigravity, Cursor, T3 Code) with one entry:
+
+```json
+{
+  "mcpServers": {
+    "sight": { "command": "sight", "args": ["mcp"] }
+  }
+}
+```
+
+`sight mcp` speaks JSON-RPC 2.0 over stdio and exposes **23 typed spatial tools** (`sight_prove`, `sight_capture`, `sight_motion`, `sight_edge_cad`, `sight_doctor`, `sight_inspect`, `sight_auto`, `sight_grab`, `sight_render`, `sight_query`, `sight_cad`, `sight_mesh`, `sight_tile`, `sight_report`, `sight_splat`, `sight_gpu_bench`, `sight_map`, `sight_model`, `sight_scene`, `sight_look`, `sight_priors`, `sight_schema`, `sight_guide`), plus MCP resources (`sight://guide`, `sight://schema`, `sight://priors`) and workflow prompts.
+
+### Zero-dependency native GPU compute & 3D Gaussian Splatting (`--device gpu`, `sight splat`)
+
+`sight` dynamically loads the system OpenCL runtime (`OpenCL.dll` / `libOpenCL.so` / OpenCL framework) with **zero external GPU crate dependencies**, JIT-compiling native GPU kernels for:
+
+- **Shared-memory tiled 128-D descriptor matching** (`__local` SRAM tiles + single-sync pipelined batching) & **ASIFT wide-baseline rescue** for sparse or extreme-viewpoint captures.
+- **Blur & specular-robust photogrammetry** (unsharp deblur + soft-knee specular highlight compression + trimmed top-K multi-view cost).
+- **ACMH Red-Black Checkerboard PatchMatch MVS + Planar-Prior Low-Texture Wall Completion** on GPU, eliminating blank-wall holes while running seamlessly with CPU fallback (`--device auto|gpu|cpu` or `SIGHT_DEVICE`).
+- **GPU 3D Gaussian Splatting (`sight splat`, `sight auto --splat`)** with forward/backward/Adam optimization, novel-view PNG evaluation, and standard Inria/SuperSplat binary `splats.ply` export.
+
+```bash
+sight gpu-bench --n 4096 --pretty                         # verify GPU vs CPU throughput & precision
+sight auto --input capture --out run --quality high --device gpu --splat --cad --mesh --render --report
+sight splat run --frames capture/frames --out run/splat --steps 60
+```
+
+### Floor plans, WGS84 GeoJSON maps & universal 3D model export (`sight map`, `sight model`)
+
+Exact WGS84 ellipsoid ↔ local tangent plane ENU projection (sub-mm roundtrip), scan-to-map Sim(2) georeferencing, vector architectural drafting, and one-command watertight 3D export into 6 industry formats simultaneously:
+
+```bash
+sight map draw run --out run/blueprints                   # floorplan.svg, elevations.svg, floorplan.dxf, floorplan.geojson
+sight map align run --footprints site.geojson --out run   # Sim(2) scan-to-GeoJSON georeferencing
+sight model site.geojson --out model-pack                 # exports .glb, .obj+.mtl, .stl, .usda, .dxf, .geojson + SVGs
+```
+
+### Local video keyframe extraction (`sight grab`)
+
+Select keyframes near timestamps or within time windows from a local movie, writing an `inputs.json` ready for `sight auto` or `sight view`:
+
+```bash
+sight grab flyover.mp4 --at 12:34,15:02,18:45 --res native --out frames
+sight grab flyover.mp4 --start 04:10 --end 05:00 --every 3 --res 4k --out frames
+sight auto --video flyover.mp4 --start 04:10 --end 05:00 --out run --cad --render
+```
+
+### Self-discovery, preflight and universal inspection
+
+```bash
+sight doctor                      # check version, GPU device, CPU threads, priors, native capabilities
+sight inspect <any-path>          # orient on any auto run, PLY, mesh, CAD, tileset, scene, or capture folder
+sight schema [command]            # machine-readable JSON contract for every CLI command
+sight guide [topic] [--md]        # concise agent workflow playbooks
+sight <command> --help [--json]   # focused per-command help or JSON schema
+```
+
+### Zero-GPU 3D rendering (`sight render`)
+
+Render point clouds, reconstructed camera frustums, CAD wireframes, and 3D dimension callouts in pure Rust with no GPU or browser required:
+
+```bash
+sight render run --views sheet --out run/sheet.png        # 4-panel engineering contact sheet (Persp + Top/Front/Side)
+sight render run --views modes --out run/modes.png        # 4-mode diagnostics (Shaded, Elevation, Normals, CAD+Cameras)
+sight render run --views turntable --frames 8 --out run/turntable
+```
+
+### 3D spatial query & calibration engine (`sight query`)
+
+```bash
+sight query run stats                                                   # AABB, PCA OBB, upright bounds, point spacing
+sight query run measure plane-1 cylinder-1                              # 3D distance, plan, rise, angle & CAD clearance
+sight query run nearest 0,0,1.5 --k 5                                   # k-nearest surface points & normals
+sight query run slice up=2.0 --svg run/floorplan.svg                    # cross-section area, hull & vector SVG blueprint
+sight query run/dense.ply diff truth.ply --out-heatmap run/diff.ply     # accuracy, completeness, Chamfer, F1 & error cloud
+sight query run calibrate --from 0,0,0 --to 2,0,0 --length 4.0m         # promote arbitrary_scale to metric local frame
+```
+
+### Standalone zero-CDN interactive 3D showcase (`sight report`)
+
+```bash
+sight auto --input capture --out run --quality high --mesh --cad --tiles --render --report --progress
+sight report run --out run/report.html --title "Site Survey"
+```
+
+`sight report` compiles a single offline HTML file with an embedded WebGL2 point-cloud, camera-frustum, and CAD-wireframe viewer, interactive 3D point-to-point caliper, shading modes, pipeline stage timings, and CAD metrology tables.
+
+### End-to-end showcase
+
+Reproduce the complete 9-stage RTX GPU + agent spatial showcase (24-view 18.5 m architectural tower → live GPU vs CPU benchmark → metric calibration → CAD/STEP/DXF → GLB mesh → streaming tiles → zero-GPU contact sheets → GPU 3D Gaussian Splatting → WGS84 GeoJSON blueprints & 6-format universal 3D model export → standalone WebGL2 report → live MCP session):
+
+```bash
+cargo build --release --locked
+cargo run --release --example showcase -- --out showcase
+```

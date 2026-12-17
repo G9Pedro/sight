@@ -1,6 +1,8 @@
+pub type ColmapView = (String, V3, M3, [f64; 6]);
+
 use super::metrics::{KdTree, PosedCam};
 use crate::geom::{mv3, sub, tr3, M3, V3};
-use rayon::prelude::*;
+use crate::scheduler::prelude::*;
 use std::path::{Path, PathBuf};
 
 const VOXEL_M: f64 = 0.005;
@@ -40,8 +42,8 @@ pub struct Eth3dScene {
     pub files: Vec<String>,
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+fn read(path: &Path) -> crate::error::Result<String> {
+    std::fs::read_to_string(path).map_err(|e| crate::Error::io(path, e))
 }
 
 pub(super) fn quat_to_rot(q: [f64; 4]) -> M3 {
@@ -64,7 +66,12 @@ pub fn parse_mlp(text: &str) -> Vec<(String, [f64; 16])> {
     let mut out = vec![];
     for part in text.split("<MLMesh").skip(1) {
         let name = part.split("filename=\"").nth(1).and_then(|s| s.split('"').next());
-        let nums: Vec<f64> = part.split("<MLMatrix44>").nth(1).and_then(|s| s.split("</MLMatrix44>").next()).map(|s| s.split_whitespace().filter_map(|t| t.parse().ok()).collect()).unwrap_or_default();
+        let nums: Vec<f64> = part
+            .split("<MLMatrix44>")
+            .nth(1)
+            .and_then(|s| s.split("</MLMatrix44>").next())
+            .map(|s| s.split_whitespace().filter_map(|t| t.parse().ok()).collect())
+            .unwrap_or_default();
         if let (Some(name), true) = (name, nums.len() == 16) {
             out.push((name.to_string(), std::array::from_fn(|i| nums[i])));
         }
@@ -72,12 +79,15 @@ pub fn parse_mlp(text: &str) -> Vec<(String, [f64; 16])> {
     out
 }
 
-pub fn parse_colmap(cameras: &str, images: &str) -> Result<Vec<(String, V3, M3, [f64; 6])>, String> {
+pub fn parse_colmap(cameras: &str, images: &str) -> crate::error::Result<Vec<ColmapView>> {
     let mut intrs: std::collections::HashMap<&str, [f64; 6]> = Default::default();
     for cam in cameras.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let f: Vec<&str> = cam.split_whitespace().collect();
         if f.len() < 8 || f[1] != "PINHOLE" {
-            return Err(format!("cameras.txt: expected PINHOLE cameras (the undistorted images), found {}", f.get(1).unwrap_or(&"nothing")));
+            return Err(crate::Error::InvalidInput(format!(
+                "cameras.txt: expected PINHOLE cameras (the undistorted images), found {}",
+                f.get(1).unwrap_or(&"nothing")
+            )));
         }
         let n = |s: &str| s.parse::<f64>().map_err(|_| format!("cameras.txt: \"{s}\" is not a number"));
         intrs.insert(f[0], [n(f[2])?, n(f[3])?, n(f[4])?, n(f[5])?, n(f[6])? - 0.5, n(f[7])? - 0.5]);
@@ -91,12 +101,14 @@ pub fn parse_colmap(cameras: &str, images: &str) -> Result<Vec<(String, V3, M3, 
         }
         let v: Vec<f64> = t[1..8].iter().filter_map(|s| s.parse().ok()).collect();
         if v.len() != 7 {
-            return Err(format!("images.txt: bad pose line \"{l}\""));
+            return Err(crate::Error::InvalidInput(format!("images.txt: bad pose line \"{l}\"")));
         }
         let r = quat_to_rot([v[0], v[1], v[2], v[3]]);
         let c2w = tr3(&r);
         let center = mv3(&c2w, &[-v[4], -v[5], -v[6]]);
-        let intr = *intrs.get(t[8]).ok_or_else(|| format!("images.txt: camera {} of {} is not in cameras.txt", t[8], t[9]))?;
+        let intr = *intrs
+            .get(t[8])
+            .ok_or_else(|| format!("images.txt: camera {} of {} is not in cameras.txt", t[8], t[9]))?;
         out.push((t[9].to_string(), center, c2w, intr));
         lines.next();
     }
@@ -115,25 +127,34 @@ impl Eth3dScene {
         self.panos.iter().any(|s| s.sees_through(p))
     }
 
-    pub fn intrinsics_json(&self, divisor: usize) -> serde_json::Value {
+    pub fn intrinsics_json(&self, divisor: usize) -> crate::json::Value {
         let d = divisor as f64;
         let [w, h, fx, fy, cx, cy] = self.intr;
-        serde_json::json!({ "size": [(w / d).floor(), (h / d).floor()], "focal": 0.5 * (fx + fy) / d, "principal": [(cx + 0.5) / d - 0.5, (cy + 0.5) / d - 0.5] })
+        crate::json::json!({ "size": [(w / d).floor(), (h / d).floor()], "focal": 0.5 * (fx + fy) / d, "principal": [(cx + 0.5) / d - 0.5, (cy + 0.5) / d - 0.5] })
     }
 
-    pub fn load(dir: &Path) -> Result<Eth3dScene, String> {
+    pub fn load(dir: &Path) -> crate::error::Result<Eth3dScene> {
         let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let calib = dir.join("dslr_calibration_undistorted");
         let poses = parse_colmap(&read(&calib.join("cameras.txt"))?, &read(&calib.join("images.txt"))?)?;
         let n = poses.len() as f64;
-        let intr: [f64; 6] = std::array::from_fn(|k| if k < 2 { poses.iter().map(|p| p.3[k]).fold(f64::INFINITY, f64::min) } else { poses.iter().map(|p| p.3[k]).sum::<f64>() / n });
+        let intr: [f64; 6] = std::array::from_fn(|k| {
+            if k < 2 {
+                poses.iter().map(|p| p.3[k]).fold(f64::INFINITY, f64::min)
+            } else {
+                poses.iter().map(|p| p.3[k]).sum::<f64>() / n
+            }
+        });
         let mut cams = vec![];
         let mut images = vec![];
         let mut world_to_cam: Vec<(V3, M3, [f64; 6])> = vec![];
         for (file, center, c2w, own) in poses {
             let path = dir.join("images").join(&file);
             if !path.is_file() {
-                return Err(format!("{}: image listed in images.txt is missing", path.display()));
+                return Err(crate::Error::InvalidInput(format!(
+                    "{}: image listed in images.txt is missing",
+                    path.display()
+                )));
             }
             images.push(path);
             world_to_cam.push((center, tr3(&c2w), own));
@@ -142,11 +163,19 @@ impl Eth3dScene {
         let scan_dir = dir.join("dslr_scan_eval");
         let meshes = parse_mlp(&read(&scan_dir.join("scan_alignment.mlp"))?);
         if meshes.is_empty() {
-            return Err(format!("{}: no scans listed in scan_alignment.mlp", scan_dir.display()));
+            return Err(crate::Error::InvalidInput(format!(
+                "{}: no scans listed in scan_alignment.mlp",
+                scan_dir.display()
+            )));
         }
         let mut all: Vec<[f32; 3]> = vec![];
         let mut panos = vec![];
-        let mut files = vec![format!("{name}/dslr_calibration_undistorted/cameras.txt"), format!("{name}/dslr_calibration_undistorted/images.txt"), format!("{name}/images/dslr_images_undistorted ({} JPG images)", images.len()), format!("{name}/dslr_scan_eval/scan_alignment.mlp")];
+        let mut files = vec![
+            format!("{name}/dslr_calibration_undistorted/cameras.txt"),
+            format!("{name}/dslr_calibration_undistorted/images.txt"),
+            format!("{name}/images/dslr_images_undistorted ({} JPG images)", images.len()),
+            format!("{name}/dslr_scan_eval/scan_alignment.mlp"),
+        ];
         for (file, m) in &meshes {
             let local = super::read_ply_xyz(&scan_dir.join(file))?;
             files.push(format!("{name}/dslr_scan_eval/{file} ({} points)", local.len()));
@@ -155,7 +184,9 @@ impl Eth3dScene {
                 .par_iter()
                 .map(|p| {
                     let q = [p[0] as f64, p[1] as f64, p[2] as f64];
-                    std::array::from_fn(|r| (m[4 * r] * q[0] + m[4 * r + 1] * q[1] + m[4 * r + 2] * q[2] + m[4 * r + 3]) as f32)
+                    std::array::from_fn(|r| {
+                        (m[4 * r] * q[0] + m[4 * r + 1] * q[1] + m[4 * r + 2] * q[2] + m[4 * r + 3]) as f32
+                    })
                 })
                 .collect();
             let mut range = vec![f32::INFINITY; PANO_W * PANO_W / 2];
@@ -170,7 +201,8 @@ impl Eth3dScene {
             .par_iter()
             .enumerate()
             .map(|(i, p)| {
-                let k = |v: f32| ((v as f64 / VOXEL_M).floor() as i64 + (1 << 20)).clamp(0, (1 << 21) - 1) as u64;
+                let k =
+                    |v: f32| ((v as f64 / VOXEL_M).floor() as i64 + (1 << 20)).clamp(0, (1 << 21) - 1) as u64;
                 (k(p[0]) << 42 | k(p[1]) << 21 | k(p[2]), i as u32)
             })
             .collect();
@@ -219,13 +251,30 @@ impl Eth3dScene {
                 (n, depth)
             })
             .collect();
-        let samples: Vec<[f32; 3]> = cells.iter().zip(&seen).filter(|(_, s)| s.0 >= 2).map(|(p, _)| *p).collect();
-        let (views, depth) = seen.iter().filter(|s| s.0 >= 2).fold((0.0, 0.0), |a, s| (a.0 + s.0 as f64, a.1 + s.1));
+        let samples: Vec<[f32; 3]> =
+            cells.iter().zip(&seen).filter(|(_, s)| s.0 >= 2).map(|(p, _)| *p).collect();
+        let (views, depth) =
+            seen.iter().filter(|s| s.0 >= 2).fold((0.0, 0.0), |a, s| (a.0 + s.0 as f64, a.1 + s.1));
         if samples.len() < 1000 {
-            return Err(format!("{name}: the reference images see almost none of the scan ({} of {} cells)", samples.len(), cells.len()));
+            return Err(crate::Error::InvalidInput(format!(
+                "{name}: the reference images see almost none of the scan ({} of {} cells)",
+                samples.len(),
+                cells.len()
+            )));
         }
         let scan_points = all.len();
-        Ok(Eth3dScene { name, images, cams, intr, scan: KdTree::new(&all), samples, panos, scan_points, gsd_m: depth / views / (0.5 * (fx + fy)), files })
+        Ok(Eth3dScene {
+            name,
+            images,
+            cams,
+            intr,
+            scan: KdTree::new(&all),
+            samples,
+            panos,
+            scan_points,
+            gsd_m: depth / views / (0.5 * (fx + fy)),
+            files,
+        })
     }
 }
 
@@ -239,7 +288,10 @@ mod tests {
         let images = "# Image list\n1 1 0 0 0 -1 -2 -3 0 dslr_images_undistorted/DSC_0001.JPG\n10 20 -1\n2 0.70710678 0 0.70710678 0 1 0 3 0 dslr_images_undistorted/DSC_0002.JPG\n\n";
         let poses = parse_colmap(cameras, images).unwrap();
         assert_eq!(poses[0].3, [6048.0, 4032.0, 3410.5, 3409.5, 3024.0, 2016.0]);
-        assert!(parse_colmap("1 PINHOLE 10 10 1 1 1 1\n", images).is_err(), "an image whose camera is missing");
+        assert!(
+            parse_colmap("1 PINHOLE 10 10 1 1 1 1\n", images).is_err(),
+            "an image whose camera is missing"
+        );
         assert_eq!(poses.len(), 2);
         assert_eq!(stem(&poses[0].0), "DSC_0001");
         for k in 0..3 {

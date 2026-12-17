@@ -1,3 +1,9 @@
+#[path = "geom/frames.rs"]
+mod frames;
+pub use frames::{CameraPoint, Degrees, NormalizedRay, Pixel, Radians, WorldPoint, WorldToCamera};
+#[path = "geom/projection.rs"]
+mod projection;
+pub use projection::{CameraJacobian, ProjectedPoint, WorldJacobian};
 
 use crate::linalg::{solve_small, sym_eig};
 
@@ -20,7 +26,11 @@ pub fn tr3(m: &M3) -> M3 {
     [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]]
 }
 pub fn mv3(m: &M3, v: &V3) -> V3 {
-    [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
 }
 pub fn row(m: &M3, i: usize) -> V3 {
     [m[3 * i], m[3 * i + 1], m[3 * i + 2]]
@@ -98,33 +108,53 @@ pub fn so3_left_jac(w: &V3) -> M3 {
 }
 
 pub fn rz(deg: f64) -> M3 {
-    let (s, c) = (deg / RAD).sin_cos();
+    let (s, c) = Radians::from(Degrees(deg)).0.sin_cos();
     [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0]
 }
 pub fn rtilt(deg: f64) -> M3 {
-    let (s, c) = (deg / RAD).sin_cos();
+    let (s, c) = Radians::from(Degrees(deg)).0.sin_cos();
     [1.0, 0.0, 0.0, 0.0, -c, -s, 0.0, s, -c]
 }
 pub fn rot_of(roll: f64, tilt: f64, az: f64) -> M3 {
     mul3(&mul3(&rz(roll), &rtilt(tilt)), &rz(az))
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug)]
 pub struct Camera {
     pub f: f64,
     pub cx: f64,
     pub cy: f64,
     pub r: M3,
     pub t: V3,
-    #[serde(default)]
     pub k1: f64,
 }
+crate::json::record!(both Camera {
+    f: "f" field always,
+    cx: "cx" field always,
+    cy: "cy" field always,
+    r: "r" field always,
+    t: "t" field always,
+    k1: "k1" optional always,
+});
 
 impl Camera {
+    pub fn extrinsics(&self) -> WorldToCamera<'_> {
+        WorldToCamera { rotation: &self.r, translation: &self.t }
+    }
+
+    /// Use at input boundaries. Optimizers also need signed depth for their penalties.
+    pub fn project_visible(&self, point: WorldPoint) -> Option<Pixel> {
+        let (ideal, depth) = self.project_ideal(&point.0);
+        if depth <= 1e-9 || !depth.is_finite() {
+            return None;
+        }
+        let pixel = self.distort(&ideal);
+        pixel.iter().all(|v| v.is_finite()).then_some(Pixel(pixel))
+    }
+
     pub fn project_ideal(&self, x: &V3) -> (V2, f64) {
-        let c = mv3(&self.r, x);
-        let z = c[2] + self.t[2];
-        ([self.cx + self.f * (c[0] + self.t[0]) / z, self.cy + self.f * (c[1] + self.t[1]) / z], z)
+        let CameraPoint([right, down, depth]) = self.extrinsics().transform(WorldPoint(*x));
+        ([self.cx + self.f * right / depth, self.cy + self.f * down / depth], depth)
     }
     pub fn project(&self, x: &V3) -> (V2, f64) {
         let (p, z) = self.project_ideal(x);
@@ -133,6 +163,25 @@ impl Camera {
     pub fn half_diag(&self) -> f64 {
         self.cx.hypot(self.cy).max(1.0)
     }
+    // Invert the radial map once for both scalar and derivative paths.
+    fn distorted_radius(&self, ri: f64) -> f64 {
+        let mut r = ri;
+        for _ in 0..10 {
+            let f = r * (1.0 + self.k1 * r * r) - ri;
+            let df = 1.0 + 3.0 * self.k1 * r * r;
+            if df.abs() < 1e-6 {
+                break;
+            }
+            let nr = (r - f / df).max(0.0);
+            if (nr - r).abs() < 1e-14 {
+                r = nr;
+                break;
+            }
+            r = nr;
+        }
+        r
+    }
+
     pub fn distort(&self, q: &V2) -> V2 {
         if self.k1 == 0.0 {
             return *q;
@@ -140,23 +189,10 @@ impl Camera {
         let hd = self.half_diag();
         let (dx, dy) = (q[0] - self.cx, q[1] - self.cy);
         let ri = dx.hypot(dy) / hd;
-        if !(ri > 1e-12) {
+        if ri.is_nan() || ri <= 1e-12 {
             return *q;
         }
-        let mut r = ri;
-        for _ in 0..10 {
-            let f = r * (1.0 + self.k1 * r * r) - ri;
-            let df = 1.0 + 3.0 * self.k1 * r * r;
-            if df.abs() < 1e-6 {
-                break;
-            }
-            let nr = (r - f / df).max(0.0);
-            if (nr - r).abs() < 1e-14 {
-                r = nr;
-                break;
-            }
-            r = nr;
-        }
+        let r = self.distorted_radius(ri);
         let k = r / ri;
         [self.cx + dx * k, self.cy + dy * k]
     }
@@ -164,27 +200,14 @@ impl Camera {
         let hd = self.half_diag();
         let (dx, dy) = (q[0] - self.cx, q[1] - self.cy);
         let ri = dx.hypot(dy) / hd;
-        if !(ri > 1e-12) {
+        if ri.is_nan() || ri <= 1e-12 {
             return (*q, [[1.0, 0.0], [0.0, 1.0]], [0.0, 0.0]);
         }
         if self.k1 == 0.0 {
             let r2 = ri * ri;
             return (*q, [[1.0, 0.0], [0.0, 1.0]], [-dx * r2, -dy * r2]);
         }
-        let mut r = ri;
-        for _ in 0..10 {
-            let f = r * (1.0 + self.k1 * r * r) - ri;
-            let df = 1.0 + 3.0 * self.k1 * r * r;
-            if df.abs() < 1e-6 {
-                break;
-            }
-            let nr = (r - f / df).max(0.0);
-            if (nr - r).abs() < 1e-14 {
-                r = nr;
-                break;
-            }
-            r = nr;
-        }
+        let r = self.distorted_radius(ri);
         let k = r / ri;
         let g = 1.0 / (1.0 + 3.0 * self.k1 * r * r).max(1e-6);
         let inv_r = 1.0 / (ri * hd);
@@ -288,18 +311,25 @@ fn moment_ellipse(points: &[V2]) -> Option<Ellipse> {
     }
     let (vals, vecs) = sym_eig(&[vec![sxx, sxy], vec![sxy, syy]]);
     let (i, j) = if vals[0] >= vals[1] { (0, 1) } else { (1, 0) };
-    if !(vals[j] > 0.0) {
+    if vals[j].is_nan() || vals[j] <= 0.0 {
         return None;
     }
     let mn = vecs[i][0].hypot(vecs[i][1]);
-    Some(Ellipse { center: [mx, my], a: (2.0 * vals[i]).sqrt(), b: (2.0 * vals[j]).sqrt(), major: [vecs[i][0] / mn, vecs[i][1] / mn], rms_px: 0.0 })
+    Some(Ellipse {
+        center: [mx, my],
+        a: (2.0 * vals[i]).sqrt(),
+        b: (2.0 * vals[j]).sqrt(),
+        major: [vecs[i][0] / mn, vecs[i][1] / mn],
+        rms_px: 0.0,
+    })
 }
 
 fn conic_ellipse(points: &[V2]) -> Option<Ellipse> {
     let n = points.len() as f64;
     let mx = points.iter().map(|p| p[0]).sum::<f64>() / n;
     let my = points.iter().map(|p| p[1]).sum::<f64>() / n;
-    let sc = (points.iter().map(|p| (p[0] - mx).powi(2) + (p[1] - my).powi(2)).sum::<f64>() / n).sqrt().max(1e-9);
+    let sc =
+        (points.iter().map(|p| (p[0] - mx).powi(2) + (p[1] - my).powi(2)).sum::<f64>() / n).sqrt().max(1e-9);
     let mut nm = vec![vec![0.0; 5]; 5];
     let mut rhs = vec![0.0; 5];
     for p in points {
@@ -316,7 +346,7 @@ fn conic_ellipse(points: &[V2]) -> Option<Ellipse> {
     let q = solve_small(&nm, &rhs)?;
     let (a, b, c, d, e) = (q[0], q[1], q[2], q[3], q[4]);
     let det = 4.0 * a * c - b * b;
-    if !(det > 0.0) {
+    if det.is_nan() || det <= 0.0 {
         return None;
     }
     let x0 = (b * e - 2.0 * c * d) / det;
@@ -329,7 +359,13 @@ fn conic_ellipse(points: &[V2]) -> Option<Ellipse> {
     }
     let mj = [vecs[0][0], vecs[0][1]];
     let mn = mj[0].hypot(mj[1]);
-    Some(Ellipse { center: [mx + x0 * sc, my + y0 * sc], a: sc / l0.sqrt(), b: sc / l1.sqrt(), major: [mj[0] / mn, mj[1] / mn], rms_px: 0.0 })
+    Some(Ellipse {
+        center: [mx + x0 * sc, my + y0 * sc],
+        a: sc / l0.sqrt(),
+        b: sc / l1.sqrt(),
+        major: [mj[0] / mn, mj[1] / mn],
+        rms_px: 0.0,
+    })
 }
 
 pub fn arc_covered(e: &Ellipse, pts: &[V2]) -> f64 {
@@ -338,10 +374,14 @@ pub fn arc_covered(e: &Ellipse, pts: &[V2]) -> f64 {
         .iter()
         .map(|p| {
             let d = [p[0] - e.center[0], p[1] - e.center[1]];
-            ((d[0] * minor[0] + d[1] * minor[1]) / e.b).atan2((d[0] * e.major[0] + d[1] * e.major[1]) / e.a) * RAD
+            ((d[0] * minor[0] + d[1] * minor[1]) / e.b).atan2((d[0] * e.major[0] + d[1] * e.major[1]) / e.a)
+                * RAD
         })
         .collect();
-    angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if angles.len() < 2 || angles.iter().any(|a| !a.is_finite()) {
+        return 0.0;
+    }
+    angles.sort_by(f64::total_cmp);
     let mut gap: f64 = 0.0;
     for i in 0..angles.len() {
         let g = if i == angles.len() - 1 { angles[0] + 360.0 - angles[i] } else { angles[i + 1] - angles[i] };
@@ -351,13 +391,19 @@ pub fn arc_covered(e: &Ellipse, pts: &[V2]) -> f64 {
 }
 
 pub fn arc_widening(arc_deg: f64) -> f64 {
-    if !(arc_deg < 180.0) {
+    if arc_deg.is_nan() || arc_deg >= 180.0 {
         return 1.0;
     }
     (1.0 / (1.0 - (arc_deg.max(1.0) / 2.0 / RAD).cos()).sqrt()).min(6.0)
 }
 
-pub fn nelder_mead(f: &dyn Fn(&[f64]) -> f64, start: &[f64], steps: &[f64], iters: usize, tol: f64) -> (Vec<f64>, f64) {
+pub fn nelder_mead(
+    f: &dyn Fn(&[f64]) -> f64,
+    start: &[f64],
+    steps: &[f64],
+    iters: usize,
+    tol: f64,
+) -> (Vec<f64>, f64) {
     let n = start.len();
     let mut simplex: Vec<(Vec<f64>, f64)> = vec![(start.to_vec(), f(start))];
     for i in 0..n {
@@ -373,8 +419,8 @@ pub fn nelder_mead(f: &dyn Fn(&[f64]) -> f64, start: &[f64], steps: &[f64], iter
         }
         let mut cen = vec![0.0; n];
         for s in &simplex[..n] {
-            for j in 0..n {
-                cen[j] += s.0[j] / n as f64;
+            for (j, coordinate) in cen[..n].iter_mut().enumerate() {
+                *coordinate += s.0[j] / n as f64;
             }
         }
         let refl: Vec<f64> = (0..n).map(|j| cen[j] + (cen[j] - simplex[n].0[j])).collect();
@@ -424,11 +470,19 @@ pub fn lm_small(start: &[f64], res: &dyn Fn(&[f64]) -> Vec<f64>, iters: usize) -
                 jac[k][i] = (rq[i] - r[i]) / step;
             }
         }
-        let jtj: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| jac[i].iter().zip(&jac[j]).map(|(a, b)| a * b).sum()).collect()).collect();
+        let jtj: Vec<Vec<f64>> = (0..n)
+            .map(|i| (0..n).map(|j| jac[i].iter().zip(&jac[j]).map(|(a, b)| a * b).sum()).collect())
+            .collect();
         let jtr: Vec<f64> = (0..n).map(|i| -jac[i].iter().zip(&r).map(|(a, b)| a * b).sum::<f64>()).collect();
         let mut improved = false;
         for _ in 0..12 {
-            let a: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| if i == j { jtj[i][j] + lambda * jtj[i][j].max(1e-12) } else { jtj[i][j] }).collect()).collect();
+            let a: Vec<Vec<f64>> = (0..n)
+                .map(|i| {
+                    (0..n)
+                        .map(|j| if i == j { jtj[i][j] + lambda * jtj[i][j].max(1e-12) } else { jtj[i][j] })
+                        .collect()
+                })
+                .collect();
             if let Some(d) = solve_small(&a, &jtr) {
                 let q: Vec<f64> = p.iter().zip(&d).map(|(a, b)| a + b).collect();
                 let rq = res(&q);
@@ -457,7 +511,14 @@ pub fn refine_camera(cam: &Camera, world: &[V3], image: &[V2], fix_focal: bool) 
     let make = |x: &[f64]| -> Camera {
         let r = mul3(&rodrigues(&[x[0], x[1], x[2]]), &base.r);
         let f = if fix_focal { base.f } else { base.f * x[6].exp() };
-        Camera { f, cx: base.cx, cy: base.cy, r, t: [base.t[0] + x[3], base.t[1] + x[4], base.t[2] + x[5]], k1: base.k1 }
+        Camera {
+            f,
+            cx: base.cx,
+            cy: base.cy,
+            r,
+            t: [base.t[0] + x[3], base.t[1] + x[4], base.t[2] + x[5]],
+            k1: base.k1,
+        }
     };
     let n = if fix_focal { 6 } else { 7 };
     let res = |x: &[f64]| -> Vec<f64> {
@@ -498,4 +559,12 @@ impl Rng {
     pub fn range(&mut self, a: f64, b: f64) -> f64 {
         a + (b - a) * self.next_f64()
     }
+}
+
+#[test]
+fn missing_or_invalid_rim_cannot_claim_full_coverage() {
+    let e = Ellipse { center: [0.; 2], a: 2., b: 1., major: [1., 0.], rms_px: 0. };
+    assert_eq!(arc_covered(&e, &[]), 0.);
+    assert_eq!(arc_covered(&e, &[[0., 1.], [f64::NAN, 0.]]), 0.);
+    assert_eq!(arc_covered(&e, &[[2., 0.], [0., 1.], [-2., 0.]]), 180.);
 }

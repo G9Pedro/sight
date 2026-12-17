@@ -1,34 +1,35 @@
-use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use crate::json::IndexMap;
+use crate::json::Value;
 
 const DEFAULT: &str = include_str!("../priors/default.json");
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Object {
-    #[serde(default)]
     pub category: Option<String>,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub length: Option<f64>,
-    #[serde(default)]
     pub width: Option<f64>,
-    #[serde(default)]
     pub height: Option<f64>,
-    #[serde(default)]
     pub diameter: Option<f64>,
-    #[serde(default)]
     pub dims: IndexMap<String, f64>,
-    #[serde(default)]
     pub sigma: Option<Value>,
-    #[serde(default)]
     pub basis: Option<String>,
-    #[serde(default)]
     pub source: Option<String>,
-    #[serde(default)]
     pub says: Option<String>,
 }
+crate::json::record!(both Object {
+    category: "category" optional always,
+    name: "name" optional always,
+    length: "length" optional always,
+    width: "width" optional always,
+    height: "height" optional always,
+    diameter: "diameter" optional always,
+    dims: "dims" optional always,
+    sigma: "sigma" optional always,
+    basis: "basis" optional always,
+    source: "source" optional always,
+    says: "says" optional always,
+});
 
 impl Object {
     pub fn dim(&self, key: &str) -> Option<f64> {
@@ -43,7 +44,12 @@ impl Object {
 
     pub fn all_dims(&self) -> IndexMap<String, f64> {
         let mut out = IndexMap::new();
-        for (k, v) in [("length", self.length), ("width", self.width), ("height", self.height), ("diameter", self.diameter)] {
+        for (k, v) in [
+            ("length", self.length),
+            ("width", self.width),
+            ("height", self.height),
+            ("diameter", self.diameter),
+        ] {
             if let Some(v) = v {
                 out.insert(k.to_string(), v);
             }
@@ -63,11 +69,13 @@ impl Object {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct Priors {
-    #[serde(default)]
     pub objects: IndexMap<String, Object>,
 }
+crate::json::record!(both Priors {
+    objects: "objects" optional always,
+});
 
 #[derive(Clone, Debug)]
 pub struct Known {
@@ -99,11 +107,11 @@ pub fn strip_bom(s: &str) -> &str {
 }
 
 impl Priors {
-    pub fn from_json(text: &str) -> Result<Priors, String> {
-        serde_json::from_str(strip_bom(text)).map_err(|e| format!("{e}"))
+    pub fn from_json(text: &str) -> crate::error::Result<Priors> {
+        Ok(crate::json::from_str(strip_bom(text)).map_err(|e| format!("{e}"))?)
     }
 
-    pub fn load(extra: &[String]) -> Result<Priors, String> {
+    pub fn load(extra: &[String]) -> crate::error::Result<Priors> {
         let mut p = Self::from_json(DEFAULT).map_err(|e| format!("default priors: {e}"))?;
         for f in extra {
             let text = std::fs::read_to_string(f).map_err(|e| format!("priors {f}: {e}"))?;
@@ -113,17 +121,21 @@ impl Priors {
         Ok(p)
     }
 
-    pub fn length(&self, v: &Value) -> Result<Known, String> {
+    pub fn length(&self, v: &Value) -> crate::error::Result<Known> {
         if let Some(m) = v.as_f64() {
             return Ok(Known { meters: m, sigma: None, source: "given".into() });
         }
-        let s = v.as_str().ok_or("a known length is meters (e.g. 2.5, 36in, 1200mm) or \"<object>.<dim>\"")?;
+        let s =
+            v.as_str().ok_or("a known length is meters (e.g. 2.5, 36in, 1200mm) or \"<object>.<dim>\"")?;
         if let Some(m) = parse_unit_length(s) {
             return Ok(Known { meters: m, sigma: None, source: "given".into() });
         }
         let s = s.strip_prefix("unit:").unwrap_or(s);
-        let (id, dim) = s.rsplit_once('.').ok_or_else(|| format!("\"{s}\": give meters or <object>.<dim>"))?;
-        let o = self.objects.get(id).ok_or_else(|| format!("no object \"{id}\" in the priors (see `sight priors`); pass --priors <file> to add one"))?;
+        let (id, dim) =
+            s.rsplit_once('.').ok_or_else(|| format!("\"{s}\": give meters or <object>.<dim>"))?;
+        let o = self.objects.get(id).ok_or_else(|| {
+            format!("no object \"{id}\" in the priors (see `sight priors`); pass --priors <file> to add one")
+        })?;
         let m = o.dim(dim).ok_or_else(|| {
             let avail: Vec<String> = o.all_dims().keys().cloned().collect();
             format!("object \"{id}\" has no {dim} (available: {})", avail.join(", "))
@@ -132,7 +144,11 @@ impl Priors {
         Ok(Known {
             meters: m,
             sigma,
-            source: format!("{id}.{dim} = {m} m ({}{})", o.basis.clone().unwrap_or("given".into()), o.source.as_ref().map(|u| format!(", {u}")).unwrap_or_default()),
+            source: format!(
+                "{id}.{dim} = {m} m ({}{})",
+                o.basis.clone().unwrap_or("given".into()),
+                o.source.as_ref().map(|u| format!(", {u}")).unwrap_or_default()
+            ),
         })
     }
 }

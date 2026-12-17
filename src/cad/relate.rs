@@ -20,7 +20,13 @@ fn quantile_low(values: &mut [f64]) -> f64 {
     values[(values.len() as f64 * 0.005) as usize]
 }
 
-pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: bool, up: &V3) -> Vec<BoxPrim> {
+pub fn boxes(
+    planes: &mut [PlanePrim],
+    points: &[Vec<V3>],
+    cell: f64,
+    oriented: bool,
+    up: &V3,
+) -> Vec<BoxPrim> {
     let n = planes.len();
     let mut corners = vec![];
     for i in 0..n {
@@ -30,7 +36,9 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
             }
             for k in j + 1..n {
                 let f = [i, j, k];
-                if (90. - angle_deg(&planes[i].normal, &planes[k].normal)).abs() > PERPENDICULAR_DEG || (90. - angle_deg(&planes[j].normal, &planes[k].normal)).abs() > PERPENDICULAR_DEG {
+                if (90. - angle_deg(&planes[i].normal, &planes[k].normal)).abs() > PERPENDICULAR_DEG
+                    || (90. - angle_deg(&planes[j].normal, &planes[k].normal)).abs() > PERPENDICULAR_DEG
+                {
                     continue;
                 }
                 let rows: Vec<Vec<f64>> = f.iter().map(|p| planes[*p].normal.to_vec()).collect();
@@ -51,7 +59,10 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
                 let mut convex = true;
                 for a in 0..3 {
                     let nrm = planes[f[a]].normal;
-                    let sides: Vec<f64> = (0..3).filter(|b| *b != a).map(|b| dot(&nrm, &sub(&planes[f[b]].point, &x))).collect();
+                    let sides: Vec<f64> = (0..3)
+                        .filter(|b| *b != a)
+                        .map(|b| dot(&nrm, &sub(&planes[f[b]].point, &x)))
+                        .collect();
                     if oriented {
                         convex &= sides.iter().all(|s| *s < 0.);
                         outward[a] = nrm;
@@ -61,12 +72,16 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
                     }
                 }
                 if convex {
-                    corners.push(Corner { faces: f, outward, score: f.iter().map(|p| planes[*p].inliers).sum() });
+                    corners.push(Corner {
+                        faces: f,
+                        outward,
+                        score: f.iter().map(|p| planes[*p].inliers).sum(),
+                    });
                 }
             }
         }
     }
-    corners.sort_by(|a, b| b.score.cmp(&a.score));
+    corners.sort_by_key(|b| std::cmp::Reverse(b.score));
     let mut out: Vec<BoxPrim> = vec![];
     for corner in corners {
         if corner.faces.iter().any(|p| planes[*p].part_of.is_some()) {
@@ -82,11 +97,15 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
         let hi: [f64; 3] = std::array::from_fn(|m| dot(&axes[m], &planes[corner.faces[m]].point));
         let mut lo = [0.; 3];
         for m in 0..3 {
-            let mut along: Vec<f64> = (0..3).filter(|o| *o != m).flat_map(|o| points[corner.faces[o]].iter().map(|p| dot(p, &axes[m]))).collect();
+            let mut along: Vec<f64> = (0..3)
+                .filter(|o| *o != m)
+                .flat_map(|o| points[corner.faces[o]].iter().map(|p| dot(p, &axes[m])))
+                .collect();
             lo[m] = quantile_low(&mut along);
         }
         let mut lo_sigma = [cell; 3];
-        let mut source: [[String; 2]; 3] = std::array::from_fn(|m| ["extent".to_string(), planes[corner.faces[m]].id.clone()]);
+        let mut source: [[String; 2]; 3] =
+            std::array::from_fn(|m| ["extent".to_string(), planes[corner.faces[m]].id.clone()]);
         let mut members = corner.faces.to_vec();
         for m in 0..3 {
             let (o1, o2) = ((m + 1) % 3, (m + 2) % 3);
@@ -94,7 +113,10 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
             let reach = (4. * cell).max(0.15 * (hi[m] - lo[m]));
             let mut best: Option<(f64, usize, bool)> = None;
             for (p, pl) in planes.iter().enumerate() {
-                if corner.faces.contains(&p) || pl.part_of.is_some() || angle_deg(&pl.normal, &axes[m]) > PERPENDICULAR_DEG {
+                if corner.faces.contains(&p)
+                    || pl.part_of.is_some()
+                    || angle_deg(&pl.normal, &axes[m]) > PERPENDICULAR_DEG
+                {
                     continue;
                 }
                 let at = dot(&axes[m], &pl.point);
@@ -117,21 +139,22 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
                         continue;
                     }
                 }
-                if best.map_or(true, |b| gap < b.0) {
+                if best.is_none_or(|b| gap < b.0) {
                     best = Some((gap, p, support));
                 }
             }
             if let Some((_, p, support)) = best {
                 lo[m] = dot(&axes[m], &planes[p].point);
                 lo_sigma[m] = planes[p].sigma.offset;
-                source[m][0] = if support { format!("support:{}", planes[p].id) } else { planes[p].id.clone() };
+                source[m][0] =
+                    if support { format!("support:{}", planes[p].id) } else { planes[p].id.clone() };
                 if !support {
                     members.push(p);
                 }
             }
         }
         let size: [f64; 3] = std::array::from_fn(|m| hi[m] - lo[m]);
-        if size.iter().any(|s| !(*s >= 3. * cell)) {
+        if size.iter().any(|s| !(*s).ge(&(3. * cell))) {
             continue;
         }
         let plausible = (0..3).all(|m| {
@@ -142,12 +165,14 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
         if !plausible {
             continue;
         }
-        let size_sigma: [f64; 3] = std::array::from_fn(|m| planes[corner.faces[m]].sigma.offset.hypot(lo_sigma[m]));
+        let size_sigma: [f64; 3] =
+            std::array::from_fn(|m| planes[corner.faces[m]].sigma.offset.hypot(lo_sigma[m]));
         let mut center = [0.; 3];
         for m in 0..3 {
             center = add(&center, &axes[m], (hi[m] + lo[m]) / 2.);
         }
-        let tall = (0..3).max_by(|a, b| dot(&axes[*a], up).abs().total_cmp(&dot(&axes[*b], up).abs())).unwrap_or(2);
+        let tall =
+            (0..3).max_by(|a, b| dot(&axes[*a], up).abs().total_cmp(&dot(&axes[*b], up).abs())).unwrap_or(2);
         let mut flat: Vec<usize> = (0..3).filter(|m| *m != tall).collect();
         flat.sort_by(|a, b| size[*b].total_cmp(&size[*a]));
         let order = [flat[0], flat[1], tall];
@@ -161,8 +186,14 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
         let id = format!("box-{}", out.len() + 1);
         let inliers: usize = members.iter().map(|p| planes[*p].inliers).sum();
         let sse: f64 = members.iter().map(|p| planes[*p].rms.powi(2) * planes[*p].inliers as f64).sum();
-        let squareness = (0..3).map(|a| (90. - angle_deg(&planes[corner.faces[a]].normal, &planes[corner.faces[(a + 1) % 3]].normal)).abs()).fold(0., f64::max);
-        let axes_deg = (corner.faces.iter().map(|p| planes[*p].sigma.normal_deg.powi(2)).sum::<f64>() / 3.).sqrt();
+        let squareness = (0..3)
+            .map(|a| {
+                (90. - angle_deg(&planes[corner.faces[a]].normal, &planes[corner.faces[(a + 1) % 3]].normal))
+                    .abs()
+            })
+            .fold(0., f64::max);
+        let axes_deg =
+            (corner.faces.iter().map(|p| planes[*p].sigma.normal_deg.powi(2)).sum::<f64>() / 3.).sqrt();
         let face_ids = members.iter().map(|p| planes[*p].id.clone()).collect();
         let b = BoxPrim {
             id: id.clone(),
@@ -176,7 +207,11 @@ pub fn boxes(planes: &mut [PlanePrim], points: &[Vec<V3>], cell: f64, oriented: 
             faces: face_ids,
             bounds: std::array::from_fn(|m| source[order[m]].clone()),
             squareness_deg: squareness,
-            sigma: BoxSigma { size: std::array::from_fn(|m| size_sigma[order[m]]), center: 0.5 * (size_sigma.iter().map(|s| s * s).sum::<f64>()).sqrt(), axes_deg },
+            sigma: BoxSigma {
+                size: std::array::from_fn(|m| size_sigma[order[m]]),
+                center: 0.5 * (size_sigma.iter().map(|s| s * s).sum::<f64>()).sqrt(),
+                axes_deg,
+            },
         };
         for p in members {
             planes[p].part_of = Some(id.clone());
@@ -190,17 +225,32 @@ fn angle_tolerance(base: f64, a: f64, b: f64) -> f64 {
     base.max(2. * a.hypot(b)).min(2. * base)
 }
 
-pub fn relationships(planes: &[PlanePrim], cylinders: &[CylinderPrim], spheres: &[SpherePrim], angle_tol: f64, distance_tol: f64) -> Vec<Relationship> {
+pub fn relationships(
+    planes: &[PlanePrim],
+    cylinders: &[CylinderPrim],
+    spheres: &[SpherePrim],
+    angle_tol: f64,
+    distance_tol: f64,
+) -> Vec<Relationship> {
     let mut out = vec![];
     let mut push = |kind: &str, a: &str, b: &str, deviation: f64, tolerance: f64, unit: &str| {
-        out.push(Relationship { kind: kind.into(), a: a.into(), b: b.into(), deviation, tolerance, unit: unit.into() });
+        out.push(Relationship {
+            kind: kind.into(),
+            a: a.into(),
+            b: b.into(),
+            deviation,
+            tolerance,
+            unit: unit.into(),
+        });
     };
     for (i, a) in planes.iter().enumerate() {
         for b in &planes[i + 1..] {
             let angle = angle_deg(&a.normal, &b.normal);
             let tol = angle_tolerance(angle_tol, a.sigma.normal_deg, b.sigma.normal_deg);
             if angle <= tol {
-                let gap = (dot(&a.normal, &b.point) - a.offset).abs().max((dot(&b.normal, &a.point) - b.offset).abs());
+                let gap = (dot(&a.normal, &b.point) - a.offset)
+                    .abs()
+                    .max((dot(&b.normal, &a.point) - b.offset).abs());
                 if gap <= distance_tol {
                     push("coplanar", &a.id, &b.id, gap, distance_tol, "length");
                 } else {
@@ -237,7 +287,8 @@ pub fn relationships(planes: &[PlanePrim], cylinders: &[CylinderPrim], spheres: 
             }
         }
     }
-    let mut round: Vec<(&str, f64, f64)> = cylinders.iter().map(|c| (c.id.as_str(), c.radius, c.sigma.radius)).collect();
+    let mut round: Vec<(&str, f64, f64)> =
+        cylinders.iter().map(|c| (c.id.as_str(), c.radius, c.sigma.radius)).collect();
     round.extend(spheres.iter().map(|s| (s.id.as_str(), s.radius, s.sigma.radius)));
     for (i, a) in round.iter().enumerate() {
         for b in &round[i + 1..] {
@@ -250,27 +301,57 @@ pub fn relationships(planes: &[PlanePrim], cylinders: &[CylinderPrim], spheres: 
     out
 }
 
-pub fn dimensions(planes: &[PlanePrim], cylinders: &[CylinderPrim], spheres: &[SpherePrim], boxes: &[BoxPrim], relations: &[Relationship]) -> Vec<Dimension> {
+pub fn dimensions(
+    planes: &[PlanePrim],
+    cylinders: &[CylinderPrim],
+    spheres: &[SpherePrim],
+    boxes: &[BoxPrim],
+    relations: &[Relationship],
+) -> Vec<Dimension> {
     let mut out = vec![];
     let mut push = |kind: &str, value: f64, sigma: f64, refs: Vec<String>, line: [V3; 2]| {
         let id = format!("dim-{}", out.len() + 1);
         out.push(Dimension { id, kind: kind.into(), value, sigma, refs, line });
     };
     for r in relations.iter().filter(|r| r.kind == "parallel") {
-        let (Some(a), Some(b)) = (planes.iter().find(|p| p.id == r.a), planes.iter().find(|p| p.id == r.b)) else { continue };
+        let (Some(a), Some(b)) = (planes.iter().find(|p| p.id == r.a), planes.iter().find(|p| p.id == r.b))
+        else {
+            continue;
+        };
         let d = sub(&b.point, &a.point);
         let along = dot(&a.normal, &d);
         let lateral = norm(&add(&d, &a.normal, -along));
-        let sigma = (a.sigma.offset.powi(2) + b.sigma.offset.powi(2) + (lateral * a.sigma.normal_deg.to_radians()).powi(2)).sqrt();
-        push("planeDistance", along.abs(), sigma, vec![a.id.clone(), b.id.clone()], [add(&b.point, &a.normal, -along), b.point]);
+        let sigma = (a.sigma.offset.powi(2)
+            + b.sigma.offset.powi(2)
+            + (lateral * a.sigma.normal_deg.to_radians()).powi(2))
+        .sqrt();
+        push(
+            "planeDistance",
+            along.abs(),
+            sigma,
+            vec![a.id.clone(), b.id.clone()],
+            [add(&b.point, &a.normal, -along), b.point],
+        );
     }
     for c in cylinders {
         let e = super::fit::frame(&c.axis).0;
-        push("cylinderDiameter", 2. * c.radius, 2. * c.sigma.radius, vec![c.id.clone()], [add(&c.center, &e, -c.radius), add(&c.center, &e, c.radius)]);
+        push(
+            "cylinderDiameter",
+            2. * c.radius,
+            2. * c.sigma.radius,
+            vec![c.id.clone()],
+            [add(&c.center, &e, -c.radius), add(&c.center, &e, c.radius)],
+        );
         push("cylinderHeight", c.height, c.sigma.height, vec![c.id.clone()], [c.base, c.top]);
     }
     for s in spheres {
-        push("sphereDiameter", 2. * s.radius, 2. * s.sigma.radius, vec![s.id.clone()], [add(&s.center, &[1., 0., 0.], -s.radius), add(&s.center, &[1., 0., 0.], s.radius)]);
+        push(
+            "sphereDiameter",
+            2. * s.radius,
+            2. * s.sigma.radius,
+            vec![s.id.clone()],
+            [add(&s.center, &[1., 0., 0.], -s.radius), add(&s.center, &[1., 0., 0.], s.radius)],
+        );
     }
     for b in boxes {
         let mut corner = b.center;
@@ -278,7 +359,13 @@ pub fn dimensions(planes: &[PlanePrim], cylinders: &[CylinderPrim], spheres: &[S
             corner = add(&corner, &b.axes[m], -b.size[m] / 2.);
         }
         for (m, kind) in ["boxLength", "boxWidth", "boxHeight"].iter().enumerate() {
-            push(kind, b.size[m], b.sigma.size[m], vec![b.id.clone()], [corner, add(&corner, &b.axes[m], b.size[m])]);
+            push(
+                kind,
+                b.size[m],
+                b.sigma.size[m],
+                vec![b.id.clone()],
+                [corner, add(&corner, &b.axes[m], b.size[m])],
+            );
         }
     }
     out

@@ -95,7 +95,11 @@ fn subpixel_keypoint_localization_below_0_1_px() {
     let med_fine = fine_errs.get(fine_errs.len() / 2).copied().unwrap_or(med);
     let inliers = errs_info.iter().filter(|x| x.0 < 1.0).count();
     assert!(inliers * 10 >= errs_info.len() * 9, "inliers {inliers}/{}", errs_info.len());
-    assert!(med < 0.10, "expected median sub-pixel error < 0.10 px, got med={med:.4} px (fine={med_fine:.4} px, n={})", errs_info.len());
+    assert!(
+        med < 0.10,
+        "expected median sub-pixel error < 0.10 px, got med={med:.4} px (fine={med_fine:.4} px, n={})",
+        errs_info.len()
+    );
 }
 
 #[test]
@@ -194,23 +198,38 @@ fn sparse_schur_ba_recovers_full_8param_brown_conrady_lens_and_poses() {
         let (mut r, t) = look_at([rad * a.cos(), rad * a.sin(), elev], [0.05 * (i % 3) as f64, -0.05, 0.0]);
         let roll = rodrigues(&[0.0, 0.0, 0.25 * (i as f64 * 1.1).sin()]);
         r = mul3(&roll, &r);
-        let c = camera_center_from_w2c(&look_at([rad * a.cos(), rad * a.sin(), elev], [0.05 * (i % 3) as f64, -0.05, 0.0]).0, &t);
+        let c = camera_center_from_w2c(
+            &look_at([rad * a.cos(), rad * a.sin(), elev], [0.05 * (i % 3) as f64, -0.05, 0.0]).0,
+            &t,
+        );
         let t_rot = mv3(&r, &c).map(|v| -v);
         cams.push((r, t_rot));
     }
-    let points: Vec<[f64; 3]> = (0..650)
-        .map(|_| [rng.range(-1.8, 1.8), rng.range(-1.8, 1.8), rng.range(-1.4, 1.4)])
-        .collect();
+    let points: Vec<[f64; 3]> =
+        (0..650).map(|_| [rng.range(-1.8, 1.8), rng.range(-1.8, 1.8), rng.range(-1.4, 1.4)]).collect();
 
     let mut prob = BaProblem::default();
-    let init_lens = ba::self_calibration_lens_with_diversity([600.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0], w, h, cams.len(), 1.5);
+    let init_lens = ba::self_calibration_lens_with_diversity(
+        [600.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0],
+        w,
+        h,
+        cams.len(),
+        1.5,
+    );
     prob.lenses.push(init_lens);
     for (ci, (r, t)) in cams.iter().enumerate() {
         let (rn, tn) = if ci == 0 {
             (*r, *t)
         } else {
             (
-                mul3(&rodrigues(&[rng.range(-0.015, 0.015), rng.range(-0.015, 0.015), rng.range(-0.015, 0.015)]), r),
+                mul3(
+                    &rodrigues(&[
+                        rng.range(-0.015, 0.015),
+                        rng.range(-0.015, 0.015),
+                        rng.range(-0.015, 0.015),
+                    ]),
+                    r,
+                ),
                 [t[0] + rng.range(-0.04, 0.04), t[1] + rng.range(-0.04, 0.04), t[2] + rng.range(-0.04, 0.04)],
             )
         };
@@ -233,15 +252,27 @@ fn sparse_schur_ba_recovers_full_8param_brown_conrady_lens_and_poses() {
         }
         if obs.len() >= 3 {
             prob.obs.extend(obs);
-            prob.points.push([x[0] + rng.range(-0.04, 0.04), x[1] + rng.range(-0.04, 0.04), x[2] + rng.range(-0.04, 0.04)]);
+            prob.points.push([
+                x[0] + rng.range(-0.04, 0.04),
+                x[1] + rng.range(-0.04, 0.04),
+                x[2] + rng.range(-0.04, 0.04),
+            ]);
         }
     }
     ba::fix_gauge(&mut prob, 0);
-    ba::solve_robust(&mut prob, &BaOptions { max_iters: 50, huber_px: 1.5, rel_tol: 1e-9 }, RobustLoss::Cauchy(1.5));
+    ba::solve_robust(
+        &mut prob,
+        &BaOptions { max_iters: 50, huber_px: 1.5, rel_tol: 1e-9 },
+        RobustLoss::Cauchy(1.5),
+    );
     let errs = ba::obs_errors(&prob);
     let keep: Vec<bool> = errs.iter().map(|&e| e < 2.0).collect();
     prob.obs = prob.obs.into_iter().zip(keep).filter_map(|(o, k)| k.then_some(o)).collect();
-    let fin = ba::solve_robust(&mut prob, &BaOptions { max_iters: 50, huber_px: 0.8, rel_tol: 1e-10 }, RobustLoss::Huber(0.8));
+    let fin = ba::solve_robust(
+        &mut prob,
+        &BaOptions { max_iters: 50, huber_px: 0.8, rel_tol: 1e-10 },
+        RobustLoss::Huber(0.8),
+    );
     let l = &prob.lenses[0];
     assert!(fin.final_rms_px < 0.22, "expected final rms < 0.22 px, got {:.4}", fin.final_rms_px);
     assert!((l.p[0] - true_fx).abs() < 1.2, "fx {} vs {}", l.p[0], true_fx);
@@ -271,16 +302,23 @@ fn bundle_adjustment_is_bit_identical_across_thread_counts() {
         for cam in 0..prob.cameras.len() {
             let pose = &prob.cameras[cam];
             let Some(q) = ba::project_px(&pose.r, &pose.t, &lens, &x) else { continue };
-            prob.obs.push(BaObs { cam, point: prob.points.len(), px: [q[0] + 0.4 * rng.gauss(), q[1] + 0.4 * rng.gauss()] });
+            prob.obs.push(BaObs {
+                cam,
+                point: prob.points.len(),
+                px: [q[0] + 0.4 * rng.gauss(), q[1] + 0.4 * rng.gauss()],
+            });
         }
         prob.points.push(x.map(|v| v + rng.range(-0.03, 0.03)));
     }
     ba::fix_gauge(&mut prob, 0);
     let solve = |threads: usize| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        pool.install(|| {
+        sight::scheduler::with_threads(threads, || {
             let mut p = prob.clone();
-            let summary = ba::solve_robust(&mut p, &BaOptions { max_iters: 12, huber_px: 0.8, rel_tol: 1e-12 }, RobustLoss::Huber(0.8));
+            let summary = ba::solve_robust(
+                &mut p,
+                &BaOptions { max_iters: 12, huber_px: 0.8, rel_tol: 1e-12 },
+                RobustLoss::Huber(0.8),
+            );
             let mut bits = vec![summary.final_cost.to_bits(), summary.final_rms_px.to_bits()];
             bits.extend(p.points.iter().flatten().map(|v| v.to_bits()));
             bits.extend(p.cameras.iter().flat_map(|c| c.r.iter().chain(&c.t)).map(|v| v.to_bits()));
@@ -372,9 +410,8 @@ fn cross_video_unordered_wide_angle_takes_bridge_without_timestamps() {
         let a = 0.45 + 0.07 * i as f64;
         cams.push((look_at([4.4 * a.sin(), -4.4 * a.cos(), 0.9 - 0.08 * i as f64], [0.0, 0.0, 0.0]), "ep-b"));
     }
-    let points: Vec<[f64; 3]> = (0..320)
-        .map(|_| [rng.range(-1.4, 1.4), rng.range(-1.0, 1.0), rng.range(-1.0, 1.2)])
-        .collect();
+    let points: Vec<[f64; 3]> =
+        (0..320).map(|_| [rng.range(-1.4, 1.4), rng.range(-1.0, 1.0), rng.range(-1.0, 1.2)]).collect();
     let descs: Vec<[f32; 128]> = (0..points.len()).map(|_| rand_desc(&mut rng)).collect();
     let mut frames = Vec::new();
     let mut feats = Vec::new();
@@ -417,7 +454,8 @@ fn cross_video_unordered_wide_angle_takes_bridge_without_timestamps() {
             if !same && !sparse_bridge {
                 continue;
             }
-            let mut corr: Vec<[u32; 2]> = (0..points.len()).filter_map(|p| Some([kp_of[i][p]?, kp_of[j][p]?])).collect();
+            let mut corr: Vec<[u32; 2]> =
+                (0..points.len()).filter_map(|p| Some([kp_of[i][p]?, kp_of[j][p]?])).collect();
             if sparse_bridge {
                 corr.truncate(32);
             }
@@ -426,8 +464,14 @@ fn cross_video_unordered_wide_angle_takes_bridge_without_timestamps() {
             }
         }
     }
-    let intr = Intrinsics { width: w, height: h, focal: f, cx: l[1], cy: l[2], fixed: true, ..Default::default() };
-    let packet = IngestedPacket { frames, masks: vec![None; cams.len()], intrinsics: Some(intr), ..Default::default() };
+    let intr =
+        Intrinsics { width: w, height: h, focal: f, cx: l[1], cy: l[2], fixed: true, ..Default::default() };
+    let packet = IngestedPacket {
+        frames,
+        masks: vec![None; cams.len()],
+        intrinsics: Some(intr),
+        ..Default::default()
+    };
     let model = sfm::reconstruct_sparse(&packet, &feats, &matches).unwrap();
     assert_eq!(model.registered_count(), 16, "notes: {:?}", model.notes);
     assert!(model.mean_reproj_px < 0.35, "mean reproj {}", model.mean_reproj_px);
@@ -486,7 +530,14 @@ fn photometric_polishing_improves_noisy_tracks_and_poses() {
             (*r, *t)
         } else {
             (
-                mul3(&rodrigues(&[rng.range(-0.008, 0.008), rng.range(-0.008, 0.008), rng.range(-0.008, 0.008)]), r),
+                mul3(
+                    &rodrigues(&[
+                        rng.range(-0.008, 0.008),
+                        rng.range(-0.008, 0.008),
+                        rng.range(-0.008, 0.008),
+                    ]),
+                    r,
+                ),
                 [t[0] + rng.range(-0.02, 0.02), t[1] + rng.range(-0.02, 0.02), t[2] + rng.range(-0.02, 0.02)],
             )
         };
@@ -511,12 +562,20 @@ fn photometric_polishing_improves_noisy_tracks_and_poses() {
             }
             if obs.len() >= 4 {
                 prob.obs.extend(obs);
-                prob.points.push([pt[0] + rng.range(-0.02, 0.02), rng.range(-0.02, 0.02), pt[2] + rng.range(-0.02, 0.02)]);
+                prob.points.push([
+                    pt[0] + rng.range(-0.02, 0.02),
+                    rng.range(-0.02, 0.02),
+                    pt[2] + rng.range(-0.02, 0.02),
+                ]);
             }
         }
     }
     ba::fix_gauge(&mut prob, 0);
-    let s1 = ba::solve_robust(&mut prob, &BaOptions { max_iters: 40, huber_px: 1.5, rel_tol: 1e-9 }, RobustLoss::Huber(1.5));
+    let s1 = ba::solve_robust(
+        &mut prob,
+        &BaOptions { max_iters: 40, huber_px: 1.5, rel_tol: 1e-9 },
+        RobustLoss::Huber(1.5),
+    );
     let rot_err = |p: &BaProblem| -> f64 {
         let mut errs: Vec<f64> = p
             .cameras
@@ -533,9 +592,18 @@ fn photometric_polishing_improves_noisy_tracks_and_poses() {
     };
     let r_before = rot_err(&prob);
     let (pol_n, _) = ba::polish_problem_photometric(&mut prob, &grays);
-    let s2 = ba::solve_robust(&mut prob, &BaOptions { max_iters: 40, huber_px: 0.6, rel_tol: 1e-10 }, RobustLoss::Huber(0.6));
+    let s2 = ba::solve_robust(
+        &mut prob,
+        &BaOptions { max_iters: 40, huber_px: 0.6, rel_tol: 1e-10 },
+        RobustLoss::Huber(0.6),
+    );
     let r_after = rot_err(&prob);
     assert!(pol_n >= 200, "expected >=200 polished obs, got {pol_n}");
-    assert!(s2.final_rms_px < 0.14 && s2.final_rms_px < 0.4 * s1.final_rms_px, "rms {:.4} -> {:.4}", s1.final_rms_px, s2.final_rms_px);
+    assert!(
+        s2.final_rms_px < 0.14 && s2.final_rms_px < 0.4 * s1.final_rms_px,
+        "rms {:.4} -> {:.4}",
+        s1.final_rms_px,
+        s2.final_rms_px
+    );
     assert!(r_after < 0.10 && r_after < r_before, "rot err {:.4} -> {:.4} deg", r_before, r_after);
 }

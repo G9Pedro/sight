@@ -1,36 +1,46 @@
-
+use crate::geom::{cross, dot, sub};
 use crate::mesh::Mesh;
 
 type Sym = [f64; 10];
 
 fn plane_quadric(a: f64, b: f64, c: f64, d: f64, w: f64) -> Sym {
-    [w * a * a, w * a * b, w * a * c, w * a * d, w * b * b, w * b * c, w * b * d, w * c * c, w * c * d, w * d * d]
+    [
+        w * a * a,
+        w * a * b,
+        w * a * c,
+        w * a * d,
+        w * b * b,
+        w * b * c,
+        w * b * d,
+        w * c * c,
+        w * c * d,
+        w * d * d,
+    ]
 }
 
 fn add(a: &Sym, b: &Sym) -> Sym {
     std::array::from_fn(|k| a[k] + b[k])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn det(q: &Sym, a11: usize, a12: usize, a13: usize, a21: usize, a22: usize, a23: usize, a31: usize, a32: usize, a33: usize) -> f64 {
-    q[a11] * q[a22] * q[a33] + q[a13] * q[a21] * q[a32] + q[a12] * q[a23] * q[a31] - q[a13] * q[a22] * q[a31] - q[a11] * q[a23] * q[a32] - q[a12] * q[a21] * q[a33]
+fn det(q: &Sym, [a11, a12, a13, a21, a22, a23, a31, a32, a33]: [usize; 9]) -> f64 {
+    q[a11] * q[a22] * q[a33] + q[a13] * q[a21] * q[a32] + q[a12] * q[a23] * q[a31]
+        - q[a13] * q[a22] * q[a31]
+        - q[a11] * q[a23] * q[a32]
+        - q[a12] * q[a21] * q[a33]
 }
 
 fn quadric_error(q: &Sym, p: &[f64; 3]) -> f64 {
     let (x, y, z) = (p[0], p[1], p[2]);
-    q[0] * x * x + 2.0 * q[1] * x * y + 2.0 * q[2] * x * z + 2.0 * q[3] * x + q[4] * y * y + 2.0 * q[5] * y * z + 2.0 * q[6] * y + q[7] * z * z + 2.0 * q[8] * z + q[9]
-}
-
-fn sub(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    q[0] * x * x
+        + 2.0 * q[1] * x * y
+        + 2.0 * q[2] * x * z
+        + 2.0 * q[3] * x
+        + q[4] * y * y
+        + 2.0 * q[5] * y * z
+        + 2.0 * q[6] * y
+        + q[7] * z * z
+        + 2.0 * q[8] * z
+        + q[9]
 }
 
 fn unit(a: &[f64; 3]) -> [f64; 3] {
@@ -81,10 +91,14 @@ impl Simplifier {
         let (a, b) = (&self.verts[i0 as usize], &self.verts[i1 as usize]);
         let q = add(&a.q, &b.q);
         let border = a.border && b.border;
-        let d = det(&q, 0, 1, 2, 1, 4, 5, 2, 5, 7);
+        let d = det(&q, [0, 1, 2, 1, 4, 5, 2, 5, 7]);
         let mid = [(a.p[0] + b.p[0]) * 0.5, (a.p[1] + b.p[1]) * 0.5, (a.p[2] + b.p[2]) * 0.5];
         if !border && d.abs() > 1e-10 {
-            let p = [-det(&q, 1, 2, 3, 4, 5, 6, 5, 7, 8) / d, det(&q, 0, 2, 3, 1, 5, 6, 2, 7, 8) / d, -det(&q, 0, 1, 3, 1, 4, 6, 2, 5, 8) / d];
+            let p = [
+                -det(&q, [1, 2, 3, 4, 5, 6, 5, 7, 8]) / d,
+                det(&q, [0, 2, 3, 1, 5, 6, 2, 7, 8]) / d,
+                -det(&q, [0, 1, 3, 1, 4, 6, 2, 5, 8]) / d,
+            ];
             let edge2 = dot(&sub(&a.p, &b.p), &sub(&a.p, &b.p));
             if p.iter().all(|v| v.is_finite()) && dot(&sub(&p, &mid), &sub(&p, &mid)) <= 4.0 * edge2 {
                 return (quadric_error(&q, &p).max(0.0), p);
@@ -371,7 +385,7 @@ pub fn decimate(mesh: &mut Mesh, target_triangles: usize) {
         }
     }
     let scale = edge_sum / (3.0 * mesh.triangles.len() as f64);
-    if !(scale > 0.0) || !scale.is_finite() {
+    if scale <= 0.0 || !scale.is_finite() {
         return;
     }
     let verts: Vec<Vert> = mesh
@@ -388,17 +402,28 @@ pub fn decimate(mesh: &mut Mesh, target_triangles: usize) {
             border: false,
         })
         .collect();
-    let tris: Vec<Tri> = mesh.triangles.iter().filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]).map(|t| Tri { v: *t, err: [0.0; 4], n: [0.0; 3], deleted: false, dirty: false }).collect();
+    let tris: Vec<Tri> = mesh
+        .triangles
+        .iter()
+        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
+        .map(|t| Tri { v: *t, err: [0.0; 4], n: [0.0; 3], deleted: false, dirty: false })
+        .collect();
     let mut s = Simplifier { stamp: vec![0; verts.len()], tris, verts, refs: vec![], epoch: 0 };
     s.run(target_triangles);
-    mesh.positions = s.verts.iter().map(|v| std::array::from_fn(|k| (v.p[k] * scale + centre[k]) as f32)).collect();
-    mesh.colors = s.verts.iter().map(|v| std::array::from_fn(|k| v.color[k].round().clamp(0.0, 255.0) as u8)).collect();
+    mesh.positions =
+        s.verts.iter().map(|v| std::array::from_fn(|k| (v.p[k] * scale + centre[k]) as f32)).collect();
+    mesh.colors =
+        s.verts.iter().map(|v| std::array::from_fn(|k| v.color[k].round().clamp(0.0, 255.0) as u8)).collect();
     let had_normals = mesh.normals.len() == s.verts.len();
     mesh.normals = if had_normals { s.verts.iter().map(|v| v.normal).collect() } else { vec![] };
     mesh.triangles = s.tris.iter().map(|t| t.v).collect();
     crate::mesh::compact(mesh);
     if had_normals {
-        let mut faces = Mesh { positions: mesh.positions.clone(), triangles: mesh.triangles.clone(), ..Default::default() };
+        let mut faces = Mesh {
+            positions: mesh.positions.clone(),
+            triangles: mesh.triangles.clone(),
+            ..Default::default()
+        };
         crate::mesh::compute_normals(&mut faces);
         for (n, f) in mesh.normals.iter_mut().zip(&faces.normals) {
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();

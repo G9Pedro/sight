@@ -1,12 +1,12 @@
-use serde_json::json;
+use sight::json::json;
 
-fn write(name: &str, v: &serde_json::Value) -> String {
+fn write(name: &str, v: &sight::json::Value) -> String {
     let p = std::env::temp_dir().join(format!("sight-load-{}-{name}.json", std::process::id()));
     std::fs::write(&p, v.to_string()).unwrap();
     p.to_string_lossy().into_owned()
 }
 
-fn bundle() -> serde_json::Value {
+fn bundle() -> sight::json::Value {
     json!({
         "views": { "a": { "size": [640, 480] }, "b": { "size": [640, 480] } },
         "points": { "p0": { "a": [100, 100], "b": [120, 110] }, "p1": { "a": [300, 200], "b": [320, 190] } },
@@ -32,17 +32,20 @@ fn applying_edge_pair_preserves_tangential_picks_and_other_views() {
         }
     }
     image::save_png(&img, path.to_str().unwrap()).unwrap();
-    let scene = write("edge", &json!({
-        "views": { "a": { "frame": path }, "b": { "size": [160, 200] } },
-        "points": {
-            "left": { "a": [60, 99], "b": [30, 50], "sigmaPx": 2.0, "snap": true },
-            "right": { "a": [83, 100], "b": [41, 50] }
-        }
-    }));
+    let scene = write(
+        "edge",
+        &json!({
+            "views": { "a": { "frame": path }, "b": { "size": [160, 200] } },
+            "points": {
+                "left": { "a": [60, 99], "b": [30, 50], "sigmaPx": 2.0, "snap": true },
+                "right": { "a": [83, 100], "b": [41, 50] }
+            }
+        }),
+    );
     let args = ["edge-pair", &scene, "a", "left", "right", "--along", "120", "--apply", "--no-solve"];
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_sight")).args(args).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report: sight::json::Value = sight::json::from_slice(&output.stdout).unwrap();
     assert!((report["separationPx"].as_f64().unwrap() - 24.0).abs() < 0.05);
     let sc = cli::load(&scene).unwrap();
     let left = sc.point_pixel("left", "a").unwrap();

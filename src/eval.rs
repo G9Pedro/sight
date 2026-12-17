@@ -1,11 +1,11 @@
 use crate::cli::{load, sizes};
+use crate::json::IndexMap;
+use crate::json::{json, Value};
 use crate::points::is_points_file;
 use crate::priors::Priors;
 use crate::problem::enu;
 use crate::scene::*;
 use crate::solve;
-use indexmap::IndexMap;
-use serde_json::{json, Value};
 use std::time::Instant;
 
 fn median(v: &mut [f64]) -> f64 {
@@ -14,10 +14,18 @@ fn median(v: &mut [f64]) -> f64 {
     }
     v.sort_by(|a, b| a.total_cmp(b));
     let n = v.len();
-    if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
 }
 fn r3(x: f64) -> Value {
-    if x.is_finite() { json!((x * 1000.0).round() / 1000.0) } else { Value::Null }
+    if x.is_finite() {
+        json!((x * 1000.0).round() / 1000.0)
+    } else {
+        Value::Null
+    }
 }
 fn v2(v: &Value) -> Option<[f64; 2]> {
     Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?])
@@ -38,71 +46,156 @@ fn pick(sc: &mut Scene, n: &str, q: [f64; 2]) {
 }
 
 fn on_level(sc: &mut Scene, group: &str, z: f64, pts: &[String]) {
-    let e = sc.level.entry(group.to_string()).or_insert(LevelSpec::Full { points: vec![], sigma: None, z: Some(z), z_sigma: Some(0.05) });
+    let e = sc.level.entry(group.to_string()).or_insert(LevelSpec::Full {
+        points: vec![],
+        sigma: None,
+        z: Some(z),
+        z_sigma: Some(0.05),
+    });
     for p in pts {
         e.points_mut().push(p.clone());
     }
 }
 
-pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> Result<Vec<Check>, String> {
+pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Check>> {
     let origin = sc.geo_origin.or_else(|| {
         let ll: Vec<[f64; 2]> = sc.control.iter().filter_map(|k| k.lng_lat).collect();
-        (!ll.is_empty()).then(|| [ll.iter().map(|q| q[0]).sum::<f64>() / ll.len() as f64, ll.iter().map(|q| q[1]).sum::<f64>() / ll.len() as f64])
+        (!ll.is_empty()).then(|| {
+            [
+                ll.iter().map(|q| q[0]).sum::<f64>() / ll.len() as f64,
+                ll.iter().map(|q| q[1]).sum::<f64>() / ll.len() as f64,
+            ]
+        })
     });
     sc.geo_origin = origin;
     let mut out = vec![];
     for (i, ch) in raw.iter().enumerate() {
         let kind = ch["kind"].as_str().unwrap_or("").to_string();
-        let name = ch["name"].as_str().or(ch["measure"].as_str()).map(String::from).unwrap_or_else(|| format!("check{i}"));
+        let name = ch["name"]
+            .as_str()
+            .or(ch["measure"].as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("check{i}"));
         let id = format!("chk{i}");
         let ts = ch["truthSigmaM"].as_f64().unwrap_or(0.0);
         match kind.as_str() {
             "position" => {
                 let q = v2(&ch["image"]).ok_or_else(|| format!("{name}: image"))?;
                 pick(sc, &id, q);
-                on_level(sc, "ground", ch["z"].as_f64().unwrap_or(0.0), &[id.clone()]);
-                sc.measures.push(MeasureSpec { name: Some(format!("{name}#x")), kind: "x".into(), a: id.clone(), b: None, c: None, truth: None });
-                sc.measures.push(MeasureSpec { name: Some(format!("{name}#y")), kind: "y".into(), a: id.clone(), b: None, c: None, truth: None });
+                on_level(sc, "ground", ch["z"].as_f64().unwrap_or(0.0), std::slice::from_ref(&id));
+                sc.measures.push(MeasureSpec {
+                    name: Some(format!("{name}#x")),
+                    kind: "x".into(),
+                    a: id.clone(),
+                    b: None,
+                    c: None,
+                    truth: None,
+                });
+                sc.measures.push(MeasureSpec {
+                    name: Some(format!("{name}#y")),
+                    kind: "y".into(),
+                    a: id.clone(),
+                    b: None,
+                    c: None,
+                    truth: None,
+                });
                 let o = origin.as_ref().ok_or("position checks need map control")?;
-                let t = v2(&ch["lngLat"]).or_else(|| v2(&ch["truthLngLat"])).map(|ll| enu(o, &ll)).unwrap_or([f64::NAN; 2]);
+                let t = v2(&ch["lngLat"])
+                    .or_else(|| v2(&ch["truthLngLat"]))
+                    .map(|ll| enu(o, &ll))
+                    .unwrap_or([f64::NAN; 2]);
                 out.push(Check { name, kind, truth: 0.0, truth_xy: Some(t), truth_sigma: ts });
             }
             "distance" | "short" | "length" => {
-                let (a, b) = (v2(&ch["a"]).ok_or_else(|| format!("{name}: a"))?, v2(&ch["b"]).ok_or_else(|| format!("{name}: b"))?);
+                let (a, b) = (
+                    v2(&ch["a"]).ok_or_else(|| format!("{name}: a"))?,
+                    v2(&ch["b"]).ok_or_else(|| format!("{name}: b"))?,
+                );
                 let (na, nb) = (format!("{id}.a"), format!("{id}.b"));
                 pick(sc, &na, a);
                 pick(sc, &nb, b);
                 on_level(sc, &id, ch["z"].as_f64().unwrap_or(0.0), &[na.clone(), nb.clone()]);
-                sc.measures.push(MeasureSpec { name: Some(name.clone()), kind: "distance".into(), a: na, b: Some(nb), c: None, truth: None });
-                out.push(Check { name, kind, truth: ch["truth"].as_f64().unwrap_or(f64::NAN), truth_xy: None, truth_sigma: ts });
+                sc.measures.push(MeasureSpec {
+                    name: Some(name.clone()),
+                    kind: "distance".into(),
+                    a: na,
+                    b: Some(nb),
+                    c: None,
+                    truth: None,
+                });
+                out.push(Check {
+                    name,
+                    kind,
+                    truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
+                    truth_xy: None,
+                    truth_sigma: ts,
+                });
             }
             "height" => {
-                let (a, b) = (v2(&ch["base"]).ok_or_else(|| format!("{name}: base"))?, v2(&ch["top"]).ok_or_else(|| format!("{name}: top"))?);
+                let (a, b) = (
+                    v2(&ch["base"]).ok_or_else(|| format!("{name}: base"))?,
+                    v2(&ch["top"]).ok_or_else(|| format!("{name}: top"))?,
+                );
                 let (na, nb) = (format!("{id}.base"), format!("{id}.top"));
                 pick(sc, &na, a);
                 pick(sc, &nb, b);
-                on_level(sc, "ground", ch["baseZ"].as_f64().unwrap_or(0.0), &[na.clone()]);
+                on_level(sc, "ground", ch["baseZ"].as_f64().unwrap_or(0.0), std::slice::from_ref(&na));
                 sc.vertical.push(VerticalSpec::Pair([na.clone(), nb.clone()]));
-                sc.measures.push(MeasureSpec { name: Some(name.clone()), kind: "rise".into(), a: na, b: Some(nb), c: None, truth: None });
-                out.push(Check { name, kind, truth: ch["truth"].as_f64().unwrap_or(f64::NAN), truth_xy: None, truth_sigma: ts });
+                sc.measures.push(MeasureSpec {
+                    name: Some(name.clone()),
+                    kind: "rise".into(),
+                    a: na,
+                    b: Some(nb),
+                    c: None,
+                    truth: None,
+                });
+                out.push(Check {
+                    name,
+                    kind,
+                    truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
+                    truth_xy: None,
+                    truth_sigma: ts,
+                });
             }
             "diameter" => {
-                let rim: Vec<[f64; 2]> = ch["rim"].as_array().ok_or_else(|| format!("{name}: rim"))?.iter().filter_map(v2).collect();
+                let rim: Vec<[f64; 2]> = ch["rim"]
+                    .as_array()
+                    .ok_or_else(|| format!("{name}: rim"))?
+                    .iter()
+                    .filter_map(v2)
+                    .collect();
                 let mut r = IndexMap::new();
                 r.insert("a".to_string(), rim);
-                sc.circles.insert(id.clone(), CircleSpec { rim: r, diameter: None, sigma: None, orientation: None });
+                sc.circles.insert(
+                    id.clone(),
+                    CircleSpec { rim: r, diameter: None, sigma: None, orientation: None },
+                );
                 on_level(sc, &id, ch["z"].as_f64().unwrap_or(0.0), &[format!("{id}.center")]);
-                sc.measures.push(MeasureSpec { name: Some(name.clone()), kind: "diameter".into(), a: id.clone(), b: None, c: None, truth: None });
-                out.push(Check { name, kind, truth: ch["truth"].as_f64().unwrap_or(f64::NAN), truth_xy: None, truth_sigma: ts });
+                sc.measures.push(MeasureSpec {
+                    name: Some(name.clone()),
+                    kind: "diameter".into(),
+                    a: id.clone(),
+                    b: None,
+                    c: None,
+                    truth: None,
+                });
+                out.push(Check {
+                    name,
+                    kind,
+                    truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
+                    truth_xy: None,
+                    truth_sigma: ts,
+                });
             }
-            _ => return Err(format!("{name}: unknown check kind \"{kind}\"")),
+            _ => return Err(crate::Error::InvalidInput(format!("{name}: unknown check kind \"{kind}\""))),
         }
     }
     Ok(out)
 }
 
-pub fn case(f: &str, priors: &Priors) -> Result<Value, String> {
-    let raw: Value = serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?;
+pub fn case(f: &str, priors: &Priors) -> crate::error::Result<Value> {
+    let raw: Value = crate::json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?)
+        .map_err(|e| format!("{f}: {e}"))?;
     let name = raw.get("name").and_then(|v| v.as_str()).unwrap_or(f).to_string();
     let rc = raw.get("checks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut sc = load(f)?;
@@ -111,7 +204,13 @@ pub fn case(f: &str, priors: &Priors) -> Result<Value, String> {
         map_checks(&mut sc, &rc)?
     } else {
         rc.iter()
-            .map(|c| Check { name: c["measure"].as_str().unwrap_or("").into(), kind: c["kind"].as_str().unwrap_or("length").into(), truth: c["truth"].as_f64().unwrap_or(f64::NAN), truth_xy: None, truth_sigma: c["truthSigmaM"].as_f64().unwrap_or(0.0) })
+            .map(|c| Check {
+                name: c["measure"].as_str().unwrap_or("").into(),
+                kind: c["kind"].as_str().unwrap_or("length").into(),
+                truth: c["truth"].as_f64().unwrap_or(f64::NAN),
+                truth_xy: None,
+                truth_sigma: c["truthSigmaM"].as_f64().unwrap_or(0.0),
+            })
             .collect()
     };
     let t = Instant::now();
@@ -120,10 +219,19 @@ pub fn case(f: &str, priors: &Priors) -> Result<Value, String> {
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let rep = match rep {
         Ok(r) => r.json,
-        Err(e) => return Ok(json!({ "name": name, "error": e, "checks": checks.iter().map(|c| json!({ "measure": c.name, "kind": c.kind, "error": "not solved" })).collect::<Vec<_>>() })),
+        Err(e) => {
+            return Ok(
+                json!({ "name": name, "error": e, "checks": checks.iter().map(|c| json!({ "measure": c.name, "kind": c.kind, "error": "not solved" })).collect::<Vec<_>>() }),
+            )
+        }
     };
     let ms_list = rep["measures"].as_array().cloned().unwrap_or_default();
-    let get = |n: &str| ms_list.iter().find(|x| x["name"].as_str() == Some(n)).and_then(|x| Some((x["value"].as_f64()?, x["errorM"].as_f64().unwrap_or(f64::NAN))));
+    let get = |n: &str| {
+        ms_list
+            .iter()
+            .find(|x| x["name"].as_str() == Some(n))
+            .and_then(|x| Some((x["value"].as_f64()?, x["errorM"].as_f64().unwrap_or(f64::NAN))))
+    };
     let mut out = vec![];
     for c in &checks {
         let res = match c.truth_xy {
@@ -141,27 +249,43 @@ pub fn case(f: &str, priors: &Priors) -> Result<Value, String> {
             None => out.push(json!({ "measure": c.name, "kind": c.kind, "error": "not measured" })),
         }
     }
-    Ok(json!({ "name": name, "ms": r3(ms), "fit": rep["fit"], "views": rep["views"], "checks": out, "warnings": rep["warnings"] }))
+    Ok(
+        json!({ "name": name, "ms": r3(ms), "fit": rep["fit"], "views": rep["views"], "checks": out, "warnings": rep["warnings"] }),
+    )
 }
 
-pub fn points_case(f: &str, priors: &Priors) -> Result<Value, String> {
-    let raw: Value = serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?;
-    let pf = raw.get("points").filter(|p| p.is_object()).ok_or_else(|| format!("{f}: give \"points\": a valid points object"))?;
+pub fn points_case(f: &str, priors: &Priors) -> crate::error::Result<Value> {
+    let raw: Value = crate::json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?)
+        .map_err(|e| format!("{f}: {e}"))?;
+    let pf = raw
+        .get("points")
+        .filter(|p| p.is_object())
+        .ok_or_else(|| format!("{f}: give \"points\": a valid points object"))?;
     let mut sc = crate::points::to_scene(pf)?;
-    let rc: Vec<Value> = raw["checks"].as_array().cloned().unwrap_or_default().into_iter().map(|mut c| {
-        if let Some(o) = c.as_object_mut() {
-            o.remove("truth");
-            o.remove("truthLngLat");
-        }
-        c
-    }).collect();
+    let rc: Vec<Value> = raw["checks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut c| {
+            if let Some(o) = c.as_object_mut() {
+                o.remove("truth");
+                o.remove("truthLngLat");
+            }
+            c
+        })
+        .collect();
     let checks = map_checks(&mut sc, &rc)?;
     let t = Instant::now();
     let sz = sizes(&sc, f)?;
     let rep = solve::report(&sc, &sz, priors, false)?.json;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let list = rep["measures"].as_array().cloned().unwrap_or_default();
-    let get = |n: &str| list.iter().find(|x| x["name"].as_str() == Some(n)).map(|x| (x["value"].as_f64(), x["errorM"].as_f64()));
+    let get = |n: &str| {
+        list.iter()
+            .find(|x| x["name"].as_str() == Some(n))
+            .map(|x| (x["value"].as_f64(), x["errorM"].as_f64()))
+    };
     let origin = sc.geo_origin;
     let out: Vec<Value> = checks.iter().map(|c| {
         if c.truth_xy.is_some() {
@@ -174,10 +298,12 @@ pub fn points_case(f: &str, priors: &Priors) -> Result<Value, String> {
             json!({ "kind": c.kind, "value": v.map(r3), "errorM": e.map(r3) })
         }
     }).collect();
-    Ok(json!({ "ok": true, "checks": out, "ms": r3(ms), "fit": rep["fit"], "views": rep["views"], "rejected": rep["rejected"], "warnings": rep["warnings"] }))
+    Ok(
+        json!({ "ok": true, "checks": out, "ms": r3(ms), "fit": rep["fit"], "views": rep["views"], "rejected": rep["rejected"], "warnings": rep["warnings"] }),
+    )
 }
 
-pub fn run(files: &[String], priors: &Priors) -> Result<Value, String> {
+pub fn run(files: &[String], priors: &Priors) -> crate::error::Result<Value> {
     if files.is_empty() {
         return Err("sight eval <case.json>...".into());
     }

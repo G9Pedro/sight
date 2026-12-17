@@ -1,12 +1,24 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from reference import HOLDOUT, PANELS, STEP_MM, align, check, rig, surface
+from reference import HOLDOUT, PANELS, STEP_MM, align, check, read_reconstruction, rig, surface
 
 
 class ReferenceTest(unittest.TestCase):
+    def test_ignored_quality_flag_cannot_be_scored_as_ultra(self):
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name)
+            for reported in ({}, {"denseQuality": "draft"}):
+                result = {"frame": "local", "runtime": {"geometrySource": "stereo", **reported}}
+                (out / "result.json").write_text(json.dumps(result))
+                with self.assertRaisesRegex(ValueError, "Requested ultra"):
+                    read_reconstruction(out, expected_quality="ultra")
+
     def test_pose_alignment_cannot_fit_away_held_out_errors(self):
         truth = rig()
         r = Rotation.from_rotvec([0.4, -1.7, 0.1]).as_matrix()

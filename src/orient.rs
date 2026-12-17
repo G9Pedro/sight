@@ -1,7 +1,6 @@
 use crate::auto_types::SparseModel;
 use crate::geom::{add, cross, dot, mv3, norm, sub, unit, M3, RAD, V3};
 use crate::linalg::{solve_small, sym_eig};
-use serde::{Deserialize, Serialize};
 
 pub const UP_RIGHT_NULL: &str = "camera-right-null-space";
 pub const UP_PLANE: &str = "dominant-plane-normal";
@@ -11,16 +10,19 @@ pub const FOCUS_POINTS: &str = "point-median";
 pub const FOCUS_CAMERAS: &str = "camera-centroid";
 const LOW_CONFIDENCE: f64 = 0.5;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UprightTransform {
     pub rotation: [f64; 9],
     pub translation: [f64; 3],
     pub up_axis: String,
 }
+crate::json::record!(both UprightTransform {
+    rotation: "rotation" field always,
+    translation: "translation" field always,
+    up_axis: "upAxis" field always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SceneFrame {
     pub up: [f64; 3],
     pub up_confidence: f64,
@@ -29,14 +31,24 @@ pub struct SceneFrame {
     pub focus: [f64; 3],
     pub focus_method: String,
     pub radius: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ground_height: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ground_confidence: Option<f64>,
     pub to_upright: UprightTransform,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
+crate::json::record!(both SceneFrame {
+    up: "up" field always,
+    up_confidence: "upConfidence" field always,
+    up_method: "upMethod" field always,
+    low_confidence: "lowConfidence" field always,
+    focus: "focus" field always,
+    focus_method: "focusMethod" field always,
+    radius: "radius" field always,
+    ground_height: "groundHeight" optional some,
+    ground_confidence: "groundConfidence" optional some,
+    to_upright: "toUpright" field always,
+    notes: "notes" field nonempty,
+});
 
 #[derive(Clone, Copy, Debug)]
 pub struct View {
@@ -69,8 +81,7 @@ fn median(v: &mut [f64]) -> f64 {
 }
 
 fn mean_dir(vs: impl Iterator<Item = V3>) -> V3 {
-    let s = vs.fold([0.0; 3], |a, v| add(&a, &v, 1.0));
-    s
+    vs.fold([0.0; 3], |a, v| add(&a, &v, 1.0))
 }
 
 fn scatter(vs: &[V3], w: &[f64]) -> (Vec<f64>, Vec<V3>) {
@@ -121,7 +132,8 @@ fn estimate_up(views: &[View], points: &[V3], notes: &mut Vec<String>) -> UpEsti
     let sigma_deg = 1.4826 * median(&mut resid);
     let dir_err_deg = sigma_deg / ((span_deg / RAD).sin().max(1e-6) * (n as f64).sqrt());
     let clamp01 = |x: f64| x.clamp(0.0, 1.0);
-    let mut conf = clamp01(span_deg / 6.0) * clamp01(1.0 - sigma_deg / 8.0) * clamp01(1.0 - dir_err_deg / 3.0) * inliers;
+    let mut conf =
+        clamp01(span_deg / 6.0) * clamp01(1.0 - sigma_deg / 8.0) * clamp01(1.0 - dir_err_deg / 3.0) * inliers;
     if n >= 3 && span_deg >= 2.0 && conf > 0.0 {
         let along_up = dot(&axis, &unit(&cam_up)) * norm(&cam_up) / n as f64;
         let along_fwd = dot(&axis, &unit(&cam_fwd)) * norm(&cam_fwd) / n as f64;
@@ -133,10 +145,21 @@ fn estimate_up(views: &[View], points: &[V3], notes: &mut Vec<String>) -> UpEsti
             -along_fwd.signum()
         } else {
             conf *= 0.3;
-            notes.push("up sign is ambiguous: neither the camera up vectors nor the viewing direction pick a side".into());
-            if along_up >= 0.0 { 1.0 } else { -1.0 }
+            notes.push(
+                "up sign is ambiguous: neither the camera up vectors nor the viewing direction pick a side"
+                    .into(),
+            );
+            if along_up >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            }
         };
-        return UpEstimate { up: [axis[0] * sign, axis[1] * sign, axis[2] * sign], confidence: conf, method: UP_RIGHT_NULL };
+        return UpEstimate {
+            up: [axis[0] * sign, axis[1] * sign, axis[2] * sign],
+            confidence: conf,
+            method: UP_RIGHT_NULL,
+        };
     }
     let shared_right = unit(&vecs[2]);
     let mut guess = add(&cam_up, &shared_right, -dot(&cam_up, &shared_right));
@@ -172,14 +195,18 @@ fn dominant_plane(points: &[V3]) -> Option<(V3, f64)> {
     let pts: Vec<V3> = points.iter().step_by(step).copied().collect();
     let centre = [0, 1, 2].map(|k| median(&mut pts.iter().map(|p| p[k]).collect::<Vec<_>>()));
     let scale = median(&mut pts.iter().map(|p| norm(&sub(p, &centre))).collect::<Vec<_>>());
-    if !(scale > 0.0) {
+    if scale.is_nan() || scale <= 0.0 {
         return None;
     }
     let tol = 0.02 * scale;
     let mut seed = 0x5eed_u64;
     let mut best: (usize, V3, f64) = (0, [0.0; 3], 0.0);
     for _ in 0..400 {
-        let (a, b, c) = (pts[lcg(&mut seed) % pts.len()], pts[lcg(&mut seed) % pts.len()], pts[lcg(&mut seed) % pts.len()]);
+        let (a, b, c) = (
+            pts[lcg(&mut seed) % pts.len()],
+            pts[lcg(&mut seed) % pts.len()],
+            pts[lcg(&mut seed) % pts.len()],
+        );
         let nrm = cross(&sub(&b, &a), &sub(&c, &a));
         if norm(&nrm) < 1e-9 * scale * scale {
             continue;
@@ -226,7 +253,8 @@ fn axis_focus(views: &[View]) -> Option<V3> {
         }
         let x = solve_small(&a, &b)?;
         focus = [x[0], x[1], x[2]];
-        let miss: Vec<f64> = views.iter().zip(&dirs).map(|(v, d)| norm(&cross(&sub(&focus, &v.center), d))).collect();
+        let miss: Vec<f64> =
+            views.iter().zip(&dirs).map(|(v, d)| norm(&cross(&sub(&focus, &v.center), d))).collect();
         let s = median(&mut miss.clone()).max(1e-12);
         for (wi, m) in w.iter_mut().zip(&miss) {
             *wi = 1.0 / (1.0 + (m / (3.0 * s)).powi(2));
@@ -238,7 +266,8 @@ fn axis_focus(views: &[View]) -> Option<V3> {
     let ahead = views.iter().zip(&dirs).filter(|(v, d)| dot(&sub(&focus, &v.center), d) > 0.0).count();
     let mut dist: Vec<f64> = views.iter().map(|v| norm(&sub(&focus, &v.center))).collect();
     let radius = median(&mut dist);
-    let mut miss: Vec<f64> = views.iter().zip(&dirs).map(|(v, d)| norm(&cross(&sub(&focus, &v.center), d))).collect();
+    let mut miss: Vec<f64> =
+        views.iter().zip(&dirs).map(|(v, d)| norm(&cross(&sub(&focus, &v.center), d))).collect();
     (ahead * 10 >= views.len() * 7 && median(&mut miss) < 0.5 * radius).then_some(focus)
 }
 
@@ -252,7 +281,7 @@ fn ground_height(views: &[View], points: &[V3], up: &V3, focus: &V3, radius: f64
         })
         .map(|p| dot(p, up))
         .collect();
-    if near.len() < 60 || !(radius > 0.0) {
+    if near.len() < 60 || (radius.is_nan() || radius <= 0.0) {
         return None;
     }
     let mut h = near;
@@ -275,15 +304,19 @@ fn ground_height(views: &[View], points: &[V3], up: &V3, focus: &V3, radius: f64
     cam_h.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let below_cameras = level < cam_h[cam_h.len() / 10];
     let under = h.iter().filter(|x| **x < level - 2.0 * band).count() as f64 / h.len() as f64;
-    let confidence = (support / 0.15).min(1.0) * (1.0 - under / 0.3).max(0.0) * if below_cameras { 1.0 } else { 0.3 };
+    let confidence =
+        (support / 0.15).min(1.0) * (1.0 - under / 0.3).max(0.0) * if below_cameras { 1.0 } else { 0.3 };
     (confidence >= 0.1).then_some((level, confidence))
 }
 
 fn upright(up: &V3, focus: &V3, views: &[View]) -> UprightTransform {
     let horizontal = |v: &V3| add(v, up, -dot(v, up));
-    let mut ez = views.iter().map(|v| horizontal(&sub(&v.center, focus))).find(|v| norm(v) > 1e-9).unwrap_or([0.0; 3]);
+    let mut ez =
+        views.iter().map(|v| horizontal(&sub(&v.center, focus))).find(|v| norm(v) > 1e-9).unwrap_or([0.0; 3]);
     if norm(&ez) < 1e-9 {
-        let k = (0..3).min_by(|&a, &b| up[a].abs().partial_cmp(&up[b].abs()).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+        let k = (0..3)
+            .min_by(|&a, &b| up[a].abs().partial_cmp(&up[b].abs()).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0);
         let mut e = [0.0; 3];
         e[k] = 1.0;
         ez = horizontal(&e);
@@ -296,7 +329,11 @@ fn upright(up: &V3, focus: &V3, views: &[View]) -> UprightTransform {
 }
 
 pub fn estimate(views: &[View], points: &[V3]) -> Option<SceneFrame> {
-    let views: Vec<View> = views.iter().filter(|v| finite(&v.center) && v.r_w2c.iter().all(|x| x.is_finite())).copied().collect();
+    let views: Vec<View> = views
+        .iter()
+        .filter(|v| finite(&v.center) && v.r_w2c.iter().all(|x| x.is_finite()))
+        .copied()
+        .collect();
     if views.is_empty() {
         return None;
     }
@@ -309,20 +346,29 @@ pub fn estimate(views: &[View], points: &[V3]) -> Option<SceneFrame> {
     let (focus, focus_method) = match axis_focus(&views) {
         Some(f) => (f, FOCUS_AXES),
         None if points.len() >= 20 => {
-            notes.push("optical axes do not converge on one point: focus is the median of the sparse points".into());
+            notes.push(
+                "optical axes do not converge on one point: focus is the median of the sparse points".into(),
+            );
             ([0, 1, 2].map(|k| median(&mut points.iter().map(|p| p[k]).collect::<Vec<_>>())), FOCUS_POINTS)
         }
         None => {
-            notes.push("optical axes do not converge and there are too few points: focus is the camera centroid".into());
+            notes.push(
+                "optical axes do not converge and there are too few points: focus is the camera centroid"
+                    .into(),
+            );
             (centroid, FOCUS_CAMERAS)
         }
     };
     let mut dist: Vec<f64> = views.iter().map(|v| norm(&sub(&v.center, &focus))).collect();
     let mut radius = median(&mut dist);
-    if !(radius > 0.0) {
+    if radius.is_nan() || radius <= 0.0 {
         radius = median(&mut points.iter().map(|p| norm(&sub(p, &focus))).collect::<Vec<_>>());
     }
-    let ground = if est.confidence >= LOW_CONFIDENCE { ground_height(&views, &points, &up, &focus, radius) } else { None };
+    let ground = if est.confidence >= LOW_CONFIDENCE {
+        ground_height(&views, &points, &up, &focus, radius)
+    } else {
+        None
+    };
     let low_confidence = est.confidence < LOW_CONFIDENCE;
     if low_confidence {
         notes.push(format!("up is low confidence ({:.2}): check it before relying on it", est.confidence));
@@ -343,7 +389,12 @@ pub fn estimate(views: &[View], points: &[V3]) -> Option<SceneFrame> {
 }
 
 pub fn scene_frame(model: &SparseModel) -> Option<SceneFrame> {
-    let views: Vec<View> = model.poses.iter().filter(|p| p.registered).map(|p| View { r_w2c: p.r_w2c, center: p.center() }).collect();
+    let views: Vec<View> = model
+        .poses
+        .iter()
+        .filter(|p| p.registered)
+        .map(|p| View { r_w2c: p.r_w2c, center: p.center() })
+        .collect();
     let points: Vec<V3> = model.tracks.iter().map(|t| t.xyz).collect();
     estimate(&views, &points)
 }
@@ -378,7 +429,14 @@ mod tests {
         (a, cross(g, &a))
     }
 
-    fn orbit(g: &V3, target: V3, n: usize, arc_deg: f64, radius: f64, height: impl Fn(f64) -> f64) -> Vec<View> {
+    fn orbit(
+        g: &V3,
+        target: V3,
+        n: usize,
+        arc_deg: f64,
+        radius: f64,
+        height: impl Fn(f64) -> f64,
+    ) -> Vec<View> {
         let (a, b) = basis(g);
         (0..n)
             .map(|i| {
@@ -434,7 +492,9 @@ mod tests {
         let mean = centres.iter().fold([0.0; 3], |a, p| add(&a, p, 1.0 / centres.len() as f64));
         let rel: Vec<V3> = centres.iter().map(|p| sub(p, &mean)).collect();
         let plane_normal = scatter(&rel, &vec![1.0; rel.len()]).1[0];
-        assert!(angle_between(&plane_normal, &g).min(angle_between(&plane_normal, &[-g[0], -g[1], -g[2]])) > 20.0);
+        assert!(
+            angle_between(&plane_normal, &g).min(angle_between(&plane_normal, &[-g[0], -g[1], -g[2]])) > 20.0
+        );
         let s = estimate(&views, &[]).unwrap();
         assert!(angle_between(&s.up, &g) < 0.01);
         assert!(norm(&sub(&s.focus, &target)) < 1e-6);
@@ -450,7 +510,8 @@ mod tests {
         let views: Vec<View> = (0..60)
             .map(|i| {
                 let t = 300.0 / RAD * i as f64 / 60.0;
-                let c = add(&add(&add(&target, &a, 9.0 * t.cos()), &b, 9.0 * t.sin()), &g, 3.0 + 0.3 * rng.sym());
+                let c =
+                    add(&add(&add(&target, &a, 9.0 * t.cos()), &b, 9.0 * t.sin()), &g, 3.0 + 0.3 * rng.sym());
                 let aim = add(&add(&target, &a, 0.4 * rng.sym()), &b, 0.4 * rng.sym());
                 let roll = if i % 15 == 3 { 0.35 } else { 0.01 * rng.sym() };
                 look_at(c, aim, &g, roll)
@@ -464,7 +525,15 @@ mod tests {
 
     fn ground_points(g: &V3, origin: V3, level: f64, n: usize, half: f64, rng: &mut Rng) -> Vec<V3> {
         let (a, b) = basis(g);
-        (0..n).map(|_| add(&add(&add(&origin, &a, half * rng.sym()), &b, half * rng.sym()), g, level + 0.01 * rng.sym())).collect()
+        (0..n)
+            .map(|_| {
+                add(
+                    &add(&add(&origin, &a, half * rng.sym()), &b, half * rng.sym()),
+                    g,
+                    level + 0.01 * rng.sym(),
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -475,14 +544,18 @@ mod tests {
         let mut rng = Rng(11);
         let mut pts = ground_points(&g, target, -1.5, 600, 8.0, &mut rng);
         let (a, b) = basis(&g);
-        pts.extend((0..500).map(|_| add(&add(&add(&target, &a, 2.0 * rng.sym()), &b, 2.0 * rng.sym()), &g, -1.5 + 3.0 * rng.unit())));
+        pts.extend((0..500).map(|_| {
+            add(&add(&add(&target, &a, 2.0 * rng.sym()), &b, 2.0 * rng.sym()), &g, -1.5 + 3.0 * rng.unit())
+        }));
         pts.extend((0..12).map(|_| add(&add(&target, &a, 6.0 * rng.sym()), &g, -4.0 - 3.0 * rng.unit())));
         let s = estimate(&views, &pts).unwrap();
         let truth = dot(&target, &g) - 1.5;
         let h = s.ground_height.expect("ground height");
         assert!((h - truth).abs() < 0.1, "{h} vs {truth}");
         assert!(s.ground_confidence.unwrap() > 0.5);
-        pts.extend((0..700).map(|_| add(&add(&add(&target, &a, 8.0 * rng.sym()), &b, 8.0 * rng.sym()), &g, -2.5 - 6.0 * rng.unit())));
+        pts.extend((0..700).map(|_| {
+            add(&add(&add(&target, &a, 8.0 * rng.sym()), &b, 8.0 * rng.sym()), &g, -2.5 - 6.0 * rng.unit())
+        }));
         let s = estimate(&views, &pts).unwrap();
         assert!(s.ground_confidence.unwrap_or(0.0) < 0.5, "{:?}", s.ground_confidence);
     }
@@ -499,7 +572,9 @@ mod tests {
             .collect();
         let mut rng = Rng(3);
         let mut pts = ground_points(&g, add(&[0.0; 3], &a, 15.0), 0.0, 800, 12.0, &mut rng);
-        pts.extend((0..150).map(|_| add(&add(&add(&[0.0; 3], &a, 20.0 * rng.unit()), &b, 5.0 * rng.sym()), &g, 4.0 * rng.unit())));
+        pts.extend((0..150).map(|_| {
+            add(&add(&add(&[0.0; 3], &a, 20.0 * rng.unit()), &b, 5.0 * rng.sym()), &g, 4.0 * rng.unit())
+        }));
         let s = estimate(&views, &pts).unwrap();
         assert_eq!(s.up_method, UP_PLANE);
         assert!(angle_between(&s.up, &g) < 2.0, "{}", angle_between(&s.up, &g));

@@ -1,3 +1,5 @@
+pub(super) mod panel;
+
 use crate::geom::V2;
 use std::collections::HashMap;
 
@@ -35,7 +37,13 @@ fn crosses(a: &V2, b: &V2, c: &V2, d: &V2) -> bool {
     if (o1 > 0.) != (o2 > 0.) && (o3 > 0.) != (o4 > 0.) && o1 != 0. && o2 != 0. && o3 != 0. && o4 != 0. {
         return true;
     }
-    let on = |p: &V2, q: &V2, r: &V2, o: f64| o == 0. && r[0] >= p[0].min(q[0]) && r[0] <= p[0].max(q[0]) && r[1] >= p[1].min(q[1]) && r[1] <= p[1].max(q[1]);
+    let on = |p: &V2, q: &V2, r: &V2, o: f64| {
+        o == 0.
+            && r[0] >= p[0].min(q[0])
+            && r[0] <= p[0].max(q[0])
+            && r[1] >= p[1].min(q[1])
+            && r[1] <= p[1].max(q[1])
+    };
     on(a, b, c, o1) || on(a, b, d, o2) || on(c, d, a, o3) || on(c, d, b, o4)
 }
 
@@ -61,7 +69,8 @@ pub fn is_simple(poly: &[V2]) -> bool {
 }
 
 pub fn loops_cross(a: &[V2], b: &[V2]) -> bool {
-    (0..a.len()).any(|i| (0..b.len()).any(|j| crosses(&a[i], &a[(i + 1) % a.len()], &b[j], &b[(j + 1) % b.len()])))
+    (0..a.len())
+        .any(|i| (0..b.len()).any(|j| crosses(&a[i], &a[(i + 1) % a.len()], &b[j], &b[(j + 1) % b.len()])))
 }
 
 fn segment_distance(p: &V2, a: &V2, b: &V2) -> f64 {
@@ -102,7 +111,9 @@ pub fn simplify_closed(poly: &[V2], eps: f64) -> Vec<V2> {
     if n < 5 {
         return poly.to_vec();
     }
-    let far = (0..n).max_by(|a, b| dist(&poly[0], &poly[*a]).total_cmp(&dist(&poly[0], &poly[*b]))).unwrap_or(n / 2);
+    let far = (0..n)
+        .max_by(|a, b| dist(&poly[0], &poly[*a]).total_cmp(&dist(&poly[0], &poly[*b])))
+        .unwrap_or(n / 2);
     if far == 0 {
         return poly.to_vec();
     }
@@ -132,7 +143,11 @@ struct Grid {
 
 impl Grid {
     fn get(&self, x: i64, y: i64) -> bool {
-        x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h && self.on[y as usize * self.w + x as usize]
+        x >= 0
+            && y >= 0
+            && (x as usize) < self.w
+            && (y as usize) < self.h
+            && self.on[y as usize * self.w + x as usize]
     }
     fn morph(&mut self, grow: bool) {
         let mut next = self.on.clone();
@@ -193,7 +208,7 @@ impl Grid {
 }
 
 pub fn trace(points: &[V2], cell: f64) -> Option<Outline> {
-    if points.len() < 3 || !(cell > 0.) {
+    if points.len() < 3 || (cell.is_nan() || cell <= 0.) {
         return None;
     }
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -226,8 +241,8 @@ pub fn trace(points: &[V2], cell: f64) -> Option<Outline> {
     }
     let (labels, sizes) = grid.label(true);
     let keep = (0..sizes.len()).max_by_key(|i| sizes[*i])? as u32;
-    for i in 0..grid.on.len() {
-        grid.on[i] = labels[i] == keep;
+    for (i, &label) in labels[..grid.on.len()].iter().enumerate() {
+        grid.on[i] = label == keep;
     }
     let min_hole = 25.max(sizes[keep as usize] / 200);
     let (bg, bg_sizes) = grid.label(false);
@@ -241,7 +256,8 @@ pub fn trace(points: &[V2], cell: f64) -> Option<Outline> {
         let mut changed = false;
         for y in 0..h as i64 - 1 {
             for x in 0..w as i64 - 1 {
-                let (a, b, c, d) = (grid.get(x, y), grid.get(x + 1, y), grid.get(x, y + 1), grid.get(x + 1, y + 1));
+                let (a, b, c, d) =
+                    (grid.get(x, y), grid.get(x + 1, y), grid.get(x, y + 1), grid.get(x + 1, y + 1));
                 if (a && d && !b && !c) || (b && c && !a && !d) {
                     for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                         grid.on[(y + dy) as usize * w + (x + dx) as usize] = true;
@@ -304,7 +320,7 @@ pub fn trace(points: &[V2], cell: f64) -> Option<Outline> {
         let mut pts: Vec<V2> = vec![];
         for v in lattice {
             let p = place(v);
-            if pts.last().map_or(true, |q| dist(q, &p) > 1e-9 * cell) {
+            if pts.last().is_none_or(|q| dist(q, &p) > 1e-9 * cell) {
                 pts.push(p);
             }
         }
@@ -319,7 +335,8 @@ pub fn trace(points: &[V2], cell: f64) -> Option<Outline> {
         let ok = simple.len() >= 3 && is_simple(&simple) && signed_area(&simple) * raw_area > 0.;
         loops.push(if ok { simple } else { pts });
     }
-    let outer_at = (0..loops.len()).max_by(|a, b| signed_area(&loops[*a]).total_cmp(&signed_area(&loops[*b])))?;
+    let outer_at =
+        (0..loops.len()).max_by(|a, b| signed_area(&loops[*a]).total_cmp(&signed_area(&loops[*b])))?;
     let outer = loops[outer_at].clone();
     if signed_area(&outer) <= 0. || !is_simple(&outer) {
         return None;
@@ -329,7 +346,10 @@ pub fn trace(points: &[V2], cell: f64) -> Option<Outline> {
         if i == outer_at || signed_area(l) >= 0. || !is_simple(l) {
             continue;
         }
-        if l.iter().all(|p| inside(&outer, p)) && !loops_cross(l, &outer) && holes.iter().all(|h| !loops_cross(l, h)) {
+        if l.iter().all(|p| inside(&outer, p))
+            && !loops_cross(l, &outer)
+            && holes.iter().all(|h| !loops_cross(l, h))
+        {
             holes.push(l.clone());
         }
     }

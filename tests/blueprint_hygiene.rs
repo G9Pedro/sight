@@ -1,12 +1,15 @@
-use indexmap::IndexMap;
-use serde_json::json;
 use sight::blueprint::{render_svg, write_svg, xml_escape, BlueprintOpts, BlueprintTheme};
 use sight::cli::parse;
 use sight::geom::Camera;
 use sight::image::{load, save_png, Img};
+use sight::json::json;
+use sight::json::IndexMap;
 use sight::look::{look, write_svg_if_requested};
 use sight::priors::{strip_bom, Priors};
-use sight::scene::{BarSpec, CircleSpec, LevelSpec, MeasureSpec, MeasureState, Scene, ShadowSpec, State, VerticalSpec, ViewSpec};
+use sight::scene::{
+    BarSpec, CircleSpec, LevelSpec, MeasureSpec, MeasureState, Scene, ShadowSpec, State, VerticalSpec,
+    ViewSpec,
+};
 use std::f64::consts::TAU;
 
 fn make_temp_dir(tag: &str) -> std::path::PathBuf {
@@ -16,7 +19,7 @@ fn make_temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn synthetic_solved_scene(frame_path: Option<String>) -> (Scene, serde_json::Value) {
+fn synthetic_solved_scene(frame_path: Option<String>) -> (Scene, sight::json::Value) {
     let (w, h) = (1280.0, 720.0);
     let cam = Camera::look_at([0.0, -18.0, 4.5], [0.0, 0.0, 1.0], 1100.0, w * 0.5, h * 0.5);
 
@@ -36,9 +39,12 @@ fn synthetic_solved_scene(frame_path: Option<String>) -> (Scene, serde_json::Val
     let qtip = cam.project(&p_tip).0;
 
     let mut views = IndexMap::new();
-    views.insert("v<&1>".to_string(), ViewSpec { frame: frame_path, size: Some([w, h]), ..Default::default() });
+    views.insert(
+        "v<&1>".to_string(),
+        ViewSpec { frame: frame_path, size: Some([w, h]), ..Default::default() },
+    );
 
-    let mut points: IndexMap<String, IndexMap<String, serde_json::Value>> = IndexMap::new();
+    let mut points: IndexMap<String, IndexMap<String, sight::json::Value>> = IndexMap::new();
     let mut add_pt = |name: &str, q: [f64; 2]| {
         let mut m = IndexMap::new();
         m.insert("v<&1>".to_string(), json!([q[0], q[1]]));
@@ -59,12 +65,15 @@ fn synthetic_solved_scene(frame_path: Option<String>) -> (Scene, serde_json::Val
     let mut circles = IndexMap::new();
     let mut rim_map = IndexMap::new();
     rim_map.insert("v<&1>".to_string(), rim_pts);
-    circles.insert("pad_ring".to_string(), CircleSpec {
-        rim: rim_map,
-        diameter: Some(json!("rocket-hull-3-7m.diameter")),
-        sigma: Some(0.02),
-        orientation: None,
-    });
+    circles.insert(
+        "pad_ring".to_string(),
+        CircleSpec {
+            rim: rim_map,
+            diameter: Some(json!("rocket-hull-3-7m.diameter")),
+            sigma: Some(0.02),
+            orientation: None,
+        },
+    );
 
     let mut level = IndexMap::new();
     level.insert("ground".to_string(), LevelSpec::List(vec!["A<base>&\"0\"".into(), "B".into(), "C".into()]));
@@ -79,7 +88,8 @@ fn synthetic_solved_scene(frame_path: Option<String>) -> (Scene, serde_json::Val
     st.positions.insert("occluded_hook".to_string(), p_occ);
     st.positions.insert("pad_ring.center".to_string(), c_ctr);
     st.radii.insert("pad_ring".to_string(), c_rad);
-    st.measures.insert("span <A&B>".to_string(), MeasureState { value: 6.0, error_m: 0.015, history: vec![] });
+    st.measures
+        .insert("span <A&B>".to_string(), MeasureState { value: 6.0, error_m: 0.015, history: vec![] });
     st.measures.insert("corner_ang".to_string(), MeasureState { value: 90.0, error_m: 0.4, history: vec![] });
 
     let sc = Scene {
@@ -90,11 +100,37 @@ fn synthetic_solved_scene(frame_path: Option<String>) -> (Scene, serde_json::Val
         circles,
         level,
         vertical: vec![VerticalSpec::Pair(["A<base>&\"0\"".into(), "mast_top".into()])],
-        bars: vec![BarSpec { name: Some("rail".into()), a: "A<base>&\"0\"".into(), b: "B".into(), length: json!("rail-standard.gauge"), sigma: Some(0.005) }],
-        shadows: vec![ShadowSpec { top: "mast_top".into(), tip: "shadow_tip".into(), view: "v<&1>".into(), sigma_deg: Some(0.5), group: None }],
+        bars: vec![BarSpec {
+            name: Some("rail".into()),
+            a: "A<base>&\"0\"".into(),
+            b: "B".into(),
+            length: json!("rail-standard.gauge"),
+            sigma: Some(0.005),
+        }],
+        shadows: vec![ShadowSpec {
+            top: "mast_top".into(),
+            tip: "shadow_tip".into(),
+            view: "v<&1>".into(),
+            sigma_deg: Some(0.5),
+            group: None,
+        }],
         measures: vec![
-            MeasureSpec { name: Some("span <A&B>".into()), kind: "distance".into(), a: "A<base>&\"0\"".into(), b: Some("B".into()), c: None, truth: None },
-            MeasureSpec { name: Some("corner_ang".into()), kind: "angle".into(), a: "A<base>&\"0\"".into(), b: Some("B".into()), c: Some("C".into()), truth: None },
+            MeasureSpec {
+                name: Some("span <A&B>".into()),
+                kind: "distance".into(),
+                a: "A<base>&\"0\"".into(),
+                b: Some("B".into()),
+                c: None,
+                truth: None,
+            },
+            MeasureSpec {
+                name: Some("corner_ang".into()),
+                kind: "angle".into(),
+                a: "A<base>&\"0\"".into(),
+                b: Some("B".into()),
+                c: Some("C".into()),
+                truth: None,
+            },
         ],
         state: Some(st),
         ..Default::default()
@@ -135,7 +171,12 @@ fn svg_blueprint_renders_all_layers_deterministically_with_xml_escaping() {
     let scene_path = dir.join("scene.json").to_string_lossy().into_owned();
     let (sc, solved) = synthetic_solved_scene(Some("frame.png".into()));
 
-    let opts = BlueprintOpts { vec_scale: 12.0, grid_step_px: None, embed_image: false, theme: BlueprintTheme::Dark };
+    let opts = BlueprintOpts {
+        vec_scale: 12.0,
+        grid_step_px: None,
+        embed_image: false,
+        theme: BlueprintTheme::Dark,
+    };
     let svg1 = render_svg(&sc, &scene_path, Some("v<&1>"), Some(&solved), &opts).unwrap();
     let svg2 = render_svg(&sc, &scene_path, Some("v<&1>"), Some(&solved), &opts).unwrap();
     assert_eq!(svg1, svg2);
@@ -193,7 +234,15 @@ fn svg_blueprint_renders_all_layers_deterministically_with_xml_escaping() {
     assert_ne!(written, svg1);
 
     let hook_svg = dir.join("hook.svg").to_string_lossy().into_owned();
-    let args = parse(&["look".into(), scene_path.clone(), "v<&1>".into(), "--svg".into(), hook_svg.clone(), "--theme".into(), "light".into()]);
+    let args = parse(&[
+        "look".into(),
+        scene_path.clone(),
+        "v<&1>".into(),
+        "--svg".into(),
+        hook_svg.clone(),
+        "--theme".into(),
+        "light".into(),
+    ]);
     let hook_res = write_svg_if_requested(&sc, &scene_path, "v<&1>", Some(&solved), &args).unwrap().unwrap();
     assert_eq!(hook_res["ok"], json!(true));
     assert_eq!(hook_res["theme"], json!("light"));
@@ -218,7 +267,9 @@ fn strip_bom_and_bom_prefixed_priors_load_cleanly() {
     let dir = make_temp_dir("bom-priors");
     let pfile = dir.join("custom_bom.json");
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend_from_slice(br#"{"objects":{"test-beam-bom":{"length":4.25,"sigma":0.01,"basis":"standard"}}}"#);
+    bytes.extend_from_slice(
+        br#"{"objects":{"test-beam-bom":{"length":4.25,"sigma":0.01,"basis":"standard"}}}"#,
+    );
     std::fs::write(&pfile, bytes).unwrap();
 
     let loaded = Priors::load(&[pfile.to_string_lossy().into_owned()]).unwrap();
@@ -256,9 +307,14 @@ fn published_industrial_rail_aerospace_priors_resolve_accurately() {
     for &(id, dim, expected_m, expected_sigma, expected_basis) in cases {
         let obj = priors.objects.get(id).unwrap_or_else(|| panic!("missing prior {id}"));
         assert_eq!(obj.basis.as_deref(), Some(expected_basis), "basis mismatch for {id}");
-        let k = priors.length(&json!(format!("{id}.{dim}"))).unwrap_or_else(|e| panic!("failed {id}.{dim}: {e}"));
+        let k =
+            priors.length(&json!(format!("{id}.{dim}"))).unwrap_or_else(|e| panic!("failed {id}.{dim}: {e}"));
         assert!((k.meters - expected_m).abs() < 1e-9, "meters mismatch for {id}.{dim}: {}", k.meters);
-        assert!((k.sigma.unwrap() - expected_sigma).abs() < 1e-9, "sigma mismatch for {id}.{dim}: {:?}", k.sigma);
+        assert!(
+            (k.sigma.unwrap() - expected_sigma).abs() < 1e-9,
+            "sigma mismatch for {id}.{dim}: {:?}",
+            k.sigma
+        );
     }
 }
 
@@ -280,12 +336,18 @@ fn look_png_draws_fitted_360_degree_circle_rim_ellipse() {
     }
 
     let mut views = IndexMap::new();
-    views.insert("a".to_string(), ViewSpec { frame: Some("a.png".into()), size: Some([w as f64, h as f64]), ..Default::default() });
+    views.insert(
+        "a".to_string(),
+        ViewSpec { frame: Some("a.png".into()), size: Some([w as f64, h as f64]), ..Default::default() },
+    );
 
     let mut circles = IndexMap::new();
     let mut rim_map = IndexMap::new();
     rim_map.insert("a".to_string(), rim_pts);
-    circles.insert("ring".to_string(), CircleSpec { rim: rim_map, diameter: Some(json!(4.0)), sigma: Some(0.01), orientation: None });
+    circles.insert(
+        "ring".to_string(),
+        CircleSpec { rim: rim_map, diameter: Some(json!(4.0)), sigma: Some(0.01), orientation: None },
+    );
 
     let mut st = State { solves: 1, ..Default::default() };
     st.cameras.insert("a".to_string(), cam);

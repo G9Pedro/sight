@@ -18,26 +18,40 @@ impl Shape {
         }
     }
 
-    pub fn at(&self, p: &V3) -> (f64, V3) {
-        match self {
-            Shape::Plane { n, d } => (dot(n, p) - d, *n),
-            Shape::Sphere { c, r } => {
-                let v = sub(p, c);
-                let l = norm(&v);
-                (l - r, if l > 1e-300 { [v[0] / l, v[1] / l, v[2] / l] } else { [0., 0., 1.] })
-            }
+    // Leave the radial vector unnormalized until the distance test passes.
+    // Most RANSAC comparisons are outliers, so this avoids three divisions.
+    #[inline]
+    fn distance_and_axis(&self, p: &V3) -> (f64, V3, f64) {
+        let (v, radius) = match self {
+            Shape::Plane { n, d } => return (dot(n, p) - d, *n, 1.),
+            Shape::Sphere { c, r } => (sub(p, c), *r),
             Shape::Cylinder { c, a, r } => {
                 let q = sub(p, c);
-                let v = add(&q, a, -dot(&q, a));
-                let l = norm(&v);
-                (l - r, if l > 1e-300 { [v[0] / l, v[1] / l, v[2] / l] } else { [0., 0., 1.] })
+                (add(&q, a, -dot(&q, a)), *r)
             }
+        };
+        let length = norm(&v);
+        (length - radius, v, length)
+    }
+
+    #[inline]
+    fn direction(v: V3, length: f64) -> V3 {
+        if length > 1e-300 {
+            v.map(|x| x / length)
+        } else {
+            [0., 0., 1.]
         }
     }
 
+    pub fn at(&self, p: &V3) -> (f64, V3) {
+        let (d, v, length) = self.distance_and_axis(p);
+        (d, Self::direction(v, length))
+    }
+
+    #[inline]
     pub fn fits(&self, p: &V3, n: &V3, tol: f64, cos_min: f64) -> bool {
-        let (d, s) = self.at(p);
-        d.abs() <= tol && dot(&s, n).abs() >= cos_min
+        let (d, v, length) = self.distance_and_axis(p);
+        d.abs() <= tol && dot(&Self::direction(v, length), n).abs() >= cos_min
     }
 }
 
@@ -78,7 +92,10 @@ pub fn sphere_from(p: [&V3; 3], n: [&V3; 3], tol: f64, cos_min: f64, r_range: (f
     let c = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2., (a[2] + b[2]) / 2.];
     let (r0, r1) = (norm(&sub(p[0], &c)), norm(&sub(p[1], &c)));
     let r = (r0 + r1) / 2.;
-    if !(r >= r_range.0 && r <= r_range.1) || (r0 - r1).abs() > 2. * tol || norm(&sub(&a, &b)) > tol.max(0.1 * r) {
+    if !(r >= r_range.0 && r <= r_range.1)
+        || (r0 - r1).abs() > 2. * tol
+        || norm(&sub(&a, &b)) > tol.max(0.1 * r)
+    {
         return None;
     }
     let s = Shape::Sphere { c, r };
@@ -122,7 +139,7 @@ pub fn fit_plane(points: &[V3]) -> Option<Fit> {
         return None;
     }
     let (c, axes, vals, n) = pca(points.iter().copied());
-    if !(vals[1] > 0.) {
+    if vals[1].is_nan() || vals[1] <= 0. {
         return None;
     }
     let s2 = vals[0].max(0.) / (n as f64 - 3.).max(1.);
@@ -174,7 +191,7 @@ pub fn fit_sphere(points: &[V3], start: Option<(V3, f64)>) -> Option<Fit> {
             let x = solve_small(&m, &b)?;
             let centre = [x[0], x[1], x[2]];
             let r2 = x[3] + dot(&centre, &centre);
-            if !(r2 > 0.) {
+            if r2.is_nan() || r2 <= 0. {
                 return None;
             }
             (add(&mean, &centre, 1.), r2.sqrt())
@@ -206,7 +223,7 @@ pub fn fit_sphere(points: &[V3], start: Option<(V3, f64)>) -> Option<Fit> {
         let step = solve_small(&normal, &g)?;
         c = [c[0] + step[0], c[1] + step[1], c[2] + step[2]];
         r += step[3];
-        if !(r > 0.) || !r.is_finite() {
+        if r <= 0. || !r.is_finite() {
             return None;
         }
         if step.iter().map(|v| v * v).sum::<f64>().sqrt() < 1e-12 * r {
@@ -273,7 +290,7 @@ pub fn fit_cylinder(points: &[V3], start: (V3, V3, f64)) -> Option<Fit> {
         c = add(&add(&c, &e.0, step[0]), &e.1, step[1]);
         a = unit(&add(&add(&a, &e.0, step[2]), &e.1, step[3]));
         r += step[4];
-        if !(r > 0.) || !r.is_finite() {
+        if r <= 0. || !r.is_finite() {
             return None;
         }
     }

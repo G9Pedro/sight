@@ -1,13 +1,13 @@
-use indexmap::IndexMap;
-use serde_json::json;
-use sight::geom::{dist2, norm, sub, Camera, Rng, V2, V3, RAD};
+use sight::geom::{dist2, norm, sub, Camera, Rng, RAD, V2, V3};
+use sight::json::json;
+use sight::json::IndexMap;
 use sight::priors::Priors;
 use sight::problem::{Compiled, Problem};
 use sight::scene::*;
 use sight::solve;
 use std::f64::consts::{PI, TAU};
 
-fn make_pick_map(obs: &[(&str, V2)], sigma: Option<f64>) -> IndexMap<String, serde_json::Value> {
+fn make_pick_map(obs: &[(&str, V2)], sigma: Option<f64>) -> IndexMap<String, sight::json::Value> {
     let mut m = IndexMap::new();
     for (v, q) in obs {
         m.insert((*v).to_string(), json!([q[0], q[1]]));
@@ -107,12 +107,23 @@ fn occluded_3d_point_solved_with_calibrated_error_and_backprojections() {
         sc.points.insert((*nm).to_string(), make_pick_map(&obs, Some(0.25)));
     }
     sc.points.insert("B".into(), IndexMap::new());
-    sc.level.insert("ground".into(), LevelSpec::Full {
-        points: vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "w0".into(), "w1".into(), "B".into()],
-        sigma: Some(0.005),
-        z: Some(0.0),
-        z_sigma: Some(0.01),
-    });
+    sc.level.insert(
+        "ground".into(),
+        LevelSpec::Full {
+            points: vec![
+                "g0".into(),
+                "g1".into(),
+                "g2".into(),
+                "g3".into(),
+                "w0".into(),
+                "w1".into(),
+                "B".into(),
+            ],
+            sigma: Some(0.005),
+            z: Some(0.0),
+            z_sigma: Some(0.01),
+        },
+    );
     sc.vertical.push(VerticalSpec::Full { points: ["B".into(), "T".into()], sigma: Some(0.005) });
     sc.planes.push(PlaneSpec {
         name: Some("wall".into()),
@@ -228,7 +239,18 @@ fn shared_sun_shadow_ray_family_oblique_crosscheck_and_nadir_height_solve() {
         for (nm, p3) in &pts {
             sc.points.insert((*nm).to_string(), make_pick_map(&[("oblique", cam.project(p3).0)], Some(0.2)));
         }
-        sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "s1".into(), "b2".into(), "s2".into()]));
+        sc.level.insert(
+            "ground".into(),
+            LevelSpec::List(vec![
+                "g0".into(),
+                "g1".into(),
+                "g2".into(),
+                "g3".into(),
+                "s1".into(),
+                "b2".into(),
+                "s2".into(),
+            ]),
+        );
         sc.rects.push(RectSpec {
             name: Some("pad".into()),
             points: ["g0".into(), "g1".into(), "g2".into(), "g3".into()],
@@ -239,10 +261,35 @@ fn shared_sun_shadow_ray_family_oblique_crosscheck_and_nadir_height_solve() {
         });
         sc.vertical.push(VerticalSpec::Full { points: ["g0".into(), "t1".into()], sigma: Some(0.005) });
         sc.vertical.push(VerticalSpec::Full { points: ["b2".into(), "t2".into()], sigma: Some(0.005) });
-        sc.bars.push(BarSpec { name: Some("rocket1".into()), a: "g0".into(), b: "t1".into(), length: json!(18.0), sigma: Some(0.01) });
-        sc.shadows.push(ShadowSpec { top: "t1".into(), tip: "s1".into(), view: "oblique".into(), sigma_deg: Some(0.05), group: None });
-        sc.shadows.push(ShadowSpec { top: "t2".into(), tip: "s2".into(), view: "oblique".into(), sigma_deg: Some(0.05), group: None });
-        sc.measures.push(MeasureSpec { name: Some("rocket2_h".into()), kind: "rise".into(), a: "b2".into(), b: Some("t2".into()), c: None, truth: Some(27.5) });
+        sc.bars.push(BarSpec {
+            name: Some("rocket1".into()),
+            a: "g0".into(),
+            b: "t1".into(),
+            length: json!(18.0),
+            sigma: Some(0.01),
+        });
+        sc.shadows.push(ShadowSpec {
+            top: "t1".into(),
+            tip: "s1".into(),
+            view: "oblique".into(),
+            sigma_deg: Some(0.05),
+            group: None,
+        });
+        sc.shadows.push(ShadowSpec {
+            top: "t2".into(),
+            tip: "s2".into(),
+            view: "oblique".into(),
+            sigma_deg: Some(0.05),
+            group: None,
+        });
+        sc.measures.push(MeasureSpec {
+            name: Some("rocket2_h".into()),
+            kind: "rise".into(),
+            a: "b2".into(),
+            b: Some("t2".into()),
+            c: None,
+            truth: Some(27.5),
+        });
 
         let rep = solve::report(&sc, &szs, &priors, false).unwrap();
         let sun = &rep.json["sun"]["oblique"];
@@ -299,20 +346,51 @@ fn shared_sun_shadow_ray_family_oblique_crosscheck_and_nadir_height_solve() {
         let mut rng = Rng::new(2025);
         for (nm, p3) in [("b1", b1), ("s1", s1), ("b2", b2), ("s2", s2)] {
             let q = cam.project(&p3).0;
-            sc.points.insert(nm.into(), make_pick_map(&[("nadir", [q[0] + 0.1 * rng.gauss(), q[1] + 0.1 * rng.gauss()])], Some(0.25)));
+            sc.points.insert(
+                nm.into(),
+                make_pick_map(&[("nadir", [q[0] + 0.1 * rng.gauss(), q[1] + 0.1 * rng.gauss()])], Some(0.25)),
+            );
         }
-        sc.level.insert("ground".into(), LevelSpec::Full {
-            points: vec!["b1".into(), "s1".into(), "b2".into(), "s2".into()],
-            sigma: Some(0.01),
-            z: Some(0.0),
-            z_sigma: Some(0.01),
-        });
+        sc.level.insert(
+            "ground".into(),
+            LevelSpec::Full {
+                points: vec!["b1".into(), "s1".into(), "b2".into(), "s2".into()],
+                sigma: Some(0.01),
+                z: Some(0.0),
+                z_sigma: Some(0.01),
+            },
+        );
         sc.vertical.push(VerticalSpec::Full { points: ["b1".into(), "t1".into()], sigma: Some(0.01) });
         sc.vertical.push(VerticalSpec::Full { points: ["b2".into(), "t2".into()], sigma: Some(0.01) });
-        sc.bars.push(BarSpec { name: Some("bldg1_h".into()), a: "b1".into(), b: "t1".into(), length: json!(h1_true), sigma: Some(0.02) });
-        sc.shadows.push(ShadowSpec { top: "t1".into(), tip: "s1".into(), view: "nadir".into(), sigma_deg: Some(0.05), group: Some("noon".into()) });
-        sc.shadows.push(ShadowSpec { top: "t2".into(), tip: "s2".into(), view: "nadir".into(), sigma_deg: Some(0.05), group: Some("noon".into()) });
-        sc.measures.push(MeasureSpec { name: Some("bldg2_h".into()), kind: "rise".into(), a: "b2".into(), b: Some("t2".into()), c: None, truth: Some(h2_true) });
+        sc.bars.push(BarSpec {
+            name: Some("bldg1_h".into()),
+            a: "b1".into(),
+            b: "t1".into(),
+            length: json!(h1_true),
+            sigma: Some(0.02),
+        });
+        sc.shadows.push(ShadowSpec {
+            top: "t1".into(),
+            tip: "s1".into(),
+            view: "nadir".into(),
+            sigma_deg: Some(0.05),
+            group: Some("noon".into()),
+        });
+        sc.shadows.push(ShadowSpec {
+            top: "t2".into(),
+            tip: "s2".into(),
+            view: "nadir".into(),
+            sigma_deg: Some(0.05),
+            group: Some("noon".into()),
+        });
+        sc.measures.push(MeasureSpec {
+            name: Some("bldg2_h".into()),
+            kind: "rise".into(),
+            a: "b2".into(),
+            b: Some("t2".into()),
+            c: None,
+            truth: Some(h2_true),
+        });
 
         let rep = solve::report(&sc, &szs, &priors, false).unwrap();
         let h2_val = rep.json["measures"][0]["value"].as_f64().unwrap();
@@ -366,9 +444,23 @@ fn shared_sun_shadow_ray_family_oblique_crosscheck_and_nadir_height_solve() {
             ("b2", b2),
             ("s2", s2),
         ] {
-            sc.points.insert(nm.into(), make_pick_map(&[("v1", cam1.project(&p3).0), ("v2", cam2.project(&p3).0)], Some(0.25)));
+            sc.points.insert(
+                nm.into(),
+                make_pick_map(&[("v1", cam1.project(&p3).0), ("v2", cam2.project(&p3).0)], Some(0.25)),
+            );
         }
-        sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "s1".into(), "b2".into(), "s2".into()]));
+        sc.level.insert(
+            "ground".into(),
+            LevelSpec::List(vec![
+                "g0".into(),
+                "g1".into(),
+                "g2".into(),
+                "g3".into(),
+                "s1".into(),
+                "b2".into(),
+                "s2".into(),
+            ]),
+        );
         sc.rects.push(RectSpec {
             name: Some("pad".into()),
             points: ["g0".into(), "g1".into(), "g2".into(), "g3".into()],
@@ -379,9 +471,28 @@ fn shared_sun_shadow_ray_family_oblique_crosscheck_and_nadir_height_solve() {
         });
         sc.vertical.push(VerticalSpec::Full { points: ["g0".into(), "t1".into()], sigma: Some(0.005) });
         sc.vertical.push(VerticalSpec::Full { points: ["b2".into(), "t2".into()], sigma: Some(0.005) });
-        sc.shadows.push(ShadowSpec { top: "t1".into(), tip: "s1".into(), view: "v1".into(), sigma_deg: Some(0.05), group: None });
-        sc.shadows.push(ShadowSpec { top: "t2".into(), tip: "s2".into(), view: "v2".into(), sigma_deg: Some(0.05), group: None });
-        sc.measures.push(MeasureSpec { name: Some("t2_h".into()), kind: "rise".into(), a: "b2".into(), b: Some("t2".into()), c: None, truth: Some(18.0) });
+        sc.shadows.push(ShadowSpec {
+            top: "t1".into(),
+            tip: "s1".into(),
+            view: "v1".into(),
+            sigma_deg: Some(0.05),
+            group: None,
+        });
+        sc.shadows.push(ShadowSpec {
+            top: "t2".into(),
+            tip: "s2".into(),
+            view: "v2".into(),
+            sigma_deg: Some(0.05),
+            group: None,
+        });
+        sc.measures.push(MeasureSpec {
+            name: Some("t2_h".into()),
+            kind: "rise".into(),
+            a: "b2".into(),
+            b: Some("t2".into()),
+            c: None,
+            truth: Some(18.0),
+        });
 
         let rep = solve::report(&sc, &szs, &priors, false).unwrap();
         let sun_obj = rep.json["sun"].as_object().unwrap();
@@ -422,11 +533,24 @@ fn planar_curve_arch_rib_recovers_span_apex_and_radius() {
     };
     let mut szs = IndexMap::new();
     for (vn, cam) in &cams {
-        sc.views.insert((*vn).to_string(), ViewSpec { size: Some(sz), fov_deg: Some(cam.hfov_deg(sz[0])), fov_sigma_deg: Some(0.3), ..Default::default() });
+        sc.views.insert(
+            (*vn).to_string(),
+            ViewSpec {
+                size: Some(sz),
+                fov_deg: Some(cam.hfov_deg(sz[0])),
+                fov_sigma_deg: Some(0.3),
+                ..Default::default()
+            },
+        );
         szs.insert((*vn).to_string(), sz);
     }
     let mut rng = Rng::new(3003);
-    let ground_pts = [("g0", [0.0, 0.0, 0.0]), ("g1", [12.0, 0.0, 0.0]), ("g2", [12.0, 8.0, 0.0]), ("g3", [0.0, 8.0, 0.0])];
+    let ground_pts = [
+        ("g0", [0.0, 0.0, 0.0]),
+        ("g1", [12.0, 0.0, 0.0]),
+        ("g2", [12.0, 8.0, 0.0]),
+        ("g3", [0.0, 8.0, 0.0]),
+    ];
     for (nm, p3) in &ground_pts {
         let obs: Vec<(&str, V2)> = cams
             .iter()
@@ -453,7 +577,17 @@ fn planar_curve_arch_rib_recovers_span_apex_and_radius() {
         sc.points.insert(nm.clone(), make_pick_map(&obs, Some(0.35)));
         rib_names.push(nm);
     }
-    sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "rib0".into(), "rib6".into()]));
+    sc.level.insert(
+        "ground".into(),
+        LevelSpec::List(vec![
+            "g0".into(),
+            "g1".into(),
+            "g2".into(),
+            "g3".into(),
+            "rib0".into(),
+            "rib6".into(),
+        ]),
+    );
     sc.rects.push(RectSpec {
         name: Some("base_rect".into()),
         points: ["g0".into(), "g1".into(), "g2".into(), "g3".into()],
@@ -590,11 +724,24 @@ fn periodic_11_bay_lattice_recovers_pitch_and_error() {
     };
     let mut szs = IndexMap::new();
     for (vn, cam) in &cams {
-        sc.views.insert((*vn).to_string(), ViewSpec { size: Some(sz), fov_deg: Some(cam.hfov_deg(sz[0])), fov_sigma_deg: Some(0.3), ..Default::default() });
+        sc.views.insert(
+            (*vn).to_string(),
+            ViewSpec {
+                size: Some(sz),
+                fov_deg: Some(cam.hfov_deg(sz[0])),
+                fov_sigma_deg: Some(0.3),
+                ..Default::default()
+            },
+        );
         szs.insert((*vn).to_string(), sz);
     }
     let mut rng = Rng::new(4004);
-    let ground_pts = [("g0", [0.0, 0.0, 0.0]), ("g1", [12.0, 0.0, 0.0]), ("g2", [12.0, 6.0, 0.0]), ("g3", [0.0, 6.0, 0.0])];
+    let ground_pts = [
+        ("g0", [0.0, 0.0, 0.0]),
+        ("g1", [12.0, 0.0, 0.0]),
+        ("g2", [12.0, 6.0, 0.0]),
+        ("g3", [0.0, 6.0, 0.0]),
+    ];
     for (nm, p3) in &ground_pts {
         let obs: Vec<(&str, V2)> = cams
             .iter()
@@ -619,7 +766,8 @@ fn periodic_11_bay_lattice_recovers_pitch_and_error() {
         sc.points.insert(nm.clone(), make_pick_map(&obs, Some(0.4)));
         col_names.push(nm);
     }
-    sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into()]));
+    sc.level
+        .insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into()]));
     sc.rects.push(RectSpec {
         name: Some("scale_pad".into()),
         points: ["g0".into(), "g1".into(), "g2".into(), "g3".into()],
@@ -701,7 +849,15 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
         let cams = [("a", cam_a), ("b", cam_b)];
         let mut szs = IndexMap::new();
         for (vn, cam) in &cams {
-            sc.views.insert((*vn).to_string(), ViewSpec { size: Some(sz), fov_deg: Some(cam.hfov_deg(sz[0])), fov_sigma_deg: Some(0.2), ..Default::default() });
+            sc.views.insert(
+                (*vn).to_string(),
+                ViewSpec {
+                    size: Some(sz),
+                    fov_deg: Some(cam.hfov_deg(sz[0])),
+                    fov_sigma_deg: Some(0.2),
+                    ..Default::default()
+                },
+            );
             szs.insert((*vn).to_string(), sz);
         }
         let mut rng = Rng::new(5005);
@@ -715,7 +871,10 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
                 .collect();
             sc.points.insert((*nm).to_string(), make_pick_map(&obs, Some(0.3)));
         }
-        sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "hull_base".into()]));
+        sc.level.insert(
+            "ground".into(),
+            LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "hull_base".into()]),
+        );
         sc.rects.push(RectSpec {
             name: Some("pad".into()),
             points: ["g0".into(), "g1".into(), "g2".into(), "g3".into()],
@@ -743,8 +902,16 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
             }
             limbs.insert((*vn).to_string(), e);
         }
-        sc.cylinders.insert("booster".into(), CylinderSpec { limbs, diameter: None, sigma: None, axis_point: None });
-        sc.measures.push(MeasureSpec { name: Some("hull_diam".into()), kind: "diameter".into(), a: "booster".into(), b: None, c: None, truth: Some(diam_true) });
+        sc.cylinders
+            .insert("booster".into(), CylinderSpec { limbs, diameter: None, sigma: None, axis_point: None });
+        sc.measures.push(MeasureSpec {
+            name: Some("hull_diam".into()),
+            kind: "diameter".into(),
+            a: "booster".into(),
+            b: None,
+            c: None,
+            truth: Some(diam_true),
+        });
 
         let rep = solve::report(&sc, &szs, &priors, false).unwrap();
         let d_val = rep.json["measures"][0]["value"].as_f64().unwrap();
@@ -775,27 +942,48 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
         let cams = [("a", cam_a), ("b", cam_b)];
         let mut szs = IndexMap::new();
         for (vn, cam) in &cams {
-            sc.views.insert((*vn).to_string(), ViewSpec { size: Some(sz), fov_deg: Some(cam.hfov_deg(sz[0])), fov_sigma_deg: Some(0.15), ..Default::default() });
+            sc.views.insert(
+                (*vn).to_string(),
+                ViewSpec {
+                    size: Some(sz),
+                    fov_deg: Some(cam.hfov_deg(sz[0])),
+                    fov_sigma_deg: Some(0.15),
+                    ..Default::default()
+                },
+            );
             szs.insert((*vn).to_string(), sz);
         }
         for (nm, p3) in &ref_pts {
             let obs: Vec<(&str, V2)> = cams.iter().map(|(vn, cam)| (*vn, cam.project(p3).0)).collect();
             sc.points.insert((*nm).to_string(), make_pick_map(&obs, Some(0.3)));
         }
-        sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "hull_base".into()]));
+        sc.level.insert(
+            "ground".into(),
+            LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "hull_base".into()]),
+        );
         sc.vertical.push(VerticalSpec::Pair(["g0".into(), "m0".into()]));
         sc.vertical.push(VerticalSpec::Pair(["g1".into(), "m1".into()]));
         let mut limbs = IndexMap::new();
         for (vn, cam) in &cams {
             limbs.insert((*vn).to_string(), cylinder_true_limbs(cam, cyl_cx, cyl_cy, rad_true, 2.0, 28.0));
         }
-        sc.cylinders.insert("booster".into(), CylinderSpec {
-            limbs,
-            diameter: Some(json!(diam_true)),
-            sigma: Some(0.01),
-            axis_point: Some("hull_base".into()),
+        sc.cylinders.insert(
+            "booster".into(),
+            CylinderSpec {
+                limbs,
+                diameter: Some(json!(diam_true)),
+                sigma: Some(0.01),
+                axis_point: Some("hull_base".into()),
+            },
+        );
+        sc.measures.push(MeasureSpec {
+            name: Some("pad_width".into()),
+            kind: "distance".into(),
+            a: "g0".into(),
+            b: Some("g1".into()),
+            c: None,
+            truth: Some(18.0),
         });
-        sc.measures.push(MeasureSpec { name: Some("pad_width".into()), kind: "distance".into(), a: "g0".into(), b: Some("g1".into()), c: None, truth: Some(18.0) });
 
         let rep = solve::report(&sc, &szs, &priors, false).unwrap();
         let w_val = rep.json["measures"][0]["value"].as_f64().unwrap();
@@ -831,18 +1019,33 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
             },
         );
         let szs = IndexMap::from([("single".into(), sz)]);
-        for (nm, p3) in [("g0", [0.0, 0.0, 0.0]), ("g1", [18.0, 0.0, 0.0]), ("hull_base", [cyl_cx, cyl_cy, 0.0])] {
+        for (nm, p3) in
+            [("g0", [0.0, 0.0, 0.0]), ("g1", [18.0, 0.0, 0.0]), ("hull_base", [cyl_cx, cyl_cy, 0.0])]
+        {
             sc.points.insert(nm.into(), make_pick_map(&[("single", cam_a.project(&p3).0)], Some(0.3)));
         }
         sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "hull_base".into()]));
-        let limbs = IndexMap::from([("single".into(), cylinder_true_limbs(&cam_a, cyl_cx, cyl_cy, rad_true, 2.0, 28.0))]);
-        sc.cylinders.insert("booster".into(), CylinderSpec {
-            limbs,
-            diameter: Some(json!(diam_true)),
-            sigma: Some(0.01),
-            axis_point: Some("hull_base".into()),
+        let limbs = IndexMap::from([(
+            "single".into(),
+            cylinder_true_limbs(&cam_a, cyl_cx, cyl_cy, rad_true, 2.0, 28.0),
+        )]);
+        sc.cylinders.insert(
+            "booster".into(),
+            CylinderSpec {
+                limbs,
+                diameter: Some(json!(diam_true)),
+                sigma: Some(0.01),
+                axis_point: Some("hull_base".into()),
+            },
+        );
+        sc.measures.push(MeasureSpec {
+            name: Some("span".into()),
+            kind: "distance".into(),
+            a: "g0".into(),
+            b: Some("g1".into()),
+            c: None,
+            truth: Some(18.0),
         });
-        sc.measures.push(MeasureSpec { name: Some("span".into()), kind: "distance".into(), a: "g0".into(), b: Some("g1".into()), c: None, truth: Some(18.0) });
 
         let rep = solve::report(&sc, &szs, &priors, false).unwrap();
         let span_val = rep.json["measures"][0]["value"].as_f64().unwrap();
@@ -862,15 +1065,21 @@ fn floating_circle_warning_names_center_ref_and_clears_when_leveled() {
     let f = focal_from_fov(sz[0], 50.0);
     let cam = Camera::look_at([-10.0, -14.0, 8.0], [3.0, 3.0, 0.5], f, sz[0] / 2.0, sz[1] / 2.0);
 
-    let mut sc = Scene {
-        version: Some(1),
-        click_px: Some(0.4),
-        robust: Some("none".into()),
-        ..Default::default()
-    };
-    sc.views.insert("a".into(), ViewSpec { size: Some(sz), fov_deg: Some(cam.hfov_deg(sz[0])), fov_sigma_deg: Some(0.5), ..Default::default() });
+    let mut sc =
+        Scene { version: Some(1), click_px: Some(0.4), robust: Some("none".into()), ..Default::default() };
+    sc.views.insert(
+        "a".into(),
+        ViewSpec {
+            size: Some(sz),
+            fov_deg: Some(cam.hfov_deg(sz[0])),
+            fov_sigma_deg: Some(0.5),
+            ..Default::default()
+        },
+    );
     let szs = IndexMap::from([("a".into(), sz)]);
-    for (nm, p3) in [("g0", [0.0, 0.0, 0.0]), ("g1", [6.0, 0.0, 0.0]), ("g2", [6.0, 4.0, 0.0]), ("g3", [0.0, 4.0, 0.0])] {
+    for (nm, p3) in
+        [("g0", [0.0, 0.0, 0.0]), ("g1", [6.0, 0.0, 0.0]), ("g2", [6.0, 4.0, 0.0]), ("g3", [0.0, 4.0, 0.0])]
+    {
         sc.points.insert(nm.into(), make_pick_map(&[("a", cam.project(&p3).0)], Some(0.4)));
     }
     let mut rim = vec![];
@@ -879,13 +1088,17 @@ fn floating_circle_warning_names_center_ref_and_clears_when_leveled() {
         let p3 = [3.0 + 1.5 * t.cos(), 7.0 + 1.5 * t.sin(), 0.0];
         rim.push(cam.project(&p3).0);
     }
-    sc.circles.insert("tank".into(), CircleSpec {
-        rim: IndexMap::from([("a".into(), rim)]),
-        diameter: Some(json!(3.0)),
-        sigma: Some(0.02),
-        orientation: None,
-    });
-    sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into()]));
+    sc.circles.insert(
+        "tank".into(),
+        CircleSpec {
+            rim: IndexMap::from([("a".into(), rim)]),
+            diameter: Some(json!(3.0)),
+            sigma: Some(0.02),
+            orientation: None,
+        },
+    );
+    sc.level
+        .insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into()]));
     sc.rects.push(RectSpec {
         name: Some("pad".into()),
         points: ["g0".into(), "g1".into(), "g2".into(), "g3".into()],
@@ -896,7 +1109,12 @@ fn floating_circle_warning_names_center_ref_and_clears_when_leveled() {
     });
 
     let rep_float = solve::report(&sc, &szs, &priors, false).unwrap();
-    let warns_float: Vec<String> = rep_float.json["warnings"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let warns_float: Vec<String> = rep_float.json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
     assert!(
         warns_float.iter().any(|w| w.contains("tank.center") && w.contains("level group")),
         "expected floating-circle warning naming tank.center, got: {:?}",
@@ -905,7 +1123,12 @@ fn floating_circle_warning_names_center_ref_and_clears_when_leveled() {
 
     sc.level.get_mut("ground").unwrap().points_mut().push("tank.center".into());
     let rep_tied = solve::report(&sc, &szs, &priors, false).unwrap();
-    let warns_tied: Vec<String> = rep_tied.json["warnings"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let warns_tied: Vec<String> = rep_tied.json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
     assert!(
         !warns_tied.iter().any(|w| w.contains("circle \"tank\" is tied to nothing")),
         "floating-circle warning should clear after adding tank.center to level, got: {:?}",
@@ -954,33 +1177,99 @@ fn new_constraints_jacobian_matches_central_finite_differences() {
         bay_names.push(bn);
     }
 
-    let mut sc = Scene { version: Some(1), click_px: Some(0.5), robust: Some("none".into()), ..Default::default() };
+    let mut sc =
+        Scene { version: Some(1), click_px: Some(0.5), robust: Some("none".into()), ..Default::default() };
     let mut szs = IndexMap::new();
     for (vn, cam) in &cams {
-        sc.views.insert((*vn).to_string(), ViewSpec { size: Some(sz), fov_deg: Some(cam.hfov_deg(sz[0])), fov_sigma_deg: Some(1.0), k1: Some(json!("auto")), ..Default::default() });
+        sc.views.insert(
+            (*vn).to_string(),
+            ViewSpec {
+                size: Some(sz),
+                fov_deg: Some(cam.hfov_deg(sz[0])),
+                fov_sigma_deg: Some(1.0),
+                k1: Some(json!("auto")),
+                ..Default::default()
+            },
+        );
         szs.insert((*vn).to_string(), sz);
     }
     for (nm, p3) in &pts3 {
         let obs: Vec<(&str, V2)> = cams.iter().map(|(vn, cam)| (*vn, cam.project(p3).0)).collect();
         sc.points.insert(nm.clone(), make_pick_map(&obs, Some(0.5)));
     }
-    sc.level.insert("ground".into(), LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "occ0".into()]));
+    sc.level.insert(
+        "ground".into(),
+        LevelSpec::List(vec!["g0".into(), "g1".into(), "g2".into(), "g3".into(), "occ0".into()]),
+    );
     sc.vertical.push(VerticalSpec::Pair(["occ0".into(), "top1".into()]));
-    sc.bars.push(BarSpec { name: Some("scale".into()), a: "g0".into(), b: "g1".into(), length: json!(8.0), sigma: Some(0.01) });
-    sc.shadows.push(ShadowSpec { top: "top1".into(), tip: "tip1".into(), view: "a".into(), sigma_deg: Some(0.5), group: Some("g1".into()) });
-    sc.shadows.push(ShadowSpec { top: "top2".into(), tip: "tip2".into(), view: "b".into(), sigma_deg: Some(0.5), group: Some("g1".into()) });
-    sc.curves.push(CurveSpec { name: Some("par".into()), kind: "parabola".into(), points: par_names, plane: None, sigma: Some(0.03) });
-    sc.curves.push(CurveSpec { name: Some("cir".into()), kind: "circle".into(), points: cir_names, plane: Some(["g0".into(), "g0".into(), "g1".into()]), sigma: Some(0.03) });
-    sc.curves.push(CurveSpec { name: Some("cat".into()), kind: "catenary".into(), points: cat_names, plane: None, sigma: Some(0.03) });
-    sc.bays.push(BaySpec { name: Some("rack".into()), points: bay_names, indices: Some(vec![0.0, 1.0, 2.5, 4.0, 5.0]), pitch: Some(json!(2.2)), sigma: Some(0.03) });
+    sc.bars.push(BarSpec {
+        name: Some("scale".into()),
+        a: "g0".into(),
+        b: "g1".into(),
+        length: json!(8.0),
+        sigma: Some(0.01),
+    });
+    sc.shadows.push(ShadowSpec {
+        top: "top1".into(),
+        tip: "tip1".into(),
+        view: "a".into(),
+        sigma_deg: Some(0.5),
+        group: Some("g1".into()),
+    });
+    sc.shadows.push(ShadowSpec {
+        top: "top2".into(),
+        tip: "tip2".into(),
+        view: "b".into(),
+        sigma_deg: Some(0.5),
+        group: Some("g1".into()),
+    });
+    sc.curves.push(CurveSpec {
+        name: Some("par".into()),
+        kind: "parabola".into(),
+        points: par_names,
+        plane: None,
+        sigma: Some(0.03),
+    });
+    sc.curves.push(CurveSpec {
+        name: Some("cir".into()),
+        kind: "circle".into(),
+        points: cir_names,
+        plane: Some(["g0".into(), "g0".into(), "g1".into()]),
+        sigma: Some(0.03),
+    });
+    sc.curves.push(CurveSpec {
+        name: Some("cat".into()),
+        kind: "catenary".into(),
+        points: cat_names,
+        plane: None,
+        sigma: Some(0.03),
+    });
+    sc.bays.push(BaySpec {
+        name: Some("rack".into()),
+        points: bay_names,
+        indices: Some(vec![0.0, 1.0, 2.5, 4.0, 5.0]),
+        pitch: Some(json!(2.2)),
+        sigma: Some(0.03),
+    });
     let mut limbs_free = IndexMap::new();
     let mut limbs_tied = IndexMap::new();
     for (vn, cam) in &cams {
         limbs_free.insert((*vn).to_string(), cylinder_true_limbs(cam, 12.0, 2.0, 2.5, 0.5, 10.0));
         limbs_tied.insert((*vn).to_string(), cylinder_true_limbs(cam, 10.0, 8.0, 1.8, 0.5, 10.0));
     }
-    sc.cylinders.insert("cyl_free".into(), CylinderSpec { limbs: limbs_free, diameter: Some(json!(5.0)), sigma: Some(0.02), axis_point: None });
-    sc.cylinders.insert("cyl_tied".into(), CylinderSpec { limbs: limbs_tied, diameter: Some(json!(3.6)), sigma: Some(0.02), axis_point: Some("ax0".into()) });
+    sc.cylinders.insert(
+        "cyl_free".into(),
+        CylinderSpec { limbs: limbs_free, diameter: Some(json!(5.0)), sigma: Some(0.02), axis_point: None },
+    );
+    sc.cylinders.insert(
+        "cyl_tied".into(),
+        CylinderSpec {
+            limbs: limbs_tied,
+            diameter: Some(json!(3.6)),
+            sigma: Some(0.02),
+            axis_point: Some("ax0".into()),
+        },
+    );
 
     let xy = sc.point_pixel("g0", "a").unwrap();
     sc.points["g0"]["a"] = json!({ "xy": xy, "normal": [0.6, 0.8], "sigmaNormalPx": 0.04 });
@@ -1019,7 +1308,14 @@ fn new_constraints_jacobian_matches_central_finite_differences() {
     let r_ref = prob.residuals(&c, &p, None);
     assert_eq!(rows.len(), r_ref.len());
     for (i, (row, &rv)) in rows.iter().zip(&r_ref).enumerate() {
-        assert!((row.res - rv).abs() < 1e-8, "row {i} ({:?} {}): {} vs {}", labels[i].class, labels[i].item, row.res, rv);
+        assert!(
+            (row.res - rv).abs() < 1e-8,
+            "row {i} ({:?} {}): {} vs {}",
+            labels[i].class,
+            labels[i].item,
+            row.res,
+            rv
+        );
     }
     let mut max_err = 0.0f64;
     let mut worst = String::new();
@@ -1039,10 +1335,19 @@ fn new_constraints_jacobian_matches_central_finite_differences() {
             let rel = diff / scale;
             if rel > max_err {
                 max_err = rel;
-                worst = format!("row {i} ({:?} {}) col {k} ({}): ana={ana_d:.8} num={num_d:.8}", labels[i].class, labels[i].item, prob.param_label(&c, k));
+                worst = format!(
+                    "row {i} ({:?} {}) col {k} ({}): ana={ana_d:.8} num={num_d:.8}",
+                    labels[i].class,
+                    labels[i].item,
+                    prob.param_label(&c, k)
+                );
             }
         }
     }
-    println!("New constraint graph Jacobian max rel diff across {}x{}: {max_err:.3e} ({worst})", rows.len(), prob.p);
+    println!(
+        "New constraint graph Jacobian max rel diff across {}x{}: {max_err:.3e} ({worst})",
+        rows.len(),
+        prob.p
+    );
     assert!(max_err < 1e-5, "Jacobian mismatch: {max_err:.3e} at {worst}");
 }

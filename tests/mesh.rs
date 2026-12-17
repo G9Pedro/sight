@@ -57,12 +57,22 @@ fn box_cloud(count: usize, noise: f64, seed: u64) -> Vec<DensePoint> {
     (0..count)
         .map(|_| {
             let pick = rng.unit() * total;
-            let axis = if pick < areas[0] { 0 } else if pick < areas[0] + areas[1] { 1 } else { 2 };
+            let axis = if pick < areas[0] {
+                0
+            } else if pick < areas[0] + areas[1] {
+                1
+            } else {
+                2
+            };
             let sign = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
             let mut p = [0.0; 3];
             let mut n = [0.0; 3];
             for k in 0..3 {
-                p[k] = if k == axis { sign * h[k] + noise * rng.gauss() } else { (2.0 * rng.unit() - 1.0) * h[k] };
+                p[k] = if k == axis {
+                    sign * h[k] + noise * rng.gauss()
+                } else {
+                    (2.0 * rng.unit() - 1.0) * h[k]
+                };
             }
             n[axis] = sign;
             point(box_to_world(p), box_to_world(n), [180, 170, 150])
@@ -104,7 +114,9 @@ fn signed_volume(mesh: &Mesh) -> f64 {
         .iter()
         .map(|t| {
             let [a, b, c] = t.map(|v| mesh.positions[v as usize].map(|x| x as f64));
-            (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+            (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                / 6.0
         })
         .sum()
 }
@@ -121,14 +133,21 @@ fn face_normal(mesh: &Mesh, t: &[u32; 3]) -> [f64; 3] {
 }
 
 fn nearest_vertex(mesh: &Mesh, p: [f32; 3]) -> f64 {
-    mesh.positions.iter().map(|q| (0..3).map(|k| ((q[k] - p[k]) as f64).powi(2)).sum::<f64>()).fold(f64::INFINITY, f64::min).sqrt()
+    mesh.positions
+        .iter()
+        .map(|q| (0..3).map(|k| ((q[k] - p[k]) as f64).powi(2)).sum::<f64>())
+        .fold(f64::INFINITY, f64::min)
+        .sqrt()
 }
 
 fn assert_well_formed(mesh: &Mesh) {
     assert_eq!(mesh.normals.len(), mesh.positions.len());
     assert_eq!(mesh.colors.len(), mesh.positions.len());
     let n = mesh.positions.len() as u32;
-    assert!(mesh.triangles.iter().all(|t| t.iter().all(|&v| v < n) && t[0] != t[1] && t[1] != t[2] && t[0] != t[2]));
+    assert!(mesh
+        .triangles
+        .iter()
+        .all(|t| t.iter().all(|&v| v < n) && t[0] != t[1] && t[1] != t[2] && t[0] != t[2]));
     assert!(mesh.positions.iter().flatten().all(|v| v.is_finite()));
     for nrm in &mesh.normals {
         let l = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
@@ -153,7 +172,11 @@ fn noisy_sphere_becomes_a_closed_outward_mesh() {
     assert_well_formed(&mesh);
     assert_closed(&mesh);
 
-    let errors: Vec<f64> = mesh.positions.iter().map(|p| ((p[0] as f64).powi(2) + (p[1] as f64).powi(2) + (p[2] as f64).powi(2)).sqrt() - 1.0).collect();
+    let errors: Vec<f64> = mesh
+        .positions
+        .iter()
+        .map(|p| ((p[0] as f64).powi(2) + (p[1] as f64).powi(2) + (p[2] as f64).powi(2)).sqrt() - 1.0)
+        .collect();
     let worst = errors.iter().fold(0.0f64, |m, e| m.max(e.abs()));
     let mean = errors.iter().map(|e| e.abs()).sum::<f64>() / errors.len() as f64;
     assert!(worst < 0.6 * h, "worst vertex error {worst} at voxel {h}");
@@ -203,7 +226,9 @@ fn noisy_box_is_closed_and_close_to_the_faces() {
 #[test]
 fn noisy_plane_stays_open_and_faces_its_normals() {
     let mut rng = Rng(3);
-    let cloud: Vec<DensePoint> = (0..40_000).map(|_| point([rng.unit(), rng.unit(), 0.002 * rng.gauss()], [0.0, 0.0, 1.0], [90, 160, 60])).collect();
+    let cloud: Vec<DensePoint> = (0..40_000)
+        .map(|_| point([rng.unit(), rng.unit(), 0.002 * rng.gauss()], [0.0, 0.0, 1.0], [90, 160, 60]))
+        .collect();
     let (mesh, stats) = reconstruct(&cloud, &MeshOptions::default()).unwrap();
     let h = stats.voxel;
     assert_well_formed(&mesh);
@@ -214,12 +239,18 @@ fn noisy_plane_stays_open_and_faces_its_normals() {
     assert!(border > 20, "a sampled square must keep its border, found {border} border edges");
     for p in &mesh.positions {
         assert!((p[2] as f64).abs() < 0.5 * h, "vertex {p:?} off the plane at voxel {h}");
-        assert!((0..2).all(|k| (p[k] as f64) > -2.5 * h && (p[k] as f64) < 1.0 + 2.5 * h), "vertex {p:?} outside the samples");
+        assert!(
+            (0..2).all(|k| (p[k] as f64) > -2.5 * h && (p[k] as f64) < 1.0 + 2.5 * h),
+            "vertex {p:?} outside the samples"
+        );
     }
     let a = area(&mesh);
     assert!(a > 0.9 && a < 1.15, "area {a}");
     assert!(mesh.normals.iter().all(|n| n[2] > 0.95));
-    assert!(mesh.triangles.iter().all(|t| face_normal(&mesh, t)[2] > 0.0), "a face points away from the input normals");
+    assert!(
+        mesh.triangles.iter().all(|t| face_normal(&mesh, t)[2] > 0.0),
+        "a face points away from the input normals"
+    );
     for p in cloud.iter().step_by(400) {
         assert!(nearest_vertex(&mesh, p.xyz) < 1.5 * h);
     }
@@ -231,16 +262,22 @@ fn floaters_are_removed_and_voxel_and_depth_set_the_resolution() {
     let mut rng = Rng(9);
     for _ in 0..200 {
         let n = [0.0, 0.0, 1.0];
-        cloud.push(point([3.0 + 0.05 * rng.unit(), 0.05 * rng.unit(), 0.001 * rng.gauss()], n, [255, 255, 255]));
+        cloud.push(point(
+            [3.0 + 0.05 * rng.unit(), 0.05 * rng.unit(), 0.001 * rng.gauss()],
+            n,
+            [255, 255, 255],
+        ));
     }
     let (mesh, _) = reconstruct(&cloud, &MeshOptions::default()).unwrap();
     assert!(mesh.positions.iter().all(|p| p[0] < 1.5), "the speck survived");
     assert_closed(&mesh);
 
-    let (coarse, stats) = reconstruct(&cloud, &MeshOptions { voxel: Some(0.1), ..Default::default() }).unwrap();
+    let (coarse, stats) =
+        reconstruct(&cloud, &MeshOptions { voxel: Some(0.1), ..Default::default() }).unwrap();
     assert_eq!(stats.voxel, 0.1);
     assert!(coarse.triangles.len() < mesh.triangles.len() / 2);
-    let (by_depth, stats) = reconstruct(&cloud, &MeshOptions { depth: Some(5), ..Default::default() }).unwrap();
+    let (by_depth, stats) =
+        reconstruct(&cloud, &MeshOptions { depth: Some(5), ..Default::default() }).unwrap();
     assert!(stats.voxel > 0.05 && stats.voxel < 0.08, "depth 5 voxel {}", stats.voxel);
     assert!(!by_depth.triangles.is_empty());
 
@@ -257,8 +294,16 @@ fn decimation_reaches_the_target_and_keeps_the_shape() {
     assert!(full.triangles.len() > 4 * target);
     let mut mesh = full.clone();
     decimate(&mut mesh, target);
-    assert!(mesh.triangles.len() <= target + target / 20, "{} triangles for a target of {target}", mesh.triangles.len());
-    assert!(mesh.triangles.len() >= target / 2, "{} triangles for a target of {target}", mesh.triangles.len());
+    assert!(
+        mesh.triangles.len() <= target + target / 20,
+        "{} triangles for a target of {target}",
+        mesh.triangles.len()
+    );
+    assert!(
+        mesh.triangles.len() >= target / 2,
+        "{} triangles for a target of {target}",
+        mesh.triangles.len()
+    );
     assert_well_formed(&mesh);
     assert_closed(&mesh);
     for p in &mesh.positions {
@@ -272,13 +317,15 @@ fn decimation_reaches_the_target_and_keeps_the_shape() {
     }
     assert!(mesh.positions.iter().zip(&mesh.colors).filter(|(p, _)| p[0] > 0.3).all(|(_, c)| c[0] > c[2]));
 
-    let (via_options, stats) = reconstruct(&cloud, &MeshOptions { target_triangles: Some(target), ..Default::default() }).unwrap();
+    let (via_options, stats) =
+        reconstruct(&cloud, &MeshOptions { target_triangles: Some(target), ..Default::default() }).unwrap();
     assert_eq!(stats.decimated_from, Some(full.triangles.len()));
     assert_eq!(stats.triangles, via_options.triangles.len());
     assert!(via_options.triangles.len() <= target + target / 20);
 
     let mut rng = Rng(4);
-    let plane: Vec<DensePoint> = (0..40_000).map(|_| point([rng.unit(), rng.unit(), 0.0], [0.0, 0.0, 1.0], [128; 3])).collect();
+    let plane: Vec<DensePoint> =
+        (0..40_000).map(|_| point([rng.unit(), rng.unit(), 0.0], [0.0, 0.0, 1.0], [128; 3])).collect();
     let (mut sheet, _) = reconstruct(&plane, &MeshOptions::default()).unwrap();
     let before = area(&sheet);
     decimate(&mut sheet, 400);
@@ -300,14 +347,14 @@ fn f32_at(b: &[u8], at: usize) -> f32 {
     f32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-fn parse_glb(bytes: &[u8]) -> (serde_json::Value, Vec<u8>) {
+fn parse_glb(bytes: &[u8]) -> (sight::json::Value, Vec<u8>) {
     assert_eq!(&bytes[0..4], b"glTF");
     assert_eq!(u32_at(bytes, 4), 2);
     assert_eq!(u32_at(bytes, 8) as usize, bytes.len());
     let json_len = u32_at(bytes, 12) as usize;
     assert_eq!(&bytes[16..20], b"JSON");
     assert_eq!(json_len % 4, 0);
-    let json: serde_json::Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+    let json: sight::json::Value = sight::json::from_slice(&bytes[20..20 + json_len]).unwrap();
     let bin_at = 20 + json_len;
     let bin_len = u32_at(bytes, bin_at) as usize;
     assert_eq!(&bytes[bin_at + 4..bin_at + 8], b"BIN\0");
@@ -316,14 +363,22 @@ fn parse_glb(bytes: &[u8]) -> (serde_json::Value, Vec<u8>) {
     (json, bytes[bin_at + 8..].to_vec())
 }
 
-fn accessor<'a>(json: &serde_json::Value, bin: &'a [u8], index: u64, component: u64, kind: &str, width: usize) -> (&'a [u8], usize) {
+fn accessor<'a>(
+    json: &sight::json::Value,
+    bin: &'a [u8],
+    index: u64,
+    component: u64,
+    kind: &str,
+    width: usize,
+) -> (&'a [u8], usize) {
     let a = &json["accessors"][index as usize];
     assert_eq!(a["componentType"].as_u64(), Some(component));
     assert_eq!(a["type"].as_str(), Some(kind));
     let count = a["count"].as_u64().unwrap() as usize;
     let view = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
     assert_eq!(view["buffer"].as_u64(), Some(0));
-    let offset = view["byteOffset"].as_u64().unwrap() as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let offset =
+        view["byteOffset"].as_u64().unwrap() as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
     let length = view["byteLength"].as_u64().unwrap() as usize;
     assert_eq!(offset % 4, 0);
     assert!(count * width <= length && offset + length <= bin.len());
@@ -349,7 +404,8 @@ fn glb_round_trips_through_a_small_parser() {
 
     let (pos, nv) = accessor(&json, &bin, attributes["POSITION"].as_u64().unwrap(), 5126, "VEC3", 12);
     assert_eq!(nv, mesh.positions.len());
-    let positions: Vec<[f32; 3]> = (0..nv).map(|i| std::array::from_fn(|k| f32_at(pos, i * 12 + k * 4))).collect();
+    let positions: Vec<[f32; 3]> =
+        (0..nv).map(|i| std::array::from_fn(|k| f32_at(pos, i * 12 + k * 4))).collect();
     assert_eq!(positions, mesh.positions);
     let bounds = &json["accessors"][attributes["POSITION"].as_u64().unwrap() as usize];
     for k in 0..3 {
@@ -361,7 +417,8 @@ fn glb_round_trips_through_a_small_parser() {
 
     let (nrm, count) = accessor(&json, &bin, attributes["NORMAL"].as_u64().unwrap(), 5126, "VEC3", 12);
     assert_eq!(count, nv);
-    let normals: Vec<[f32; 3]> = (0..nv).map(|i| std::array::from_fn(|k| f32_at(nrm, i * 12 + k * 4))).collect();
+    let normals: Vec<[f32; 3]> =
+        (0..nv).map(|i| std::array::from_fn(|k| f32_at(nrm, i * 12 + k * 4))).collect();
     assert!(normals.iter().flatten().zip(mesh.normals.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5));
 
     let color_index = attributes["COLOR_0"].as_u64().unwrap();
@@ -378,7 +435,8 @@ fn glb_round_trips_through_a_small_parser() {
 
     let (idx, count) = accessor(&json, &bin, primitive["indices"].as_u64().unwrap(), 5125, "SCALAR", 4);
     assert_eq!(count, mesh.triangles.len() * 3);
-    let triangles: Vec<[u32; 3]> = (0..count / 3).map(|i| std::array::from_fn(|k| u32_at(idx, (i * 3 + k) * 4))).collect();
+    let triangles: Vec<[u32; 3]> =
+        (0..count / 3).map(|i| std::array::from_fn(|k| u32_at(idx, (i * 3 + k) * 4))).collect();
     assert_eq!(triangles, mesh.triangles);
     assert_eq!(json["materials"][primitive["material"].as_u64().unwrap() as usize]["doubleSided"], true);
 }
@@ -395,9 +453,25 @@ fn parse_ply_mesh(bytes: &[u8]) -> Mesh {
     let lines: Vec<&str> = header.lines().collect();
     assert_eq!(lines[0], "ply");
     assert_eq!(lines[1], "format binary_little_endian 1.0");
-    let count = |element: &str| -> usize { lines.iter().find_map(|l| l.strip_prefix(&format!("element {element} "))).unwrap().parse().unwrap() };
+    let count = |element: &str| -> usize {
+        lines.iter().find_map(|l| l.strip_prefix(&format!("element {element} "))).unwrap().parse().unwrap()
+    };
     let properties: Vec<&str> = lines.iter().filter(|l| l.starts_with("property ")).copied().collect();
-    assert_eq!(properties, ["property float x", "property float y", "property float z", "property float nx", "property float ny", "property float nz", "property uchar red", "property uchar green", "property uchar blue", "property list uchar int vertex_indices"]);
+    assert_eq!(
+        properties,
+        [
+            "property float x",
+            "property float y",
+            "property float z",
+            "property float nx",
+            "property float ny",
+            "property float nz",
+            "property uchar red",
+            "property uchar green",
+            "property uchar blue",
+            "property list uchar int vertex_indices"
+        ]
+    );
     let (nv, nf) = (count("vertex"), count("face"));
     let body = &bytes[end..];
     assert_eq!(body.len(), nv * 27 + nf * 13);
@@ -428,7 +502,12 @@ fn ply_stl_and_obj_exports_hold_the_mesh() {
     assert_eq!(back.positions, mesh.positions);
     assert_eq!(back.colors, mesh.colors);
     assert_eq!(back.triangles, mesh.triangles);
-    assert!(back.normals.iter().flatten().zip(mesh.normals.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5));
+    assert!(back
+        .normals
+        .iter()
+        .flatten()
+        .zip(mesh.normals.iter().flatten())
+        .all(|(a, b)| (a - b).abs() < 1e-5));
     let cloud = parse_ply(&bytes).unwrap();
     assert_eq!(cloud.faces, mesh.triangles);
     assert_eq!(cloud.points.len(), mesh.positions.len());
@@ -465,7 +544,7 @@ fn mesh_command_reads_a_cloud_and_writes_the_requested_format() {
     let cloud = dir.join("cloud.ply");
     write_ply(&cloud, &sphere_cloud(30_000, 0.003, 17), &[]).unwrap();
     let out = dir.join("mesh.glb");
-    let mut flags: indexmap::IndexMap<String, Option<String>> = indexmap::IndexMap::new();
+    let mut flags: sight::json::IndexMap<String, Option<String>> = sight::json::IndexMap::new();
     flags.insert("out".into(), Some(out.to_string_lossy().into_owned()));
     flags.insert("target-tris".into(), Some("1500".into()));
     let report = sight::mesh::run_cli(cloud.to_str().unwrap(), &flags).unwrap();
@@ -487,8 +566,15 @@ fn mesh_command_reads_a_cloud_and_writes_the_requested_format() {
 
 #[test]
 fn auto_result_mesh_entry_is_additive() {
-    let entry = AutoMesh { path: "mesh.glb".into(), kind: "surface mesh".into(), vertices: 10, triangles: 20 };
-    assert_eq!(serde_json::to_value(&entry).unwrap(), serde_json::json!({ "path": "mesh.glb", "kind": "surface mesh", "vertices": 10, "triangles": 20 }));
+    let entry =
+        AutoMesh { path: "mesh.glb".into(), kind: "surface mesh".into(), vertices: 10, triangles: 20 };
+    assert_eq!(
+        sight::json::to_value(&entry).unwrap(),
+        sight::json::json!({ "path": "mesh.glb", "kind": "surface mesh", "vertices": 10, "triangles": 20 })
+    );
     let result = sight::auto_types::AutoResult::default();
-    assert!(serde_json::to_value(&result).unwrap().get("mesh").is_none(), "no mesh key unless --mesh produced one");
+    assert!(
+        sight::json::to_value(&result).unwrap().get("mesh").is_none(),
+        "no mesh key unless --mesh produced one"
+    );
 }

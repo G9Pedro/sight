@@ -2,7 +2,8 @@ use crate::auto_types::{FrameKind, IngestedPacket, SparseModel};
 use crate::geom::{add, dist2, dot, mul3, mv3, norm, sub, tr3, M3, V2, V3};
 use crate::linalg::solve_small;
 use crate::measure::{
-    architectural_up, basis, calipers, convex_hull, median, planes, quantile, rig_up, sample, tolerance, Plane, UP,
+    architectural_up, basis, calipers, convex_hull, median, planes, quantile, rig_up, sample, tolerance,
+    Plane, UP,
 };
 
 fn grade(fitted: &[Plane], up: &V3, points: &[V3]) -> (f64, Option<usize>) {
@@ -15,9 +16,7 @@ fn grade(fitted: &[Plane], up: &V3, points: &[V3]) -> (f64, Option<usize>) {
         .enumerate()
         .filter(|(_, p)| dot(&p.normal, up).abs() > 0.96 && dot(&p.center, up) <= low + 0.12 * range)
         .min_by(|(_, a), (_, b)| dot(&a.center, up).total_cmp(&dot(&b.center, up)));
-    plane
-        .map(|(i, p)| (dot(&p.center, up), Some(i)))
-        .unwrap_or((quantile(&z, 0.001), None))
+    plane.map(|(i, p)| (dot(&p.center, up), Some(i))).unwrap_or((quantile(&z, 0.001), None))
 }
 
 #[derive(Clone, Copy)]
@@ -62,19 +61,20 @@ fn combine(factors: &[Factor]) -> Option<Factor> {
         .filter(|f| (f.scale - center).abs() <= 4. * f.sigma.max(center * 1e-7) + 0.08 * center)
         .map(|f| ((f.scale - scale) / f.sigma.max(center * 1e-7)).powi(2))
         .sum();
-    Some(Factor {
-        scale,
-        sigma: (chi / (sources as f64 - 1.).max(1.)).max(1.).sqrt() / total.sqrt(),
-    })
+    Some(Factor { scale, sigma: (chi / (sources as f64 - 1.).max(1.)).max(1.).sqrt() / total.sqrt() })
 }
 
 fn indices(kind: &str) -> Vec<usize> {
-    kind.split(|c: char| !c.is_ascii_digit())
-        .filter_map(|s| s.parse().ok())
-        .collect()
+    kind.split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse().ok()).collect()
 }
 
-fn hint_factors(packet: &IngestedPacket, model: &SparseModel, pts: &[V3], up: &V3, fitted: &[Plane]) -> Vec<Factor> {
+fn hint_factors(
+    packet: &IngestedPacket,
+    model: &SparseModel,
+    pts: &[V3],
+    up: &V3,
+    fitted: &[Plane],
+) -> Vec<Factor> {
     let mut factors = Vec::new();
     let (u, v) = basis(up);
     let mut envelope = None;
@@ -82,10 +82,8 @@ fn hint_factors(packet: &IngestedPacket, model: &SparseModel, pts: &[V3], up: &V
     for hint in &packet.scale_hints {
         let kind = hint.kind.trim().to_ascii_lowercase().replace(['_', ' '], "-");
         let ids = indices(&kind);
-        let units = if matches!(
-            kind.as_str(),
-            "scale" | "meters-per-unit" | "metres-per-unit" | "m-per-unit"
-        ) || kind.ends_with("-meters-per-unit")
+        let units = if matches!(kind.as_str(), "scale" | "meters-per-unit" | "metres-per-unit" | "m-per-unit")
+            || kind.ends_with("-meters-per-unit")
             || kind.ends_with("-metres-per-unit")
         {
             Some(1.)
@@ -137,19 +135,12 @@ fn hint_factors(packet: &IngestedPacket, model: &SparseModel, pts: &[V3], up: &V
             let mut z: Vec<_> = pts.iter().map(|p| dot(p, up)).collect();
             z.sort_unstable_by(f64::total_cmp);
             Some(quantile(&z, 0.999) - quantile(&z, 0.001))
-        } else if matches!(
-            kind.as_str(),
-            "longest-horizontal-span" | "minimum-horizontal-width" | "diameter"
-        ) {
-            let bounds = envelope
-                .get_or_insert_with(|| calipers(&convex_hull(pts.iter().map(|p| [dot(p, &u), dot(p, &v)]).collect())));
-            bounds.map(|(span, width)| {
-                if kind == "minimum-horizontal-width" {
-                    width
-                } else {
-                    span
-                }
-            })
+        } else if matches!(kind.as_str(), "longest-horizontal-span" | "minimum-horizontal-width" | "diameter")
+        {
+            let bounds = envelope.get_or_insert_with(|| {
+                calipers(&convex_hull(pts.iter().map(|p| [dot(p, &u), dot(p, &v)]).collect()))
+            });
+            bounds.map(|(span, width)| if kind == "minimum-horizontal-width" { width } else { span })
         } else {
             None
         };
@@ -177,19 +168,12 @@ fn enu(point: V2, origin: V2) -> V2 {
         let (slat, clat) = coordinate[1].to_radians().sin_cos();
         let (slon, clon) = coordinate[0].to_radians().sin_cos();
         let radius = 6378137. / (1. - eccentricity_squared * slat * slat).sqrt();
-        [
-            radius * clat * clon,
-            radius * clat * slon,
-            radius * (1. - eccentricity_squared) * slat,
-        ]
+        [radius * clat * clon, radius * clat * slon, radius * (1. - eccentricity_squared) * slat]
     };
     let delta = sub(&ecef(point), &ecef(origin));
     let (slat, clat) = origin[1].to_radians().sin_cos();
     let (slon, clon) = origin[0].to_radians().sin_cos();
-    [
-        dot(&delta, &[-slon, clon, 0.]),
-        dot(&delta, &[-slat * clon, -slat * slon, clat]),
-    ]
+    [dot(&delta, &[-slon, clon, 0.]), dot(&delta, &[-slat * clon, -slat * slon, clat])]
 }
 
 #[derive(Clone, Copy)]
@@ -197,10 +181,7 @@ struct Segment(V2, V2);
 
 impl Segment {
     fn at(self, t: f64) -> V2 {
-        [
-            self.0[0] + (self.1[0] - self.0[0]) * t,
-            self.0[1] + (self.1[1] - self.0[1]) * t,
-        ]
+        [self.0[0] + (self.1[0] - self.0[0]) * t, self.0[1] + (self.1[1] - self.0[1]) * t]
     }
     fn length(self) -> f64 {
         dist2(&self.0, &self.1)
@@ -226,10 +207,7 @@ impl Map {
         self.a.hypot(self.b)
     }
     fn point(self, p: V2) -> V2 {
-        [
-            self.a * p[0] - self.b * p[1] + self.t[0],
-            self.b * p[0] + self.a * p[1] + self.t[1],
-        ]
+        [self.a * p[0] - self.b * p[1] + self.t[0], self.b * p[0] + self.a * p[1] + self.t[1]]
     }
     fn inverse_point(self, p: V2) -> V2 {
         let x = p[0] - self.t[0];
@@ -243,11 +221,7 @@ impl Map {
         let d = x * x + y * y;
         let ex = t.1[0] - t.0[0];
         let ey = t.1[1] - t.0[1];
-        let mut m = Self {
-            a: (x * ex + y * ey) / d,
-            b: (x * ey - y * ex) / d,
-            t: [0.; 2],
-        };
+        let mut m = Self { a: (x * ex + y * ey) / d, b: (x * ey - y * ex) / d, t: [0.; 2] };
         let p = m.point(s.0);
         m.t = [t.0[0] - p[0], t.0[1] - p[1]];
         m
@@ -260,31 +234,21 @@ fn wall_segments(fitted: &[Plane], up: &V3, u: &V3, v: &V3) -> Vec<Segment> {
         .filter(|p| dot(&p.normal, up).abs() < 0.1)
         .filter_map(|plane| {
             let direction = crate::geom::unit(&crate::geom::cross(up, &plane.normal));
-            let mut distances: Vec<_> = plane
-                .points
-                .iter()
-                .map(|p| dot(&sub(p, &plane.center), &direction))
-                .collect();
+            let mut distances: Vec<_> =
+                plane.points.iter().map(|p| dot(&sub(p, &plane.center), &direction)).collect();
             distances.sort_unstable_by(f64::total_cmp);
             let endpoint = |d| {
                 let p = add(&plane.center, &direction, d);
                 [dot(&p, u), dot(&p, v)]
             };
-            let seg = Segment(
-                endpoint(quantile(&distances, 0.02)),
-                endpoint(quantile(&distances, 0.98)),
-            );
+            let seg = Segment(endpoint(quantile(&distances, 0.02)), endpoint(quantile(&distances, 0.98)));
             (seg.length() > 1e-9).then_some(seg)
         })
         .collect()
 }
 
-fn nearest(p: V2, edges: &[Segment]) -> (Segment, f64) {
-    edges
-        .iter()
-        .map(|e| (*e, e.squared_distance(p)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap()
+fn nearest(p: V2, edges: &[Segment]) -> Option<(Segment, f64)> {
+    edges.iter().map(|e| (*e, e.squared_distance(p))).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 fn score(map: Map, walls: &[Segment], edges: &[Segment], size: f64) -> f64 {
@@ -292,12 +256,13 @@ fn score(map: Map, walls: &[Segment], edges: &[Segment], size: f64) -> f64 {
     let mut reverse = 0.;
     for s in walls {
         for t in [0.08, 0.5, 0.92] {
-            forward += nearest(map.point(s.at(t)), edges).1 * s.length();
+            forward += nearest(map.point(s.at(t)), edges).map_or(f64::INFINITY, |(_, d)| d) * s.length();
         }
     }
     for s in edges {
         for t in [0.15, 0.5, 0.85] {
-            reverse += nearest(map.inverse_point(s.at(t)), walls).1 * s.length();
+            reverse +=
+                nearest(map.inverse_point(s.at(t)), walls).map_or(f64::INFINITY, |(_, d)| d) * s.length();
         }
     }
     let source_length: f64 = walls.iter().map(|s| s.length()).sum();
@@ -312,7 +277,7 @@ fn refine(mut map: Map, walls: &[Segment], edges: &[Segment]) -> Map {
         for wall in walls {
             for t in [0.12, 0.35, 0.65, 0.88] {
                 let p = wall.at(t);
-                let (e, _) = nearest(map.point(p), edges);
+                let Some((e, _)) = nearest(map.point(p), edges) else { return map };
                 let l = e.length();
                 let n = [(e.1[1] - e.0[1]) / l, (e.0[0] - e.1[0]) / l];
                 let j = [n[0] * p[0] + n[1] * p[1], n[1] * p[0] - n[0] * p[1], n[0], n[1]];
@@ -326,11 +291,7 @@ fn refine(mut map: Map, walls: &[Segment], edges: &[Segment]) -> Map {
             }
         }
         let Some(x) = solve_small(&h, &rhs) else { break };
-        let next = Map {
-            a: x[0],
-            b: x[1],
-            t: [x[2], x[3]],
-        };
+        let next = Map { a: x[0], b: x[1], t: [x[2], x[3]] };
         if !(0.75..1.25).contains(&(next.scale() / map.scale())) {
             break;
         }
@@ -395,7 +356,9 @@ fn match_footprint(packet: &IngestedPacket, walls: &[Segment], hint: Option<Fact
         for (_, initial) in candidates.into_iter().take(4) {
             let map = refine(initial, walls, &edges);
             let loss = score(map, walls, &edges, size);
-            if loss < 0.018 && hint.is_none_or(|f| (map.scale() - f.scale).abs() <= 0.04 * f.scale + 3. * f.sigma) {
+            if loss < 0.018
+                && hint.is_none_or(|f| (map.scale() - f.scale).abs() <= 0.04 * f.scale + 3. * f.sigma)
+            {
                 matches.push((loss, map));
             }
         }
@@ -416,66 +379,39 @@ fn match_footprint(packet: &IngestedPacket, walls: &[Segment], hint: Option<Fact
 const SCALE_SIGMA_NOTE: &str = "Relative standard deviation of the fused metric scale = ";
 
 pub(crate) fn relative_scale_sigma(model: &SparseModel) -> Option<f64> {
-    model
-        .notes
-        .iter()
-        .rev()
-        .find_map(|note| note.strip_prefix(SCALE_SIGMA_NOTE)?.parse::<f64>().ok())
+    model.notes.iter().rev().find_map(|note| note.strip_prefix(SCALE_SIGMA_NOTE)?.parse::<f64>().ok())
 }
-pub fn fuse_multimodal(packet: &IngestedPacket, model: &mut SparseModel) -> Result<(), String> {
+pub fn fuse_multimodal(packet: &IngestedPacket, model: &mut SparseModel) -> crate::error::Result<()> {
     if model.frame == FrameKind::Reference
         || relative_scale_sigma(model).is_some()
-        || (packet.footprints.is_empty() && (model.frame == FrameKind::Local || packet.scale_hints.is_empty()))
+        || (packet.footprints.is_empty()
+            && (model.frame == FrameKind::Local || packet.scale_hints.is_empty()))
     {
         return Ok(());
     }
-    let all: Vec<_> = model
-        .tracks
-        .iter()
-        .map(|t| t.xyz)
-        .filter(|p| p.iter().all(|x| x.is_finite()))
-        .collect();
+    let all: Vec<_> =
+        model.tracks.iter().map(|t| t.xyz).filter(|p| p.iter().all(|x| x.is_finite())).collect();
     let pts = sample(&all, 3072);
-    let sigma = median(
-        model
-            .tracks
-            .iter()
-            .map(|t| ((t.cov[0] + t.cov[4] + t.cov[8]) / 3.).max(0.).sqrt())
-            .collect(),
-    );
+    let sigma =
+        median(model.tracks.iter().map(|t| ((t.cov[0] + t.cov[4] + t.cov[8]) / 3.).max(0.).sqrt()).collect());
     let fitted = planes(&pts, tolerance(&pts, sigma));
     let metric = model.frame == FrameKind::Local;
-    let Some(up) = (if metric {
-        Some(UP)
-    } else {
-        architectural_up(&fitted, rig_up(model))
-    }) else {
+    let Some(up) = (if metric { Some(UP) } else { architectural_up(&fitted, rig_up(model)) }) else {
         return Ok(());
     };
     let (u, v) = basis(&up);
     let mut factors = hint_factors(packet, model, &all, &up, &fitted);
     let walls = wall_segments(&fitted, &up, &u, &v);
     let metric_constraint = Factor { scale: 1., sigma: 0. };
-    let prior = if metric {
-        Some(metric_constraint)
-    } else {
-        combine(&factors)
-    };
+    let prior = if metric { Some(metric_constraint) } else { combine(&factors) };
     let outline = match_footprint(packet, &walls, prior);
     if metric && outline.is_none() {
         return Ok(());
     }
     if let Some((map, loss)) = outline {
-        factors.push(Factor {
-            scale: map.scale(),
-            sigma: map.scale() * loss.max(1e-7),
-        });
+        factors.push(Factor { scale: map.scale(), sigma: map.scale() * loss.max(1e-7) });
     }
-    let Some(factor) = (if metric {
-        Some(metric_constraint)
-    } else {
-        combine(&factors)
-    }) else {
+    let Some(factor) = (if metric { Some(metric_constraint) } else { combine(&factors) }) else {
         return Ok(());
     };
     let scale = factor.scale;
@@ -502,9 +438,7 @@ pub fn fuse_multimodal(packet: &IngestedPacket, model: &mut SparseModel) -> Resu
     offset[2] = -scale * level;
     let east = add(&u.map(|x| c * x), &v, -s);
     let north = add(&u.map(|x| s * x), &v, c);
-    let rot: M3 = [
-        east[0], east[1], east[2], north[0], north[1], north[2], up[0], up[1], up[2],
-    ];
+    let rot: M3 = [east[0], east[1], east[2], north[0], north[1], north[2], up[0], up[1], up[2]];
     let rt = tr3(&rot);
     let transform = |p: &V3| add(&offset, &mv3(&rot, p), scale);
     let covariance = |cov: &M3| mul3(&mul3(&rot, cov), &rt).map(|x| x * scale * scale);
@@ -524,11 +458,7 @@ pub fn fuse_multimodal(packet: &IngestedPacket, model: &mut SparseModel) -> Resu
     } else {
         "packet scale hints; horizontal heading is arbitrary"
     };
-    let datum = if ground.is_some() {
-        "fitted grade plane"
-    } else {
-        "lower observed height"
-    };
+    let datum = if ground.is_some() { "fitted grade plane" } else { "lower observed height" };
     model.notes.push(format!(
         "Metric local Z-up frame from {source}; scale {scale:.9} m/unit, {} fitted planes, vertical origin at {datum}.",
         fitted.len()

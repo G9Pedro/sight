@@ -1,0 +1,11 @@
+{
+  "unchanged": true,
+  "complete": true,
+  "faster": true,
+  "jpeg": false,
+  "png": true,
+  "timestamps": false,
+  "formats": false,
+  "videoTruth": false,
+  "calibration": true
+}

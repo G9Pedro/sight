@@ -25,8 +25,19 @@ fn main() {
     let bytes = std::fs::read(&args[0]).expect("read input");
     let end = bytes.windows(11).position(|w| w == b"end_header\n").expect("ply header") + 11;
     let header = String::from_utf8_lossy(&bytes[..end]).into_owned();
-    assert!(header.contains("property float nz") && header.contains("property uchar blue") && !header.contains("double"), "expects the engine's x y z nx ny nz rgb layout");
-    let n: usize = header.lines().find_map(|l| l.strip_prefix("element vertex ")).expect("vertex count").trim().parse().unwrap();
+    assert!(
+        header.contains("property float nz")
+            && header.contains("property uchar blue")
+            && !header.contains("double"),
+        "expects the engine's x y z nx ny nz rgb layout"
+    );
+    let n: usize = header
+        .lines()
+        .find_map(|l| l.strip_prefix("element vertex "))
+        .expect("vertex count")
+        .trim()
+        .parse()
+        .unwrap();
     let recs = &bytes[end..end + n * 27];
     let f = |r: &[u8], i: usize| f32::from_le_bytes([r[i * 4], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3]]);
     let mut axes: [Vec<f32>; 3] = [vec![], vec![], vec![]];
@@ -58,7 +69,8 @@ fn main() {
             nrm = [0.0, 0.0, 1.0];
         }
         let h = if nrm[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-        let mut t = [nrm[1] * h[2] - nrm[2] * h[1], nrm[2] * h[0] - nrm[0] * h[2], nrm[0] * h[1] - nrm[1] * h[0]];
+        let mut t =
+            [nrm[1] * h[2] - nrm[2] * h[1], nrm[2] * h[0] - nrm[0] * h[2], nrm[0] * h[1] - nrm[1] * h[0]];
         let tl = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
         t = [t[0] / tl, t[1] / tl, t[2] / tl];
         let b = [nrm[1] * t[2] - nrm[2] * t[1], nrm[2] * t[0] - nrm[0] * t[2], nrm[0] * t[1] - nrm[1] * t[0]];
@@ -66,7 +78,8 @@ fn main() {
             let (u, v, w) = (rng.gauss() * sigma, rng.gauss() * sigma, rng.gauss() * sigma * 0.08);
             let mut rec = [0u8; 27];
             for a in 0..3 {
-                rec[a * 4..a * 4 + 4].copy_from_slice(&(p[a] + t[a] * u + b[a] * v + nrm[a] * w).to_le_bytes());
+                rec[a * 4..a * 4 + 4]
+                    .copy_from_slice(&(p[a] + t[a] * u + b[a] * v + nrm[a] * w).to_le_bytes());
             }
             rec[12..24].copy_from_slice(&r[12..24]);
             let shade = rng.gauss() * 6.0;
@@ -77,5 +90,10 @@ fn main() {
         }
     }
     out.flush().unwrap();
-    println!("{{\"ok\":true,\"synthetic\":true,\"points\":{},\"meanSpacing\":{},\"jitterSigma\":{}}}", n * factor, spacing, sigma);
+    println!(
+        "{{\"ok\":true,\"synthetic\":true,\"points\":{},\"meanSpacing\":{},\"jitterSigma\":{}}}",
+        n * factor,
+        spacing,
+        sigma
+    );
 }

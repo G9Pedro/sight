@@ -1,0 +1,11 @@
+policy Sight
+input unchanged, complete, faster, jpeg, png, timestamps, formats, videoTruth, calibration
+let evidence = unchanged && complete
+let accuracy = jpeg && png && videoTruth
+let coverage = timestamps && formats && calibration
+allow ship = evidence && faster && accuracy && coverage
+assert speedAloneCannotPass = !ship || (jpeg && png && timestamps && formats && videoTruth)
+assert staleResultsBlocked = !ship || (unchanged && complete)
+assert requireGain = !ship || faster
+assert requireCalibration = !ship || calibration
+end

@@ -35,7 +35,7 @@ def rig():
     return poses
 
 
-def render(packet, truth, seed, degraded):
+def render(packet, truth, seed, degraded, focals=None, row_rotations=None):
     frames = packet / "frames"
     frames.mkdir(parents=True)
     rng = np.random.default_rng(seed)
@@ -49,7 +49,11 @@ def render(packet, truth, seed, degraded):
     y, x = np.mgrid[:H, :W]
     rays = np.stack([(x - (W-1)/2)/F, (y - (H-1)/2)/F, np.ones_like(x)], axis=-1)
     for i, (center, rotation) in truth.items():
-        direction = rays @ rotation.T
+        if focals is not None:
+            f = focals[i]
+            rays = np.stack([(x - (W-1)/2)/f, (y - (H-1)/2)/f, np.ones_like(x)], axis=-1)
+        local = rays if row_rotations is None else np.einsum("yij,yxj->yxi", row_rotations, rays)
+        direction = local @ rotation.T
         image = np.full((H, W), 32.0)
         for j in sorted(range(len(PANELS)), key=lambda k: -PANELS[k][1]):
             cx, z = PANELS[j]
@@ -74,10 +78,18 @@ def render(packet, truth, seed, degraded):
 def reconstruct(exe, packet, out, quality):
     subprocess.run([exe, "auto", "--input", packet, "--out", out, "--quality", quality],
                    check=True, timeout=1800, stdout=subprocess.DEVNULL)
+    return read_reconstruction(out, expected_quality=quality)
+
+
+def read_reconstruction(out, camera_id=int, *, expected_quality=None):
     result = json.loads((out / "result.json").read_text())
     if result.get("frame") != "local" or result.get("runtime", {}).get("geometrySource") != "stereo":
         raise ValueError(f"Expected metric stereo output: {result.get('reason', result.get('warnings'))}")
-    poses = {int(p["id"]): (np.array(p["center"]), Rotation.from_quat(p["qxyzw"]).as_matrix())
+    # Legacy binaries predate the quality selector and only support standard.
+    actual_quality = result["runtime"].get("denseQuality", "standard")
+    if expected_quality is not None and actual_quality != expected_quality:
+        raise ValueError(f"Requested {expected_quality} quality, got {actual_quality}")
+    poses = {camera_id(p["id"]): (np.array(p["center"]), Rotation.from_quat(p["qxyzw"]).as_matrix())
              for p in result["cameras"]}
     raw = (out / result["geometry"]["path"]).read_bytes()
     header, body = raw.split(b"end_header\n", 1)

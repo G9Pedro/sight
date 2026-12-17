@@ -1,7 +1,6 @@
-
 use crate::auto_types::{DenseCloud, DensePoint};
-use rayon::prelude::*;
-use serde_json::{json, Value};
+use crate::json::{json, Value};
+use crate::scheduler::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,7 +28,15 @@ pub struct MeshOptions {
 
 impl Default for MeshOptions {
     fn default() -> MeshOptions {
-        MeshOptions { voxel: None, depth: None, points_per_voxel: 6.0, levels: 4, min_density: 2.0, min_component: 300, target_triangles: None }
+        MeshOptions {
+            voxel: None,
+            depth: None,
+            points_per_voxel: 6.0,
+            levels: 4,
+            min_density: 2.0,
+            min_component: 300,
+            target_triangles: None,
+        }
     }
 }
 
@@ -132,7 +139,10 @@ fn robust_box(points: &[DensePoint], valid: &[u32]) -> ([f64; 3], [f64; 3]) {
 
 fn voxel_occupancy(rel: &[[f32; 3]], h: f64, q: f64) -> f64 {
     let inv = 1.0 / h;
-    let mut keys: Vec<u64> = rel.par_iter().map(|p| pack((p[0] as f64 * inv) as i32, (p[1] as f64 * inv) as i32, (p[2] as f64 * inv) as i32)).collect();
+    let mut keys: Vec<u64> = rel
+        .par_iter()
+        .map(|p| pack((p[0] as f64 * inv) as i32, (p[1] as f64 * inv) as i32, (p[2] as f64 * inv) as i32))
+        .collect();
     keys.par_sort_unstable();
     let mut runs: Vec<u32> = vec![];
     let mut start = 0;
@@ -174,7 +184,13 @@ fn aggregate(samples: &[Splat], cell: f32) -> Vec<Splat> {
         .map(|(i, s)| {
             let a = (0..3).fold(0, |a, k| if s.n[k].abs() > s.n[a].abs() { k } else { a });
             let facing = (2 * a + (s.n[a] < 0.0) as usize) as u64;
-            ((facing << 60) | (((s.p[2] * inv) as u64) << 40) | (((s.p[1] * inv) as u64) << 20) | (s.p[0] * inv) as u64, i as u32)
+            (
+                (facing << 60)
+                    | (((s.p[2] * inv) as u64) << 40)
+                    | (((s.p[1] * inv) as u64) << 20)
+                    | (s.p[0] * inv) as u64,
+                i as u32,
+            )
         })
         .collect();
     order.par_sort_unstable();
@@ -200,10 +216,15 @@ fn aggregate(samples: &[Splat], cell: f32) -> Vec<Splat> {
                 }
             }
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if !(w > 0.0) || !(l > 0.0) {
+            if (w.is_nan() || w <= 0.0) || (l.is_nan() || l <= 0.0) {
                 return None;
             }
-            Some(Splat { p: std::array::from_fn(|k| (p[k] / w) as f32), n: std::array::from_fn(|k| (n[k] / l) as f32), w: w as f32, rgb: std::array::from_fn(|k| (c[k] / w).round() as u8) })
+            Some(Splat {
+                p: std::array::from_fn(|k| (p[k] / w) as f32),
+                n: std::array::from_fn(|k| (n[k] / l) as f32),
+                w: w as f32,
+                rgb: std::array::from_fn(|k| (c[k] / w).round() as u8),
+            })
         })
         .collect()
 }
@@ -223,7 +244,18 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Scratch {
-        Scratch { w: vec![0.0; G * G * G], d: vec![0.0; G * G * G], cw: vec![0.0; G * G * G], col: vec![[0.0; 3]; G * G * G], off: vec![[0.0; 3]; G * G * G], cell: vec![-1; C * C * C], vpos: vec![], vnrm: vec![], vrgb: vec![], vsup: vec![] }
+        Scratch {
+            w: vec![0.0; G * G * G],
+            d: vec![0.0; G * G * G],
+            cw: vec![0.0; G * G * G],
+            col: vec![[0.0; 3]; G * G * G],
+            off: vec![[0.0; 3]; G * G * G],
+            cell: vec![-1; C * C * C],
+            vpos: vec![],
+            vnrm: vec![],
+            vrgb: vec![],
+            vsup: vec![],
+        }
     }
     fn clear(&mut self) {
         self.w.fill(0.0);
@@ -260,7 +292,8 @@ impl Runs {
     }
 }
 
-const CELL_EDGES: [(usize, usize); 12] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+const CELL_EDGES: [(usize, usize); 12] =
+    [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
 
 fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
@@ -273,7 +306,9 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
     for dz in -1..=1 {
         for dy in -1..=1 {
             for dx in -1..=1 {
-                let Some((a, b)) = runs.find(pack(block[0] + dx, block[1] + dy, block[2] + dz)) else { continue };
+                let Some((a, b)) = runs.find(pack(block[0] + dx, block[1] + dy, block[2] + dz)) else {
+                    continue;
+                };
                 for sp in &splats[a..b] {
                     let q = [sp.p[0] - org[0], sp.p[1] - org[1], sp.p[2] - org[2]];
                     let c = [q[0].floor() as i32, q[1].floor() as i32, q[2].floor() as i32];
@@ -328,7 +363,8 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
     s.vnrm.clear();
     s.vrgb.clear();
     s.vsup.clear();
-    let corner_offsets: [usize; 8] = std::array::from_fn(|k| (k & 1) + ((k >> 1) & 1) * G + ((k >> 2) & 1) * G * G);
+    let corner_offsets: [usize; 8] =
+        std::array::from_fn(|k| (k & 1) + ((k >> 1) & 1) * G + ((k >> 2) & 1) * G * G);
     for cz in 0..C {
         for cy in 0..C {
             for cx in 0..C {
@@ -374,15 +410,19 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
                     n += 1.0;
                 }
                 let local = [cx as f32 - 1.0, cy as f32 - 1.0, cz as f32 - 1.0];
-                let g = [f[1] - f[0] + f[3] - f[2] + f[5] - f[4] + f[7] - f[6], f[2] - f[0] + f[3] - f[1] + f[6] - f[4] + f[7] - f[5], f[4] - f[0] + f[5] - f[1] + f[6] - f[2] + f[7] - f[3]];
+                let g = [
+                    f[1] - f[0] + f[3] - f[2] + f[5] - f[4] + f[7] - f[6],
+                    f[2] - f[0] + f[3] - f[1] + f[6] - f[4] + f[7] - f[5],
+                    f[4] - f[0] + f[5] - f[1] + f[6] - f[2] + f[7] - f[3],
+                ];
                 let gl = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
                 let normal = if gl > 0.0 { [g[0] / gl, g[1] / gl, g[2] / gl] } else { [0.0, 0.0, 1.0] };
                 s.vnrm.push(normal);
                 let mut lean = [-pos[0] / n, -pos[1] / n, -pos[2] / n];
                 for (k, &o) in corner_offsets.iter().enumerate() {
                     let w = s.w[base + o];
-                    for a in 0..3 {
-                        lean[a] += (((k >> a) & 1) as f32 + s.off[base + o][a] / w) / 8.0;
+                    for (a, component) in lean.iter_mut().enumerate() {
+                        *component += (((k >> a) & 1) as f32 + s.off[base + o][a] / w) / 8.0;
                     }
                 }
                 let along = lean[0] * normal[0] + lean[1] * normal[1] + lean[2] * normal[2];
@@ -391,8 +431,16 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
                     support = 0.0;
                 }
                 s.cell[ci] = s.vpos.len() as i32;
-                s.vpos.push([org[0] + local[0] + pos[0] / n, org[1] + local[1] + pos[1] / n, org[2] + local[2] + pos[2] / n]);
-                s.vrgb.push([(rgb[0] / n).round().clamp(0.0, 255.0) as u8, (rgb[1] / n).round().clamp(0.0, 255.0) as u8, (rgb[2] / n).round().clamp(0.0, 255.0) as u8]);
+                s.vpos.push([
+                    org[0] + local[0] + pos[0] / n,
+                    org[1] + local[1] + pos[1] / n,
+                    org[2] + local[2] + pos[2] / n,
+                ]);
+                s.vrgb.push([
+                    (rgb[0] / n).round().clamp(0.0, 255.0) as u8,
+                    (rgb[1] / n).round().clamp(0.0, 255.0) as u8,
+                    (rgb[2] / n).round().clamp(0.0, 255.0) as u8,
+                ]);
                 s.vsup.push(support / n);
             }
         }
@@ -400,13 +448,21 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
     if s.vpos.is_empty() {
         return out;
     }
-    let cell_key = |cx: usize, cy: usize, cz: usize| pack(block[0] * B + cx as i32 - 1, block[1] * B + cy as i32 - 1, block[2] * B + cz as i32 - 1);
+    let cell_key = |cx: usize, cy: usize, cz: usize| {
+        pack(block[0] * B + cx as i32 - 1, block[1] * B + cy as i32 - 1, block[2] * B + cz as i32 - 1)
+    };
     for cz in 1..C {
         for cy in 1..C {
             for cx in 1..C {
                 let v = s.cell[(cz * C + cy) * C + cx];
                 if v >= 0 {
-                    out.verts.push(VertRec { key: cell_key(cx, cy, cz), pos: s.vpos[v as usize], normal: s.vnrm[v as usize], rgb: s.vrgb[v as usize], support: s.vsup[v as usize] });
+                    out.verts.push(VertRec {
+                        key: cell_key(cx, cy, cz),
+                        pos: s.vpos[v as usize],
+                        normal: s.vnrm[v as usize],
+                        rgb: s.vrgb[v as usize],
+                        support: s.vsup[v as usize],
+                    });
                 }
             }
         }
@@ -467,96 +523,9 @@ fn process_block(block: [i32; 3], runs: &Runs, splats: &[Splat], s: &mut Scratch
     out
 }
 
-fn find_root(parent: &mut [u32], mut i: u32) -> u32 {
-    while parent[i as usize] != i {
-        parent[i as usize] = parent[parent[i as usize] as usize];
-        i = parent[i as usize];
-    }
-    i
-}
-
-pub fn remove_small_components(triangles: &mut Vec<[u32; 3]>, vertex_count: usize, min_triangles: usize) -> usize {
-    let mut parent: Vec<u32> = (0..vertex_count as u32).collect();
-    for t in triangles.iter() {
-        let a = find_root(&mut parent, t[0]);
-        for k in 1..3 {
-            let b = find_root(&mut parent, t[k]);
-            if a != b {
-                parent[b as usize] = a;
-            }
-        }
-    }
-    let mut count = vec![0u32; vertex_count];
-    for t in triangles.iter() {
-        let r = find_root(&mut parent, t[0]);
-        count[r as usize] += 1;
-    }
-    let largest = count.iter().copied().max().unwrap_or(0);
-    let limit = (min_triangles.min(u32::MAX as usize) as u32).min(largest);
-    let before = triangles.len();
-    triangles.retain(|t| count[find_root(&mut parent, t[0]) as usize] >= limit);
-    before - triangles.len()
-}
-
-pub fn compact(mesh: &mut Mesh) {
-    let mut remap = vec![u32::MAX; mesh.positions.len()];
-    let mut next = 0u32;
-    for t in &mesh.triangles {
-        for &v in t {
-            if remap[v as usize] == u32::MAX {
-                remap[v as usize] = next;
-                next += 1;
-            }
-        }
-    }
-    let keep = |src: &[[f32; 3]]| {
-        let mut dst = vec![[0.0f32; 3]; next as usize];
-        for (i, &r) in remap.iter().enumerate() {
-            if r != u32::MAX && i < src.len() {
-                dst[r as usize] = src[i];
-            }
-        }
-        dst
-    };
-    let mut colors = vec![[0u8; 3]; next as usize];
-    for (i, &r) in remap.iter().enumerate() {
-        if r != u32::MAX && i < mesh.colors.len() {
-            colors[r as usize] = mesh.colors[i];
-        }
-    }
-    mesh.positions = keep(&mesh.positions);
-    mesh.normals = if mesh.normals.is_empty() { vec![] } else { keep(&mesh.normals) };
-    mesh.colors = colors;
-    for t in &mut mesh.triangles {
-        *t = [remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize]];
-    }
-}
-
-pub fn compute_normals(mesh: &mut Mesh) {
-    let mut acc = vec![[0.0f64; 3]; mesh.positions.len()];
-    for t in &mesh.triangles {
-        let p: [[f64; 3]; 3] = std::array::from_fn(|k| mesh.positions[t[k] as usize].map(f64::from));
-        let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
-        let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
-        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
-        for &v in t {
-            for k in 0..3 {
-                acc[v as usize][k] += n[k];
-            }
-        }
-    }
-    mesh.normals = acc
-        .iter()
-        .map(|n| {
-            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if l > 0.0 && l.is_finite() {
-                [(n[0] / l) as f32, (n[1] / l) as f32, (n[2] / l) as f32]
-            } else {
-                [0.0, 0.0, 1.0]
-            }
-        })
-        .collect();
-}
+mod topology;
+use topology::find_root;
+pub use topology::{compact, compute_normals, remove_small_components};
 
 struct LevelSurface {
     positions: Vec<[f32; 3]>,
@@ -589,7 +558,8 @@ fn contour_level(samples: &[Splat], scale: f32, opt: &MeshOptions, stats: &mut L
             start = i;
         }
     }
-    let kept: Vec<(u64, u32)> = order.iter().zip(&keep).filter(|(_, k)| **k).map(|(o, _)| (o.0, o.2)).collect();
+    let kept: Vec<(u64, u32)> =
+        order.iter().zip(&keep).filter(|(_, k)| **k).map(|(o, _)| (o.0, o.2)).collect();
     drop(order);
     stats.samples = kept.len();
     let splats: Vec<Splat> = kept
@@ -619,7 +589,11 @@ fn contour_level(samples: &[Splat], scale: f32, opt: &MeshOptions, stats: &mut L
         .collect();
     active.par_sort_unstable();
     active.dedup();
-    let outs: Vec<BlockOut> = active.par_iter().map_init(Scratch::new, |s, &key| process_block(unpack(key), &runs, &splats, s)).filter(|o| !o.verts.is_empty() || !o.tris.is_empty()).collect();
+    let outs: Vec<BlockOut> = active
+        .par_iter()
+        .map_init(Scratch::new, |s, &key| process_block(unpack(key), &runs, &splats, s))
+        .filter(|o| !o.verts.is_empty() || !o.tris.is_empty())
+        .collect();
     drop(splats);
     let mut verts: Vec<VertRec> = Vec::with_capacity(outs.iter().map(|o| o.verts.len()).sum());
     let mut tri_keys: Vec<[u64; 3]> = Vec::with_capacity(outs.iter().map(|o| o.tris.len()).sum());
@@ -627,12 +601,15 @@ fn contour_level(samples: &[Splat], scale: f32, opt: &MeshOptions, stats: &mut L
         verts.extend(o.verts);
         tri_keys.extend(o.tris);
     }
-    verts.par_sort_unstable_by_key(|v| v.key);
+    verts.sort_unstable_by_key(|v| v.key);
     let keys: Vec<u64> = verts.iter().map(|v| v.key).collect();
     let floor = opt.min_density as f32 * SUPPORT_PER_DENSITY;
     let low = floor * WEAK_SUPPORT;
     let index = |key: u64| keys.binary_search(&key).ok().filter(|&i| verts[i].support >= low);
-    let mut triangles: Vec<[u32; 3]> = tri_keys.par_iter().filter_map(|t| Some([index(t[0])? as u32, index(t[1])? as u32, index(t[2])? as u32])).collect();
+    let mut triangles: Vec<[u32; 3]> = tri_keys
+        .par_iter()
+        .filter_map(|t| Some([index(t[0])? as u32, index(t[1])? as u32, index(t[2])? as u32]))
+        .collect();
     {
         let weak = |t: &[u32; 3]| t.iter().any(|&v| verts[v as usize].support < floor);
         let mut parent: Vec<u32> = (0..verts.len() as u32).collect();
@@ -654,120 +631,20 @@ fn contour_level(samples: &[Splat], scale: f32, opt: &MeshOptions, stats: &mut L
     stats.trimmed_triangles = tri_keys.len() - triangles.len();
     drop(tri_keys);
     stats.floater_triangles = remove_small_components(&mut triangles, verts.len(), opt.min_component);
-    let mut surface = LevelSurface { positions: verts.iter().map(|v| std::array::from_fn(|k| (v.pos[k] - MARGIN_CELLS) * scale)).collect(), normals: verts.iter().map(|v| v.normal).collect(), colors: verts.iter().map(|v| v.rgb).collect(), triangles };
+    let mut surface = LevelSurface {
+        positions: verts.iter().map(|v| std::array::from_fn(|k| (v.pos[k] - MARGIN_CELLS) * scale)).collect(),
+        normals: verts.iter().map(|v| v.normal).collect(),
+        colors: verts.iter().map(|v| v.rgb).collect(),
+        triangles,
+    };
     stats.filled_holes = fill_pinholes(&mut surface);
     surface
 }
 
-fn fill_pinholes(surface: &mut LevelSurface) -> usize {
-    let mut edges: Vec<u64> = surface.triangles.par_iter().flat_map_iter(|t| (0..3).map(move |k| ((t[k] as u64) << 32) | t[(k + 1) % 3] as u64)).collect();
-    edges.par_sort_unstable();
-    let border: Vec<u64> = edges.par_iter().copied().filter(|&e| edges.binary_search(&((e << 32) | (e >> 32))).is_err()).collect();
-    drop(edges);
-    let mut next: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(border.len());
-    let mut pinched: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    for &e in &border {
-        if next.insert((e >> 32) as u32, e as u32).is_some() {
-            pinched.insert((e >> 32) as u32);
-        }
-    }
-    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut filled = 0;
-    for &e in &border {
-        let start = (e >> 32) as u32;
-        if seen.contains(&start) {
-            continue;
-        }
-        let mut ring = vec![start];
-        let mut at = e as u32;
-        while at != start && ring.len() <= PINHOLE_EDGES && !ring.contains(&at) {
-            ring.push(at);
-            match next.get(&at) {
-                Some(&n) => at = n,
-                None => break,
-            }
-        }
-        seen.extend(ring.iter().copied());
-        if at != start || ring.len() < 3 || ring.len() > PINHOLE_EDGES || ring.iter().any(|v| pinched.contains(v)) {
-            continue;
-        }
-        let n = ring.len() as f32;
-        let mut pos = [0.0f32; 3];
-        let mut nrm = [0.0f32; 3];
-        let mut rgb = [0.0f32; 3];
-        for &v in &ring {
-            for k in 0..3 {
-                pos[k] += surface.positions[v as usize][k] / n;
-                nrm[k] += surface.normals[v as usize][k];
-                rgb[k] += surface.colors[v as usize][k] as f32 / n;
-            }
-        }
-        let l = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
-        let centre = surface.positions.len() as u32;
-        surface.positions.push(pos);
-        surface.normals.push(if l > 1e-6 { [nrm[0] / l, nrm[1] / l, nrm[2] / l] } else { surface.normals[ring[0] as usize] });
-        surface.colors.push(rgb.map(|c| c.round() as u8));
-        for i in 0..ring.len() {
-            surface.triangles.push([ring[(i + 1) % ring.len()], ring[i], centre]);
-        }
-        filled += 1;
-    }
-    filled
-}
+mod coverage;
+use coverage::{fill_pinholes, remove_covered};
 
-fn remove_covered(surface: &mut LevelSurface, finer: &[[f32; 3]], scale: f32) -> usize {
-    if finer.is_empty() || surface.triangles.is_empty() {
-        return 0;
-    }
-    let inv = 1.0 / scale;
-    let cell = |p: &[f32; 3]| -> [i32; 3] { std::array::from_fn(|k| (p[k] * inv + MARGIN_CELLS) as i32) };
-    let mut order: Vec<(u64, u32)> = finer
-        .par_iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let c = cell(p);
-            (pack(c[0], c[1], c[2]), i as u32)
-        })
-        .collect();
-    order.par_sort_unstable();
-    let mut runs = Runs { keys: vec![], spans: vec![] };
-    let mut start = 0;
-    for i in 1..=order.len() {
-        if i == order.len() || order[i].0 != order[start].0 {
-            runs.keys.push(order[start].0);
-            runs.spans.push((start as u32, i as u32));
-            start = i;
-        }
-    }
-    let r2 = (COVER_RADIUS * scale).powi(2);
-    let covered: Vec<bool> = surface
-        .positions
-        .par_iter()
-        .map(|p| {
-            let c = cell(p);
-            for k in 0..27 {
-                let Some((a, b)) = runs.find(pack(c[0] + k % 3 - 1, c[1] + (k / 3) % 3 - 1, c[2] + k / 9 - 1)) else { continue };
-                if order[a..b].iter().any(|&(_, i)| dist2(finer[i as usize], *p) <= r2) {
-                    return true;
-                }
-            }
-            false
-        })
-        .collect();
-    let mut deep = covered.clone();
-    for t in &surface.triangles {
-        if !t.iter().all(|&v| covered[v as usize]) {
-            for &v in t {
-                deep[v as usize] = false;
-            }
-        }
-    }
-    let before = surface.triangles.len();
-    surface.triangles.retain(|t| !t.iter().all(|&v| deep[v as usize]));
-    before - surface.triangles.len()
-}
-
-pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, MeshStats), String> {
+pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> crate::error::Result<(Mesh, MeshStats)> {
     let t0 = Instant::now();
     let mut stats = MeshStats { points: points.len(), ..Default::default() };
     let valid: Vec<u32> = (0..points.len() as u32)
@@ -779,15 +656,27 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
         })
         .collect();
     if valid.len() < 16 {
-        return Err(format!("surface reconstruction needs oriented points: {} of {} points have a position and a normal", valid.len(), points.len()));
+        return Err(crate::Error::InvalidInput(format!(
+            "surface reconstruction needs oriented points: {} of {} points have a position and a normal",
+            valid.len(),
+            points.len()
+        )));
     }
     let (lo, hi) = robust_box(points, &valid);
     let longest = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f64, f64::max);
-    if !(longest > 0.0) || !longest.is_finite() {
+    if longest <= 0.0 || !longest.is_finite() {
         return Err("surface reconstruction: the cloud has no extent".into());
     }
     let reach = 2.0 * longest;
-    let inside: Vec<u32> = valid.into_par_iter().filter(|&i| (0..3).all(|k| (points[i as usize].xyz[k] as f64) >= lo[k] - reach && (points[i as usize].xyz[k] as f64) <= hi[k] + reach)).collect();
+    let inside: Vec<u32> = valid
+        .into_par_iter()
+        .filter(|&i| {
+            (0..3).all(|k| {
+                (points[i as usize].xyz[k] as f64) >= lo[k] - reach
+                    && (points[i as usize].xyz[k] as f64) <= hi[k] + reach
+            })
+        })
+        .collect();
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     for &i in &inside {
@@ -796,23 +685,33 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
             max[k] = max[k].max(points[i as usize].xyz[k] as f64);
         }
     }
-    let rel: Vec<[f32; 3]> = inside.par_iter().map(|&i| std::array::from_fn(|k| (points[i as usize].xyz[k] as f64 - min[k]) as f32)).collect();
+    let rel: Vec<[f32; 3]> = inside
+        .par_iter()
+        .map(|&i| std::array::from_fn(|k| (points[i as usize].xyz[k] as f64 - min[k]) as f32))
+        .collect();
     let h = match (opt.voxel, opt.depth) {
         (Some(v), _) => v,
         (None, Some(d)) => longest / 2f64.powi(d.min(24) as i32),
         (None, None) => auto_voxel(&rel, longest, opt.points_per_voxel.max(1.0)),
     };
     drop(rel);
-    if !(h > 0.0) || !h.is_finite() {
-        return Err(format!("surface reconstruction: voxel size {h} is not usable"));
+    if h <= 0.0 || !h.is_finite() {
+        return Err(crate::Error::InvalidInput(format!(
+            "surface reconstruction: voxel size {h} is not usable"
+        )));
     }
     let widest = (0..3).map(|k| max[k] - min[k]).fold(0.0f64, f64::max);
     if widest / h > MAX_GRID {
-        return Err(format!("surface reconstruction: voxel {h:.6} is too small for a cloud {widest:.3} wide; give a larger --voxel or a smaller --depth"));
+        return Err(crate::Error::InvalidInput(format!("surface reconstruction: voxel {h:.6} is too small for a cloud {widest:.3} wide; give a larger --voxel or a smaller --depth")));
     }
     stats.voxel = h;
     stats.points_used = inside.len();
-    let mut sigmas: Vec<f32> = inside.iter().step_by((inside.len() / 200_000).max(1)).map(|&i| points[i as usize].sigma_m).filter(|s| s.is_finite() && *s > 0.0).collect();
+    let mut sigmas: Vec<f32> = inside
+        .iter()
+        .step_by((inside.len() / 200_000).max(1))
+        .map(|&i| points[i as usize].sigma_m)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .collect();
     let sigma_ref = if sigmas.len() > 8 { percentile(&mut sigmas, 0.5) } else { 0.0 };
     let inv = 1.0 / h;
     let mut samples: Vec<Splat> = inside
@@ -821,8 +720,17 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
             let src = &points[i as usize];
             let n = src.normal;
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            let w = if sigma_ref > 0.0 && src.sigma_m.is_finite() && src.sigma_m > 0.0 { 2.0 / (1.0 + (src.sigma_m / sigma_ref).powi(2)) } else { 1.0 };
-            Splat { p: std::array::from_fn(|k| ((src.xyz[k] as f64 - min[k]) * inv) as f32), n: [n[0] / l, n[1] / l, n[2] / l], w, rgb: src.rgb }
+            let w = if sigma_ref > 0.0 && src.sigma_m.is_finite() && src.sigma_m > 0.0 {
+                2.0 / (1.0 + (src.sigma_m / sigma_ref).powi(2))
+            } else {
+                1.0
+            };
+            Splat {
+                p: std::array::from_fn(|k| ((src.xyz[k] as f64 - min[k]) * inv) as f32),
+                n: [n[0] / l, n[1] / l, n[2] / l],
+                w,
+                rgb: src.rgb,
+            }
         })
         .collect();
     drop(inside);
@@ -841,7 +749,12 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
         ls.triangles = surface.triangles.len();
         stats.levels.push(ls);
         let base = mesh.positions.len() as u32;
-        let mut part = Mesh { positions: surface.positions, normals: surface.normals, colors: surface.colors, triangles: surface.triangles };
+        let mut part = Mesh {
+            positions: surface.positions,
+            normals: surface.normals,
+            colors: surface.colors,
+            triangles: surface.triangles,
+        };
         compact(&mut part);
         mesh.positions.extend(part.positions);
         mesh.normals.extend(part.normals);
@@ -851,7 +764,9 @@ pub fn reconstruct(points: &[DensePoint], opt: &MeshOptions) -> Result<(Mesh, Me
     }
     drop(samples);
     if mesh.triangles.is_empty() {
-        return Err(format!("surface reconstruction: no surface at voxel {h:.6}; the cloud is too sparse for this resolution"));
+        return Err(crate::Error::InvalidInput(format!(
+            "surface reconstruction: no surface at voxel {h:.6}; the cloud is too sparse for this resolution"
+        )));
     }
     for p in &mut mesh.positions {
         *p = std::array::from_fn(|k| (min[k] + p[k] as f64 * h) as f32);
@@ -877,18 +792,44 @@ pub fn from_faces(cloud: &DenseCloud) -> Mesh {
         positions: cloud.points.iter().map(|p| p.xyz).collect(),
         normals: vec![],
         colors: cloud.points.iter().map(|p| p.rgb).collect(),
-        triangles: cloud.faces.iter().copied().filter(|f| f.iter().all(|&v| v < n) && f.iter().all(|&v| cloud.points[v as usize].xyz.iter().all(|c| c.is_finite()))).collect(),
+        triangles: cloud
+            .faces
+            .iter()
+            .copied()
+            .filter(|f| {
+                f.iter().all(|&v| v < n)
+                    && f.iter().all(|&v| cloud.points[v as usize].xyz.iter().all(|c| c.is_finite()))
+            })
+            .collect(),
     };
     compact(&mut mesh);
     compute_normals(&mut mesh);
     mesh
 }
 
-pub fn options_from_flags(flags: &indexmap::IndexMap<String, Option<String>>) -> Result<MeshOptions, String> {
+pub fn options_from_flags(
+    flags: &crate::json::IndexMap<String, Option<String>>,
+) -> crate::error::Result<MeshOptions> {
     let get = |k: &str| flags.get(k).and_then(|v| v.as_deref());
-    let float = |k: &str| get(k).map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| format!("--{k} \"{s}\" is not a positive number"))).transpose();
-    let count = |k: &str| get(k).map(|s| s.parse::<usize>().map_err(|_| format!("--{k} \"{s}\" is not a count"))).transpose();
-    let mut opt = MeshOptions { voxel: float("voxel")?.filter(|v| *v > 0.0), depth: count("depth")?.map(|d| d as u32), target_triangles: count("target-tris")?, ..Default::default() };
+    let float = |k: &str| {
+        get(k)
+            .map(|s| {
+                s.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| format!("--{k} \"{s}\" is not a positive number"))
+            })
+            .transpose()
+    };
+    let count = |k: &str| {
+        get(k).map(|s| s.parse::<usize>().map_err(|_| format!("--{k} \"{s}\" is not a count"))).transpose()
+    };
+    let mut opt = MeshOptions {
+        voxel: float("voxel")?.filter(|v| *v > 0.0),
+        depth: count("depth")?.map(|d| d as u32),
+        target_triangles: count("target-tris")?,
+        ..Default::default()
+    };
     if get("voxel").is_some() && opt.voxel.is_none() {
         return Err("--voxel must be above zero".into());
     }
@@ -910,8 +851,14 @@ pub fn options_from_flags(flags: &indexmap::IndexMap<String, Option<String>>) ->
     Ok(opt)
 }
 
-pub fn run_cli(input: &str, flags: &indexmap::IndexMap<String, Option<String>>) -> Result<Value, String> {
-    let out = flags.get("out").and_then(|v| v.as_deref()).ok_or("sight mesh: give --out <mesh.glb|.ply|.stl|.obj>")?;
+pub fn run_cli(
+    input: &str,
+    flags: &crate::json::IndexMap<String, Option<String>>,
+) -> crate::error::Result<Value> {
+    let out = flags
+        .get("out")
+        .and_then(|v| v.as_deref())
+        .ok_or("sight mesh: give --out <mesh.glb|.ply|.stl|.obj>")?;
     let opt = options_from_flags(flags)?;
     crate::mesh_io::format_of(Path::new(out))?;
     let t0 = Instant::now();

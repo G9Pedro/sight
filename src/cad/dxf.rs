@@ -1,6 +1,5 @@
-
 use crate::geom::V3;
-use indexmap::IndexMap;
+use crate::json::IndexMap;
 
 pub struct DxfLine {
     pub layer: String,
@@ -10,7 +9,17 @@ pub struct DxfLine {
 }
 
 pub fn layer_name(name: &str) -> String {
-    let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '$' { c.to_ascii_uppercase() } else { '_' }).take(31).collect();
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '$' {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .take(31)
+        .collect();
     if s.is_empty() {
         "0".into()
     } else {
@@ -45,7 +54,11 @@ pub fn write_dxf(lines: &[DxfLine]) -> String {
         }
     }
     let (mut lo, mut hi) = ([0.; 3], [0.; 3]);
-    for (i, p) in lines.iter().flat_map(|l| l.points.iter().map(|p| if l.flat { [p[0], p[1], 0.] } else { *p })).enumerate() {
+    for (i, p) in lines
+        .iter()
+        .flat_map(|l| l.points.iter().map(|p| if l.flat { [p[0], p[1], 0.] } else { *p }))
+        .enumerate()
+    {
         for k in 0..3 {
             lo[k] = if i == 0 { p[k] } else { lo[k].min(p[k]) };
             hi[k] = if i == 0 { p[k] } else { hi[k].max(p[k]) };
@@ -122,14 +135,17 @@ pub struct DxfCheck {
     pub layers: IndexMap<String, usize>,
 }
 
-pub fn check_dxf(source: &str) -> Result<DxfCheck, String> {
+pub fn check_dxf(source: &str) -> crate::error::Result<DxfCheck> {
     let raw: Vec<&str> = source.lines().collect();
     if raw.len() % 2 != 0 {
         return Err("odd number of lines: a group code has no value".into());
     }
     let mut pairs: Vec<(u32, &str)> = Vec::with_capacity(raw.len() / 2);
     for (i, c) in raw.chunks_exact(2).enumerate() {
-        let code = c[0].trim().parse::<u32>().map_err(|_| format!("line {}: \"{}\" is not a group code", 2 * i + 1, c[0]))?;
+        let code = c[0]
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("line {}: \"{}\" is not a group code", 2 * i + 1, c[0]))?;
         pairs.push((code, c[1].trim()));
     }
     if pairs.last() != Some(&(0, "EOF")) {
@@ -184,13 +200,15 @@ pub fn check_dxf(source: &str) -> Result<DxfCheck, String> {
                 "SEQEND" if section == Some("ENTITIES") => {
                     let count = open.take().ok_or("SEQEND outside a POLYLINE")?;
                     if count < 2 {
-                        return Err(format!("POLYLINE with {count} vertices"));
+                        return Err(crate::Error::InvalidInput(format!("POLYLINE with {count} vertices")));
                     }
                 }
                 "LAYER" if section == Some("TABLES") => {
                     declared.push(pairs.get(i + 1).filter(|p| p.0 == 2).ok_or("LAYER without a name")?.1);
                 }
-                _ if section == Some("ENTITIES") => return Err(format!("unexpected entity {value}")),
+                _ if section == Some("ENTITIES") => {
+                    return Err(crate::Error::InvalidInput(format!("unexpected entity {value}")))
+                }
                 _ => {}
             }
         } else if section == Some("HEADER") && code == 9 && value == "$ACADVER" {
@@ -199,15 +217,19 @@ pub fn check_dxf(source: &str) -> Result<DxfCheck, String> {
             match code {
                 8 => {
                     if !declared.contains(&value) {
-                        return Err(format!("{entity} on undeclared layer \"{value}\""));
+                        return Err(crate::Error::InvalidInput(format!(
+                            "{entity} on undeclared layer \"{value}\""
+                        )));
                     }
                     if entity == "POLYLINE" {
                         *check.layers.entry(value.to_string()).or_insert(0) += 1;
                     }
                 }
                 10 | 20 | 30 => {
-                    if !value.parse::<f64>().map_or(false, |v| v.is_finite()) {
-                        return Err(format!("{entity} coordinate \"{value}\" is not a finite number"));
+                    if !value.parse::<f64>().is_ok_and(|v| v.is_finite()) {
+                        return Err(crate::Error::InvalidInput(format!(
+                            "{entity} coordinate \"{value}\" is not a finite number"
+                        )));
                     }
                 }
                 70 if entity == "POLYLINE" => {
@@ -215,9 +237,11 @@ pub fn check_dxf(source: &str) -> Result<DxfCheck, String> {
                     check.closed += (flags & 1) as usize;
                 }
                 66 | 70 => {
-                    value.parse::<u32>().map_err(|_| format!("{entity} group {code} \"{value}\" is not an integer"))?;
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("{entity} group {code} \"{value}\" is not an integer"))?;
                 }
-                _ => return Err(format!("{entity} has unexpected group {code}")),
+                _ => return Err(crate::Error::InvalidInput(format!("{entity} has unexpected group {code}"))),
             }
         }
         i += 1;
@@ -226,7 +250,9 @@ pub fn check_dxf(source: &str) -> Result<DxfCheck, String> {
         return Err("missing $ACADVER AC1009".into());
     }
     if seen != ["HEADER", "TABLES", "ENTITIES"] {
-        return Err(format!("sections are {seen:?}, expected HEADER, TABLES, ENTITIES"));
+        return Err(crate::Error::InvalidInput(format!(
+            "sections are {seen:?}, expected HEADER, TABLES, ENTITIES"
+        )));
     }
     Ok(check)
 }

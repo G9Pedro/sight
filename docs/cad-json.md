@@ -88,6 +88,7 @@ Each entry has a `type` of `plane`, `cylinder`, `sphere` or `box`. Common fields
 | key | meaning |
 | --- | --- |
 | `point` | centroid of the inliers, on the plane |
+| `boundaryPoints` | Optional count of extra working samples used only to trace the outline. Omitted when zero. |
 | `normal` | unit normal; points towards the observer when the cloud has oriented normals |
 | `offset` | `normal . x = offset` for every x on the plane |
 | `u`, `v` | in-plane unit axes; `u x v = normal`. A 2D point `[a, b]` is `point + a*u + b*v` |
@@ -99,6 +100,20 @@ Each entry has a `type` of `plane`, `cylinder`, `sphere` or `box`. Common fields
 | `sigma.offset` | of `offset` |
 | `sigma.normalDeg` | of the normal direction |
 | `sigma.outline` | of outline vertex positions in the plane: half the outline raster cell. The outline is traced from occupancy, so it is far less certain than the plane itself |
+
+With automatic tolerance, Sight can follow a noisy plane into adjacent samples when
+the local normals and depth changes support a continuous surface. These extra samples
+can change the outline, area and size. They remain unassigned in the segmentation and
+do not contribute to the inlier count, plane fit, RMS, colour or fit covariance.
+A residual patch absorbed this way appears in `rejected`. Supplying `--tolerance`
+disables this extension.
+
+For a noisy, extended outline with four well-supported sides, the outer loop can
+be regularized to a rectangle in the local plane frame. Each edge needs a strict
+majority of supporting cross-sections. The fit rejects recessed right-angle corners,
+large notches, missing corner support and cuts through holes. Smaller variations
+can still be smoothed. The reported `sigma.outline` describes raster resolution
+only. Inspect edge positions independently before using them for a close fit.
 
 ### cylinder
 

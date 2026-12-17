@@ -71,11 +71,7 @@ fn ellipsoid_hit(origin: V3, dir: V3, radii: V3) -> Option<(V3, V3)> {
         return None;
     }
     let p = [origin[0] + t * dir[0], origin[1] + t * dir[1], origin[2] + t * dir[2]];
-    let n = unit(&[
-        p[0] / (radii[0] * radii[0]),
-        p[1] / (radii[1] * radii[1]),
-        p[2] / (radii[2] * radii[2]),
-    ]);
+    let n = unit(&[p[0] / (radii[0] * radii[0]), p[1] / (radii[1] * radii[1]), p[2] / (radii[2] * radii[2])]);
     Some((p, n))
 }
 
@@ -109,11 +105,7 @@ fn box_hit(origin: V3, dir: V3, half: V3) -> Option<(V3, V3)> {
             return None;
         }
     }
-    let p = [
-        origin[0] + tmin * dir[0],
-        origin[1] + tmin * dir[1],
-        origin[2] + tmin * dir[2],
-    ];
+    let p = [origin[0] + tmin * dir[0], origin[1] + tmin * dir[1], origin[2] + tmin * dir[2]];
     let mut n = [0.0; 3];
     n[hit_axis] = hit_sign;
     Some((p, n))
@@ -126,11 +118,7 @@ fn render_scene(
     h: u32,
     hit_fn: impl Fn(V3, V3) -> Option<(V3, V3)>,
 ) -> (PathBuf, IngestedPacket) {
-    let dir = std::env::temp_dir().join(format!(
-        "sight_photo_test_{}_{}",
-        tag,
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("sight_photo_test_{}_{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -143,11 +131,7 @@ fn render_scene(
         let mut fg = vec![0_u8; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
-                let d_cam = [
-                    (f64::from(x) - cam.cx) / cam.focal,
-                    (f64::from(y) - cam.cy) / cam.focal,
-                    1.0,
-                ];
+                let d_cam = [(f64::from(x) - cam.cx) / cam.focal, (f64::from(y) - cam.cy) / cam.focal, 1.0];
                 let d_world = unit(&mv3(&rc2w, &d_cam));
                 if let Some((p, n)) = hit_fn(c, d_world) {
                     let idx = (y * w + x) as usize;
@@ -161,15 +145,7 @@ fn render_scene(
             }
         }
         let img_path = dir.join(format!("{i:03}.png"));
-        save_png(
-            &Img {
-                w: w as usize,
-                h: h as usize,
-                px: data,
-            },
-            img_path.to_str().unwrap(),
-        )
-        .unwrap();
+        save_png(&Img { w: w as usize, h: h as usize, px: data }, img_path.to_str().unwrap()).unwrap();
         frames.push(FrameEntry {
             id: cam.id.clone(),
             path: img_path,
@@ -177,18 +153,9 @@ fn render_scene(
             height: h,
             ..FrameEntry::default()
         });
-        masks.push(Some(MaskImage {
-            width: w,
-            height: h,
-            foreground: fg,
-        }));
+        masks.push(Some(MaskImage { width: w, height: h, foreground: fg }));
     }
-    let packet = IngestedPacket {
-        frames,
-        masks,
-        has_masks: true,
-        ..IngestedPacket::default()
-    };
+    let packet = IngestedPacket { frames, masks, has_masks: true, ..IngestedPacket::default() };
     (dir, packet)
 }
 
@@ -243,11 +210,7 @@ fn ellipsoid_trial(tag: &str) -> EllipsoidTrial {
         let el = el_deg.to_radians();
         for k in 0..cnt {
             let az = (k as f64 * TAU / cnt as f64) + az_off.to_radians();
-            let c = [
-                dist * el.cos() * az.cos(),
-                dist * el.cos() * az.sin(),
-                dist * el.sin(),
-            ];
+            let c = [dist * el.cos() * az.cos(), dist * el.cos() * az.sin(), dist * el.sin()];
             gt.push(make_pose(gt.len(), c, [0.0; 3], f, cx, cy));
         }
     }
@@ -258,11 +221,8 @@ fn ellipsoid_trial(tag: &str) -> EllipsoidTrial {
         let r = (1.0 - z * z).max(0.0).sqrt();
         let phi = k as f64 * PI * (3.0 - 5.0_f64.sqrt());
         let p = [radii[0] * r * phi.cos(), radii[1] * r * phi.sin(), radii[2] * z];
-        let n = unit(&[
-            p[0] / (radii[0] * radii[0]),
-            p[1] / (radii[1] * radii[1]),
-            p[2] / (radii[2] * radii[2]),
-        ]);
+        let n =
+            unit(&[p[0] / (radii[0] * radii[0]), p[1] / (radii[1] * radii[1]), p[2] / (radii[2] * radii[2])]);
         surface.push((p, n));
     }
 
@@ -333,21 +293,26 @@ fn anchored_ellipsoid_converges_with_reordered_features() {
             poses[i] = gt[i].clone();
         }
     }
-    let mut features: Vec<_> = packet.frames.iter().enumerate().map(|(frame_idx, frame)| {
-        let (_, gray) = load_gray(&frame.path).unwrap();
-        let keypoints = detect(&gray, packet.masks[frame_idx].as_ref(), 1200);
-        assert!(!keypoints.is_empty());
-        FeatureSet { frame_idx, keypoints }
-    }).collect();
+    let mut features: Vec<_> = packet
+        .frames
+        .iter()
+        .enumerate()
+        .map(|(frame_idx, frame)| {
+            let (_, gray) = load_gray(&frame.path).unwrap();
+            let keypoints = detect(&gray, packet.masks[frame_idx].as_ref(), 1200);
+            assert!(!keypoints.is_empty());
+            FeatureSet { frame_idx, keypoints }
+        })
+        .collect();
     let before = anchored_scores(&poses, &gt, &locked, &packet);
     let mut ordered = poses.clone();
     for (i, trial) in [&mut ordered, &mut poses].into_iter().enumerate() {
         if i == 1 {
             features.reverse();
         }
-        assert!(refine_silhouette_poses(
-            &packet, trial, &locked, &surface, Some(&features), &mut Vec::new(),
-        ));
+        assert!(
+            refine_silhouette_poses(&packet, trial, &locked, &surface, Some(&features), &mut Vec::new(),)
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
     let after = anchored_scores(&poses, &gt, &locked, &packet);
@@ -396,11 +361,7 @@ fn synthetic_thin_slab_rescues_large_edge_on_outlier() {
         let el = el_deg.to_radians();
         for k in 0..cnt {
             let az = (k as f64 * TAU / cnt as f64) + az_off.to_radians();
-            let c = [
-                dist * el.cos() * az.cos(),
-                dist * el.cos() * az.sin(),
-                dist * el.sin(),
-            ];
+            let c = [dist * el.cos() * az.cos(), dist * el.cos() * az.sin(), dist * el.sin()];
             gt.push(make_pose(gt.len(), c, [0.0; 3], f, cx, cy));
         }
     }
@@ -491,22 +452,8 @@ fn locked_or_missing_images_is_noop() {
     };
     let surface = vec![([0.1, 0.0, 0.0], [1.0, 0.0, 0.0])];
     let mut notes = Vec::new();
-    assert!(!refine_silhouette_poses(
-        &packet,
-        &mut poses,
-        &[true; 4],
-        &surface,
-        None,
-        &mut notes
-    ));
-    assert!(!refine_silhouette_poses(
-        &packet,
-        &mut poses,
-        &[false; 4],
-        &surface,
-        None,
-        &mut notes
-    ));
+    assert!(!refine_silhouette_poses(&packet, &mut poses, &[true; 4], &surface, None, &mut notes));
+    assert!(!refine_silhouette_poses(&packet, &mut poses, &[false; 4], &surface, None, &mut notes));
     for (a, b) in poses.iter().zip(&orig) {
         assert_eq!(a.r_w2c, b.r_w2c);
         assert_eq!(a.t_w2c, b.t_w2c);

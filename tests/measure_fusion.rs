@@ -7,10 +7,7 @@ fn packet(ids: &[&str]) -> IngestedPacket {
     IngestedPacket {
         requests: ids
             .iter()
-            .map(|id| MeasurementRequest {
-                id: id.to_string(),
-                definition: String::new(),
-            })
+            .map(|id| MeasurementRequest { id: id.to_string(), definition: String::new() })
             .collect(),
         ..Default::default()
     }
@@ -20,11 +17,7 @@ fn cloud(points: &[V3], sigma: f64) -> DenseCloud {
     DenseCloud {
         points: points
             .iter()
-            .map(|p| DensePoint {
-                xyz: p.map(|v| v as f32),
-                sigma_m: sigma as f32,
-                ..Default::default()
-            })
+            .map(|p| DensePoint { xyz: p.map(|v| v as f32), sigma_m: sigma as f32, ..Default::default() })
             .collect(),
         kind: "dense MVS".into(),
         ..Default::default()
@@ -64,10 +57,7 @@ fn value(dims: &[AutoDimension], id: &str) -> f64 {
     dims.iter().find(|d| d.id == id).unwrap().value_m
 }
 fn metric() -> SparseModel {
-    SparseModel {
-        frame: FrameKind::Local,
-        ..Default::default()
-    }
+    SparseModel { frame: FrameKind::Local, ..Default::default() }
 }
 
 #[test]
@@ -104,8 +94,7 @@ fn closed_box_primitives_and_exact_horizontal_calipers() {
     for (kind, p) in expected {
         let center = add(&shift, &mv3(&rot, &p), 1.);
         assert!(
-            els.iter()
-                .any(|e| e.kind == kind && norm(&sub(&center, &e.center_m)) < 0.0005),
+            els.iter().any(|e| e.kind == kind && norm(&sub(&center, &e.center_m)) < 0.0005),
             "{kind} {center:?}: {els:?}"
         );
     }
@@ -152,10 +141,7 @@ fn varying_sections_use_requested_band_and_preserve_ids() {
         id: "custom".into(),
         definition: "Minimum width of the surface cut at 60% of envelope height".into(),
     });
-    p.requests.push(MeasurementRequest {
-        id: "ignored".into(),
-        definition: "mass".into(),
-    });
+    p.requests.push(MeasurementRequest { id: "ignored".into(), definition: "mass".into() });
     let (_, dims) = measure_model(&p, &metric(), &cloud(&pts, 0.)).unwrap();
     assert_eq!(dims.len(), 6);
     let mut worst: f64 = (value(&dims, "envelope-height") - 0.42).abs();
@@ -230,24 +216,11 @@ fn missing_or_unmatched_scale_never_creates_metric_values() {
     let pts = box_points();
     let mut p = packet(&["diameter"]);
     p.gsd_floor_m = Some(0.03);
-    p.location = Some(GeoLocation {
-        lng_lat: Some([0., 30.]),
-        ..Default::default()
-    });
-    p.scale_hints.push(ScaleHint {
-        kind: "scale-bar".into(),
-        value_m: 3.,
-        sigma_m: 0.01,
-    });
+    p.location = Some(GeoLocation { lng_lat: Some([0., 30.]), ..Default::default() });
+    p.scale_hints.push(ScaleHint { kind: "scale-bar".into(), value_m: 3., sigma_m: 0.01 });
     let mut m = SparseModel {
         poses: vec![camera([2., 3., 2.], [0.; 3])],
-        tracks: pts
-            .iter()
-            .map(|xyz| Track3D {
-                xyz: *xyz,
-                ..Default::default()
-            })
-            .collect(),
+        tracks: pts.iter().map(|xyz| Track3D { xyz: *xyz, ..Default::default() }).collect(),
         ..Default::default()
     };
     let old = m.clone();
@@ -255,11 +228,7 @@ fn missing_or_unmatched_scale_never_creates_metric_values() {
     assert_eq!(m, old);
     let (els, dims) = measure_model(&p, &m, &cloud(&pts, 0.)).unwrap();
     assert!(!els.is_empty() && dims.is_empty());
-    p.scale_hints = vec![ScaleHint {
-        kind: "ortho-meters-per-unit".into(),
-        value_m: 3.,
-        sigma_m: 0.03,
-    }];
+    p.scale_hints = vec![ScaleHint { kind: "ortho-meters-per-unit".into(), value_m: 3., sigma_m: 0.03 }];
     let (_, dims) = measure_model(&p, &m, &cloud(&pts, 0.)).unwrap();
     assert!((value(&dims, "diameter") - 3. * 0.4f64.hypot(0.2)).abs() < 0.001);
 }
@@ -274,14 +243,7 @@ fn footprint_recovers_similarity_with_gravity_datum_and_pose_covariance() {
     let raw = |p: &V3| mv3(&tr3(&rot), &sub(p, &shift)).map(|v| v / scale);
     let cov = [0.000001, 0., 0., 0., 0.000003, 0., 0., 0., 0.000002];
     let mut model = SparseModel {
-        tracks: ground
-            .iter()
-            .map(|p| Track3D {
-                xyz: raw(p),
-                cov,
-                ..Default::default()
-            })
-            .collect(),
+        tracks: ground.iter().map(|p| Track3D { xyz: raw(p), cov, ..Default::default() }).collect(),
         ..Default::default()
     };
     let center = [19., -6., 3.];
@@ -306,24 +268,13 @@ fn footprint_recovers_similarity_with_gravity_datum_and_pose_covariance() {
         })
         .collect();
     let packet = IngestedPacket {
-        location: Some(GeoLocation {
-            lng_lat: Some(origin),
-            ..Default::default()
-        }),
-        footprints: vec![FootprintPolygon {
-            rings: vec![ring_ll],
-            ..Default::default()
-        }],
+        location: Some(GeoLocation { lng_lat: Some(origin), ..Default::default() }),
+        footprints: vec![FootprintPolygon { rings: vec![ring_ll], ..Default::default() }],
         ..Default::default()
     };
     fuse_multimodal(&packet, &mut model).unwrap();
     assert_eq!(model.frame, FrameKind::Local);
-    let max_surface = model
-        .tracks
-        .iter()
-        .zip(&ground)
-        .map(|(t, p)| norm(&sub(&t.xyz, p)))
-        .fold(0., f64::max);
+    let max_surface = model.tracks.iter().zip(&ground).map(|(t, p)| norm(&sub(&t.xyz, p))).fold(0., f64::max);
     let pose_error = norm(&sub(&model.poses[0].center(), &center));
     println!("footprint maximum track {max_surface:.10} m, camera {pose_error:.10} m");
     assert!(max_surface < 0.001 && pose_error < 0.001, "{:?}", model.notes);
@@ -350,21 +301,11 @@ fn elevated_control_uses_fitted_grade_and_preserves_height() {
     let pts: Vec<_> = pts.iter().map(|p| add(p, &[0., 0., 6.], 1.)).collect();
     let mut m = SparseModel {
         poses: vec![camera([2., 0.1, 6.3], [0., 0., 6.])],
-        tracks: pts
-            .iter()
-            .map(|p| Track3D {
-                xyz: *p,
-                ..Default::default()
-            })
-            .collect(),
+        tracks: pts.iter().map(|p| Track3D { xyz: *p, ..Default::default() }).collect(),
         ..Default::default()
     };
     let p = IngestedPacket {
-        scale_hints: vec![ScaleHint {
-            kind: format!("track-elevation-{i}"),
-            value_m: 0.37,
-            sigma_m: 0.001,
-        }],
+        scale_hints: vec![ScaleHint { kind: format!("track-elevation-{i}"), value_m: 0.37, sigma_m: 0.001 }],
         ..Default::default()
     };
     fuse_multimodal(&p, &mut m).unwrap();
@@ -387,29 +328,15 @@ fn tilted_cylinder_diameter_is_measured_across_its_axis() {
 fn physical_factors_use_corresponding_model_distances() {
     let pts = [[2., 3., 0.], [5., 7., 12.]];
     let cam = camera([20., 10., 0.], [0., 0., 0.]);
-    for (kind, length) in [
-        ("ortho-distance-0-1", 5.),
-        ("lidar-distance-0-1", 13.),
-        ("scale-bar-0-1", 13.),
-    ] {
+    for (kind, length) in [("ortho-distance-0-1", 5.), ("lidar-distance-0-1", 13.), ("scale-bar-0-1", 13.)] {
         let mut model = SparseModel {
             poses: vec![cam.clone()],
-            tracks: pts
-                .iter()
-                .map(|p| Track3D {
-                    xyz: *p,
-                    ..Default::default()
-                })
-                .collect(),
+            tracks: pts.iter().map(|p| Track3D { xyz: *p, ..Default::default() }).collect(),
             ..Default::default()
         };
         let p = IngestedPacket {
             requests: packet(&["envelope-height"]).requests,
-            scale_hints: vec![ScaleHint {
-                kind: kind.into(),
-                value_m: 2. * length,
-                sigma_m: 0.02 * length,
-            }],
+            scale_hints: vec![ScaleHint { kind: kind.into(), value_m: 2. * length, sigma_m: 0.02 * length }],
             ..Default::default()
         };
         fuse_multimodal(&p, &mut model).unwrap();
@@ -464,21 +391,11 @@ fn intersecting_wall_families_recover_vertical_without_camera_attitudes() {
     let pts = walls(&[[0., 0.], [0.47, 0.], [0.47, 0.24], [0., 0.24]], 0.9, 20, 12);
     let r = rodrigues(&[0.42, -0.35, 0.77]);
     let mut m = SparseModel {
-        tracks: pts
-            .iter()
-            .map(|p| Track3D {
-                xyz: mv3(&r, p),
-                ..Default::default()
-            })
-            .collect(),
+        tracks: pts.iter().map(|p| Track3D { xyz: mv3(&r, p), ..Default::default() }).collect(),
         ..Default::default()
     };
     let p = IngestedPacket {
-        scale_hints: vec![ScaleHint {
-            kind: "meters-per-unit".into(),
-            value_m: 1.3,
-            sigma_m: 0.001,
-        }],
+        scale_hints: vec![ScaleHint { kind: "meters-per-unit".into(), value_m: 1.3, sigma_m: 0.001 }],
         ..Default::default()
     };
     fuse_multimodal(&p, &mut m).unwrap();
@@ -514,8 +431,7 @@ fn ransac_finds_walls_among_unrelated_tracks() {
     assert_eq!(wall_count, 4);
     for center in [[1., 0., 0.75], [0., 0.5, 0.75], [1., 1., 0.75], [2., 0.5, 0.75]] {
         assert!(
-            els.iter()
-                .any(|e| e.kind == "wall" && norm(&sub(&e.center_m, &center)) < 0.025),
+            els.iter().any(|e| e.kind == "wall" && norm(&sub(&e.center_m, &center)) < 0.025),
             "{center:?} {els:?}"
         );
     }

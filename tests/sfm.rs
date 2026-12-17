@@ -41,7 +41,8 @@ fn scene(ncam: usize, npts: usize, seed: u64) -> Scene {
             look_at([4.0 * a.cos(), 4.0 * a.sin(), 0.8 + 0.3 * (i % 3) as f64], [0.0, 0.0, 0.0])
         })
         .collect();
-    let points = (0..npts).map(|_| [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)]).collect();
+    let points =
+        (0..npts).map(|_| [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)]).collect();
     Scene { cams, points }
 }
 
@@ -85,7 +86,17 @@ fn svd3_reconstructs_and_is_proper() {
     let (u, s, v) = sfm::svd3(&a);
     assert!((sfm::det3(&u) - 1.0).abs() < 1e-9);
     assert!((sfm::det3(&v) - 1.0).abs() < 1e-9);
-    let us = [u[0] * s[0], u[1] * s[1], u[2] * s[2], u[3] * s[0], u[4] * s[1], u[5] * s[2], u[6] * s[0], u[7] * s[1], u[8] * s[2]];
+    let us = [
+        u[0] * s[0],
+        u[1] * s[1],
+        u[2] * s[2],
+        u[3] * s[0],
+        u[4] * s[1],
+        u[5] * s[2],
+        u[6] * s[0],
+        u[7] * s[1],
+        u[8] * s[2],
+    ];
     let back = mul3(&us, &tr3(&v));
     for k in 0..9 {
         assert!((back[k] - a[k]).abs() < 1e-9, "{back:?} vs {a:?}");
@@ -98,12 +109,21 @@ fn p3p_recovers_the_true_pose() {
     for trial in 0..20 {
         let r = rodrigues(&[rng.range(-0.6, 0.6), rng.range(-0.6, 0.6), rng.range(-0.6, 0.6)]);
         let t = [rng.range(-0.5, 0.5), rng.range(-0.5, 0.5), rng.range(3.0, 6.0)];
-        let world: Vec<[f64; 3]> = (0..3).map(|_| [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)]).collect();
-        let bear: Vec<[f64; 3]> = world.iter().map(|x| unit(&mv3(&r, x).iter().zip(&t).map(|(a, b)| a + b).collect::<Vec<_>>().try_into().unwrap())).collect();
+        let world: Vec<[f64; 3]> =
+            (0..3).map(|_| [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)]).collect();
+        let bear: Vec<[f64; 3]> = world
+            .iter()
+            .map(|x| {
+                unit(&mv3(&r, x).iter().zip(&t).map(|(a, b)| a + b).collect::<Vec<_>>().try_into().unwrap())
+            })
+            .collect();
         let sols = sfm::p3p(&[bear[0], bear[1], bear[2]], &[world[0], world[1], world[2]]);
         let best = sols
             .iter()
-            .map(|(rs, ts)| (0..9).map(|k| (rs[k] - r[k]).abs()).sum::<f64>() + (0..3).map(|k| (ts[k] - t[k]).abs()).sum::<f64>())
+            .map(|(rs, ts)| {
+                (0..9).map(|k| (rs[k] - r[k]).abs()).sum::<f64>()
+                    + (0..3).map(|k| (ts[k] - t[k]).abs()).sum::<f64>()
+            })
             .fold(f64::INFINITY, f64::min);
         assert!(best < 1e-6, "trial {trial}: {} solutions, best error {best}", sols.len());
     }
@@ -139,7 +159,15 @@ fn essential_matrix_recovers_relative_pose() {
 #[test]
 fn quaternion_and_center_conventions_agree() {
     let (r, t) = look_at([3.0, -2.0, 1.5], [0.2, 0.1, 0.0]);
-    let pose = CameraPose { r_w2c: r, t_w2c: t, focal: F, cx: 319.5, cy: 239.5, registered: true, ..Default::default() };
+    let pose = CameraPose {
+        r_w2c: r,
+        t_w2c: t,
+        focal: F,
+        cx: 319.5,
+        cy: 239.5,
+        registered: true,
+        ..Default::default()
+    };
     let c = pose.center();
     assert!(norm(&sub(&c, &[3.0, -2.0, 1.5])) < 1e-12);
     assert!(norm(&sub(&camera_center_from_w2c(&r, &t), &c)) < 1e-12);
@@ -168,15 +196,29 @@ fn bundle_adjustment_reduces_error() {
         let (r, t) = if i == 0 {
             (*r, *t)
         } else {
-            (mul3(&rodrigues(&[rng.range(-0.01, 0.01), rng.range(-0.01, 0.01), rng.range(-0.01, 0.01)]), r), [t[0] + rng.range(-0.05, 0.05), t[1] + rng.range(-0.05, 0.05), t[2] + rng.range(-0.05, 0.05)])
+            (
+                mul3(
+                    &rodrigues(&[rng.range(-0.01, 0.01), rng.range(-0.01, 0.01), rng.range(-0.01, 0.01)]),
+                    r,
+                ),
+                [t[0] + rng.range(-0.05, 0.05), t[1] + rng.range(-0.05, 0.05), t[2] + rng.range(-0.05, 0.05)],
+            )
         };
         prob.cameras.push(BaCamera { r, t, lens: 0, fixed: false, fixed_t: [false; 3] });
     }
     for (pi, x) in sc.points.iter().enumerate() {
-        prob.points.push([x[0] + rng.range(-0.05, 0.05), x[1] + rng.range(-0.05, 0.05), x[2] + rng.range(-0.05, 0.05)]);
+        prob.points.push([
+            x[0] + rng.range(-0.05, 0.05),
+            x[1] + rng.range(-0.05, 0.05),
+            x[2] + rng.range(-0.05, 0.05),
+        ]);
         for (ci, (r, t)) in sc.cams.iter().enumerate() {
             let q = ba::project_px(r, t, &l, x).unwrap();
-            prob.obs.push(BaObs { cam: ci, point: pi, px: [q[0] + 0.3 * rng.gauss(), q[1] + 0.3 * rng.gauss()] });
+            prob.obs.push(BaObs {
+                cam: ci,
+                point: pi,
+                px: [q[0] + 0.3 * rng.gauss(), q[1] + 0.3 * rng.gauss()],
+            });
         }
     }
     ba::fix_gauge(&mut prob, 0);
@@ -187,21 +229,40 @@ fn bundle_adjustment_reduces_error() {
     assert!(cov.centers.iter().all(|c| c.iter().all(|v| v.is_finite())));
 }
 
-fn synthetic_packet(sc: &Scene, tag: &str, noise: f64, seed: u64) -> (IngestedPacket, Vec<FeatureSet>, Vec<MatchPair>, Vec<Vec<Option<u32>>>) {
+fn synthetic_packet(
+    sc: &Scene,
+    tag: &str,
+    noise: f64,
+    seed: u64,
+) -> (IngestedPacket, Vec<FeatureSet>, Vec<MatchPair>, Vec<Vec<Option<u32>>>) {
     let mut rng = Rng::new(seed);
     let l = lens();
     let mut frames = vec![];
     let mut feats = vec![];
     let mut kp_of: Vec<Vec<Option<u32>>> = vec![];
     for (i, (r, t)) in sc.cams.iter().enumerate() {
-        frames.push(FrameEntry { id: format!("v{i:02}"), path: PathBuf::from(format!("synthetic-{tag}-{}/v{i:02}.png", std::process::id())), width: W, height: H, sharpness: 1.0, ..Default::default() });
+        frames.push(FrameEntry {
+            id: format!("v{i:02}"),
+            path: PathBuf::from(format!("synthetic-{tag}-{}/v{i:02}.png", std::process::id())),
+            width: W,
+            height: H,
+            sharpness: 1.0,
+            ..Default::default()
+        });
         let mut kps = vec![];
         let mut map = vec![None; sc.points.len()];
         for (pi, x) in sc.points.iter().enumerate() {
             if let Some(q) = ba::project_px(r, t, &l, x) {
                 if q[0] >= 0.0 && q[1] >= 0.0 && q[0] < W as f64 && q[1] < H as f64 {
                     map[pi] = Some(kps.len() as u32);
-                    kps.push(Keypoint { x: (q[0] + noise * rng.gauss()) as f32, y: (q[1] + noise * rng.gauss()) as f32, scale: 2.0, angle: 0.0, response: 1.0, descriptor: [0.0; 128] });
+                    kps.push(Keypoint {
+                        x: (q[0] + noise * rng.gauss()) as f32,
+                        y: (q[1] + noise * rng.gauss()) as f32,
+                        scale: 2.0,
+                        angle: 0.0,
+                        response: 1.0,
+                        descriptor: [0.0; 128],
+                    });
                 }
             }
         }
@@ -211,14 +272,21 @@ fn synthetic_packet(sc: &Scene, tag: &str, noise: f64, seed: u64) -> (IngestedPa
     let mut matches = vec![];
     for i in 0..sc.cams.len() {
         for j in i + 1..sc.cams.len() {
-            let corr: Vec<[u32; 2]> = (0..sc.points.len()).filter_map(|p| Some([kp_of[i][p]?, kp_of[j][p]?])).collect();
+            let corr: Vec<[u32; 2]> =
+                (0..sc.points.len()).filter_map(|p| Some([kp_of[i][p]?, kp_of[j][p]?])).collect();
             if corr.len() >= 20 {
                 matches.push(MatchPair { i, j, correspondences: corr, inlier_f: None, inlier_e: None });
             }
         }
     }
-    let intr = Intrinsics { width: W, height: H, focal: F, cx: l[1], cy: l[2], fixed: true, ..Default::default() };
-    let packet = IngestedPacket { frames, masks: vec![None; sc.cams.len()], intrinsics: Some(intr), ..Default::default() };
+    let intr =
+        Intrinsics { width: W, height: H, focal: F, cx: l[1], cy: l[2], fixed: true, ..Default::default() };
+    let packet = IngestedPacket {
+        frames,
+        masks: vec![None; sc.cams.len()],
+        intrinsics: Some(intr),
+        ..Default::default()
+    };
     (packet, feats, matches, kp_of)
 }
 
@@ -250,8 +318,24 @@ fn incremental_sfm_marks_disconnected_views_unregistered() {
     let sc = scene(8, 400, 31);
     let (mut packet, mut feats, mut matches, _) = synthetic_packet(&sc, "disc", 0.2, 32);
     let mut rng = Rng::new(33);
-    let lonely = (0..200).map(|_| Keypoint { x: rng.range(0.0, 639.0) as f32, y: rng.range(0.0, 479.0) as f32, scale: 2.0, angle: 0.0, response: 1.0, descriptor: [0.0; 128] }).collect();
-    packet.frames.push(FrameEntry { id: "lonely".into(), path: PathBuf::from(format!("synthetic-disc-{}/lonely.png", std::process::id())), width: W, height: H, sharpness: 1.0, ..Default::default() });
+    let lonely = (0..200)
+        .map(|_| Keypoint {
+            x: rng.range(0.0, 639.0) as f32,
+            y: rng.range(0.0, 479.0) as f32,
+            scale: 2.0,
+            angle: 0.0,
+            response: 1.0,
+            descriptor: [0.0; 128],
+        })
+        .collect();
+    packet.frames.push(FrameEntry {
+        id: "lonely".into(),
+        path: PathBuf::from(format!("synthetic-disc-{}/lonely.png", std::process::id())),
+        width: W,
+        height: H,
+        sharpness: 1.0,
+        ..Default::default()
+    });
     packet.masks.push(None);
     feats.push(FeatureSet { frame_idx: 8, keypoints: lonely });
     matches.retain(|m| m.i != 8 && m.j != 8);
@@ -267,8 +351,20 @@ fn self_calibrates_focal_without_intrinsics() {
     let (mut packet, feats, mut matches, _) = synthetic_packet(&sc, "selfcal", 0.3, 42);
     packet.intrinsics = None;
     for m in matches.iter_mut() {
-        let a: Vec<[f64; 2]> = m.correspondences.iter().map(|c| [feats[m.i].keypoints[c[0] as usize].x as f64, feats[m.i].keypoints[c[0] as usize].y as f64]).collect();
-        let b: Vec<[f64; 2]> = m.correspondences.iter().map(|c| [feats[m.j].keypoints[c[1] as usize].x as f64, feats[m.j].keypoints[c[1] as usize].y as f64]).collect();
+        let a: Vec<[f64; 2]> = m
+            .correspondences
+            .iter()
+            .map(|c| {
+                [feats[m.i].keypoints[c[0] as usize].x as f64, feats[m.i].keypoints[c[0] as usize].y as f64]
+            })
+            .collect();
+        let b: Vec<[f64; 2]> = m
+            .correspondences
+            .iter()
+            .map(|c| {
+                [feats[m.j].keypoints[c[1] as usize].x as f64, feats[m.j].keypoints[c[1] as usize].y as f64]
+            })
+            .collect();
         m.inlier_f = sfm::eight_point(&a, &b, false);
     }
     let model = sfm::reconstruct_sparse(&packet, &feats, &matches).unwrap();
@@ -314,7 +410,10 @@ fn bilinear(v: &[f64], w: usize, h: usize, x: f64, y: f64) -> f64 {
     let (x0, y0) = (x.floor() as usize, y.floor() as usize);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = (x - x0 as f64, y - y0 as f64);
-    v[y0 * w + x0] * (1.0 - fx) * (1.0 - fy) + v[y0 * w + x1] * fx * (1.0 - fy) + v[y1 * w + x0] * (1.0 - fx) * fy + v[y1 * w + x1] * fx * fy
+    v[y0 * w + x0] * (1.0 - fx) * (1.0 - fy)
+        + v[y0 * w + x1] * fx * (1.0 - fy)
+        + v[y1 * w + x0] * (1.0 - fx) * fy
+        + v[y1 * w + x1] * fx * fy
 }
 
 #[test]
@@ -343,14 +442,31 @@ fn features_match_a_warped_texture() {
     sight::image::save_png(&a, &pa.to_string_lossy()).unwrap();
     sight::image::save_png(&b, &pb.to_string_lossy()).unwrap();
     let frames = vec![
-        FrameEntry { id: "a".into(), path: pa.clone(), width: w as u32, height: h as u32, sharpness: 1.0, ..Default::default() },
-        FrameEntry { id: "b".into(), path: pb.clone(), width: w as u32, height: h as u32, sharpness: 1.0, ..Default::default() },
+        FrameEntry {
+            id: "a".into(),
+            path: pa.clone(),
+            width: w as u32,
+            height: h as u32,
+            sharpness: 1.0,
+            ..Default::default()
+        },
+        FrameEntry {
+            id: "b".into(),
+            path: pb.clone(),
+            width: w as u32,
+            height: h as u32,
+            sharpness: 1.0,
+            ..Default::default()
+        },
     ];
     let packet = IngestedPacket { frames, masks: vec![None, None], ..Default::default() };
     let (feats, matches) = sight::features::extract_and_match(&packet).unwrap();
     assert_eq!(feats.len(), 2);
     assert!(feats[0].keypoints.len() > 100, "{}", feats[0].keypoints.len());
-    assert!(feats[0].keypoints.iter().all(|k| (k.descriptor.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-3));
+    assert!(feats[0]
+        .keypoints
+        .iter()
+        .all(|k| (k.descriptor.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-3));
     assert_eq!(matches.len(), 1);
     let m = &matches[0];
     assert!(m.inlier_f.is_some());
@@ -388,12 +504,13 @@ fn ingest_reads_frames_metadata_masks_and_intrinsics() {
         }
     }
     sight::image::save_png(&mask, &dir.join("masks").join("a.png").to_string_lossy()).unwrap();
-    let meta = serde_json::json!({
+    let meta = sight::json::json!({
         "frames": [{ "file": "frames/a.png", "id": "alpha", "timestampS": 1.5 }],
         "measurementRequests": [{ "id": "height", "definition": "top minus bottom" }]
     });
     std::fs::write(dir.join("inputs.json"), meta.to_string()).unwrap();
-    let intr = serde_json::json!({ "size": [192, 128], "focal": 200.0, "principal": [95.5, 63.5], "k1": -0.1 });
+    let intr =
+        sight::json::json!({ "size": [192, 128], "focal": 200.0, "principal": [95.5, 63.5], "k1": -0.1 });
     std::fs::write(dir.join("intrinsics.json"), intr.to_string()).unwrap();
     let args = AutoArgs { input: Some(dir.clone()), out: dir.join("out"), ..Default::default() };
     let p = sight::ingest::ingest_packet(&args).unwrap();
@@ -426,7 +543,7 @@ fn ingest_reads_frames_metadata_masks_and_intrinsics() {
 
 #[test]
 fn footprints_parse_polygons_and_multipolygons() {
-    let v = serde_json::json!({
+    let v = sight::json::json!({
         "type": "FeatureCollection",
         "features": [
             { "type": "Feature", "id": "tower", "properties": { "height": "64", "building": "yes" },
@@ -558,14 +675,21 @@ fn descent_packet(
             if !cross_take_matches && cams[i].2 != cams[j].2 {
                 continue;
             }
-            let corr: Vec<[u32; 2]> = (0..points.len()).filter_map(|p| Some([kp_of[i][p]?, kp_of[j][p]?])).collect();
+            let corr: Vec<[u32; 2]> =
+                (0..points.len()).filter_map(|p| Some([kp_of[i][p]?, kp_of[j][p]?])).collect();
             if corr.len() >= 20 {
                 matches.push(MatchPair { i, j, correspondences: corr, inlier_f: None, inlier_e: None });
             }
         }
     }
-    let intr = Intrinsics { width: W, height: H, focal: F, cx: l[1], cy: l[2], fixed: true, ..Default::default() };
-    let packet = IngestedPacket { frames, masks: vec![None; cams.len()], intrinsics: Some(intr), ..Default::default() };
+    let intr =
+        Intrinsics { width: W, height: H, focal: F, cx: l[1], cy: l[2], fixed: true, ..Default::default() };
+    let packet = IngestedPacket {
+        frames,
+        masks: vec![None; cams.len()],
+        intrinsics: Some(intr),
+        ..Default::default()
+    };
     (packet, feats, matches)
 }
 

@@ -12,6 +12,49 @@ The first binary is the baseline. Each difference is marked better, worse or wit
 the larger of the spread between repeats and a fixed floor for that metric. The scorecard is
 written as `scorecard.json` and `scorecard.md`.
 
+## Replaying detail and metrology regressions
+
+Build both binaries with the same Rust toolchain and release settings. Install
+the packages in `bench/requirements.txt` and use a fresh output directory.
+
+```sh
+python bench/replay.py ./old/sight ./new/sight --out artifacts/replay
+python bench/check_determinism.py ./new/sight --threads 1 2 8
+```
+
+The first command replays 96 dimensions, six readiness and refusal controls,
+then CAD extraction on a common baseline cloud. The CAD gate compares
+per-panel depth coverage, plane count relative to the four known panels,
+and projected silhouette precision, recall and intersection over union.
+A 2.5 mm grid covers the target and the surrounding empty space. Filling
+holes or expanding outlines can improve recall while violating precision. Use `--metrology-only` to
+stop there. The full run also renders six cases covering clean and degraded
+inputs at Standard 512×384 (seed 589), Ultra 512×384 and Ultra 1024×768
+(seed 73). It compares held-out camera errors, surface p90, 12.7 mm step
+error and precision, recall and F1 at 5, 12.7 and 25.4 mm. A lower point
+count is recorded separately. A denser cloud cannot compensate for worse
+coverage. A binary that ignores Ultra is ineligible for that comparison.
+
+Check `run.json` for the binary hashes, `baseline.json` and `candidate.json`
+for individual measurements and per-panel coverage, and `detail.jsonl` for
+changes by fixture. A nonzero exit indicates a failed run or a regression.
+The second command checks raw PLY identity across CPU thread counts.
+
+To check automatic camera correction, run the nine optical scenarios twice
+with different texture and noise seeds.
+
+```sh
+python bench/optics_replay.py ./new/sight --check > optics.jsonl
+python bench/optics_replay.py ./new/sight --check --seed 431 > independent.jsonl
+```
+
+`--check` requires every scenario to pass the reference limits. Omit it
+when recording a failing baseline. Compare the packet hashes, quality and
+flags before comparing metrics. Both runs share the same rig and optical
+perturbations. Changing the seed does not simulate a different camera.
+
+## Scene types
+
 There are three kinds of scene:
 
 | Kind | Flag | Compared with |

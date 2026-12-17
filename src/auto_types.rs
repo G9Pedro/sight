@@ -1,5 +1,4 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use crate::json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -17,11 +16,14 @@ pub struct AutoArgs {
     pub cad: bool,
     pub videos: Vec<PathBuf>,
     pub video_height: Option<u32>,
+    pub video_start_s: Option<f64>,
+    pub video_end_s: Option<f64>,
     pub quality: crate::dense::DenseQuality,
+    pub progress: bool,
+    pub frame_lenses: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameEntry {
     pub id: String,
     pub path: PathBuf,
@@ -31,6 +33,15 @@ pub struct FrameEntry {
     pub height: u32,
     pub sharpness: f64,
 }
+crate::json::record!(both FrameEntry {
+    id: "id" field always,
+    path: "path" field always,
+    timestamp_s: "timestampS" optional always,
+    take: "take" optional always,
+    width: "width" field always,
+    height: "height" field always,
+    sharpness: "sharpness" field always,
+});
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MaskImage {
@@ -58,7 +69,7 @@ pub fn mask_candidates(masks_dir: &Path, frame_path: &Path) -> [PathBuf; 2] {
     [masks_dir.join(format!("{file}.png")), masks_dir.join(format!("{stem}.png"))]
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Intrinsics {
     pub width: u32,
     pub height: u32,
@@ -71,12 +82,40 @@ pub struct Intrinsics {
     pub p2: f64,
     pub fixed: bool,
 }
+crate::json::record!(both Intrinsics {
+    width: "width" field always,
+    height: "height" field always,
+    focal: "focal" field always,
+    cx: "cx" field always,
+    cy: "cy" field always,
+    k1: "k1" field always,
+    k2: "k2" field always,
+    p1: "p1" field always,
+    p2: "p2" field always,
+    fixed: "fixed" field always,
+});
 
 impl Intrinsics {
-    pub fn from_contract_json(v: &Value) -> Result<Intrinsics, String> {
-        let num = |x: Option<&Value>, what: &str| x.and_then(Value::as_f64).filter(|f| f.is_finite()).ok_or_else(|| format!("intrinsics: missing or invalid {what}"));
-        let size = v.get("size").and_then(Value::as_array).ok_or("intrinsics: missing size [width, height]")?;
-        let principal = v.get("principal").and_then(Value::as_array).ok_or("intrinsics: missing principal [cx, cy]")?;
+    /// Absence of a lock allows small, evidence-backed departures from a nominal lens.
+    /// Pixel-by-pixel corrections already applied to a video need the original calibration.
+    pub(crate) fn allows_drift(contract: &Value) -> crate::error::Result<bool> {
+        let locked = match contract.get("fixed") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("intrinsics: fixed must be true or false")?,
+        };
+        Ok(!locked && contract.get("focalSource").is_none() && contract.get("rollingShutter").is_none())
+    }
+
+    pub fn from_contract_json(v: &Value) -> crate::error::Result<Intrinsics> {
+        let num = |x: Option<&Value>, what: &str| {
+            x.and_then(Value::as_f64)
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| format!("intrinsics: missing or invalid {what}"))
+        };
+        let size =
+            v.get("size").and_then(Value::as_array).ok_or("intrinsics: missing size [width, height]")?;
+        let principal =
+            v.get("principal").and_then(Value::as_array).ok_or("intrinsics: missing principal [cx, cy]")?;
         let width = num(size.first(), "size[0]")?;
         let height = num(size.get(1), "size[1]")?;
         let focal = num(v.get("focal"), "focal")?;
@@ -99,40 +138,65 @@ impl Intrinsics {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GeoLocation {
     pub lng_lat: Option<[f64; 2]>,
     pub footprints_path: Option<PathBuf>,
     pub ortho_path: Option<PathBuf>,
     pub ortho_meta: Option<Value>,
 }
+crate::json::record!(both GeoLocation {
+    lng_lat: "lngLat" optional always,
+    footprints_path: "footprintsPath" optional always,
+    ortho_path: "orthoPath" optional always,
+    ortho_meta: "orthoMeta" optional always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FootprintPolygon {
     pub id: Option<String>,
     pub rings: Vec<Vec<[f64; 2]>>,
     pub height_m: Option<f64>,
     pub kind: Option<String>,
 }
+crate::json::record!(both FootprintPolygon {
+    id: "id" optional always,
+    rings: "rings" field always,
+    height_m: "heightM" optional always,
+    kind: "kind" optional always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeasurementRequest {
     pub id: String,
     pub definition: String,
 }
+crate::json::record!(both MeasurementRequest {
+    id: "id" field always,
+    definition: "definition" field always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScaleHint {
     pub kind: String,
     pub value_m: f64,
     pub sigma_m: f64,
 }
+crate::json::record!(both ScaleHint {
+    kind: "kind" field always,
+    value_m: "valueM" field always,
+    sigma_m: "sigmaM" field always,
+});
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IngestedPacket {
+    /// Derived data owned by this job. Start a new packet if inputs change.
+    pub feature_cache: crate::features::FeatureCache,
+    /// Whether to test nominal intrinsics against reserved multiview observations.
+    /// Default packets created by library callers retain their hard calibration.
+    pub allow_intrinsics_drift: bool,
+    /// Optional fixed XMP calibration indexed by frame, in decoded pixels.
+    pub frame_focals_px: Vec<f64>,
     pub frames: Vec<FrameEntry>,
     pub masks: Vec<Option<MaskImage>>,
     pub intrinsics: Option<Intrinsics>,
@@ -207,28 +271,30 @@ impl CameraPose {
         rot_w2c_to_c2w_qxyzw(&self.r_w2c)
     }
 
-    pub fn to_camera(&self, xyz: &[f64; 3]) -> [f64; 3] {
-        let r = &self.r_w2c;
-        [
-            r[0] * xyz[0] + r[1] * xyz[1] + r[2] * xyz[2] + self.t_w2c[0],
-            r[3] * xyz[0] + r[4] * xyz[1] + r[5] * xyz[2] + self.t_w2c[1],
-            r[6] * xyz[0] + r[7] * xyz[1] + r[8] * xyz[2] + self.t_w2c[2],
-        ]
+    pub fn extrinsics(&self) -> crate::geom::WorldToCamera<'_> {
+        crate::geom::WorldToCamera { rotation: &self.r_w2c, translation: &self.t_w2c }
     }
 
+    pub fn to_camera(&self, xyz: &[f64; 3]) -> [f64; 3] {
+        self.extrinsics().transform(crate::geom::WorldPoint(*xyz)).0
+    }
+
+    #[inline]
     pub fn distort_normalized(&self, x: f64, y: f64) -> [f64; 2] {
-        let r2 = x * x + y * y;
-        let radial = 1.0 + self.k1 * r2 + self.k2 * r2 * r2;
-        [x * radial + 2.0 * self.p1 * x * y + self.p2 * (r2 + 2.0 * x * x), y * radial + self.p1 * (r2 + 2.0 * y * y) + 2.0 * self.p2 * x * y]
+        crate::ba::distort(&[self.focal, self.cx, self.cy, self.k1, self.k2, self.p1, self.p2], x, y)
+    }
+
+    /// Project a world-space point, excluding non-finite and behind-camera samples.
+    /// Visibility here refers to depth, not viewport clipping or occlusion.
+    pub fn project_visible(&self, point: crate::geom::WorldPoint) -> Option<crate::geom::Pixel> {
+        let [x, y] = self.extrinsics().transform(point).ray(1e-12)?.0;
+        let [u, v] = self.distort_normalized(x, y);
+        let pixel = [self.cx + self.focal * u, self.cy + self.fy() * v];
+        (self.focal > 0. && pixel.iter().all(|v| v.is_finite())).then_some(crate::geom::Pixel(pixel))
     }
 
     pub fn project(&self, xyz: &[f64; 3]) -> Option<[f64; 2]> {
-        let c = self.to_camera(xyz);
-        if !(c[2] > 1e-12) {
-            return None;
-        }
-        let d = self.distort_normalized(c[0] / c[2], c[1] / c[2]);
-        Some([self.cx + self.focal * d[0], self.cy + self.fy() * d[1]])
+        self.project_visible(crate::geom::WorldPoint(*xyz)).map(|p| p.0)
     }
 }
 
@@ -241,14 +307,18 @@ pub struct Track3D {
     pub obs: Vec<(usize, usize)>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameKind {
     #[default]
     ArbitraryScale,
     Local,
     Reference,
 }
+crate::json::strings!(FrameKind {
+    ArbitraryScale: "arbitrary_scale",
+    Local: "local",
+    Reference: "reference"
+});
 
 impl FrameKind {
     pub fn as_str(&self) -> &'static str {
@@ -298,112 +368,141 @@ pub struct VisualHull {
     pub voxel_size_m: f64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoCamera {
     pub id: String,
     pub center: [f64; 3],
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub qxyzw: Option<[f64; 4]>,
 }
+crate::json::record!(both AutoCamera {
+    id: "id" field always,
+    center: "center" field always,
+    qxyzw: "qxyzw" optional some,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoControl {
     pub id: String,
     pub center: [f64; 3],
 }
+crate::json::record!(both AutoControl {
+    id: "id" field always,
+    center: "center" field always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoDimension {
     pub id: String,
     pub value_m: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_m: Option<f64>,
 }
+crate::json::record!(both AutoDimension {
+    id: "id" field always,
+    value_m: "valueM" field always,
+    error_m: "errorM" optional some,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoElement {
     pub id: String,
     pub kind: String,
     pub center_m: [f64; 3],
 }
+crate::json::record!(both AutoElement {
+    id: "id" field always,
+    kind: "kind" field always,
+    center_m: "centerM" field always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoGeometry {
     pub path: String,
     pub kind: String,
 }
+crate::json::record!(both AutoGeometry {
+    path: "path" field always,
+    kind: "kind" field always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoMesh {
     pub path: String,
     pub kind: String,
     pub vertices: usize,
     pub triangles: usize,
 }
+crate::json::record!(both AutoMesh {
+    path: "path" field always,
+    kind: "kind" field always,
+    vertices: "vertices" field always,
+    triangles: "triangles" field always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoCost {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub wall_seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_wall_seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub guidance_wall_seconds: Option<f64>,
     pub agent_turns: Option<u64>,
     pub agent_output_tokens: Option<u64>,
 }
+crate::json::record!(both AutoCost {
+    wall_seconds: "wallSeconds" optional some,
+    tool_wall_seconds: "toolWallSeconds" optional some,
+    guidance_wall_seconds: "guidanceWallSeconds" optional some,
+    agent_turns: "agentTurns" optional always,
+    agent_output_tokens: "agentOutputTokens" optional always,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoResult {
     pub frame: FrameKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cameras: Option<Vec<AutoCamera>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub controls: Option<Vec<AutoControl>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<Vec<AutoDimension>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<AutoElement>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry: Option<AutoGeometry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<AutoMesh>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<AutoCost>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub measurement_protocol: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub full_optical: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cad: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<crate::orient::SceneFrame>,
 }
+crate::json::record!(both AutoResult {
+    frame: "frame" field always,
+    cameras: "cameras" optional some,
+    controls: "controls" optional some,
+    dimensions: "dimensions" optional some,
+    elements: "elements" optional some,
+    geometry: "geometry" optional some,
+    mesh: "mesh" optional some,
+    cost: "cost" optional some,
+    measurement_protocol: "measurementProtocol" optional some,
+    full_optical: "fullOptical" optional some,
+    binary_sha256: "binarySha256" optional some,
+    warnings: "warnings" optional some,
+    runtime: "runtime" optional some,
+    cad: "cad" optional some,
+    scene: "scene" optional some,
+});
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoUnavailable {
     pub status: String,
     pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<AutoCost>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Value>,
 }
+crate::json::record!(both AutoUnavailable {
+    status: "status" field always,
+    reason: "reason" field always,
+    cost: "cost" optional some,
+    runtime: "runtime" optional some,
+});
 
 impl AutoUnavailable {
     pub fn new(reason: impl Into<String>) -> AutoUnavailable {
@@ -414,7 +513,11 @@ impl AutoUnavailable {
 pub fn camera_center_from_w2c(r_w2c: &[f64; 9], t_w2c: &[f64; 3]) -> [f64; 3] {
     let r = r_w2c;
     let t = t_w2c;
-    [-(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]), -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]), -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2])]
+    [
+        -(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]),
+        -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]),
+        -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2]),
+    ]
 }
 
 pub fn rot_w2c_to_c2w_qxyzw(r_w2c: &[f64; 9]) -> [f64; 4] {
@@ -444,7 +547,7 @@ pub fn rot_w2c_to_c2w_qxyzw(r_w2c: &[f64; 9]) -> [f64; 4] {
         q[3] = 1.0 + trace;
     }
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if !(n > 0.0) || !n.is_finite() {
+    if n <= 0.0 || !n.is_finite() {
         return [0.0, 0.0, 0.0, 1.0];
     }
     [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
@@ -452,7 +555,11 @@ pub fn rot_w2c_to_c2w_qxyzw(r_w2c: &[f64; 9]) -> [f64; 4] {
 
 pub fn qxyzw_to_rot_c2w(qxyzw: &[f64; 4]) -> [f64; 9] {
     let n = (qxyzw[0] * qxyzw[0] + qxyzw[1] * qxyzw[1] + qxyzw[2] * qxyzw[2] + qxyzw[3] * qxyzw[3]).sqrt();
-    let (x, y, z, w) = if n > 0.0 && n.is_finite() { (qxyzw[0] / n, qxyzw[1] / n, qxyzw[2] / n, qxyzw[3] / n) } else { (0.0, 0.0, 0.0, 1.0) };
+    let (x, y, z, w) = if n > 0.0 && n.is_finite() {
+        (qxyzw[0] / n, qxyzw[1] / n, qxyzw[2] / n, qxyzw[3] / n)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
     [
         1.0 - 2.0 * (y * y + z * z),
         2.0 * (x * y - z * w),
@@ -470,7 +577,7 @@ fn point_is_finite(p: &DensePoint) -> bool {
     p.xyz.iter().all(|v| v.is_finite())
 }
 
-pub fn write_ply(path: &Path, points: &[DensePoint], faces: &[[u32; 3]]) -> Result<(), String> {
+pub fn write_ply(path: &Path, points: &[DensePoint], faces: &[[u32; 3]]) -> crate::error::Result<()> {
     let mut remap: Vec<Option<u32>> = Vec::with_capacity(points.len());
     let mut kept: Vec<&DensePoint> = Vec::with_capacity(points.len());
     for p in points {
@@ -524,11 +631,11 @@ pub fn write_ply(path: &Path, points: &[DensePoint], faces: &[[u32; 3]]) -> Resu
     }
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| crate::Error::io(dir, e))?;
         }
     }
-    let mut file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(&buf).map_err(|e| format!("{}: {e}", path.display()))
+    let mut file = std::fs::File::create(path).map_err(|e| crate::Error::io(path, e))?;
+    Ok(file.write_all(&buf).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
 #[cfg(test)]
@@ -581,7 +688,14 @@ mod tests {
 
     #[test]
     fn quaternion_round_trip_all_branches() {
-        let angles = [(0.1, 0.2, 0.3), (3.0, 0.1, -0.2), (0.1, 3.0, 0.4), (-0.3, 0.2, 3.1), (2.0, -1.0, 2.5), (1.4, 1.5, -1.6)];
+        let angles = [
+            (0.1, 0.2, 0.3),
+            (3.0, 0.1, -0.2),
+            (0.1, 3.0, 0.4),
+            (-0.3, 0.2, 3.1),
+            (2.0, -1.0, 2.5),
+            (1.4, 1.5, -1.6),
+        ];
         for (ax, ay, az) in angles {
             let r_c2w = rot_xyz(ax, ay, az);
             let r_w2c = crate::geom::tr3(&r_c2w);
@@ -595,7 +709,14 @@ mod tests {
     #[test]
     fn optical_axis_is_c2w_third_column() {
         let r_c2w = rot_xyz(0.4, -0.9, 0.6);
-        let pose = CameraPose { r_w2c: crate::geom::tr3(&r_c2w), t_w2c: [0.0; 3], focal: 500.0, cx: 0.0, cy: 0.0, ..Default::default() };
+        let pose = CameraPose {
+            r_w2c: crate::geom::tr3(&r_c2w),
+            t_w2c: [0.0; 3],
+            focal: 500.0,
+            cx: 0.0,
+            cy: 0.0,
+            ..Default::default()
+        };
         let fwd = [r_c2w[2], r_c2w[5], r_c2w[8]];
         let p = pose.project(&fwd).unwrap();
         assert!(close(&p, &[0.0, 0.0], 1e-9));
@@ -605,7 +726,13 @@ mod tests {
 
     #[test]
     fn pixel_center_convention_has_no_half_offset() {
-        let pose = CameraPose { r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], focal: 100.0, cx: 0.0, cy: 0.0, ..Default::default() };
+        let pose = CameraPose {
+            r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            focal: 100.0,
+            cx: 0.0,
+            cy: 0.0,
+            ..Default::default()
+        };
         let p = pose.project(&[0.0, 0.0, 2.0]).unwrap();
         assert_eq!(p, [0.0, 0.0]);
         let p = pose.project(&[0.02, -0.04, 2.0]).unwrap();
@@ -614,12 +741,23 @@ mod tests {
 
     #[test]
     fn contract_intrinsics_parse() {
-        let v: Value = serde_json::json!({"size": [1196, 797], "focal": 1000.5, "principal": [597.5, 398.0]});
+        let v: Value =
+            crate::json::json!({"size": [1196, 797], "focal": 1000.5, "principal": [597.5, 398.0]});
         let k = Intrinsics::from_contract_json(&v).unwrap();
         assert_eq!((k.width, k.height), (1196, 797));
         assert_eq!((k.focal, k.cx, k.cy), (1000.5, 597.5, 398.0));
         assert!(k.fixed);
-        assert!(Intrinsics::from_contract_json(&serde_json::json!({"focal": 1.0})).is_err());
+        assert!(Intrinsics::from_contract_json(&crate::json::json!({"focal": 1.0})).is_err());
+    }
+
+    #[test]
+    fn nominal_lens_cannot_override_explicit_calibration() {
+        use crate::json::json;
+        assert!(Intrinsics::allows_drift(&json!({})).unwrap());
+        assert!(!Intrinsics::allows_drift(&json!({"fixed":true})).unwrap());
+        assert!(!Intrinsics::allows_drift(&json!({"focalSource":"calibratedXmp"})).unwrap());
+        assert!(!Intrinsics::allows_drift(&json!({"rollingShutter":{}})).unwrap());
+        assert!(Intrinsics::allows_drift(&json!({"fixed":"true"})).is_err());
     }
 
     #[test]
@@ -633,16 +771,24 @@ mod tests {
     fn result_serializes_contract_names() {
         let r = AutoResult {
             frame: FrameKind::ArbitraryScale,
-            cameras: Some(vec![AutoCamera { id: "a".into(), center: [1.0, 2.0, 3.0], qxyzw: Some([0.0, 0.0, 0.0, 1.0]) }]),
+            cameras: Some(vec![AutoCamera {
+                id: "a".into(),
+                center: [1.0, 2.0, 3.0],
+                qxyzw: Some([0.0, 0.0, 0.0, 1.0]),
+            }]),
             dimensions: Some(vec![AutoDimension { id: "d".into(), value_m: 0.5, error_m: Some(0.01) }]),
             elements: Some(vec![AutoElement { id: "e".into(), kind: "plane".into(), center_m: [0.0; 3] }]),
             geometry: Some(AutoGeometry { path: "dense.ply".into(), kind: "dense MVS".into() }),
-            cost: Some(AutoCost { wall_seconds: Some(1.0), tool_wall_seconds: Some(1.0), ..Default::default() }),
+            cost: Some(AutoCost {
+                wall_seconds: Some(1.0),
+                tool_wall_seconds: Some(1.0),
+                ..Default::default()
+            }),
             measurement_protocol: Some("specimen-envelope".into()),
             full_optical: Some(true),
             ..Default::default()
         };
-        let v = serde_json::to_value(&r).unwrap();
+        let v = crate::json::to_value(&r).unwrap();
         assert_eq!(v["frame"], "arbitrary_scale");
         assert_eq!(v["dimensions"][0]["valueM"], 0.5);
         assert_eq!(v["dimensions"][0]["errorM"], 0.01);
@@ -652,16 +798,24 @@ mod tests {
         assert_eq!(v["cost"]["wallSeconds"], 1.0);
         assert!(v["cost"]["agentTurns"].is_null());
         assert!(v.get("controls").is_none());
-        assert_eq!(serde_json::to_value(FrameKind::Local).unwrap(), "local");
+        assert_eq!(crate::json::to_value(FrameKind::Local).unwrap(), "local");
         assert_eq!(FrameKind::Reference.as_str(), "reference");
-        let u = serde_json::to_value(AutoUnavailable::new("no frames")).unwrap();
+        let u = crate::json::to_value(AutoUnavailable::new("no frames")).unwrap();
         assert_eq!(u["status"], "unavailable");
     }
 
     fn parse_ply(bytes: &[u8]) -> (Vec<String>, Vec<[f32; 3]>, Vec<[u8; 3]>, Vec<[i32; 3]>) {
         let end = bytes.windows(11).position(|w| w == b"end_header\n").unwrap() + 11;
-        let header: Vec<String> = std::str::from_utf8(&bytes[..end]).unwrap().lines().map(String::from).collect();
-        let count = |name: &str| header.iter().find_map(|l| l.strip_prefix(&format!("element {name} ")).map(|n| n.parse::<usize>().unwrap())).unwrap_or(0);
+        let header: Vec<String> =
+            std::str::from_utf8(&bytes[..end]).unwrap().lines().map(String::from).collect();
+        let count = |name: &str| {
+            header
+                .iter()
+                .find_map(|l| {
+                    l.strip_prefix(&format!("element {name} ")).map(|n| n.parse::<usize>().unwrap())
+                })
+                .unwrap_or(0)
+        };
         let (nv, nf) = (count("vertex"), count("face"));
         let mut off = end;
         let f32_at = |o: usize| f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
@@ -688,7 +842,12 @@ mod tests {
     fn ply_binary_round_trip_drops_non_finite() {
         let dir = std::env::temp_dir().join(format!("sight-ply-{}", std::process::id()));
         let path = dir.join("cloud.ply");
-        let p = |x: f32, c: u8| DensePoint { xyz: [x, x * 2.0, -x], normal: [0.0, 0.0, 1.0], rgb: [c, c + 1, c + 2], sigma_m: 0.001 };
+        let p = |x: f32, c: u8| DensePoint {
+            xyz: [x, x * 2.0, -x],
+            normal: [0.0, 0.0, 1.0],
+            rgb: [c, c + 1, c + 2],
+            sigma_m: 0.001,
+        };
         let mut bad = p(9.0, 9);
         bad.xyz[1] = f32::NAN;
         let points = vec![p(1.0, 10), bad, p(2.0, 20), p(3.0, 30)];

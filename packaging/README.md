@@ -1,6 +1,6 @@
 # Packaging & Distribution
 
-[cargo-dist](https://github.com/axodotdev/cargo-dist) builds the releases for macOS, Linux and Windows. Install from a checkout with `cargo install --locked --path .`. The other commands below require published packages. Video decoding requires `ffmpeg` on PATH. Install `ffprobe` for duration detection.
+[cargo-dist](https://github.com/axodotdev/cargo-dist) builds the releases for macOS, Linux and Windows. Install from a checkout with `cargo install --locked --path .`. The other commands below require published packages. Local MP4/MOV input uses the built-in reader. Codec support varies by stream. URL downloads are unsupported.
 
 ## Install
 

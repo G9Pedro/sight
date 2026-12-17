@@ -14,9 +14,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - name: Check formatting and production panic paths
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path wasm/Cargo.toml -- --check
+          cargo clippy --locked --offline --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used
+          cargo clippy --locked --offline --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings -D clippy::unwrap_used -D clippy::expect_used
+      - name: Verify standalone dependency graphs and worker
+        run: |
+          for manifest in Cargo.toml wasm/Cargo.toml; do
+            cargo metadata --manifest-path "$manifest" --format-version 1 --offline --locked |
+              python3 -c 'import json,sys; p=json.load(sys.stdin)["packages"]; sys.exit(0 if len(p)==1 and not p[0]["dependencies"] else "Unexpected Cargo dependencies")'
+          done
+          cargo build --offline --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --release
+          cp wasm/target/wasm32-unknown-unknown/release/sight_kernel.wasm web/sight_kernel.wasm
+          node web/smoke.mjs
+          node web/coverage.mjs
       - uses: Swatinem/rust-cache@v2
       - run: node npm/scripts/stage-release.mjs --check
-      - run: cargo test --release --locked -- --show-output
+      - run: cargo test --release --locked --offline -- --show-output
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -25,3 +44,5 @@ jobs:
       - run: cargo build --release --locked
       - run: cargo publish --dry-run --locked
       - run: python bench/reference.py target/release/sight --check
+      - name: Check drift recovery on calibrated and uncalibrated captures
+        run: python bench/optics_replay.py target/release/sight --check

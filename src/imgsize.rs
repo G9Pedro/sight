@@ -1,7 +1,6 @@
-
 use std::io::Read;
 
-pub fn image_size(path: &str) -> Result<[f64; 2], String> {
+pub fn image_size(path: &str) -> crate::error::Result<[f64; 2]> {
     let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut buf = vec![0u8; 1 << 16];
     let n = f.read(&mut buf).map_err(|e| format!("{path}: {e}"))?;
@@ -33,7 +32,7 @@ pub fn image_size(path: &str) -> Result<[f64; 2], String> {
             }
             i += 2 + len;
         }
-        return Err(format!("{path}: no frame header in the JPEG"));
+        return Err(crate::Error::InvalidInput(format!("{path}: no frame header in the JPEG")));
     }
-    Err(format!("{path}: not a PNG or JPEG; give the view's --size W,H"))
+    Err(crate::Error::InvalidInput(format!("{path}: not a PNG or JPEG; give the view's --size W,H")))
 }

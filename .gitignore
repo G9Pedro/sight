@@ -2,7 +2,10 @@ target/
 /artifacts/
 /release-assets/
 /rendered/
+/showcase/
 bin/native/
 *.tgz
 .DS_Store
 __pycache__/
+/web/sight.html
+/web/sight_kernel.wasm
