@@ -1,6 +1,6 @@
 {
   "name": "sight-cli",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Standalone Rust spatial geometry and 3D reconstruction CLI for agents and developers",
   "license": "MIT",
   "repository": {
@@ -31,11 +31,11 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "sight-cli-darwin-arm64": "0.1.2",
-    "sight-cli-darwin-x64": "0.1.2",
-    "sight-cli-linux-x64": "0.1.2",
-    "sight-cli-linux-arm64": "0.1.2",
-    "@g9pedro/sight-cli-win32-x64": "0.1.2"
+    "sight-cli-darwin-arm64": "0.1.3",
+    "sight-cli-darwin-x64": "0.1.3",
+    "sight-cli-linux-x64": "0.1.3",
+    "sight-cli-linux-arm64": "0.1.3",
+    "@g9pedro/sight-cli-win32-x64": "0.1.3"
   },
   "publishConfig": {
     "access": "public"
