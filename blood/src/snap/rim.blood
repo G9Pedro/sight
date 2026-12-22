@@ -1,0 +1,161 @@
+/// Subpixel rim picks constrained by an ellipse.
+namespace sight.snap
+
+pub struct SnappedRim {
+    pub from: Vec<[f64; 2]>
+    pub to: Vec<[f64; 2]>
+    pub ellipse: sight.geom.Ellipse
+    pub rms_px: f64
+    pub arc_deg: f64
+    pub moved_median_px: f64
+    pub polarity: i8
+}
+
+priv fn refine_ellipse_geometric(e0: sight.geom.Ellipse, pts: [[f64; 2]]) -> sight.geom.Ellipse {
+    let ang0 = e0.major[1].atan2(e0.major[0])
+    let start: [f64; 5] = [e0.center[0], e0.center[1], std.f64.max(e0.a, 1.0).ln(), std.f64.max(e0.b, 1.0).ln(), ang0]
+    let (p, _) = sight.geom.lm_small(start, 40, |p| {
+        let cx = p[0]
+        let cy = p[1]
+        let a = p[2].exp()
+        let b = p[3].exp()
+        let (st, ct) = p[4].sin_cos()
+        let out: Vec<f64> = Vec.with_capacity(pts.len())
+        for q in pts {
+            let dx = q[0] - cx
+            let dy = q[1] - cy
+            let u = (dx * ct + dy * st) / a
+            let v = (-dx * st + dy * ct) / b
+            let r = std.f64.max(u.hypot(v), 1e-12)
+            let dist = (r - 1.0) * ((u / r) * a).hypot((v / r) * b)
+            let h = 1.5
+            out.push(if dist.abs() <= h { dist } else { dist.signum() * (h * (2.0 * dist.abs() - h)).sqrt() })
+        }
+        out
+    })
+    let pa = p[2].exp()
+    let pb = p[3].exp()
+    let ang = p[4]
+    let a = pa
+    let b = pb
+    let major: [f64; 2] = [ang.cos(), ang.sin()]
+    if !(pa >= pb) {
+        a = pb
+        b = pa
+        major = [-ang.sin(), ang.cos()]
+    }
+    let minor: [f64; 2] = [-major[1], major[0]]
+    let ss: f64 = -0.0
+    for q in pts {
+        let dx = q[0] - p[0]
+        let dy = q[1] - p[1]
+        let u = (dx * major[0] + dy * major[1]) / a
+        let v = (dx * minor[0] + dy * minor[1]) / b
+        let r = std.f64.max(u.hypot(v), 1e-12)
+        let d = (r - 1.0) * ((u / r) * a).hypot((v / r) * b)
+        ss += d * d
+    }
+    sight.geom.Ellipse { center: [p[0], p[1]], a, b, major, rms_px: (ss / std.num.max(pts.len(), 1).to_f64()).sqrt() }
+}
+
+/// The sub-step offset of the extremum at `i` of a profile.
+priv fn parabola_offset(sm: [f64], i: u64) -> f64 {
+    let den = sm[i - 1] - 2.0 * sm[i] + sm[i + 1]
+    if den.abs() > 1e-9 { std.num.clamp(0.5 * (sm[i - 1] - sm[i + 1]) / den, -0.5, 0.5) } else { 0.0 }
+}
+
+priv fn rim_weight(at: f64, scale: f64) -> f64 { 1.0 + (at / scale) * (at / scale) }
+
+pub fn snap_rim(img: sight.image.Img, pts: [[f64; 2]], search_r: f64) -> SnappedRim fails { sight.Error } {
+    if pts.len() < 5 { fail sight.invalid("rim snapping needs at least 5 points around the ellipse") }
+    let .Some(e0) = sight.geom.fit_ellipse(pts) else { fail sight.invalid("could not fit initial ellipse to rim points") }
+    let minor: [f64; 2] = [-e0.major[1], e0.major[0]]
+    let step = 0.5
+    let n_half = std.f64.max((search_r / step).ceil(), 4.0).to_i64()
+    // Each candidate is `[offset, strength, polarity]` along the normal of its pick.
+    let cands: Vec<Vec<[f64; 3]>> = Vec.with_capacity(pts.len())
+    let pos_votes: f64 = 0.0
+    let neg_votes: f64 = 0.0
+    let normals: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let dx = p[0] - e0.center[0]
+        let dy = p[1] - e0.center[1]
+        let u = (dx * e0.major[0] + dy * e0.major[1]) / std.f64.max(e0.a * e0.a, 1.0)
+        let v = (dx * minor[0] + dy * minor[1]) / std.f64.max(e0.b * e0.b, 1.0)
+        let nx0 = u * e0.major[0] + v * minor[0]
+        let ny0 = u * e0.major[1] + v * minor[1]
+        let nn = std.f64.max(nx0.hypot(ny0), 1e-9)
+        let n: [f64; 2] = [nx0 / nn, ny0 / nn]
+        normals.push(n)
+        let prof: Vec<f64> = Vec.with_capacity((2 * n_half + 1).to_u64())
+        for k in -n_half..n_half + 1 {
+            let s = k.to_f64() * step
+            prof.push(img.gray(p[0] + s * n[0], p[1] + s * n[1]))
+        }
+        let grad: Vec<f64> = Vec.filled(prof.len(), 0.0f64)
+        for i in 1..prof.len() - 1 { grad[i] = 0.5 * (prof[i + 1] - prof[i - 1]) / step }
+        let sm: Vec<f64> = Vec.filled(prof.len(), 0.0f64)
+        for i in 1..prof.len() - 1 { sm[i] = 0.25 * grad[i - 1] + 0.5 * grad[i] + 0.25 * grad[i + 1] }
+        let best_p_at: f64 = 0.0
+        let best_p: f64 = 0.0
+        let best_n_at: f64 = 0.0
+        let best_n: f64 = 0.0
+        let peaks: Vec<[f64; 3]> = []
+        for i in 2..sm.len() - 2 {
+            let g0 = sm[i]
+            if g0 > sm[i - 1] && g0 >= sm[i + 1] && g0 > 2.0 {
+                let s_at = ((i.to_i64() - n_half).to_f64() + parabola_offset(sm, i)) * step
+                peaks.push([s_at, g0, 1.0])
+                if g0 > best_p {
+                    best_p_at = s_at
+                    best_p = g0
+                }
+            } else if g0 < sm[i - 1] && g0 <= sm[i + 1] && g0 < -2.0 {
+                let s_at = ((i.to_i64() - n_half).to_f64() + parabola_offset(sm, i)) * step
+                peaks.push([s_at, -g0, -1.0])
+                if -g0 > best_n {
+                    best_n_at = s_at
+                    best_n = -g0
+                }
+            }
+        }
+        pos_votes += best_p / rim_weight(best_p_at, search_r * 0.5)
+        neg_votes += best_n / rim_weight(best_n_at, search_r * 0.5)
+        cands.push(move peaks)
+    }
+    let pol: f64 = if pos_votes >= neg_votes { 1.0 } else { -1.0 }
+    let snapped: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
+    let moves: Vec<f64> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let n = normals[i]
+        let best: Option<(f64, f64)> = .None
+        for x in cands[i] {
+            if x[2] != pol { continue }
+            let score = x[1] / rim_weight(x[0], search_r * 0.6)
+            let take = match best { .Some(b) => sight.linalg.total_order(score, b.1) != .Less, .None => true }
+            if take { best = .Some((x[0], score)) }
+        }
+        if best is .Some(b) {
+            snapped.push([p[0] + b.0 * n[0], p[1] + b.0 * n[1]])
+            moves.push(b.0.abs())
+        } else {
+            snapped.push(p)
+            moves.push(0.0)
+        }
+    }
+    let e_init = sight.geom.fit_ellipse(snapped) ?? e0
+    let e_ref = refine_ellipse_geometric(e_init, snapped)
+    let arc_deg = sight.geom.arc_covered(e_ref, snapped)
+    moves.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let moved_median_px = if moves.len() > 0 { moves[moves.len() / 2] } else { 0.0 }
+    SnappedRim {
+        from: pts.to_vec(),
+        to: move snapped,
+        ellipse: e_ref,
+        rms_px: e_ref.rms_px,
+        arc_deg,
+        moved_median_px,
+        polarity: pol.to_i8(),
+    }
+}

@@ -1,0 +1,172 @@
+/// Rank Forstner corner candidates and refine the winner photometrically.
+namespace sight.snap
+
+@derive(Copy)
+priv struct Refinement { position: [f64; 2], step: f64, sigma_px: f64 }
+
+@derive(Copy)
+priv struct Corner { at: [f64; 2], strength: f64, moved: f64, sigma_px: f64 }
+
+priv fn refine(f: Fields, start: [f64; 2], win: f64) -> Option<Refinement> {
+    let q = start
+    let step: f64 = std.f64.INFINITY
+    let n = win.ceil().to_i64() + 1
+    let s2 = 2.0 * ((win / 1.6) * (win / 1.6))
+    let last: Option<f64> = .None
+    for _ in 0..40u64 {
+        let cx = q[0].round()
+        let cy = q[1].round()
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        let c: f64 = 0.0
+        let bx: f64 = 0.0
+        let by: f64 = 0.0
+        let wsum: f64 = 0.0
+        let samples: Vec<[f64; 5]> = Vec.with_capacity(((2 * n + 1) * (2 * n + 1)).to_u64())
+        for dy in -n..n + 1 {
+            for dx in -n..n + 1 {
+                let x = cx + dx.to_f64()
+                let y = cy + dy.to_f64()
+                if x < 2.0 || y < 2.0 || x > (f.w - 3).to_f64() || y > (f.h - 3).to_f64() { continue }
+                let r2 = (x - q[0]) * (x - q[0]) + (y - q[1]) * (y - q[1])
+                if r2 > (win + 0.5) * (win + 0.5) { continue }
+                let wt = (-r2 / s2).exp() * (1.0 - (-r2 / 1.2).exp())
+                let at = y.to_u64() * f.w + x.to_u64()
+                let ix = f.gx.v[at].to_f64()
+                let iy = f.gy.v[at].to_f64()
+                a += wt * ix * ix
+                b += wt * ix * iy
+                c += wt * iy * iy
+                bx += wt * (ix * ix * x + ix * iy * y)
+                by += wt * (ix * iy * x + iy * iy * y)
+                wsum += wt
+                samples.push([x, y, ix, iy, wt])
+            }
+        }
+        let det = a * c - b * b
+        if !(det.abs() > 1e-9) || wsum <= 0.0 { return .None }
+        let nq: [f64; 2] = [(c * bx - b * by) / det, (a * by - b * bx) / det]
+        step = ((nq[0] - q[0]) * (nq[0] - q[0]) + (nq[1] - q[1]) * (nq[1] - q[1])).sqrt()
+        if step > win { return .None }
+        q = nq
+        let rss: f64 = -0.0
+        for s in samples {
+            let e = s[2] * (s[0] - q[0]) + s[3] * (s[1] - q[1])
+            rss += s[4] * (e * e)
+        }
+        let dof = std.f64.max(samples.len().to_f64() - 2.0, 1.0)
+        last = .Some((rss / dof * (a + c) / det / 2.0).sqrt())
+        if step < 0.0015 { break }
+    }
+    .Some(Refinement { position: q, step, sigma_px: last ?? std.f64.NAN })
+}
+
+priv fn peak_top(f: Fields, x: u64, y: u64, v: f32) -> bool {
+    for dy in -2i64..3 {
+        for dx in -2i64..3 {
+            if (dx != 0 || dy != 0) && f.resp[(y.to_i64() + dy).to_u64() * f.w + (x.to_i64() + dx).to_u64()] > v {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn corner_score(p: Corner, radius: f64) -> f64 {
+    let t = p.moved / std.f64.max(radius / 3.0, 2.0)
+    p.strength / (1.0 + t * t)
+}
+
+pub fn snap_point(img: sight.image.Img, from: [f64; 2], radius: f64) -> Snapped {
+    let pad = radius.ceil().to_i64() + 11
+    let fx = from[0].round().to_i64()
+    let fy = from[1].round().to_i64()
+    let x0 = std.num.max(fx - pad, 0).to_u64()
+    let y0 = std.num.max(fy - pad, 0).to_u64()
+    let x1 = std.num.min(std.num.max(fx + pad + 1, 0).to_u64(), img.w)
+    let y1 = std.num.min(std.num.max(fy + pad + 1, 0).to_u64(), img.h)
+    if x1 <= x0 + 12 || y1 <= y0 + 12 {
+        return snapped_missed(from, "the pick is at the edge of the image")
+    }
+    let g = Gray.of(img, x0, y0, x1 - x0, y1 - y0)
+    let f = fields(g)
+    let local: [f64; 2] = [from[0] - x0.to_f64(), from[1] - y0.to_f64()]
+    let peaks: Vec<[f64; 3]> = []
+    for y in 3..f.h - 3 {
+        for x in 3..f.w - 3 {
+            let ex = x.to_f64() - local[0]
+            let ey = y.to_f64() - local[1]
+            if (ex * ex + ey * ey).sqrt() > radius { continue }
+            let v = f.resp[y * f.w + x]
+            if v.is_nan() || v <= 0.0f32 { continue }
+            if peak_top(f, x, y, v) { peaks.push([x.to_f64(), y.to_f64(), v.to_f64()]) }
+        }
+    }
+    let shown = sight.fmt.display(radius)
+    if peaks.len() == 0 {
+        let edge_try = snap_edge_intersect(img, from, radius)
+        if edge_try.corner { return edge_try }
+        return snapped_missed(from, "no corner within $shown px: the pick is on a plain surface or along a straight edge. Pick where two edges meet, or keep the pick with a larger --sigma")
+    }
+    let strongest: f64 = 0.0
+    for p in peaks { strongest = std.f64.max(strongest, p[2]) }
+    let win = std.num.clamp(radius / 1.5, 4.0, 7.0)
+    let refined: Vec<Corner> = []
+    for p in peaks {
+        if !(p[2] > 0.1 * strongest) { continue }
+        let .Some(r) = refine(f, [p[0], p[1]], win) else { continue }
+        let q = r.position
+        let at: [f64; 2] = [q[0] + x0.to_f64(), q[1] + y0.to_f64()]
+        let moved = ((at[0] - from[0]) * (at[0] - from[0]) + (at[1] - from[1]) * (at[1] - from[1])).sqrt()
+        if r.step < 0.5 && moved <= radius + 1.0 {
+            refined.push(Corner { at, strength: p[2] / strongest, moved, sigma_px: r.sigma_px })
+        }
+    }
+    if refined.len() == 0 {
+        let edge_try = snap_edge_intersect(img, from, radius)
+        if edge_try.corner { return edge_try }
+        return snapped_missed(from, "the corners within $shown px did not settle to a point: blurred or a curve. Keep the pick with a larger --sigma")
+    }
+    refined.sort_by(|a, b| sight.linalg.total_order(b.strength, a.strength))
+    let distinct: Vec<Corner> = []
+    for p in refined {
+        let near = false
+        for d in distinct {
+            if ((d.at[0] - p.at[0]) * (d.at[0] - p.at[0]) + (d.at[1] - p.at[1]) * (d.at[1] - p.at[1])).sqrt() < 1.5 {
+                near = true
+                break
+            }
+        }
+        if !near { distinct.push(p) }
+    }
+    distinct.sort_by(|a, b| sight.linalg.total_order(corner_score(b, radius), corner_score(a, radius)))
+    let best = distinct[0]
+    let kind: str = "forstner"
+    let local_best: [f64; 2] = [best.at[0] - x0.to_f64(), best.at[1] - y0.to_f64()]
+    if model_fit(g, f, local_best, win) is .Some(m) {
+        best.at = [m.at[0] + x0.to_f64(), m.at[1] + y0.to_f64()]
+        best.moved = ((best.at[0] - from[0]) * (best.at[0] - from[0]) + (best.at[1] - from[1]) * (best.at[1] - from[1])).sqrt()
+        best.sigma_px = m.sigma_px
+        kind = m.kind.clone()
+    }
+    let rival_score: f64 = 0.0
+    for i in 1..distinct.len() { rival_score = std.f64.max(rival_score, corner_score(distinct[i], radius)) }
+    let rival = rival_score / corner_score(best, radius)
+    let alternatives: Vec<([f64; 2], f64)> = []
+    for i in 1..std.num.min(distinct.len(), 5) { alternatives.push((distinct[i].at, distinct[i].strength)) }
+    let warning: Option<str> = .None
+    if rival > 0.6 {
+        warning = .Some("another corner ${sight.fmt.fixed(distinct[1].moved, 1)} px from the pick is nearly as good: look at the picture; if that one is meant, snap again from nearer to it with a smaller --r")
+    }
+    Snapped {
+        from,
+        to: best.at,
+        moved: best.moved,
+        sharpness: 1.0 - rival,
+        sigma_px: best.sigma_px,
+        corner: true,
+        kind: move kind,
+        alternatives: move alternatives,
+        warning: move warning,
+    }
+}

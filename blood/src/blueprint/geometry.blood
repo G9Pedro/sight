@@ -1,0 +1,256 @@
+/// Project the horizon, visible circle segments and shadow directions.
+namespace sight.blueprint
+
+const RING_TAU: f64 = 2.0 * std.f64.PI
+
+priv fn ring_point(ctr: [f64; 3], rad: f64, az: Option<f64>, t: f64) -> [f64; 3] {
+    if az is .Some(a) {
+        let (sa, ca) = a.sin_cos()
+        let (st, ct) = t.sin_cos()
+        [ctr[0] + rad * ct * ca, ctr[1] + rad * ct * sa, ctr[2] + rad * st]
+    } else {
+        [ctr[0] + rad * t.cos(), ctr[1] + rad * t.sin(), ctr[2]]
+    }
+}
+
+priv fn skyline(cam: sight.geom.Camera, dip_rad: f64, fw: f64, fh: f64) -> Vec<[f64; 2]> {
+    let pts: Vec<[f64; 2]> = []
+    let target = -dip_rad.sin()
+    let steps: u64 = 64
+    for i in 0..steps + 1 {
+        let x = fw * i.to_f64() / steps.to_f64()
+        let f_top = cam.ray([x, 0.0])[2] - target
+        let f_bot = cam.ray([x, fh - 1.0])[2] - target
+        if f_top * f_bot <= 0.0 {
+            let lo: f64 = 0.0
+            let hi = fh - 1.0
+            let flo = f_top
+            for _ in 0..24u64 {
+                let mid = 0.5 * (lo + hi)
+                let fm = cam.ray([x, mid])[2] - target
+                if flo * fm <= 0.0 {
+                    hi = mid
+                } else {
+                    lo = mid
+                    flo = fm
+                }
+            }
+            pts.push([x, 0.5 * (lo + hi)])
+        }
+    }
+    pts
+}
+
+priv fn text_of(v: sight.json.Value, key: str) -> Option<view str> from { v } {
+    match v.get(key) { .Some(x) => x.as_str(), .None => .None }
+}
+
+priv fn number_of(v: sight.json.Value, key: str) -> Option<f64> {
+    match v.get(key) { .Some(x) => x.as_f64(), .None => .None }
+}
+
+priv fn solved_circle_error(v: sight.json.Value, cname: str) -> Option<f64> {
+    let .Some(list) = v.get("circles") else { return .None }
+    let .Some(arr) = list.as_array() else { return .None }
+    for i in 0..arr.len() {
+        let c: view sight.json.Value = arr[i]
+        let .Some(n) = text_of(c, "name") else { continue }
+        if n != cname { continue }
+        if number_of(c, "errorM") is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+priv fn circle_error_m(solved: Option<sight.json.Value>, sc: sight.scene.Scene, cname: str) -> Option<f64> {
+    if solved is .Some(v) && solved_circle_error(v, cname) is .Some(found) { return .Some(found) }
+    let .Some(st) = sc.state else { return .None }
+    for m in sc.measures {
+        if m.kind == "diameter" && m.a == cname {
+            let label = m.label()
+            if st.measures.get_view(label) is .Some(ms) { return .Some(ms.error_m) }
+        }
+    }
+    .None
+}
+
+/// The first of `keys` the object holds, as a number.
+priv fn first_number(v: sight.json.Value, keys: [str]) -> Option<f64> {
+    for key in keys {
+        if v.get(key) is .Some(x) { return x.as_f64() }
+    }
+    .None
+}
+
+priv fn sun_callout(solved: Option<sight.json.Value>) -> Option<str> {
+    let .Some(v) = solved else { return .None }
+    let .Some(sun) = v.get("sun") else { return .None }
+    let el_keys: [str; 4] = ["elevationDeg", "elevation_deg", "altDeg", "altitudeDeg"]
+    let az_keys: [str; 3] = ["azimuthDeg", "azimuth_deg", "azDeg"]
+    let el = first_number(sun, el_keys)
+    let az = first_number(sun, az_keys)
+    let .Some(e) = el else { return .None }
+    match az {
+        .Some(a) => .Some("SUN EL ${sight.fmt.fixed(e, 1)}° AZ ${sight.fmt.fixed(a, 1)}°"),
+        .None => .Some("SUN EL ${sight.fmt.fixed(e, 1)}°"),
+    }
+}
+
+/// `M x,y L x,y ` for each point, without the last space.
+priv fn path_data(pts: [[f64; 2]], close: bool) -> str {
+    let d: str = ""
+    for i in 0..pts.len() {
+        if i > 0 { d.push(" ") }
+        d.push(if i == 0 { "M " } else { "L " })
+        d.push(f2(pts[i][0]))
+        d.push(",")
+        d.push(f2(pts[i][1]))
+    }
+    if close { d.push(" Z") }
+    d
+}
+
+priv fn draw_horizon(d: Drawing, mut out: str) {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    put(mut out, "  <g id=\"horizon\">")
+    if d.camera is .Some(cam) {
+        let dip = ((2.0 * std.f64.max(cam.center()[2] - d.datum_z, 1.0)) / 6.371e6).sqrt() * 0.93
+        let h_pts = skyline(cam, dip, fw, fh)
+        if h_pts.len() >= 2 {
+            put(mut out, "    <path d=\"${path_data(h_pts, false)}\" fill=\"none\" stroke=\"${d.pal.horizon}\" stroke-width=\"1.6\" stroke-dasharray=\"10,6\" opacity=\"0.92\"/>")
+            let mid = h_pts[h_pts.len() / 2]
+            let lab = "HORIZON | TILT ${f1(cam.tilt_from_nadir_deg())}°"
+            draw_badge(d,
+                mut out,
+                std.num.clamp(mid[0], 90.0, std.f64.max(fw - 90.0, 90.0)),
+                std.num.clamp(mid[1] - 14.0, 24.0, std.f64.max(fh - 24.0, 24.0)),
+                lab,
+                d.pal.horizon,
+            )
+        }
+    }
+    put(mut out, "  </g>")
+}
+
+priv fn line_of(mut out: str, a: [f64; 2], b: [f64; 2], color: str, width: str) {
+    put(mut out, "    <line x1=\"${f2(a[0])}\" y1=\"${f2(a[1])}\" x2=\"${f2(b[0])}\" y2=\"${f2(b[1])}\" stroke=\"$color\" stroke-width=\"$width\"/>")
+}
+
+priv fn draw_circles(d: Drawing, mut out: str) -> u64 {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    let color: view str = d.pal.circle
+    put(mut out, "  <g id=\"circles\">")
+    let drawn: u64 = 0
+    for ci in 0..d.scene.circles.len() {
+        let .Some(cname) = d.scene.circles.key_view_at(ci) else { continue }
+        let .Some(cspec) = d.scene.circles.value_view_at(ci) else { continue }
+        let drew_3d = false
+        if d.scene.state is .Some(st) && d.camera is .Some(cam) {
+            let center_name = "$cname.center"
+            let ctr_opt: Option<[f64; 3]> = if position_of(st, center_name) is .Some(p) {
+                .Some(p)
+            } else {
+                position_of(st, cname)
+            }
+            if ctr_opt is .Some(ctr) && st.radii.get_view(cname) is .Some(rad_view) {
+                let rad: f64 = rad_view.to_owned()
+                let az: Option<f64> = if st.circle_azimuths.get_view(cname) is .Some(a) {
+                    .Some(a.to_owned())
+                } else if cspec.orientation is .Some(o) && std.text.ascii_lower_str(o.clone()) == "vertical" {
+                    .Some(0.0)
+                } else {
+                    .None
+                }
+                let segs: u64 = 128
+                let rings: Vec<Vec<[f64; 2]>> = []
+                let cur: Vec<[f64; 2]> = []
+                let all_visible = true
+                for k in 0..segs {
+                    let t = k.to_f64() / segs.to_f64() * RING_TAU
+                    let p3 = ring_point(ctr, rad, az, t)
+                    let (q, z) = cam.project(p3)
+                    if z > 0.0 && q[0].is_finite() && q[1].is_finite() {
+                        cur.push(q)
+                    } else {
+                        all_visible = false
+                        if cur.len() >= 2 {
+                            rings.push(std.mem.take(mut cur))
+                        } else {
+                            cur.clear()
+                        }
+                    }
+                }
+                if cur.len() >= 2 { rings.push(move cur) }
+                for ring in rings {
+                    let data = path_data(ring, all_visible && rings.len() == 1)
+                    put(mut out, "    <path data-circle=\"${xml_escape(cname)}\" d=\"$data\" fill=\"$color\" fill-opacity=\"0.06\" stroke=\"$color\" stroke-width=\"2.0\"/>")
+                }
+                if rings.len() > 0 {
+                    drew_3d = true
+                    drawn += 1
+                }
+                let (cq, cz) = cam.project(ctr)
+                if cz > 0.0 && in_view_margin(cq, fw, fh, 60.0) {
+                    line_of(mut out, [cq[0] - 8.0, cq[1]], [cq[0] + 8.0, cq[1]], color, "1.4")
+                    line_of(mut out, [cq[0], cq[1] - 8.0], [cq[0], cq[1] + 8.0], color, "1.4")
+                    put(mut out, "    <circle cx=\"${f2(cq[0])}\" cy=\"${f2(cq[1])}\" r=\"2.5\" fill=\"$color\"/>")
+                    let lab: str = match circle_error_m(d.solved, d.scene, cname) {
+                        .Some(err) => "$cname Ø${f3(2.0 * rad)} ± ${f3(err)}m",
+                        .None => "$cname Ø${f3(2.0 * rad)}m",
+                    }
+                    draw_badge(d, mut out, cq[0], std.f64.max(cq[1] - 18.0, 16.0), lab, color)
+                }
+            }
+        }
+        if cspec.rim.get_view(d.view_name) is .Some(rim_pts) {
+            if !drew_3d && sight.geom.fit_ellipse(rim_pts[0..rim_pts.len()]) is .Some(el) {
+                let minor: [f64; 2] = [-el.major[1], el.major[0]]
+                let segs: u64 = 96
+                let ring: Vec<[f64; 2]> = []
+                for k in 0..segs {
+                    let t = k.to_f64() / segs.to_f64() * RING_TAU
+                    let (st, ct) = t.sin_cos()
+                    ring.push([
+                        el.center[0] + el.a * ct * el.major[0] + el.b * st * minor[0],
+                        el.center[1] + el.a * ct * el.major[1] + el.b * st * minor[1],
+                    ])
+                }
+                put(mut out, "    <path data-circle=\"${xml_escape(cname)}\" d=\"${path_data(ring, true)}\" fill=\"none\" stroke=\"$color\" stroke-width=\"1.8\" stroke-dasharray=\"6,3\"/>")
+                drawn += 1
+            }
+            for rp in rim_pts[0..rim_pts.len()] {
+                put(mut out, "    <circle cx=\"${f2(rp[0])}\" cy=\"${f2(rp[1])}\" r=\"2.2\" fill=\"$color\" opacity=\"0.85\"/>")
+            }
+        }
+    }
+    put(mut out, "  </g>")
+    drawn
+}
+
+priv fn draw_shadows(d: Drawing, mut out: str) {
+    let fw = d.size[0]
+    let color: view str = d.pal.shadow
+    put(mut out, "  <g id=\"shadows\">")
+    let sun_lab = sun_callout(d.solved)
+    let sun_labeled = false
+    for sh in d.scene.shadows {
+        if sh.view != d.view_name { continue }
+        let .Some(p_top) = draw_point_2d(d, sh.top, true) else { continue }
+        let .Some(p_tip) = draw_point_2d(d, sh.tip, true) else { continue }
+        put(mut out, "    <line x1=\"${f2(p_top[0])}\" y1=\"${f2(p_top[1])}\" x2=\"${f2(p_tip[0])}\" y2=\"${f2(p_tip[1])}\" stroke=\"$color\" stroke-width=\"2.0\" stroke-dasharray=\"7,4\" marker-end=\"url(#arr-sun)\"/>")
+        put(mut out, "    <circle cx=\"${f2(p_top[0])}\" cy=\"${f2(p_top[1])}\" r=\"3.2\" fill=\"$color\"/>")
+        put(mut out, "    <circle cx=\"${f2(p_tip[0])}\" cy=\"${f2(p_tip[1])}\" r=\"2.8\" fill=\"none\" stroke=\"$color\" stroke-width=\"1.5\"/>")
+        let mid: [f64; 2] = [0.5 * (p_top[0] + p_tip[0]), 0.5 * (p_top[1] + p_tip[1])]
+        let tag: str = match sun_lab {
+            .Some(s) if !sun_labeled => "$s (${sh.top}→${sh.tip})",
+            _ => "SHADOW ${sh.top}→${sh.tip}",
+        }
+        if sun_lab.is_some() { sun_labeled = true }
+        draw_badge(d, mut out, mid[0], std.f64.max(mid[1] - 14.0, 16.0), tag, color)
+    }
+    if sun_lab is .Some(s) && !sun_labeled {
+        draw_badge(d, mut out, std.f64.min(108.0, fw * 0.5), 34.0, s, color)
+    }
+    put(mut out, "  </g>")
+}

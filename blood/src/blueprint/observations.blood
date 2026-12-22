@@ -1,0 +1,220 @@
+/// Distinguish hidden points from observations, then accumulate pick residuals for the legend.
+namespace sight.blueprint
+
+priv fn parse_xy(v: sight.json.Value) -> Option<[f64; 2]> {
+    let .Some(a) = v.as_array() else { return .None }
+    if a.len() < 2 { return .None }
+    let .Some(x) = a[0].as_f64() else { return .None }
+    let .Some(y) = a[1].as_f64() else { return .None }
+    if x.is_finite() && y.is_finite() { .Some([x, y]) } else { .None }
+}
+
+priv struct OccludedEntry {
+    name: str
+    px: [f64; 2]
+    ground_px: Option<[f64; 2]>
+    partner: Option<str>
+}
+
+/// The first of `keys` the object holds.
+priv fn first_member(obj: sight.json.Map, keys: [str]) -> Option<view sight.json.Value> from { obj } {
+    for key in keys {
+        if obj.get(key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn point_of(obj: sight.json.Map, keys: [str]) -> Option<[f64; 2]> {
+    match first_member(obj, keys) { .Some(v) => parse_xy(v), .None => .None }
+}
+
+priv fn occluded_entry(view_name: str, name_fallback: Option<str>, obj: sight.json.Map) -> Option<OccludedEntry> {
+    if obj.get("view") is .Some(x) && x.as_str() is .Some(v) && v != view_name { return .None }
+    let name_keys: [str; 2] = ["name", "point"]
+    let name: str = ""
+    if first_member(obj, name_keys) is .Some(x) && x.as_str() is .Some(found) {
+        name = found.to_owned()
+    } else {
+        let .Some(n) = name_fallback else { return .None }
+        name = n.clone()
+    }
+    let px_keys: [str; 4] = ["at", "px", "pixel", "xy"]
+    let .Some(px) = point_of(obj, px_keys) else { return .None }
+    let ground_keys: [str; 3] = ["ground", "drop", "partnerPx"]
+    let ground_px = point_of(obj, ground_keys)
+    let partner_keys: [str; 2] = ["partner", "groundPoint"]
+    let partner: Option<str> = match first_member(obj, partner_keys) {
+        .Some(x) => match x.as_str() { .Some(s) => .Some(s.to_owned()), .None => .None },
+        .None => .None,
+    }
+    .Some(OccludedEntry { name: move name, px, ground_px, partner: move partner })
+}
+
+priv fn listed_entries(view_name: str, arr: Vec<sight.json.Value>, mut out: Vec<OccludedEntry>) {
+    for item in arr {
+        let .Some(obj) = item.as_object() else { continue }
+        if occluded_entry(view_name, .None, obj) is .Some(e) { out.push(move e) }
+    }
+}
+
+priv fn keyed_entries(view_name: str, map: sight.json.Map, mut out: Vec<OccludedEntry>) {
+    for i in 0..map.len() {
+        let k: view str = map.key_at(i)
+        let val: view sight.json.Value = map.value_at(i)
+        if parse_xy(val) is .Some(px) {
+            out.push(OccludedEntry { name: k.to_owned(), px, ground_px: .None, partner: .None })
+        } else if val.as_object() is .Some(obj) {
+            if occluded_entry(view_name, .Some(k.to_owned()), obj) is .Some(e) { out.push(move e) }
+        }
+    }
+}
+
+priv fn collect_backprojections(solved: Option<sight.json.Value>, view_name: str) -> Vec<OccludedEntry> {
+    let out: Vec<OccludedEntry> = []
+    let .Some(v) = solved else { return out }
+    let .Some(bp) = v.get("backprojections") else { return out }
+    if bp.as_array() is .Some(arr) {
+        listed_entries(view_name, arr, mut out)
+    } else if bp.as_object() is .Some(map) {
+        if map.get(view_name) is .Some(v_entry) {
+            if v_entry.as_array() is .Some(arr) {
+                listed_entries(view_name, arr, mut out)
+            } else if v_entry.as_object() is .Some(vmap) {
+                keyed_entries(view_name, vmap, mut out)
+            }
+        } else {
+            keyed_entries(view_name, map, mut out)
+        }
+    }
+    out
+}
+
+/// The pixel on the ground below a hidden point: given, its partner's, its plumb line's, or
+/// its projection onto the datum.
+priv fn draw_ground_of(d: Drawing, item: OccludedEntry) -> Option<[f64; 2]> {
+    if item.ground_px is .Some(g) { return .Some(g) }
+    if item.partner is .Some(p) && draw_point_2d(d, p, false) is .Some(g) { return .Some(g) }
+    for v in d.scene.vertical {
+        let (a, b, _) = v.pair()
+        if a == item.name {
+            if draw_point_2d(d, b, false) is .Some(g) { return .Some(g) }
+        } else if b == item.name {
+            if draw_point_2d(d, a, false) is .Some(g) { return .Some(g) }
+        }
+    }
+    let .Some(cam) = d.camera else { return .None }
+    let .Some(p3) = point_3d(d.scene, item.name) else { return .None }
+    if (p3[2] - d.datum_z).abs() > 0.05 {
+        let (gq, gz) = cam.project([p3[0], p3[1], d.datum_z])
+        if gz > 0.0 && in_view_margin(gq, d.size[0], d.size[1], 40.0) && sight.geom.dist2(item.px, gq) > 2.0 {
+            return .Some(gq)
+        }
+    }
+    .None
+}
+
+priv fn draw_occluded(d: Drawing, mut out: str) -> u64 {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    let color: view str = d.pal.occluded
+    put(mut out, "  <g id=\"occluded\">")
+    let items = collect_backprojections(d.solved, d.view_name)
+    let seen: std.Map<str, bool> = std.Map.new()
+    for e in items { seen.insert(e.name.clone(), true) }
+    if d.scene.state is .Some(st) && d.camera is .Some(cam) {
+        for i in 0..st.positions.len() {
+            let .Some(name) = st.positions.key_view_at(i) else { continue }
+            let .Some(pos) = st.positions.value_view_at(i) else { continue }
+            if d.scene.point_pixel(name, d.view_name).is_some()
+                || seen.get_view(name).is_some()
+                || name.ends_with(".center")
+                || d.scene.circles.get_view(name).is_some()
+            {
+                continue
+            }
+            let (q, z) = cam.project([pos[0], pos[1], pos[2]])
+            if z > 0.0 && q[0] >= 0.0 && q[1] >= 0.0 && q[0] <= fw && q[1] <= fh {
+                seen.insert(name.to_owned(), true)
+                items.push(OccludedEntry { name: name.to_owned(), px: q, ground_px: .None, partner: .None })
+            }
+        }
+    }
+    for item in items {
+        let q = item.px
+        if draw_ground_of(d, item) is .Some(gq) {
+            put(mut out, "    <line x1=\"${f2(q[0])}\" y1=\"${f2(q[1])}\" x2=\"${f2(gq[0])}\" y2=\"${f2(gq[1])}\" stroke=\"$color\" stroke-width=\"1.2\" stroke-dasharray=\"4,3\" opacity=\"0.85\"/>")
+            line_of(mut out, [gq[0] - 5.0, gq[1]], [gq[0] + 5.0, gq[1]], color, "1.3")
+        }
+        if d.scene.state is .Some(st)
+            && st.reproj_sigma_px.get_view(d.view_name) is .Some(per_view)
+            && per_view.get_view(item.name) is .Some(sig)
+        {
+            let rx = std.num.clamp(2.0 * sig[0], 4.0, 80.0)
+            let ry = std.num.clamp(2.0 * sig[1], 4.0, 80.0)
+            put(mut out, "    <ellipse cx=\"${f2(q[0])}\" cy=\"${f2(q[1])}\" rx=\"${f2(rx)}\" ry=\"${f2(ry)}\" fill=\"none\" stroke=\"$color\" stroke-width=\"1.0\" stroke-dasharray=\"3,3\" opacity=\"0.65\"/>")
+        }
+        put(mut out, "    <circle cx=\"${f2(q[0])}\" cy=\"${f2(q[1])}\" r=\"6.5\" fill=\"none\" stroke=\"$color\" stroke-width=\"1.3\" stroke-dasharray=\"3,2\"/>")
+        let dashed = "stroke-width=\"1.2\" stroke-dasharray=\"3,2\""
+        caliper_line(mut out, [q[0] - 10.0, q[1]], [q[0] + 10.0, q[1]], color, dashed)
+        caliper_line(mut out, [q[0], q[1] - 10.0], [q[0], q[1] + 10.0], color, dashed)
+        put(mut out, "    <text x=\"${f2(q[0] + 10.0)}\" y=\"${f2(q[1] - 6.0)}\" font-size=\"10.5\" font-style=\"italic\" fill=\"$color\">${xml_escape(item.name)}</text>")
+    }
+    put(mut out, "  </g>")
+    items.len()
+}
+
+priv fn draw_picks(d: Drawing, mut out: str) -> PickStats {
+    let scale = d.options.vec_scale
+    let solved_mark: view str = d.pal.solved_mark
+    put(mut out, "  <g id=\"picks\">")
+    let pick_count: u64 = 0
+    let resid_sq: f64 = 0.0
+    let resid_n: u64 = 0
+    for i in 0..d.scene.points.len() {
+        let .Some(name) = d.scene.points.key_view_at(i) else { continue }
+        let .Some(entry) = d.scene.points.value_view_at(i) else { continue }
+        if entry.get_view(d.view_name).is_none() { continue }
+        let .Some(q) = d.scene.point_pixel(name, d.view_name) else { continue }
+        pick_count += 1
+        let col: str = d.pal.pick_base.clone()
+        let err_opt: Option<f64> = .None
+        if d.camera is .Some(cam) && d.scene.state is .Some(st) && position_of(st, name) is .Some(p3) {
+            let (rp, z) = cam.project(p3)
+            if z > 0.0 && rp[0].is_finite() && rp[1].is_finite() {
+                let err = sight.geom.dist2(q, rp)
+                err_opt = .Some(err)
+                resid_sq += err * err
+                resid_n += 1
+                let marker_id: str = if err <= 1.0 { "arr-low" } else if err <= 3.0 { "arr-med" } else { "arr-high" }
+                col = if err <= 1.0 {
+                    d.pal.resid_low.clone()
+                } else if err <= 3.0 {
+                    d.pal.resid_med.clone()
+                } else {
+                    d.pal.resid_high.clone()
+                }
+                let thin = "stroke-width=\"1.2\" opacity=\"0.9\""
+                caliper_line(mut out, [rp[0] - 5.0, rp[1]], [rp[0] + 5.0, rp[1]], solved_mark, thin)
+                caliper_line(mut out, [rp[0], rp[1] - 5.0], [rp[0], rp[1] + 5.0], solved_mark, thin)
+                if err * scale >= 1.5 {
+                    let tip: [f64; 2] = [q[0] + (rp[0] - q[0]) * scale, q[1] + (rp[1] - q[1]) * scale]
+                    put(mut out, "    <line x1=\"${f2(q[0])}\" y1=\"${f2(q[1])}\" x2=\"${f2(tip[0])}\" y2=\"${f2(tip[1])}\" stroke=\"$col\" stroke-width=\"1.6\" marker-end=\"url(#$marker_id)\"/>")
+                }
+            }
+        }
+        let gap = 2.5
+        let arm = 9.5
+        line_of(mut out, [q[0] - arm, q[1]], [q[0] - gap, q[1]], col, "1.5")
+        line_of(mut out, [q[0] + gap, q[1]], [q[0] + arm, q[1]], col, "1.5")
+        line_of(mut out, [q[0], q[1] - arm], [q[0], q[1] - gap], col, "1.5")
+        line_of(mut out, [q[0], q[1] + gap], [q[0], q[1] + arm], col, "1.5")
+        put(mut out, "    <circle cx=\"${f2(q[0])}\" cy=\"${f2(q[1])}\" r=\"1.3\" fill=\"$col\"/>")
+        let tag: str = match err_opt {
+            .Some(err) if err > 1.0 => "$name (${f1(err)}px)",
+            _ => name.to_owned(),
+        }
+        put(mut out, "    <text x=\"${f2(q[0] + 10.0)}\" y=\"${f2(q[1] + 4.0)}\" font-size=\"10.5\" font-weight=\"600\" fill=\"$col\">${xml_escape(tag)}</text>")
+    }
+    put(mut out, "  </g>")
+    PickStats { count: pick_count, sum_squared_px: resid_sq, residual_count: resid_n }
+}

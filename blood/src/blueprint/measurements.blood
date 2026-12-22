@@ -1,0 +1,214 @@
+/// Reference bars, angular arcs and linear dimension calipers.
+namespace sight.blueprint
+
+priv struct Measured { value: f64, error: Option<f64>, unit: str }
+
+priv fn plain(value: f64, unit: str) -> Option<Measured> {
+    .Some(Measured { value, error: .None, unit: unit.clone() })
+}
+
+priv fn pair_3d(sc: sight.scene.Scene, a: str, b: Option<str>) -> Option<([f64; 3], [f64; 3])> {
+    let .Some(pa) = point_3d(sc, a) else { return .None }
+    let .Some(bn) = b else { return .None }
+    let .Some(pb) = point_3d(sc, bn) else { return .None }
+    .Some((pa, pb))
+}
+
+priv fn clamped_acos_deg(x: f64) -> f64 { std.num.clamp(x, -1.0, 1.0).acos() * sight.geom.RAD }
+
+priv fn solved_measure(solved: Option<sight.json.Value>, m: sight.scene.MeasureSpec, label: str) -> Option<Measured> {
+    let .Some(v) = solved else { return .None }
+    let .Some(list) = v.get("measures") else { return .None }
+    let .Some(arr) = list.as_array() else { return .None }
+    for i in 0..arr.len() {
+        let entry: view sight.json.Value = arr[i]
+        let named: bool = match text_of(entry, "name") {
+            .Some(n) => n == label || (m.name is .Some(mn) && n == mn),
+            .None => false,
+        }
+        if !named { continue }
+        let .Some(value) = number_of(entry, "value") else { continue }
+        let unit: str = if text_of(entry, "unit") is .Some(u) && u == "deg" { "deg" } else { "m" }
+        let error_keys: [str; 2] = ["errorM", "errorDeg"]
+        let error = first_number(entry, error_keys)
+        return .Some(Measured { value, error, unit: move unit })
+    }
+    .None
+}
+
+priv fn measure_value_err(
+    sc: sight.scene.Scene, solved: Option<sight.json.Value>, m: sight.scene.MeasureSpec, dz: f64,
+) -> Option<Measured> {
+    let label = m.label()
+    if solved_measure(solved, m, label) is .Some(found) { return .Some(move found) }
+    let .Some(st) = sc.state else { return .None }
+    if st.measures.get_view(label) is .Some(ms) {
+        let unit: str = if m.kind == "angle" || m.kind == "angle3d" { "deg" } else { "m" }
+        let error: Option<f64> = if ms.error_m.is_finite() { .Some(ms.error_m) } else { .None }
+        return .Some(Measured { value: ms.value, error, unit: move unit })
+    }
+    let b: Option<str> = match m.b { .Some(x) => .Some(x.clone()), .None => .None }
+    if m.kind == "diameter" {
+        let .Some(r) = st.radii.get_view(m.a) else { return .None }
+        return plain(2.0 * r.to_owned(), "m")
+    }
+    if (m.kind == "z" || m.kind == "height") && b.is_none() {
+        let .Some(p) = point_3d(sc, m.a) else { return .None }
+        return plain(p[2] - dz, "m")
+    }
+    if m.kind == "x" || m.kind == "y" {
+        let .Some(p) = point_3d(sc, m.a) else { return .None }
+        let axis: u64 = if m.kind == "x" { 0 } else { 1 }
+        return plain(p[axis], "m")
+    }
+    if m.kind == "distance" || m.kind == "length" {
+        let .Some(ends) = pair_3d(sc, m.a, b) else { return .None }
+        return plain(sight.geom.norm(sight.geom.sub(ends.0, ends.1)), "m")
+    }
+    if m.kind == "plan" {
+        let .Some(ends) = pair_3d(sc, m.a, b) else { return .None }
+        return plain((ends.1[0] - ends.0[0]).hypot(ends.1[1] - ends.0[1]), "m")
+    }
+    if m.kind == "rise" || m.kind == "height" {
+        let .Some(ends) = pair_3d(sc, m.a, b) else { return .None }
+        return plain(ends.1[2] - ends.0[2], "m")
+    }
+    if m.kind == "angle" || m.kind == "angle3d" {
+        let .Some(ends) = pair_3d(sc, m.a, b) else { return .None }
+        let .Some(cn) = m.c else { return .None }
+        let .Some(pc) = point_3d(sc, cn) else { return .None }
+        let pa = ends.0
+        let pb = ends.1
+        if m.kind == "angle" {
+            let u: [f64; 2] = [pa[0] - pb[0], pa[1] - pb[1]]
+            let w: [f64; 2] = [pc[0] - pb[0], pc[1] - pb[1]]
+            return plain(clamped_acos_deg((u[0] * w[0] + u[1] * w[1]) / std.f64.max(u[0].hypot(u[1]) * w[0].hypot(w[1]), 1e-9)), "deg")
+        }
+        let u = sight.geom.sub(pa, pb)
+        let w = sight.geom.sub(pc, pb)
+        return plain(clamped_acos_deg((u[0] * w[0] + u[1] * w[1] + u[2] * w[2]) / std.f64.max(sight.geom.norm(u) * sight.geom.norm(w), 1e-9)), "deg")
+    }
+    .None
+}
+
+priv fn turn_from(a: f64) -> f64 {
+    let r = a % RING_TAU
+    if r < 0.0 { r + RING_TAU } else { r }
+}
+
+priv fn caliper_line(mut out: str, a: [f64; 2], b: [f64; 2], color: str, style: str) {
+    put(mut out, "    <line x1=\"${f2(a[0])}\" y1=\"${f2(a[1])}\" x2=\"${f2(b[0])}\" y2=\"${f2(b[1])}\" stroke=\"$color\" $style/>")
+}
+
+priv fn draw_measures(d: Drawing, mut out: str) {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    let bar: view str = d.pal.bar
+    let cal: view str = d.pal.caliper
+    put(mut out, "  <g id=\"measures\">")
+    let margin = std.f64.max(fw, fh) * 0.12
+    for b in d.scene.bars {
+        let .Some(pa) = draw_point_2d(d, b.a, false) else { continue }
+        let .Some(pb) = draw_point_2d(d, b.b, false) else { continue }
+        if !in_view_margin(pa, fw, fh, margin) || !in_view_margin(pb, fw, fh, margin) { continue }
+        let dx = pb[0] - pa[0]
+        let dy = pb[1] - pa[1]
+        let len = std.f64.max(dx.hypot(dy), 1.0)
+        let nx = -dy / len * 8.0
+        let ny = dx / len * 8.0
+        let tick = "stroke-width=\"1.2\" opacity=\"0.85\""
+        caliper_line(mut out, [pa[0] - nx, pa[1] - ny], [pa[0] + nx, pa[1] + ny], bar, tick)
+        caliper_line(mut out, [pb[0] - nx, pb[1] - ny], [pb[0] + nx, pb[1] + ny], bar, tick)
+        caliper_line(mut out, pa, pb, bar, "stroke-width=\"1.6\" stroke-dasharray=\"5,3\" marker-start=\"url(#arr-bar-s)\" marker-end=\"url(#arr-bar-e)\"")
+        let fitted: Option<f64> = if point_3d(d.scene, b.a) is .Some(a3) && point_3d(d.scene, b.b) is .Some(b3) {
+            .Some(sight.geom.norm(sight.geom.sub(a3, b3)))
+        } else {
+            .None
+        }
+        let label: str = match b.name {
+            .Some(nm) => match fitted {
+                .Some(l) => "BAR $nm: ${f3(l)}m",
+                .None => "BAR $nm: ${format_length_val(b.length)}",
+            },
+            .None => match fitted {
+                .Some(l) => "BAR ${f3(l)}m",
+                .None => "BAR ${format_length_val(b.length)}",
+            },
+        }
+        let mid: [f64; 2] = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])]
+        draw_badge(d, mut out, mid[0], std.f64.min(mid[1] + 15.0, fh - 16.0), label, bar)
+    }
+
+    for m in d.scene.measures {
+        let .Some(found) = measure_value_err(d.scene, d.solved, m, d.datum_z) else { continue }
+        let val = found.value
+        let label = m.label()
+        let val_str: str = if found.unit == "deg" {
+            match found.error {
+                .Some(err) => "$label: ${f1(val)}° ± ${f1(err)}°",
+                .None => "$label: ${f1(val)}°",
+            }
+        } else {
+            match found.error {
+                .Some(err) => "$label: ${f3(val)} ± ${f3(err)}m",
+                .None => "$label: ${f3(val)}m",
+            }
+        }
+
+        if m.kind == "angle" || m.kind == "angle3d" {
+            let .Some(b_name) = m.b else { continue }
+            let .Some(c_name) = m.c else { continue }
+            let .Some(pa) = draw_point_2d(d, m.a, false) else { continue }
+            let .Some(pb) = draw_point_2d(d, b_name, false) else { continue }
+            let .Some(pc) = draw_point_2d(d, c_name, false) else { continue }
+            if !in_view_margin(pa, fw, fh, margin) || !in_view_margin(pb, fw, fh, margin) || !in_view_margin(pc, fw, fh, margin) {
+                continue
+            }
+            let dashed = "stroke-width=\"1.4\" stroke-dasharray=\"4,3\""
+            caliper_line(mut out, pb, pa, cal, dashed)
+            caliper_line(mut out, pb, pc, cal, dashed)
+            let a1 = (pa[1] - pb[1]).atan2(pa[0] - pb[0])
+            let a2 = (pc[1] - pb[1]).atan2(pc[0] - pb[0])
+            let delta = turn_from(a2 - a1)
+            if delta > std.f64.PI { delta -= RING_TAU }
+            let r = std.num.clamp(0.32 * std.f64.min(sight.geom.dist2(pb, pa), sight.geom.dist2(pb, pc)), 18.0, 56.0)
+            let sx = pb[0] + r * a1.cos()
+            let sy = pb[1] + r * a1.sin()
+            let ex = pb[0] + r * a2.cos()
+            let ey = pb[1] + r * a2.sin()
+            let sweep: u64 = if delta >= 0.0 { 1 } else { 0 }
+            put(mut out, "    <path d=\"M ${f2(sx)},${f2(sy)} A ${f2(r)},${f2(r)} 0 0,$sweep ${f2(ex)},${f2(ey)}\" fill=\"none\" stroke=\"$cal\" stroke-width=\"1.8\"/>")
+            let mid_a = a1 + 0.5 * delta
+            let lx = std.num.clamp(pb[0] + (r + 22.0) * mid_a.cos(), 50.0, std.f64.max(fw - 50.0, 50.0))
+            let ly = std.num.clamp(pb[1] + (r + 22.0) * mid_a.sin(), 18.0, std.f64.max(fh - 18.0, 18.0))
+            draw_badge(d, mut out, lx, ly, val_str, cal)
+        } else if m.b is .Some(b_name) {
+            let .Some(pa) = draw_point_2d(d, m.a, false) else { continue }
+            let .Some(pb) = draw_point_2d(d, b_name, false) else { continue }
+            if !in_view_margin(pa, fw, fh, margin) || !in_view_margin(pb, fw, fh, margin) { continue }
+            let dx = pb[0] - pa[0]
+            let dy = pb[1] - pa[1]
+            let len = std.f64.max(dx.hypot(dy), 1.0)
+            let ux = -dy / len
+            let uy = dx / len
+            let off = 14.0
+            let ext = 19.0
+            let da: [f64; 2] = [pa[0] + ux * off, pa[1] + uy * off]
+            let db: [f64; 2] = [pb[0] + ux * off, pb[1] + uy * off]
+            let thin = "stroke-width=\"1.0\" opacity=\"0.80\""
+            caliper_line(mut out, [pa[0] + ux * 3.0, pa[1] + uy * 3.0], [pa[0] + ux * ext, pa[1] + uy * ext], cal, thin)
+            caliper_line(mut out, [pb[0] + ux * 3.0, pb[1] + uy * 3.0], [pb[0] + ux * ext, pb[1] + uy * ext], cal, thin)
+            caliper_line(mut out, da, db, cal, "stroke-width=\"1.8\" marker-start=\"url(#arr-cal-s)\" marker-end=\"url(#arr-cal-e)\"")
+            let mid: [f64; 2] = [0.5 * (da[0] + db[0]), 0.5 * (da[1] + db[1])]
+            draw_badge(d, mut out, mid[0], std.num.clamp(mid[1] - 13.0, 16.0, std.f64.max(fh - 16.0, 16.0)), val_str, cal)
+        } else if draw_point_2d(d, m.a, false) is .Some(pa) {
+            if in_view_margin(pa, fw, fh, margin) {
+                let lx = std.num.clamp(pa[0] + 54.0, 60.0, std.f64.max(fw - 60.0, 60.0))
+                let ly = std.num.clamp(pa[1] - 24.0, 18.0, std.f64.max(fh - 18.0, 18.0))
+                caliper_line(mut out, pa, [lx, ly], cal, "stroke-width=\"1.1\" stroke-dasharray=\"3,2\"")
+                draw_badge(d, mut out, lx, ly, val_str, cal)
+            }
+        }
+    }
+    put(mut out, "  </g>")
+}

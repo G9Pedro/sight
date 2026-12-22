@@ -1,0 +1,111 @@
+/// Document header, reusable arrow markers, frame backdrop and pixel rulers.
+namespace sight.blueprint
+
+priv fn draw_header(d: Drawing, mut out: str) {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    put(mut out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    put(mut out, "<svg xmlns=\"$SVG_NS\" width=\"${f2(fw)}\" height=\"${f2(fh)}\" viewBox=\"0 0 ${f2(fw)} ${f2(fh)}\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace\">")
+    put(mut out, "  <defs>")
+    let ends: [(str, str); 6] = [
+        ("arr-low", d.pal.resid_low.clone()),
+        ("arr-med", d.pal.resid_med.clone()),
+        ("arr-high", d.pal.resid_high.clone()),
+        ("arr-cal-e", d.pal.caliper.clone()),
+        ("arr-bar-e", d.pal.bar.clone()),
+        ("arr-sun", d.pal.shadow.clone()),
+    ]
+    for pair in ends {
+        put(mut out, "    <marker id=\"${pair.0}\" viewBox=\"0 0 8 8\" refX=\"7\" refY=\"4\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\"><path d=\"M 0,1 L 8,4 L 0,7 Z\" fill=\"${pair.1}\"/></marker>")
+    }
+    let starts: [(str, str); 2] = [("arr-cal-s", d.pal.caliper.clone()), ("arr-bar-s", d.pal.bar.clone())]
+    for pair in starts {
+        put(mut out, "    <marker id=\"${pair.0}\" viewBox=\"0 0 8 8\" refX=\"1\" refY=\"4\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\"><path d=\"M 8,1 L 0,4 L 8,7 Z\" fill=\"${pair.1}\"/></marker>")
+    }
+    put(mut out, "  </defs>")
+}
+
+/// The frame as a data URL when it is a PNG or a JPEG, else its path.
+priv fn frame_href(path: str, frame: str) -> str needs { std.sys.Fs } {
+    let .Some(bytes) = (try { std.sys.Fs.read(path)? }).ok() else { return xml_escape(frame) }
+    let png = bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+    let jpeg = bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8
+    if png { return "data:image/png;base64,${std.enc.base64_str(bytes, std.enc.Base64.Standard)}" }
+    if jpeg { return "data:image/jpeg;base64,${std.enc.base64_str(bytes, std.enc.Base64.Standard)}" }
+    xml_escape(frame)
+}
+
+priv fn draw_backdrop(d: Drawing, mut out: str) needs { std.sys.Fs } {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    if d.spec.frame is .Some(frame) {
+        put(mut out, "  <g id=\"backdrop\" data-frame=\"${xml_escape(frame)}\">")
+    } else {
+        put(mut out, "  <g id=\"backdrop\">")
+    }
+    put(mut out, "    <rect x=\"0\" y=\"0\" width=\"${f2(fw)}\" height=\"${f2(fh)}\" fill=\"${d.pal.bg}\"/>")
+    if d.options.embed_image && d.spec.frame is .Some(frame) {
+        let href = frame_href(resolve_frame_file(d.scene_path, frame), frame)
+        put(mut out, "    <image x=\"0\" y=\"0\" width=\"${f2(fw)}\" height=\"${f2(fh)}\" href=\"$href\" opacity=\"${d.pal.img_opacity}\" preserveAspectRatio=\"none\"/>")
+    }
+    put(mut out, "    <rect x=\"0.5\" y=\"0.5\" width=\"${f2(std.f64.max(fw - 1.0, 1.0))}\" height=\"${f2(std.f64.max(fh - 1.0, 1.0))}\" fill=\"none\" stroke=\"${d.pal.border}\" stroke-width=\"1.5\"/>")
+    put(mut out, "  </g>")
+}
+
+priv fn off_step(v: f64, step: f64) -> bool {
+    (v % step).abs() > 1e-3 && (step - (v % step)).abs() > 1e-3
+}
+
+priv fn draw_grid(d: Drawing, mut out: str) {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    let step = d.grid_step
+    let minor_col: view str = d.pal.grid_minor
+    let major_col: view str = d.pal.grid_major
+    let ruler: view str = d.pal.ruler_text
+    put(mut out, "  <g id=\"grid\">")
+    let minor = if step >= 200.0 { step / 4.0 } else { step / 2.0 }
+    if minor >= 5.0 {
+        let x = minor
+        while x < fw {
+            if off_step(x, step) {
+                put(mut out, "    <line x1=\"${f2(x)}\" y1=\"0\" x2=\"${f2(x)}\" y2=\"${f2(fh)}\" stroke=\"$minor_col\" stroke-width=\"0.6\" opacity=\"0.45\"/>")
+            }
+            x += minor
+        }
+        let y = minor
+        while y < fh {
+            if off_step(y, step) {
+                put(mut out, "    <line x1=\"0\" y1=\"${f2(y)}\" x2=\"${f2(fw)}\" y2=\"${f2(y)}\" stroke=\"$minor_col\" stroke-width=\"0.6\" opacity=\"0.45\"/>")
+            }
+            y += minor
+        }
+    }
+    let x: f64 = 0.0
+    while x <= fw + 1e-6 {
+        let cx = std.f64.min(x, fw)
+        if cx > 0.0 && cx < fw {
+            put(mut out, "    <line x1=\"${f2(cx)}\" y1=\"0\" x2=\"${f2(cx)}\" y2=\"${f2(fh)}\" stroke=\"$major_col\" stroke-width=\"0.9\" opacity=\"0.70\"/>")
+        }
+        put(mut out, "    <line x1=\"${f2(cx)}\" y1=\"0\" x2=\"${f2(cx)}\" y2=\"7\" stroke=\"$ruler\" stroke-width=\"1.2\"/>")
+        put(mut out, "    <line x1=\"${f2(cx)}\" y1=\"${f2(fh - 7.0)}\" x2=\"${f2(cx)}\" y2=\"${f2(fh)}\" stroke=\"$ruler\" stroke-width=\"1.2\"/>")
+        if cx > 18.0 && cx < fw - 18.0 {
+            put(mut out, "    <text x=\"${f2(cx)}\" y=\"17\" text-anchor=\"middle\" font-size=\"9.5\" fill=\"$ruler\">${x.round().to_i64()}</text>")
+        }
+        x += step
+    }
+    let y: f64 = 0.0
+    while y <= fh + 1e-6 {
+        let cy = std.f64.min(y, fh)
+        if cy > 0.0 && cy < fh {
+            put(mut out, "    <line x1=\"0\" y1=\"${f2(cy)}\" x2=\"${f2(fw)}\" y2=\"${f2(cy)}\" stroke=\"$major_col\" stroke-width=\"0.9\" opacity=\"0.70\"/>")
+        }
+        put(mut out, "    <line x1=\"0\" y1=\"${f2(cy)}\" x2=\"7\" y2=\"${f2(cy)}\" stroke=\"$ruler\" stroke-width=\"1.2\"/>")
+        put(mut out, "    <line x1=\"${f2(fw - 7.0)}\" y1=\"${f2(cy)}\" x2=\"${f2(fw)}\" y2=\"${f2(cy)}\" stroke=\"$ruler\" stroke-width=\"1.2\"/>")
+        if cy > 18.0 && cy < fh - 18.0 {
+            put(mut out, "    <text x=\"10\" y=\"${f2(cy)}\" dominant-baseline=\"central\" font-size=\"9.5\" fill=\"$ruler\">${y.round().to_i64()}</text>")
+        }
+        y += step
+    }
+    put(mut out, "  </g>")
+}

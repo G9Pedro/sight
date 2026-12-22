@@ -1,0 +1,95 @@
+/// Summarize the rendered layers without reprojecting their geometry.
+namespace sight.blueprint
+
+priv fn collect_scale_priors(sc: sight.scene.Scene) -> str {
+    let parts: Vec<str> = []
+    for b in sc.bars { parts.push("${b.a}-${b.b}=${format_length_val(b.length)}") }
+    for i in 0..sc.circles.len() {
+        let .Some(name) = sc.circles.key_view_at(i) else { continue }
+        let .Some(c) = sc.circles.value_view_at(i) else { continue }
+        if c.diameter is .Some(dia) { parts.push("$name.D=${format_length_val(dia)}") }
+    }
+    for r in sc.rects {
+        let nm: str = match r.name { .Some(n) => n.clone(), .None => "rect" }
+        parts.push("$nm=${format_length_val(r.width)} x ${format_length_val(r.height)}")
+    }
+    if sc.control.len() > 0 { parts.push("${sc.control.len()} control") }
+    if parts.len() == 0 { return "NONE" }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn solved_view_metric(solved: Option<sight.json.Value>, view_name: str, key: str) -> Option<f64> {
+    let .Some(v) = solved else { return .None }
+    let .Some(list) = v.get("views") else { return .None }
+    let .Some(arr) = list.as_array() else { return .None }
+    for i in 0..arr.len() {
+        let entry: view sight.json.Value = arr[i]
+        if text_of(entry, "name") is .Some(n) && n == view_name { return number_of(entry, key) }
+    }
+    .None
+}
+
+priv fn hud_line(mut out: str, x: f64, y: f64, style: str, color: str, text: str) {
+    put(mut out, "    <text x=\"${f2(x)}\" y=\"${f2(y)}\" $style fill=\"$color\">${xml_escape(text)}</text>")
+}
+
+priv fn draw_hud(d: Drawing, mut out: str, stats: Summary) {
+    let fw = d.size[0]
+    let fh = d.size[1]
+    let view_name: view str = d.view_name
+    put(mut out, "  <g id=\"hud\">")
+    let fov_deg: Option<f64> = .None
+    let tilt_deg: Option<f64> = .None
+    if d.camera is .Some(c) {
+        fov_deg = .Some(c.hfov_deg(fw))
+        tilt_deg = .Some(c.tilt_from_nadir_deg())
+    }
+    if fov_deg.is_none() { fov_deg = solved_view_metric(d.solved, view_name, "hfovDeg") }
+    if fov_deg.is_none() { fov_deg = d.spec.fov_deg }
+    if tilt_deg.is_none() { tilt_deg = solved_view_metric(d.solved, view_name, "tiltDeg") }
+    if tilt_deg.is_none() { tilt_deg = d.spec.tilt_deg }
+    let rms_px: Option<f64> = if stats.picks.residual_count > 0 {
+        .Some((stats.picks.sum_squared_px / stats.picks.residual_count.to_f64()).sqrt())
+    } else {
+        solved_view_metric(d.solved, view_name, "rmsPx")
+    }
+    let title: str = match d.scene.site {
+        .Some(site) if site.len() > 0 => "SIGHT BLUEPRINT | VIEW $view_name | $site",
+        _ => "SIGHT BLUEPRINT | VIEW $view_name",
+    }
+    let fov_s: str = match fov_deg { .Some(x) => "${f1(x)}°", .None => "--" }
+    let tilt_s: str = match tilt_deg { .Some(x) => "${f1(x)}°", .None => "--" }
+    let rms_s: str = match rms_px { .Some(x) => "${f2(x)} px", .None => "--" }
+    let line1 = "RES ${fw.round().to_i64()} x ${fh.round().to_i64()} px | HFOV $fov_s | TILT $tilt_s"
+    let line2 = "RMS $rms_s | OBS ${stats.picks.count} | OCCLUDED ${stats.occluded} | CIRCLES ${stats.circles}"
+    let line3_raw = "SCALE PRIORS: ${collect_scale_priors(d.scene)}"
+    let theme_name: str = match d.options.theme { .Dark => "DARK", .Light => "LIGHT" }
+    let line4 = "GRID ${d.grid_step.round().to_i64()} px | VEC ${f1(d.options.vec_scale)}x | THEME $theme_name"
+    let max_chars = std.num.max(
+        std.num.max(std.num.max(char_count(title), char_count(line1)), std.num.max(char_count(line2), char_count(line3_raw))),
+        char_count(line4),
+    )
+    let hud_w = std.f64.min(std.num.clamp(max_chars.to_f64() * 6.5 + 24.0, 250.0, 520.0), std.f64.max(fw - 24.0, 160.0))
+    let max_line3 = std.f64.max(((hud_w - 22.0) / 6.2).floor(), 20.0).to_u64()
+    let line3: str = if char_count(line3_raw) > max_line3 {
+        "${first_chars(line3_raw, max_line3 - 3)}..."
+    } else {
+        line3_raw.clone()
+    }
+    let hud_h = std.f64.min(98.0, std.f64.max(fh - 24.0, 76.0))
+    let hx = std.f64.max(fw - hud_w - 14.0, 12.0)
+    let hy = std.f64.max(fh - hud_h - 14.0, 12.0)
+    put(mut out, "    <rect x=\"${f2(hx)}\" y=\"${f2(hy)}\" width=\"${f2(hud_w)}\" height=\"${f2(hud_h)}\" rx=\"4\" fill=\"${d.pal.hud_bg}\" fill-opacity=\"0.90\" stroke=\"${d.pal.hud_border}\" stroke-width=\"1.4\"/>")
+    put(mut out, "    <line x1=\"${f2(hx + 8.0)}\" y1=\"${f2(hy + 22.0)}\" x2=\"${f2(hx + hud_w - 8.0)}\" y2=\"${f2(hy + 22.0)}\" stroke=\"${d.pal.hud_border}\" stroke-width=\"0.9\" opacity=\"0.7\"/>")
+    hud_line(mut out, hx + 10.0, hy + 15.0, "font-size=\"11\" font-weight=\"700\"", d.pal.hud_title, title)
+    hud_line(mut out, hx + 10.0, hy + 37.0, "font-size=\"10\"", d.pal.hud_text, line1)
+    hud_line(mut out, hx + 10.0, hy + 53.0, "font-size=\"10\"", d.pal.hud_text, line2)
+    hud_line(mut out, hx + 10.0, hy + 69.0, "font-size=\"9.5\"", d.pal.hud_sub, line3)
+    hud_line(mut out, hx + 10.0, hy + 85.0, "font-size=\"9.5\"", d.pal.hud_sub, line4)
+    put(mut out, "  </g>")
+}

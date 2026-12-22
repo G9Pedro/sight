@@ -1,0 +1,345 @@
+/// Fit a blurred wedge or saddle intensity model to local pixels.
+namespace sight.snap
+
+priv struct PatchFit { params: Vec<f64>, cost: f64, normal: Vec<Vec<f64>> }
+
+priv struct PatchMatch { at: [f64; 2], sigma_px: f64, kind: str, cost: f64 }
+
+priv fn erf(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs())
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592)
+            * t
+            * (-x * x).exp()
+    if x >= 0.0 { y } else { -y }
+}
+
+priv fn phi(x: f64) -> f64 { 0.5 * (1.0 + erf(x / 1.4142135623730951)) }
+
+@derive(Copy, Eq)
+priv enum PatchKind { Wedge, Saddle }
+
+/// The weighted pixels `[x, y, value, weight]` a model is fitted to.
+priv struct Patch { xs: Vec<[f64; 4]>, kind: PatchKind }
+
+priv fn Patch.model(patch: Patch, p: [f64], x: f64, y: f64) -> f64 {
+    let s = p[6].exp()
+    let d1 = p[2].cos() * (x - p[0]) + p[2].sin() * (y - p[1])
+    let d2 = p[3].cos() * (x - p[0]) + p[3].sin() * (y - p[1])
+    let p1 = phi(d1 / s)
+    let p2 = phi(d2 / s)
+    match patch.kind {
+        .Wedge => p[4] + (p[5] - p[4]) * p1 * p2,
+        .Saddle => {
+            let u = 2.0 * p1 - 1.0
+            let v = 2.0 * p2 - 1.0
+            p[4] + p[5] * u * v
+        },
+    }
+}
+
+priv fn Patch.grad(patch: Patch, p: [f64], x: f64, y: f64) -> (f64, [f64; 7]) {
+    let s = p[6].exp()
+    let c1 = p[2].cos()
+    let s1 = p[2].sin()
+    let c2 = p[3].cos()
+    let s2 = p[3].sin()
+    let dx = x - p[0]
+    let dy = y - p[1]
+    let u1 = (c1 * dx + s1 * dy) / s
+    let u2 = (c2 * dx + s2 * dy) / s
+    let p1 = phi(u1)
+    let p2 = phi(u2)
+    let k = 0.3989422804014327
+    let q1 = k * (-0.5 * u1 * u1).exp()
+    let q2 = k * (-0.5 * u2 * u2).exp()
+    match patch.kind {
+        .Wedge => {
+            let a = p[5] - p[4]
+            let m1 = a * q1 * p2 / s
+            let m2 = a * p1 * q2 / s
+            let g: [f64; 7] = [
+                -m1 * c1 - m2 * c2,
+                -m1 * s1 - m2 * s2,
+                m1 * (-s1 * dx + c1 * dy),
+                m2 * (-s2 * dx + c2 * dy),
+                1.0 - p1 * p2,
+                p1 * p2,
+                -a * (q1 * u1 * p2 + p1 * q2 * u2),
+            ]
+            (p[4] + a * p1 * p2, g)
+        },
+        .Saddle => {
+            let f1 = 2.0 * p1 - 1.0
+            let f2 = 2.0 * p2 - 1.0
+            let a = p[5]
+            let m1 = 2.0 * a * q1 * f2 / s
+            let m2 = 2.0 * a * f1 * q2 / s
+            let g: [f64; 7] = [
+                -m1 * c1 - m2 * c2,
+                -m1 * s1 - m2 * s2,
+                m1 * (-s1 * dx + c1 * dy),
+                m2 * (-s2 * dx + c2 * dy),
+                1.0,
+                f1 * f2,
+                -2.0 * a * (q1 * u1 * f2 + f1 * q2 * u2),
+            ]
+            (p[4] + a * f1 * f2, g)
+        },
+    }
+}
+
+priv fn Patch.cost(patch: Patch, p: [f64]) -> f64 {
+    let sum: f64 = -0.0
+    for e in patch.xs {
+        let r = patch.model(p, e[0], e[1]) - e[2]
+        sum += e[3] * (r * r)
+    }
+    sum
+}
+
+priv fn square(n: u64) -> Vec<Vec<f64>> {
+    let m: Vec<Vec<f64>> = []
+    for _ in 0..n { m.push(Vec.filled(n, 0.0f64)) }
+    m
+}
+
+/// Levenberg-Marquardt over the seven model parameters.
+priv fn Patch.fit(patch: Patch, move start: Vec<f64>) -> PatchFit {
+    let p = move start
+    let n = p.len()
+    let lam: f64 = 1e-3
+    let cost = patch.cost(p)
+    let jtj = square(n)
+    for _ in 0..60u64 {
+        jtj = square(n)
+        let jtr: Vec<f64> = Vec.filled(n, 0.0f64)
+        for e in patch.xs {
+            let (m0, g) = patch.grad(p, e[0], e[1])
+            let r = m0 - e[2]
+            let w = e[3]
+            for i in 0..n {
+                jtr[i] += w * g[i] * r
+                for j in 0..n { jtj[i][j] += w * g[i] * g[j] }
+            }
+        }
+        let improved = false
+        for _ in 0..8u64 {
+            let a = jtj.clone()
+            for i in 0..n {
+                a[i][i] *= 1.0 + lam
+                a[i][i] += 1e-12
+            }
+            let neg: Vec<f64> = Vec.with_capacity(n)
+            for x in jtr { neg.push(-x) }
+            let .Some(d) = sight.linalg.solve_small(a, neg) else {
+                lam *= 10.0
+                continue
+            }
+            let q: Vec<f64> = Vec.with_capacity(n)
+            for i in 0..n { q.push(p[i] + d[i]) }
+            let c = patch.cost(q)
+            if c < cost {
+                let step = (d[0] * d[0] + d[1] * d[1]).sqrt()
+                p = move q
+                cost = c
+                lam = std.f64.max(lam * 0.3, 1e-7)
+                improved = true
+                if step < 1e-3 { return PatchFit { params: move p, cost, normal: move jtj } }
+                break
+            }
+            lam *= 10.0
+        }
+        if !improved { break }
+    }
+    PatchFit { params: move p, cost, normal: move jtj }
+}
+
+priv fn eval_patch_sigma(patch: Patch, cost: f64, jtj: [Vec<f64>]) -> Option<f64> {
+    let wsum: f64 = -0.0
+    let w2: f64 = -0.0
+    for e in patch.xs {
+        wsum += e[3]
+        w2 += e[3] * e[3]
+    }
+    let n_eff = (wsum * wsum) / std.f64.max(w2, 1e-12)
+    let s2 = cost / std.f64.max(wsum, 1e-12) * n_eff / std.f64.max(n_eff - 7.0, 1.0)
+    let a: Vec<Vec<f64>> = []
+    for row in jtj { a.push(row.clone()) }
+    for i in 0..7u64 { a[i][i] += 1e-9 }
+    let ex: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ey: Vec<f64> = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let .Some(cx) = sight.linalg.solve_small(a, ex) else { return .None }
+    let .Some(cy) = sight.linalg.solve_small(a, ey) else { return .None }
+    let scale = wsum / n_eff
+    let sig = std.f64.max((cx[0] + cy[1]) / 2.0 * s2 * scale, 0.0).sqrt()
+    .Some((sig * sig + 0.045 * 0.045).sqrt())
+}
+
+priv fn euclid(x: f64, m: f64) -> f64 {
+    let r = x % m
+    if r < 0.0 { r + m.abs() } else { r }
+}
+
+/// A circular histogram smoothed by a quarter, a half and a quarter.
+priv fn smoothed(h: [f64]) -> Vec<f64> {
+    let n = h.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(h[(i + n - 1) % n] * 0.25 + h[i] * 0.5 + h[(i + 1) % n] * 0.25) }
+    out
+}
+
+/// The local maxima of a circular histogram, the tallest first.
+priv fn peaks_of(sm: [f64]) -> Vec<(u64, f64)> {
+    let n = sm.len()
+    let peaks: Vec<(u64, f64)> = []
+    for i in 0..n {
+        if sm[i] > sm[(i + n - 1) % n] && sm[i] >= sm[(i + 1) % n] { peaks.push((i, sm[i])) }
+    }
+    peaks.sort_by(|a, b| sight.linalg.total_order(b.1, a.1))
+    peaks
+}
+
+/// The bin index of a peak refined by the parabola through its neighbours, as a fraction of a turn.
+priv fn peak_turn(sm: [f64], i: u64) -> f64 {
+    let n = sm.len()
+    let a = sm[(i + n - 1) % n]
+    let b = sm[i]
+    let c = sm[(i + 1) % n]
+    let den = a - 2.0 * b + c
+    let off = if den.abs() > 1e-12 { 0.5 * (a - c) / den } else { 0.0 }
+    (i.to_f64() + 0.5 + off) / n.to_f64()
+}
+
+priv fn model_fit(g: Gray, f: Fields, q0: [f64; 2], win: f64) -> Option<PatchMatch> {
+    let pi = std.f64.PI
+    let tau = 2.0 * std.f64.PI
+    let r = (win + 2.0).ceil().to_i64()
+    let cx = q0[0].round().to_i64()
+    let cy = q0[1].round().to_i64()
+    let sw = 2.0 * ((win * 0.8) * (win * 0.8))
+    let xs: Vec<[f64; 4]> = []
+    let hist360: Vec<f64> = Vec.filled(72, 0.0f64)
+    let hist180: Vec<f64> = Vec.filled(36, 0.0f64)
+    for y in cy - r..cy + r + 1 {
+        for x in cx - r..cx + r + 1 {
+            if x < 2 || y < 2 || x >= g.w.to_i64() - 2 || y >= g.h.to_i64() - 2 { continue }
+            let r2 = (x.to_f64() - q0[0]) * (x.to_f64() - q0[0]) + (y.to_f64() - q0[1]) * (y.to_f64() - q0[1])
+            if r2 > (win + 1.5) * (win + 1.5) { continue }
+            let w = (-r2 / sw).exp()
+            let i = y.to_u64() * g.w + x.to_u64()
+            xs.push([x.to_f64(), y.to_f64(), g.v[i].to_f64(), w])
+            let gx = f.gx.v[i].to_f64()
+            let gy = f.gy.v[i].to_f64()
+            let m2 = (gx * gx + gy * gy) * w
+            let a = euclid(gy.atan2(gx), tau)
+            let b = a / tau * 72.0
+            let b0 = b.floor().to_u64() % 72
+            let fr = b - b.floor()
+            hist360[b0] += m2 * (1.0 - fr)
+            hist360[(b0 + 1) % 72] += m2 * fr
+            let b180 = euclid(a, pi) / pi * 36.0
+            let bi0 = b180.floor().to_u64() % 36
+            let fri = b180 - b180.floor()
+            hist180[bi0] += m2 * (1.0 - fri)
+            hist180[(bi0 + 1) % 36] += m2 * fri
+        }
+    }
+    if xs.len() < 20 { return .None }
+    let vals: Vec<f64> = Vec.with_capacity(xs.len())
+    for p in xs { vals.push(p[2]) }
+    vals.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let lo = vals[vals.len() / 10]
+    let hi = vals[vals.len() * 9 / 10]
+    let mid = 0.5 * (lo + hi)
+    let best_fit: Option<PatchMatch> = .None
+
+    let sm360 = smoothed(hist360)
+    let peaks360 = peaks_of(sm360)
+    if peaks360.len() > 0 {
+        let first = peaks360[0]
+        let second: Option<(u64, f64)> = .None
+        for i in 1..peaks360.len() {
+            let d = ((peaks360[i].0.to_i64() - first.0.to_i64()) + 72) % 72
+            if std.num.min(d, 72 - d) >= 4 && (d - 36).abs() >= 4 {
+                second = .Some(peaks360[i])
+                break
+            }
+        }
+        if second is .Some(s) && s.1 >= 0.08 * first.1 {
+            let a1 = peak_turn(sm360, first.0) * tau
+            let a2 = peak_turn(sm360, s.0) * tau
+            let patch = Patch { xs: xs.clone(), kind: .Wedge }
+            let bright: f64 = 0.0
+            let all: f64 = 0.0
+            for p in patch.xs {
+                bright += if p[2] > mid { p[3] } else { 0.0 }
+                all += p[3]
+            }
+            let start: Vec<f64> = if bright < 0.5 * all {
+                [q0[0], q0[1], a1, a2, lo, hi, -0.5]
+            } else {
+                [q0[0], q0[1], a1 + pi, a2 + pi, hi, lo, -0.5]
+            }
+            let fit = patch.fit(move start)
+            let p: view Vec<f64> = fit.params
+            let at: [f64; 2] = [p[0], p[1]]
+            let sep = (euclid(p[2] - p[3], tau) - pi).abs()
+            if ((at[0] - q0[0]) * (at[0] - q0[0]) + (at[1] - q0[1]) * (at[1] - q0[1])).sqrt() <= 2.5
+                && p[6].exp() < 4.0
+                && (p[5] - p[4]).abs() >= 4.0
+                && sep <= pi * 0.92
+            {
+                if eval_patch_sigma(patch, fit.cost, fit.normal) is .Some(sig) {
+                    best_fit = .Some(PatchMatch { at, sigma_px: sig, cost: fit.cost, kind: "corner" })
+                }
+            }
+        }
+    }
+
+    let sm180 = smoothed(hist180)
+    let peaks180 = peaks_of(sm180)
+    if peaks180.len() > 0 {
+        let first = peaks180[0]
+        let opp1 = (first.0 + 36) % 72
+        let has_bipolar = sm360[first.0] > 0.2 * std.f64.max(sm360[opp1], sm360[first.0])
+            && sm360[opp1] > 0.2 * std.f64.max(sm360[opp1], sm360[first.0])
+        if has_bipolar {
+            let second: Option<(u64, f64)> = .None
+            for i in 1..peaks180.len() {
+                let d = ((peaks180[i].0.to_i64() - first.0.to_i64()) + 36) % 36
+                if std.num.min(d, 36 - d) >= 4 {
+                    second = .Some(peaks180[i])
+                    break
+                }
+            }
+            if second is .Some(s) && s.1 >= 0.12 * first.1 {
+                let a1 = peak_turn(sm180, first.0) * pi
+                let a2 = peak_turn(sm180, s.0) * pi
+                let patch = Patch { xs: move xs, kind: .Saddle }
+                let amp0 = 0.5 * (hi - lo)
+                let signs: [f64; 2] = [1.0, -1.0]
+                for sign in signs {
+                    let start: Vec<f64> = [q0[0], q0[1], a1, a2, mid, sign * amp0, -0.5]
+                    let fit = patch.fit(move start)
+                    let p: view Vec<f64> = fit.params
+                    let at: [f64; 2] = [p[0], p[1]]
+                    let sep = (p[2] - p[3]).sin().abs()
+                    let better = match best_fit { .Some(b) => fit.cost < 0.85 * b.cost, .None => true }
+                    if ((at[0] - q0[0]) * (at[0] - q0[0]) + (at[1] - q0[1]) * (at[1] - q0[1])).sqrt() <= 2.5
+                        && p[6].exp() < 4.0
+                        && p[5].abs() >= 3.0
+                        && sep > 0.25
+                        && better
+                    {
+                        if eval_patch_sigma(patch, fit.cost, fit.normal) is .Some(sig) {
+                            best_fit = .Some(PatchMatch { at, sigma_px: sig, cost: fit.cost, kind: "saddle" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_fit
+}

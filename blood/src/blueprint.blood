@@ -1,0 +1,377 @@
+/// SVG blueprint composition. Each layer appends to one output buffer in paint order.
+namespace sight.blueprint
+
+const SVG_NS: str = "http://www.w3.org/2000/svg"
+
+@derive(Copy, Eq)
+pub enum BlueprintTheme { Dark, Light }
+
+pub fn BlueprintTheme.parse(s: str) -> BlueprintTheme fails { sight.Error } {
+    let text = std.text.ascii_lower_str(s.trim())
+    if text == "dark" || text == "blueprint" { return .Dark }
+    if text == "light" || text == "drafting" || text == "paper" { return .Light }
+    fail sight.invalid("unknown blueprint theme \"$text\": use dark or light")
+}
+
+pub fn BlueprintTheme.as_str(t: BlueprintTheme) -> str {
+    match t { .Dark => "dark", .Light => "light" }
+}
+
+@derive(Copy)
+pub struct BlueprintOpts {
+    pub vec_scale: f64
+    pub grid_step_px: Option<f64>
+    pub embed_image: bool
+    pub theme: BlueprintTheme
+}
+
+pub fn BlueprintOpts.default() -> BlueprintOpts {
+    BlueprintOpts { vec_scale: 10.0, grid_step_px: .None, embed_image: false, theme: .Dark }
+}
+
+priv struct Palette {
+    bg: str
+    border: str
+    grid_major: str
+    grid_minor: str
+    ruler_text: str
+    horizon: str
+    circle: str
+    pick_base: str
+    resid_low: str
+    resid_med: str
+    resid_high: str
+    solved_mark: str
+    occluded: str
+    shadow: str
+    caliper: str
+    bar: str
+    badge_bg: str
+    badge_stroke: str
+    hud_bg: str
+    hud_border: str
+    hud_title: str
+    hud_text: str
+    hud_sub: str
+    img_opacity: str
+}
+
+priv fn palette(theme: BlueprintTheme) -> Palette {
+    match theme {
+        .Dark => Palette {
+            bg: "#0b1628",
+            border: "#1e3a5f",
+            grid_major: "#21446c",
+            grid_minor: "#132946",
+            ruler_text: "#7eb8da",
+            horizon: "#f59e0b",
+            circle: "#22d3ee",
+            pick_base: "#38bdf8",
+            resid_low: "#34d399",
+            resid_med: "#fbbf24",
+            resid_high: "#f87171",
+            solved_mark: "#34d399",
+            occluded: "#a78bfa",
+            shadow: "#fbbf24",
+            caliper: "#fcd34d",
+            bar: "#38bdf8",
+            badge_bg: "#07101f",
+            badge_stroke: "#334155",
+            hud_bg: "#070f1d",
+            hud_border: "#38bdf8",
+            hud_title: "#e0f2fe",
+            hud_text: "#cbd5e1",
+            hud_sub: "#94a3b8",
+            img_opacity: "0.40",
+        },
+        .Light => Palette {
+            bg: "#fafbfc",
+            border: "#94a3b8",
+            grid_major: "#cbd5e1",
+            grid_minor: "#e2e8f0",
+            ruler_text: "#475569",
+            horizon: "#d97706",
+            circle: "#0284c7",
+            pick_base: "#0369a1",
+            resid_low: "#059669",
+            resid_med: "#d97706",
+            resid_high: "#dc2626",
+            solved_mark: "#059669",
+            occluded: "#7c3aed",
+            shadow: "#b45309",
+            caliper: "#b45309",
+            bar: "#0369a1",
+            badge_bg: "#ffffff",
+            badge_stroke: "#94a3b8",
+            hud_bg: "#ffffff",
+            hud_border: "#334155",
+            hud_title: "#0f172a",
+            hud_text: "#1e293b",
+            hud_sub: "#475569",
+            img_opacity: "0.45",
+        },
+    }
+}
+
+pub fn xml_escape(s: str) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    for c in b {
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else if c == '\'' {
+            out.push("&apos;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+priv fn clean_zero(v: f64) -> f64 { if v.abs() < 1e-9 { 0.0 } else { v } }
+priv fn f1(v: f64) -> str { sight.fmt.fixed(clean_zero(v), 1) }
+priv fn f2(v: f64) -> str { sight.fmt.fixed(clean_zero(v), 2) }
+priv fn f3(v: f64) -> str { sight.fmt.fixed(clean_zero(v), 3) }
+
+priv fn put(mut out: str, text: str) {
+    out.push(text)
+    out.push("\n")
+}
+
+/// The number of characters of `s`.
+priv fn char_count(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for c in b { if (c & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+/// The first `n` characters of `s`.
+priv fn first_chars(s: str, n: u64) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    let seen: u64 = 0
+    for c in b {
+        if (c & 0xc0) != 0x80 {
+            if seen == n { break }
+            seen += 1
+        }
+        out.push_byte(c)
+    }
+    out
+}
+
+priv fn nice_grid_step(span: f64) -> f64 {
+    let steps: [f64; 8] = [10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0]
+    for step in steps { if span / step <= 12.0 { return step } }
+    2000.0
+}
+
+priv fn resolve_frame_file(scene_path: str, frame: str) -> str {
+    sight.cli.join_path(sight.cli.parent_dir(scene_path), frame)
+}
+
+priv fn resolve_view_size(
+    vs: sight.scene.ViewSpec,
+    scene_path: str,
+    view_name: str,
+    cam_opt: Option<sight.geom.Camera>,
+) -> [f64; 2] needs { std.sys.Fs } fails { sight.Error } {
+    if vs.size is .Some(size) {
+        let w = size[0]
+        let h = size[1]
+        if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() { return [w, h] }
+    }
+    if vs.frame is .Some(f) {
+        let path = resolve_frame_file(scene_path, f)
+        if (try { sight.imgsize.image_size(path)? }).ok() is .Some(found) && found[0] > 0.0 && found[1] > 0.0 {
+            return found
+        }
+    }
+    if cam_opt is .Some(cam) && cam.cx > 0.0 && cam.cy > 0.0 { return [2.0 * cam.cx, 2.0 * cam.cy] }
+    fail sight.invalid("view \"$view_name\" has no size, readable frame, or solved camera")
+}
+
+priv fn position_of(st: sight.scene.State, name: str) -> Option<[f64; 3]> {
+    let .Some(p) = st.positions.get_view(name) else { return .None }
+    .Some([p[0], p[1], p[2]])
+}
+
+priv fn datum_z(sc: sight.scene.Scene) -> f64 {
+    let .Some(st) = sc.state else { return 0.0 }
+    for i in 0..sc.level.len() {
+        let .Some(lv) = sc.level.value_view_at(i) else { continue }
+        match lv {
+            .Full { z, .. } => if z.is_some() { return 0.0 },
+            .List(_) => (),
+        }
+    }
+    if sc.datum is .Some(d) && position_of(st, d) is .Some(p) { return p[2] }
+    for i in 0..sc.level.len() {
+        let .Some(lv) = sc.level.value_view_at(i) else { continue }
+        for pt in lv.points() {
+            if position_of(st, pt) is .Some(p) { return p[2] }
+        }
+    }
+    if sc.origin is .Some(o) && position_of(st, o) is .Some(p) { return p[2] }
+    0.0
+}
+
+priv fn point_3d(sc: sight.scene.Scene, name: str) -> Option<[f64; 3]> {
+    let .Some(st) = sc.state else { return .None }
+    if position_of(st, name) is .Some(p) { return .Some(p) }
+    let center = "$name.center"
+    position_of(st, center)
+}
+
+priv fn in_view_margin(p: [f64; 2], fw: f64, fh: f64, margin: f64) -> bool {
+    p[0].is_finite()
+        && p[1].is_finite()
+        && p[0] >= -margin
+        && p[1] >= -margin
+        && p[0] <= fw + margin
+        && p[1] <= fh + margin
+}
+
+priv fn format_length_val(v: sight.json.Value) -> str {
+    if v.as_f64() is .Some(m) { return "${sight.fmt.fixed(m, 3)}m" }
+    if v.as_str() is .Some(s) { return s.to_owned() }
+    (try { v.compact()? }).ok() ?? ""
+}
+
+/// Dimensions and camera, resolved once before any layer writes SVG.
+priv struct Drawing {
+    scene: sight.scene.Scene
+    scene_path: str
+    view_name: str
+    spec: sight.scene.ViewSpec
+    solved: Option<sight.json.Value>
+    camera: Option<sight.geom.Camera>
+    options: BlueprintOpts
+    size: [f64; 2]
+    grid_step: f64
+    datum_z: f64
+    pal: Palette
+}
+
+@derive(Copy)
+priv struct PickStats { count: u64, residual_count: u64, sum_squared_px: f64 }
+
+@derive(Copy)
+priv struct Summary { circles: u64, occluded: u64, picks: PickStats }
+
+priv fn draw_point_2d(d: Drawing, name: str, prefer_pick: bool) -> Option<[f64; 2]> {
+    if prefer_pick && d.scene.point_pixel(name, d.view_name) is .Some(q) { return .Some(q) }
+    if d.camera is .Some(cam) && point_3d(d.scene, name) is .Some(p3) {
+        let (q, z) = cam.project(p3)
+        if z > 0.0 && q[0].is_finite() && q[1].is_finite() { return .Some(q) }
+    }
+    d.scene.point_pixel(name, d.view_name)
+}
+
+priv fn draw_badge(d: Drawing, mut out: str, cx: f64, cy: f64, text: str, fg: str) {
+    let char_w = 6.6
+    let w = std.f64.max(char_count(text).to_f64() * char_w + 12.0, 36.0)
+    let h = 17.0
+    let x = cx - w * 0.5
+    let y = cy - h * 0.5
+    put(mut out, "    <rect x=\"${f2(x)}\" y=\"${f2(y)}\" width=\"${f2(w)}\" height=\"${f2(h)}\" rx=\"3\" fill=\"${d.pal.badge_bg}\" fill-opacity=\"0.90\" stroke=\"${d.pal.badge_stroke}\" stroke-width=\"0.9\"/>")
+    put(mut out, "    <text x=\"${f2(cx)}\" y=\"${f2(cy)}\" text-anchor=\"middle\" dominant-baseline=\"central\" font-size=\"10.5\" font-weight=\"600\" fill=\"$fg\">${xml_escape(text)}</text>")
+}
+
+priv fn resolve_drawing(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: Option<str>,
+    solved: Option<sight.json.Value>,
+    opts: BlueprintOpts,
+) -> Drawing needs { std.sys.Fs } fails { sight.Error } {
+    let name: str = match view_name {
+        .Some(v) => v.clone(),
+        .None => {
+            let .Some(first) = sc.views.key_view_at(0) else { fail sight.invalid("scene has no views") }
+            first.to_owned()
+        },
+    }
+    let .Some(vs) = sc.views.get_view(name) else { fail sight.invalid("no view \"$name\"") }
+    let cam_opt: Option<sight.geom.Camera> = .None
+    if sc.state is .Some(st) && st.cameras.get_view(name) is .Some(cam) { cam_opt = .Some(cam.to_owned()) }
+    let size = resolve_view_size(vs, scene_path, name, cam_opt)?
+    let step: f64 = if opts.grid_step_px is .Some(s) && s.is_finite() && s > 0.0 {
+        s
+    } else {
+        nice_grid_step(std.f64.max(size[0], size[1]))
+    }
+    let solved_copy: Option<sight.json.Value> = match solved { .Some(v) => .Some(v.clone()), .None => .None }
+    Drawing {
+        scene: sc.clone(),
+        scene_path: scene_path.clone(),
+        view_name: name.clone(),
+        spec: vs.to_owned(),
+        solved: move solved_copy,
+        camera: move cam_opt,
+        options: opts,
+        size,
+        grid_step: step,
+        datum_z: datum_z(sc),
+        pal: palette(opts.theme),
+    }
+}
+
+priv fn draw_render(d: Drawing) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    draw_header(d, mut out)
+    draw_backdrop(d, mut out)
+    draw_grid(d, mut out)
+    draw_horizon(d, mut out)
+    let circles = draw_circles(d, mut out)
+    draw_shadows(d, mut out)
+    draw_measures(d, mut out)
+    let occluded = draw_occluded(d, mut out)
+    let picks = draw_picks(d, mut out)
+    draw_hud(d, mut out, Summary { circles, occluded, picks })
+    out.push("</svg>\n")
+    out
+}
+
+pub fn render_svg(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: Option<str>,
+    solved: Option<sight.json.Value>,
+    opts: BlueprintOpts,
+) -> str needs { std.sys.Fs } fails { sight.Error } {
+    draw_render(resolve_drawing(sc, scene_path, view_name, solved, opts)?)
+}
+
+pub fn write_svg(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: Option<str>,
+    out_path: str,
+    solved: Option<sight.json.Value>,
+    opts: BlueprintOpts,
+) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let drawing = resolve_drawing(sc, scene_path, view_name, solved, opts)?
+    let svg = draw_render(drawing)
+    sight.cli.make_parent(out_path)?
+    try { std.sys.Fs.write(out_path, std.bytes.of_str(svg))? } catch {
+        e => { fail sight.invalid("$out_path: ${sight.codec.os_text(e)}") },
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("svg", out_path.clone())
+    m.put("view", drawing.view_name.clone())
+    m.put("size", drawing.size)
+    m.put("theme", opts.theme.as_str())
+    m.put("bytes", svg.len())
+    m.put("vecScale", opts.vec_scale)
+    m.put("embedImage", opts.embed_image)
+    .Object(move m)
+}

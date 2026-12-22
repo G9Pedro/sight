@@ -1,0 +1,252 @@
+/// Feature-local refinements and the scene's automatic snapping pass.
+namespace sight.snap
+
+@derive(Copy, Eq)
+pub enum SnapMode { Off, Corner, Edge, Rim, EdgePair }
+
+pub fn SnapMode.parse(s: str) -> SnapMode fails { sight.Error } {
+    let text = std.text.ascii_lower_str(s.trim())
+    if text == "off" || text == "none" || text == "false" { return .Off }
+    if text == "corner" || text == "auto" || text == "on" || text == "true" { return .Corner }
+    if text == "edge" || text == "edge-intersect" || text == "edge_intersect" { return .Edge }
+    if text == "rim" || text == "circle" { return .Rim }
+    if text == "edge-pair" || text == "edge_pair" || text == "edgepair" || text == "pair" || text == "cylinder" {
+        return .EdgePair
+    }
+    fail sight.invalid("unknown snap mode \"$s\": use off, corner, edge, rim, or edge-pair")
+}
+
+pub fn SnapMode.as_str(m: SnapMode) -> str {
+    match m {
+        .Off => "off",
+        .Corner => "corner",
+        .Edge => "edge",
+        .Rim => "rim",
+        .EdgePair => "edge-pair",
+    }
+}
+
+/// A luminance window of an image, in `0..255`.
+pub struct Gray { pub w: u64, pub h: u64, pub v: Vec<f32> }
+
+pub fn Gray.of(img: sight.image.Img, x0: u64, y0: u64, w: u64, h: u64) -> Gray {
+    let v: Vec<f32> = Vec.with_capacity(w * h)
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            let c = img.get(x, y)
+            v.push(0.299f32 * c[0].to_f32() + 0.587f32 * c[1].to_f32() + 0.114f32 * c[2].to_f32())
+        }
+    }
+    Gray { w, h, v }
+}
+
+@inline
+pub fn Gray.sample(g: Gray, x: f64, y: f64) -> f64 {
+    let cx = std.num.clamp(x, 0.0, (g.w - 1).to_f64())
+    let cy = std.num.clamp(y, 0.0, (g.h - 1).to_f64())
+    let x0 = cx.floor().to_u64()
+    let y0 = cy.floor().to_u64()
+    let x1 = std.num.min(x0 + 1, g.w - 1)
+    let y1 = std.num.min(y0 + 1, g.h - 1)
+    let fx = cx - x0.to_f64()
+    let fy = cy - y0.to_f64()
+    let a = g.v[y0 * g.w + x0].to_f64() * (1.0 - fx) + g.v[y0 * g.w + x1].to_f64() * fx
+    let b = g.v[y1 * g.w + x0].to_f64() * (1.0 - fx) + g.v[y1 * g.w + x1].to_f64() * fx
+    a * (1.0 - fy) + b * fy
+}
+
+priv fn gauss_blur(src: [f32], w: u64, h: u64, sigma: f64) -> Vec<f32> {
+    let r = (3.0 * sigma).ceil().to_i64()
+    let raw: Vec<f32> = []
+    for i in -r..r + 1 { raw.push(((0 - i * i).to_f64() / (2.0 * sigma * sigma)).exp().to_f32()) }
+    let s: f32 = -0.0
+    for x in raw { s += x }
+    let k: Vec<f32> = Vec.with_capacity(raw.len())
+    for x in raw { k.push(x / s) }
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for y in 0..h {
+        for x in 0..w {
+            let a: f32 = 0.0
+            for j in 0..k.len() {
+                let xx = std.num.clamp(x.to_i64() + j.to_i64() - r, 0, wi - 1).to_u64()
+                a += k[j] * src[y * w + xx]
+            }
+            tmp[y * w + x] = a
+        }
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        for x in 0..w {
+            let a: f32 = 0.0
+            for j in 0..k.len() {
+                let yy = std.num.clamp(y.to_i64() + j.to_i64() - r, 0, hi - 1).to_u64()
+                a += k[j] * tmp[yy * w + x]
+            }
+            out[y * w + x] = a
+        }
+    }
+    out
+}
+
+/// One refined pick.
+pub struct Snapped {
+    pub from: [f64; 2]
+    pub to: [f64; 2]
+    pub moved: f64
+    pub sharpness: f64
+    pub sigma_px: f64
+    pub corner: bool
+    pub kind: str
+    pub alternatives: Vec<([f64; 2], f64)>
+    pub warning: Option<str>
+}
+
+priv struct Fields {
+    w: u64
+    h: u64
+    gx: Gray
+    gy: Gray
+    mag: Vec<f32>
+    resp: Vec<f32>
+}
+
+priv fn fields(g: Gray) -> Fields {
+    let w = g.w
+    let h = g.h
+    let b = gauss_blur(g.v, w, h, 0.8)
+    let gx: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let gy: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let mag: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let dx = (3.0f32 * (b[i + 1 - w] - b[i - 1 - w])
+                + 10.0f32 * (b[i + 1] - b[i - 1])
+                + 3.0f32 * (b[i + 1 + w] - b[i - 1 + w]))
+                / 32.0f32
+            let dy = (3.0f32 * (b[i + w - 1] - b[i - w - 1])
+                + 10.0f32 * (b[i + w] - b[i - w])
+                + 3.0f32 * (b[i + w + 1] - b[i - w + 1]))
+                / 32.0f32
+            gx[i] = dx
+            gy[i] = dy
+            mag[i] = std.f32.hypot(dx, dy)
+        }
+    }
+    let xx: Vec<f32> = Vec.with_capacity(w * h)
+    let yy: Vec<f32> = Vec.with_capacity(w * h)
+    let xy: Vec<f32> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        xx.push(gx[i] * gx[i])
+        yy.push(gy[i] * gy[i])
+        xy.push(gx[i] * gy[i])
+    }
+    let sxx = gauss_blur(xx, w, h, 1.2)
+    let syy = gauss_blur(yy, w, h, 1.2)
+    let sxy = gauss_blur(xy, w, h, 1.2)
+    let resp: Vec<f32> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        let det = sxx[i] * syy[i] - sxy[i] * sxy[i]
+        let tr = sxx[i] + syy[i]
+        resp.push(det - 0.045f32 * tr * tr)
+    }
+    Fields { w, h, gx: Gray { w, h, v: move gx }, gy: Gray { w, h, v: move gy }, mag: move mag, resp: move resp }
+}
+
+priv fn snapped_unmoved(from: [f64; 2], sharpness: f64, kind: str, warning: Option<str>) -> Snapped {
+    Snapped {
+        from,
+        to: from,
+        moved: 0.0,
+        sharpness,
+        sigma_px: std.f64.NAN,
+        corner: false,
+        kind: kind.clone(),
+        alternatives: [],
+        warning: warning.clone(),
+    }
+}
+
+priv fn snapped_missed(from: [f64; 2], warning: str) -> Snapped {
+    snapped_unmoved(from, 0.0, "none", .Some(warning.clone()))
+}
+
+pub fn snap_with_mode(img: sight.image.Img, from: [f64; 2], radius: f64, mode: SnapMode) -> Snapped {
+    match mode {
+        .Off => snapped_unmoved(from, 1.0, "off", .None),
+        .Corner => snap_point(img, from, radius),
+        .Edge => snap_edge_intersect(img, from, radius),
+        .Rim => snapped_unmoved(from, 0.0, "rim", .Some("rim snapping requires at least 5 points; use snap_rim")),
+        .EdgePair => snapped_unmoved(from, 0.0, "edge-pair", .Some("edge-pair snapping requires two opposing picks; use snap_edge_pair")),
+    }
+}
+
+pub fn snap_edge_pair(
+    img: sight.image.Img,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    along_px: f64,
+    search_px: f64,
+    polarity: sight.edge_pair.EdgePolarity,
+) -> sight.edge_pair.EdgePairFit fails { sight.Error } {
+    sight.edge_pair.edge_pair_from_bar(img, p0, p1, along_px, search_px, polarity)?
+}
+
+/// The picks of one view that may move, in the scene's order.
+priv fn picks_of(sc: sight.scene.Scene, view_name: str) -> Vec<(str, [f64; 2])> {
+    let picks: Vec<(str, [f64; 2])> = []
+    for i in 0..sc.points.len() {
+        let .Some(n) = sc.points.key_view_at(i) else { continue }
+        let .Some(e) = sc.points.value_view_at(i) else { continue }
+        if e.get_view("snap") is .Some(x) && x.as_bool() == .Some(false) { continue }
+        let .Some(mark) = e.get_view(view_name) else { continue }
+        if !mark.is_array() { continue }
+        if sc.point_pixel(n, view_name) is .Some(q) { picks.push((n.to_owned(), q)) }
+    }
+    picks
+}
+
+pub fn auto_with_mode(
+    sc: sight.scene.Scene, scene_path: str, mode: SnapMode,
+) -> (sight.scene.Scene, Option<sight.json.Value>) needs { sight.Par, std.sys.Fs } {
+    let out = sc.clone()
+    if mode == .Off || sc.snap == .Some(false) { return (move out, .None) }
+    let moves: Vec<f64> = []
+    let tried: u64 = 0
+    for vi in 0..sc.views.len() {
+        let .Some(v) = sc.views.key_view_at(vi) else { continue }
+        let .Some(f) = (try { sight.look.frame_path(sc, scene_path, v)? }).ok() else { continue }
+        let .Some(img) = (try { sight.image.load(f)? }).ok() else { continue }
+        let picks = picks_of(sc, v)
+        let snaps: Vec<Snapped> = sight.scheduler.map(picks.len(), |i| snap_with_mode(img, picks[i].1, 6.0, mode))
+        for i in 0..picks.len() {
+            tried += 1
+            if snaps[i].corner && snaps[i].warning.is_none() {
+                let n: view str = picks[i].0
+                if out.points.get_view(n) is .Some(e) {
+                    let entry = e.to_owned()
+                    entry.insert(v.to_owned(), sight.json.Encode.encode(snaps[i].to))
+                    out.points.insert(n.to_owned(), move entry)
+                    moves.push(snaps[i].moved)
+                }
+            }
+        }
+    }
+    if tried == 0 { return (move out, .None) }
+    moves.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let median = if moves.len() > 0 { moves[moves.len() / 2] } else { 0.0 }
+    let m = sight.json.Map.new()
+    m.put("picks", moves.len())
+    m.put("of", tried)
+    m.put("medianMovePx", (median * 100.0).round() / 100.0)
+    m.put("read", "picks moved to the nearest corner in the frame for the solve; the scene keeps them as picked. \"snap\": false on a point, or on the scene, solves them as picked")
+    (move out, .Some(.Object(move m)))
+}
+
+pub fn auto(
+    sc: sight.scene.Scene, scene_path: str,
+) -> (sight.scene.Scene, Option<sight.json.Value>) needs { sight.Par, std.sys.Fs } {
+    auto_with_mode(sc, scene_path, .Corner)
+}

@@ -1,0 +1,467 @@
+/// Pictures that show what a scene holds on top of its frames.
+namespace sight.look
+
+const PICK: [u8; 3] = [255, 45, 200]
+const SOLVED: [u8; 3] = [50, 255, 110]
+const PRED: [u8; 3] = [40, 230, 255]
+const RESID: [u8; 3] = [255, 90, 40]
+const CALIPER: [u8; 3] = [255, 220, 40]
+const CIRCLE_COL: [u8; 3] = [80, 240, 220]
+const HORIZON: [u8; 3] = [255, 180, 40]
+
+priv fn nice_step(span: f64, lines: f64) -> f64 {
+    let raw = std.f64.max(span / std.f64.max(lines, 1.0), 1e-9)
+    let p = std.f64.pow(10.0, raw.log10().floor())
+    let ladder: [f64; 4] = [1.0, 2.0, 5.0, 10.0]
+    for m in ladder { if m * p >= raw { return m * p } }
+    10.0 * p
+}
+
+priv fn circle_point_3d(ctr: [f64; 3], rad: f64, az: Option<f64>, t: f64) -> [f64; 3] {
+    if az is .Some(a) {
+        let (sa, ca) = a.sin_cos()
+        let (st, ct) = t.sin_cos()
+        [ctr[0] + rad * ct * ca, ctr[1] + rad * ct * sa, ctr[2] + rad * st]
+    } else {
+        [ctr[0] + rad * t.cos(), ctr[1] + rad * t.sin(), ctr[2]]
+    }
+}
+
+/// The part of the segment inside `0..max_x` by `0..max_y`.
+priv fn clip_segment(a: [f64; 2], b: [f64; 2], max_x: f64, max_y: f64) -> Option<([f64; 2], [f64; 2])> {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() { return .None }
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    let sides: [[f64; 2]; 4] = [[-dx, a[0]], [dx, max_x - a[0]], [-dy, a[1]], [dy, max_y - a[1]]]
+    for side in sides {
+        let p = side[0]
+        let q = side[1]
+        if p.abs() < 1e-12 {
+            if q < 0.0 { return .None }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return .None }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return .None }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    .Some(([a[0] + t0 * dx, a[1] + t0 * dy], [a[0] + t1 * dx, a[1] + t1 * dy]))
+}
+
+pub fn blueprint_opts_from_args(args: sight.cli.Args) -> sight.blueprint.BlueprintOpts fails { sight.Error } {
+    let opts = sight.blueprint.BlueprintOpts.default()
+    if args.get("theme") is .Some(t) { opts.theme = sight.blueprint.BlueprintTheme.parse(t)? }
+    if args.get("vec-scale") is .Some(vs) { opts.vec_scale = sight.cli.num(vs)? }
+    if args.get("grid") is .Some(gs) { opts.grid_step_px = .Some(sight.cli.num(gs)?) }
+    if args.has("embed-image") { opts.embed_image = true }
+    opts
+}
+
+/// The default place of a picture: `look/NAME` beside the scene.
+priv fn beside_scene(scene_path: str, name: str) -> str {
+    sight.cli.join_path(sight.cli.join_path(sight.cli.parent_dir(scene_path), "look"), name)
+}
+
+/// Writes the blueprint `--svg` asks for, if it does.
+pub fn write_svg_if_requested(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    solved: Option<sight.json.Value>,
+    args: sight.cli.Args,
+) -> Option<sight.json.Value> needs { std.sys.Fs } fails { sight.Error } {
+    if !args.has("svg") { return .None }
+    let opts = blueprint_opts_from_args(args)?
+    let out_path = match args.get("svg") {
+        .Some(p) if p.len() > 0 => p.clone(),
+        _ => beside_scene(scene_path, "blueprint-$view_name.svg"),
+    }
+    .Some(sight.blueprint.write_svg(sc, scene_path, .Some(view_name.clone()), out_path, solved, opts)?)
+}
+
+/// The path of a view's frame.
+pub fn frame_path(sc: sight.scene.Scene, scene_path: str, view_name: str) -> str fails { sight.Error } {
+    let .Some(v) = sc.views.get_view(view_name) else {
+        let names: str = ""
+        for i in 0..sc.views.len() {
+            let .Some(k) = sc.views.key_view_at(i) else { continue }
+            if i > 0 { names.push(", ") }
+            names.push(k)
+        }
+        fail sight.invalid("no view \"$view_name\" (views: $names)")
+    }
+    let .Some(f) = v.frame else {
+        fail sight.invalid("view \"$view_name\" has no frame: sight view $scene_path $view_name --frame <png|jpg>")
+    }
+    let frame: str = f.clone()
+    sight.cli.join_path(sight.cli.parent_dir(scene_path), frame)
+}
+
+priv fn num_value(x: f64) -> sight.json.Value { sight.json.Encode.encode(x) }
+priv fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+priv fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+priv fn point_value(p: [f64; 2]) -> sight.json.Value {
+    let out: [f64; 2] = [round2(p[0]), round2(p[1])]
+    sight.json.Encode.encode(out)
+}
+
+/// The frame window a crop shows and its scale.
+@derive(Copy)
+priv struct CropBounds { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+@derive(Copy)
+priv struct Zoom { x0: f64, y0: f64, s: f64 }
+
+priv fn Zoom.to_out(z: Zoom, fx: f64, fy: f64) -> [f64; 2] {
+    [(fx - z.x0 + 0.5) * z.s - 0.5, (fy - z.y0 + 0.5) * z.s - 0.5]
+}
+
+priv struct Crop { img: sight.image.Img, zoom: f64, step: f64, marks: Vec<sight.json.Value> }
+
+priv fn mark_value(n: u64, name: str, at: [f64; 2], kind: str) -> sight.json.Map {
+    let m = sight.json.Map.new()
+    m.put("n", n)
+    m.put("name", name.clone())
+    m.set("at", point_value(at))
+    m.put("kind", kind.clone())
+    m
+}
+
+priv fn label_at(mut o: sight.image.Img, p: [f64; 2], arm: f64, tag: str, color: [u8; 3]) {
+    sight.image.text(mut o, (p[0] + arm * 0.7 + 2.0).to_i64(), (p[1] + arm * 0.5).to_i64(), tag, 2, color, [0, 0, 0])
+}
+
+priv fn draw_grid(mut o: sight.image.Img, window: CropBounds, zoom: Zoom, step: f64, zoomed: bool) {
+    let bright = o.mean_luma() > 155.0
+    let grid_col: [u8; 3] = if bright { [20, 90, 220] } else { [255, 230, 0] }
+    let grid_alpha = if bright { 0.5 } else { 0.45 }
+    let label_bg: [u8; 3] = if bright { [245, 245, 245] } else { [10, 10, 10] }
+    let ow = o.w
+    let oh = o.h
+    let right = ow.to_f64() - 1.0
+    let bottom = oh.to_f64() - 1.0
+    if zoomed && step >= 2.0 {
+        let minor = step / 5.0
+        let mg = (window.x0 / minor).ceil() * minor
+        while mg <= window.x1 {
+            let u = zoom.to_out(mg, 0.0)[0]
+            sight.image.line(mut o, [u, 0.0], [u, bottom], grid_col, 0.16)
+            mg += minor
+        }
+        mg = (window.y0 / minor).ceil() * minor
+        while mg <= window.y1 {
+            let v = zoom.to_out(0.0, mg)[1]
+            sight.image.line(mut o, [0.0, v], [right, v], grid_col, 0.16)
+            mg += minor
+        }
+    }
+    let k: i64 = 2
+    let g = (window.x0 / step).ceil() * step
+    while g <= window.x1 {
+        let u = zoom.to_out(g, 0.0)[0]
+        sight.image.line(mut o, [u, 0.0], [u, bottom], grid_col, grid_alpha)
+        let lab = "${g.round().to_i64()}"
+        if u > 52.0 && u < ow.to_f64() - 52.0 {
+            let x = (u - sight.image.text_width(lab, k).to_f64() / 2.0).to_i64()
+            sight.image.text(mut o, x, 3, lab, k, grid_col, label_bg)
+            sight.image.text(mut o, x, oh.to_i64() - 6 * k - 3, lab, k, grid_col, label_bg)
+        }
+        g += step
+    }
+    g = (window.y0 / step).ceil() * step
+    while g <= window.y1 {
+        let v = zoom.to_out(0.0, g)[1]
+        sight.image.line(mut o, [0.0, v], [right, v], grid_col, grid_alpha)
+        let lab = "${g.round().to_i64()}"
+        if v > 20.0 && v < oh.to_f64() - 20.0 {
+            let y = (v - 2.5 * k.to_f64()).to_i64()
+            sight.image.text(mut o, 3, y, lab, k, grid_col, label_bg)
+            sight.image.text(mut o, ow.to_i64() - sight.image.text_width(lab, k) - 3, y, lab, k, grid_col, label_bg)
+        }
+        g += step
+    }
+}
+
+priv fn inside(window: CropBounds, q: [f64; 2]) -> bool {
+    !(q[0] < window.x0 || q[1] < window.y0 || q[0] > window.x1 || q[1] > window.y1)
+}
+
+/// Whether `name` is a circle or a circle's centre.
+priv fn names_circle(sc: sight.scene.Scene, name: str) -> bool {
+    if sc.circles.get_view(name).is_some() { return true }
+    match (try name.strip_suffix(".center")).ok() {
+        .Some(c) => sc.circles.get_view(c).is_some(),
+        .None => false,
+    }
+}
+
+priv fn render_crop(
+    sc: sight.scene.Scene,
+    img: sight.image.Img,
+    view_name: str,
+    window: CropBounds,
+    target: f64,
+    zoomed: bool,
+) -> Crop {
+    let x0 = window.x0
+    let y0 = window.y0
+    let x1 = window.x1
+    let y1 = window.y1
+    let fw = img.w.to_f64()
+    let fh = img.h.to_f64()
+    let s = std.f64.min(target / std.f64.max(x1 - x0, y1 - y0), if zoomed { 40.0 } else { 1.0 })
+    let ow = std.num.max(std.f64.max(((x1 - x0) * s).round(), 0.0).to_u64(), 16)
+    let oh = std.num.max(std.f64.max(((y1 - y0) * s).round(), 0.0).to_u64(), 16)
+    let o = sight.image.Img.new(ow, oh, [0, 0, 0])
+    let zoom = Zoom { x0, y0, s }
+    for v in 0..oh {
+        for u in 0..ow {
+            let fx = x0 + (u.to_f64() + 0.5) / s - 0.5
+            let fy = y0 + (v.to_f64() + 0.5) / s - 0.5
+            let c: [u8; 3] = if fx < -0.5 || fy < -0.5 || fx > fw - 0.5 || fy > fh - 0.5 {
+                [28, 28, 28]
+            } else if s >= 4.0 {
+                img.get(std.num.clamp(fx.round(), 0.0, fw - 1.0).to_u64(), std.num.clamp(fy.round(), 0.0, fh - 1.0).to_u64())
+            } else {
+                img.sample(fx, fy)
+            }
+            let i = (v * ow + u) * 3
+            for ch in 0..3u64 { o.px[i + ch] = c[ch] }
+        }
+    }
+    let step = nice_step(x1 - x0, if zoomed { 10.0 } else { 16.0 })
+    draw_grid(mut o, window, zoom, step, zoomed)
+    let marks: Vec<sight.json.Value> = []
+    let n: u64 = 0
+    let arm = if zoomed { std.num.clamp(s * 1.4, 8.0, 26.0) } else { 9.0 }
+    let cam_opt: Option<sight.geom.Camera> = .None
+    if sc.state is .Some(st) && st.cameras.get_view(view_name) is .Some(cam) { cam_opt = .Some(cam.to_owned()) }
+    let vec_amp = if zoomed { 1.0 } else { 8.0 }
+    if sc.state is .Some(st) && cam_opt is .Some(cam) {
+        for ci in 0..sc.circles.len() {
+            let .Some(cname) = sc.circles.key_view_at(ci) else { continue }
+            let .Some(cspec) = sc.circles.value_view_at(ci) else { continue }
+            let .Some(rad_view) = st.radii.get_view(cname) else { continue }
+            let rad: f64 = rad_view.to_owned()
+            let center_name = "$cname.center"
+            let ctr: [f64; 3] = if st.positions.get_view(center_name) is .Some(x) {
+                [x[0], x[1], x[2]]
+            } else if st.positions.get_view(cname) is .Some(x) {
+                [x[0], x[1], x[2]]
+            } else {
+                continue
+            }
+            let az: Option<f64> = if st.circle_azimuths.get_view(cname) is .Some(a) {
+                .Some(a.to_owned())
+            } else if cspec.orientation is .Some(o_name) && std.text.ascii_lower_str(o_name.clone()) == "vertical" {
+                .Some(0.0)
+            } else {
+                .None
+            }
+            let segs: u64 = 128
+            let prev: Option<[f64; 2]> = .None
+            for k in 0..segs + 1 {
+                let t = k.to_f64() / segs.to_f64() * (2.0 * std.f64.PI)
+                let p3 = circle_point_3d(ctr, rad, az, t)
+                let (q, z) = cam.project(p3)
+                if z > 0.0 {
+                    let qp = zoom.to_out(q[0], q[1])
+                    if prev is .Some(pr) && clip_segment(pr, qp, ow.to_f64() - 1.0, oh.to_f64() - 1.0) is .Some(cut) {
+                        sight.image.thick_line(mut o, cut.0, cut.1, 1, CIRCLE_COL, 0.9)
+                    }
+                    prev = .Some(qp)
+                } else {
+                    prev = .None
+                }
+            }
+            let (cq, cz) = cam.project(ctr)
+            if cz > 0.0 && cq[0] >= x0 && cq[1] >= y0 && cq[0] <= x1 && cq[1] <= y1 {
+                let cp = zoom.to_out(cq[0], cq[1])
+                sight.image.crosshair(mut o, cp, 3.0, arm, CIRCLE_COL, 1.0)
+                let lab = "$cname D=${sight.fmt.fixed(2.0 * rad, 3)}M"
+                sight.image.text(mut o, (cp[0] + arm * 0.7 + 2.0).to_i64(), (cp[1] - 8.0).to_i64(), lab, 2, CIRCLE_COL, [0, 0, 0])
+                n += 1
+                let m = sight.json.Map.new()
+                m.put("n", n)
+                m.put("name", cname.to_owned())
+                m.set("at", point_value(cq))
+                m.put("diameterM", round3(2.0 * rad))
+                m.put("kind", "circle")
+                marks.push(.Object(move m))
+            }
+        }
+    }
+    for i in 0..sc.points.len() {
+        let .Some(name) = sc.points.key_view_at(i) else { continue }
+        let .Some(e) = sc.points.value_view_at(i) else { continue }
+        if e.get_view(view_name).is_none() { continue }
+        let .Some(q) = sc.point_pixel(name, view_name) else { continue }
+        if !inside(window, q) { continue }
+        n += 1
+        let p = zoom.to_out(q[0], q[1])
+        sight.image.crosshair(mut o, p, 3.0, arm, PICK, 1.0)
+        let entry = mark_value(n, name, q, "picked")
+        if cam_opt is .Some(cam) && sc.state is .Some(st) && st.positions.get_view(name) is .Some(x3) {
+            let (rp, d) = cam.project([x3[0], x3[1], x3[2]])
+            if d > 0.0 {
+                let err_px = sight.geom.dist2(q, rp)
+                entry.set("reproj", point_value(rp))
+                entry.put("residPx", round2(err_px))
+                let rp_out = zoom.to_out(rp[0], rp[1])
+                sight.image.crosshair(mut o, rp_out, 2.0, arm * 0.7, SOLVED, 0.95)
+                if err_px > 0.2 {
+                    let tip: [f64; 2] = [p[0] + (rp_out[0] - p[0]) * vec_amp, p[1] + (rp_out[1] - p[1]) * vec_amp]
+                    sight.image.arrow(mut o, p, tip, RESID, 0.95)
+                }
+            }
+        }
+        label_at(mut o, p, arm, "$n:$name", PICK)
+        marks.push(.Object(move entry))
+    }
+    if sc.state is .Some(st) && cam_opt is .Some(cam) {
+        for i in 0..st.positions.len() {
+            let .Some(name) = st.positions.key_view_at(i) else { continue }
+            let .Some(x) = st.positions.value_view_at(i) else { continue }
+            if sc.point_pixel(name, view_name).is_some() || names_circle(sc, name) { continue }
+            let (q, d) = cam.project([x[0], x[1], x[2]])
+            if d <= 0.0 || !inside(window, q) { continue }
+            n += 1
+            let p = zoom.to_out(q[0], q[1])
+            sight.image.ellipse_outline(mut o, p, arm, arm, PRED, 1.0)
+            let entry = mark_value(n, name, q, "predicted")
+            if st.reproj_sigma_px.get_view(view_name) is .Some(per_view) && per_view.get_view(name) is .Some(sig) {
+                let rx = std.num.clamp(2.0 * sig[0] * s, 3.0, 90.0)
+                let ry = std.num.clamp(2.0 * sig[1] * s, 3.0, 90.0)
+                sight.image.ellipse_outline(mut o, p, rx, ry, [120, 200, 255], 0.65)
+                entry.set("sigmaPx", point_value([sig[0], sig[1]]))
+            }
+            label_at(mut o, p, arm, "$n:$name", PRED)
+            marks.push(.Object(move entry))
+        }
+    }
+    Crop { img: move o, zoom: s, step, marks: move marks }
+}
+
+pub fn look(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    at: Option<[f64; 2]>,
+    radius: Option<f64>,
+    out: Option<str>,
+) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    if out is .Some(p) && std.text.ascii_lower_str(p.clone()).ends_with(".svg") {
+        return sight.blueprint.write_svg(sc, scene_path, .Some(view_name.clone()), p, .None, sight.blueprint.BlueprintOpts.default())?
+    }
+    let img = sight.image.load(frame_path(sc, scene_path, view_name)?)?
+    let fw = img.w.to_f64()
+    let fh = img.h.to_f64()
+    let window = match at {
+        .Some(c) => {
+            let r = std.f64.max(radius ?? 40.0, 4.0)
+            CropBounds { x0: c[0] - r, y0: c[1] - r, x1: c[0] + r, y1: c[1] + r }
+        },
+        .None => CropBounds { x0: 0.0, y0: 0.0, x1: fw, y1: fh },
+    }
+    let target = if at.is_some() { 900.0 } else { 1600.0 }
+    let crop = render_crop(sc, img, view_name, window, target, at.is_some())
+    let path: str = match out {
+        .Some(p) => p.clone(),
+        .None => {
+            let f = match at {
+                .Some(c) => "$view_name-${sight.fmt.display(c[0].round())}-${sight.fmt.display(c[1].round())}.png",
+                .None => "$view_name.png",
+            }
+            beside_scene(scene_path, f)
+        },
+    }
+    sight.image.save_png(crop.img, path)?
+    let next = if at.is_some() {
+        "pick what you read: sight pick $scene_path <name>@$view_name=X,Y"
+    } else {
+        let lower = std.text.lower(scene_path.clone())
+        if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "zoom where you will pick: sight look $scene_path X,Y --r 30"
+        } else {
+            "zoom where you will pick: sight look $scene_path $view_name X,Y --r 30"
+        }
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("image", path)
+    let frame: [f64; 2] = [fw, fh]
+    m.put("frame", frame)
+    let shows: [f64; 4] = [window.x0, window.y0, window.x1, window.y1]
+    m.put("shows", shows)
+    m.put("zoom", round2(crop.zoom))
+    m.put("gridPx", crop.step)
+    m.set("marks", .Array(crop.marks.clone()))
+    m.put("read", "Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.")
+    m.put("next", next)
+    .Object(move m)
+}
+
+priv struct Tile { label: str, at: [f64; 2], img: sight.image.Img }
+
+pub fn look_plate(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    targets: [(str, [f64; 2])],
+    radius: f64,
+    out: Option<str>,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let img = sight.image.load(frame_path(sc, scene_path, view_name)?)?
+    if targets.len() == 0 { fail sight.invalid("look plate needs at least one target point or coordinate") }
+    let tile_px = 420.0
+    let tiles: Vec<Tile> = sight.scheduler.map(targets.len(), |i| {
+        let pt = targets[i].1
+        let window = CropBounds { x0: pt[0] - radius, y0: pt[1] - radius, x1: pt[0] + radius, y1: pt[1] + radius }
+        let crop = render_crop(sc, img, view_name, window, tile_px, true)
+        let tile = crop.img.clone()
+        let hdr = "${targets[i].0} (${sight.fmt.fixed(pt[0], 1)},${sight.fmt.fixed(pt[1], 1)})"
+        sight.image.text(mut tile, 6, 6, hdr, 2, [255, 255, 255], [0, 0, 0])
+        Tile { label: targets[i].0.clone(), at: pt, img: move tile }
+    })
+    let tw = tiles[0].img.w
+    let th = tiles[0].img.h
+    let cols = std.num.min(tiles.len(), 4)
+    let rows = (tiles.len() + cols - 1) / cols
+    let pad: u64 = 8
+    let plate = sight.image.Img.new(cols * (tw + pad) + pad, rows * (th + pad) + pad, [18, 20, 24])
+    for idx in 0..tiles.len() {
+        let ox = pad + (idx % cols) * (tw + pad)
+        let oy = pad + (idx / cols) * (th + pad)
+        for y in 0..std.num.min(tiles[idx].img.h, th) {
+            for x in 0..std.num.min(tiles[idx].img.w, tw) {
+                plate.set((ox + x).to_i64(), (oy + y).to_i64(), tiles[idx].img.get(x, y))
+            }
+        }
+    }
+    let path: str = match out {
+        .Some(p) => p.clone(),
+        .None => beside_scene(scene_path, "$view_name-plate.png"),
+    }
+    sight.image.save_png(plate, path)?
+    let listed: Vec<sight.json.Value> = []
+    for t in tiles {
+        let o = sight.json.Map.new()
+        o.put("label", t.label.clone())
+        o.set("at", point_value(t.at))
+        listed.push(.Object(move o))
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("image", path)
+    m.put("view", view_name.clone())
+    m.put("tiles", tiles.len())
+    m.put("radiusPx", radius)
+    m.set("targets", .Array(move listed))
+    .Object(move m)
+}

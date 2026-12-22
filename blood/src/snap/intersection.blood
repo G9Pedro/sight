@@ -1,0 +1,200 @@
+/// Robust line fitting for two intersecting edges.
+namespace sight.snap
+
+priv struct LineFit { line: [f64; 3], rms: f64, inliers: u64 }
+
+@derive(Copy)
+priv struct Edgel { x: f64, y: f64, ang: f64, mag: f64 }
+
+priv fn off_line(line: [f64; 3], e: Edgel) -> f64 { (line[0] * e.x + line[1] * e.y + line[2]).abs() }
+
+priv fn fit_line_weighted(pts: [Edgel]) -> Option<LineFit> {
+    let n = pts.len()
+    if n < 4 { return .None }
+    let rng = sight.geom.Rng.new(911)
+    let found = false
+    let line: [f64; 3] = [0.0; 3]
+    let best_score: f64 = 0.0
+    for _ in 0..64u64 {
+        let i = std.num.min((rng.next_f64() * n.to_f64()).to_u64(), n - 1)
+        let j = std.num.min((rng.next_f64() * n.to_f64()).to_u64(), n - 1)
+        let dx = pts[j].x - pts[i].x
+        let dy = pts[j].y - pts[i].y
+        let l = dx.hypot(dy)
+        if l < 2.0 { continue }
+        let nx = -dy / l
+        let ny = dx / l
+        let c = -(nx * pts[i].x + ny * pts[i].y)
+        let sc: f64 = -0.0
+        for e in pts {
+            let d = (nx * e.x + ny * e.y + c).abs()
+            sc += if d < 1.2 { e.mag * (1.0 - (d / 1.2) * (d / 1.2)) } else { 0.0 }
+        }
+        if !found || sc > best_score {
+            found = true
+            line = [nx, ny, c]
+            best_score = sc
+        }
+    }
+    if !found { return .None }
+    let inliers: Vec<Edgel> = []
+    for iter in 0..5u64 {
+        let gate = if iter < 2 { 1.5 } else { 0.8 }
+        inliers.clear()
+        for e in pts { if off_line(line, e) <= gate { inliers.push(e) } }
+        if inliers.len() < 4 { return .None }
+        let wsum: f64 = 0.0
+        let mx: f64 = 0.0
+        let my: f64 = 0.0
+        for e in inliers {
+            let d = off_line(line, e)
+            let rw = e.mag / (1.0 + (d / 0.3) * (d / 0.3))
+            wsum += rw
+            mx += rw * e.x
+            my += rw * e.y
+        }
+        mx /= wsum
+        my /= wsum
+        let sxx: f64 = 0.0
+        let sxy: f64 = 0.0
+        let syy: f64 = 0.0
+        for e in inliers {
+            let d = off_line(line, e)
+            let rw = e.mag / (1.0 + (d / 0.3) * (d / 0.3))
+            let dx = e.x - mx
+            let dy = e.y - my
+            sxx += rw * dx * dx
+            sxy += rw * dx * dy
+            syy += rw * dy * dy
+        }
+        let th = 0.5 * (2.0 * sxy).atan2(sxx - syy)
+        let nx = -th.sin()
+        let ny = th.cos()
+        line = [nx, ny, -(nx * mx + ny * my)]
+    }
+    let rss: f64 = -0.0
+    for e in inliers {
+        let d = line[0] * e.x + line[1] * e.y + line[2]
+        rss += d * d
+    }
+    let rms = (rss / std.f64.max(inliers.len().to_f64() - 2.0, 1.0)).sqrt()
+    .Some(LineFit { line, rms, inliers: inliers.len() })
+}
+
+priv fn angle_gap(a: f64, b: f64) -> f64 {
+    let d = (a - b).abs()
+    std.f64.min(d, std.f64.PI - d)
+}
+
+pub fn snap_edge_intersect(img: sight.image.Img, from: [f64; 2], radius: f64) -> Snapped {
+    let pi = std.f64.PI
+    let pad = radius.ceil().to_i64() + 14
+    let fx = from[0].round().to_i64()
+    let fy = from[1].round().to_i64()
+    let x0 = std.num.max(fx - pad, 0).to_u64()
+    let y0 = std.num.max(fy - pad, 0).to_u64()
+    let x1 = std.num.min(std.num.max(fx + pad + 1, 0).to_u64(), img.w)
+    let y1 = std.num.min(std.num.max(fy + pad + 1, 0).to_u64(), img.h)
+    if x1 <= x0 + 16 || y1 <= y0 + 16 {
+        return snapped_missed(from, "edge-intersect pick too close to image border")
+    }
+    let g = Gray.of(img, x0, y0, x1 - x0, y1 - y0)
+    let f = fields(g)
+    let local: [f64; 2] = [from[0] - x0.to_f64(), from[1] - y0.to_f64()]
+    let mag_gray = Gray { w: f.w, h: f.h, v: f.mag.clone() }
+    let search_r = radius + 6.0
+    let max_m: f32 = 0.0
+    for y in 3..f.h - 3 {
+        for x in 3..f.w - 3 {
+            if (x.to_f64() - local[0]).hypot(y.to_f64() - local[1]) <= search_r {
+                max_m = std.f32.max(max_m, f.mag[y * f.w + x])
+            }
+        }
+    }
+    let thr = std.f32.max(0.14f32 * max_m, 3.5f32)
+    let edgels: Vec<Edgel> = []
+    let hist: Vec<f64> = Vec.filled(36, 0.0f64)
+    for y in 3..f.h - 3 {
+        for x in 3..f.w - 3 {
+            let d_loc = (x.to_f64() - local[0]).hypot(y.to_f64() - local[1])
+            if d_loc > search_r { continue }
+            let i = y * f.w + x
+            let m0 = f.mag[i].to_f64()
+            if m0 < thr.to_f64() { continue }
+            let gx = f.gx.v[i].to_f64()
+            let gy = f.gy.v[i].to_f64()
+            let nx = gx / m0
+            let ny = gy / m0
+            let mp = mag_gray.sample(x.to_f64() + nx, y.to_f64() + ny)
+            let mm = mag_gray.sample(x.to_f64() - nx, y.to_f64() - ny)
+            if m0 >= mp && m0 >= mm {
+                let den = mm - 2.0 * m0 + mp
+                let off = if den < -1e-6 { std.num.clamp(0.5 * (mm - mp) / den, -0.5, 0.5) } else { 0.0 }
+                let sx = x.to_f64() + off * nx
+                let sy = y.to_f64() + off * ny
+                let ang = euclid(gy.atan2(gx), pi)
+                let b = ang / pi * 36.0
+                let b0 = b.floor().to_u64() % 36
+                let fr = b - b.floor()
+                hist[b0] += m0 * (1.0 - fr)
+                hist[(b0 + 1) % 36] += m0 * fr
+                edgels.push(Edgel { x: sx, y: sy, ang, mag: m0 })
+            }
+        }
+    }
+    let peaks = peaks_of(smoothed(hist))
+    if peaks.len() < 2 {
+        return snapped_missed(from, "fewer than two distinct edge orientations found in search window")
+    }
+    let first = peaks[0]
+    let found: Option<(u64, f64)> = .None
+    for i in 1..peaks.len() {
+        let d = ((peaks[i].0.to_i64() - first.0.to_i64()) + 36) % 36
+        if std.num.min(d, 36 - d) >= 4 {
+            found = .Some(peaks[i])
+            break
+        }
+    }
+    let .Some(second) = found else {
+        return snapped_missed(from, "only parallel edges found in search window")
+    }
+    let a1 = (first.0.to_f64() + 0.5) / 36.0 * pi
+    let a2 = (second.0.to_f64() + 0.5) / 36.0 * pi
+    let tol_rad = 16.0 * (std.f64.PI / 180.0)
+    let c1: Vec<Edgel> = []
+    let c2: Vec<Edgel> = []
+    for e in edgels {
+        if angle_gap(e.ang, a1) <= tol_rad { c1.push(e) }
+        if angle_gap(e.ang, a2) <= tol_rad { c2.push(e) }
+    }
+    let fit1 = fit_line_weighted(c1)
+    let fit2 = fit_line_weighted(c2)
+    let .Some(one) = fit1 else { return snapped_missed(from, "could not fit two clean straight edges in window") }
+    let .Some(two) = fit2 else { return snapped_missed(from, "could not fit two clean straight edges in window") }
+    let l1 = one.line
+    let l2 = two.line
+    let det = l1[0] * l2[1] - l1[1] * l2[0]
+    if det.abs() < 0.22 {
+        return snapped_missed(from, "fitted edges are too close to parallel for reliable intersection")
+    }
+    let ix = (l1[1] * l2[2] - l2[1] * l1[2]) / det + x0.to_f64()
+    let iy = (l2[0] * l1[2] - l1[0] * l2[2]) / det + y0.to_f64()
+    let moved = (ix - from[0]).hypot(iy - from[1])
+    if moved > radius + 1.5 {
+        return snapped_missed(from, "edge intersection landed ${sight.fmt.fixed(moved, 1)} px away (outside radius ${sight.fmt.display(radius)} px)")
+    }
+    let s1 = one.rms / std.f64.max(one.inliers.to_f64().sqrt(), 1.0)
+    let s2 = two.rms / std.f64.max(two.inliers.to_f64().sqrt(), 1.0)
+    let sig = (s1.hypot(s2) / det.abs()).hypot(0.035)
+    Snapped {
+        from,
+        to: [ix, iy],
+        moved,
+        sharpness: std.num.clamp(det.abs(), 0.0, 1.0),
+        sigma_px: sig,
+        corner: true,
+        kind: "edge-intersect",
+        alternatives: [],
+        warning: .None,
+    }
+}

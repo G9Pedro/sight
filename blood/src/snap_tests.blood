@@ -1,0 +1,382 @@
+/// The ports of `tests/snap.rs` and the snap test of `tests/edge_pair_cylinder.rs`, and parity
+/// against what `oracle/snap.rs` prints.
+namespace sight.snap
+
+const TURN: f64 = 6.283185307179586
+
+struct Lcg { state: u64 }
+
+priv fn Lcg.u(mut r: Lcg) -> f64 {
+    r.state = r.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (r.state >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn Lcg.n(mut r: Lcg) -> f64 {
+    let radius = (-2.0 * std.f64.max(r.u(), 1e-12).ln()).sqrt()
+    radius * (TURN * r.u()).cos()
+}
+
+priv enum Shape {
+    Wedge { apex: [f64; 2], start: f64, open: f64 },
+    Cross,
+    Nothing,
+    Disc,
+}
+
+priv fn covers(s: Shape, px: f64, py: f64) -> bool {
+    match s {
+        .Wedge { apex, start, open } => {
+            let turn = ((py - apex[1]).atan2(px - apex[0]) - start) % TURN
+            (if turn < 0.0 { turn + TURN } else { turn }) < open
+        },
+        .Cross => (px - 31.3) * (py - 32.7) > 0.0,
+        .Nothing => false,
+        .Disc => {
+            let dx = px - 81.2
+            let dy = py - 77.6
+            let u = 0.8 * dx + 0.6 * dy
+            let v = -0.6 * dx + 0.8 * dy
+            (u / 52.0) * (u / 52.0) + (v / 31.0) * (v / 31.0) <= 1.0
+        },
+    }
+}
+
+/// A shape supersampled 8x: `lo` outside, `hi` inside, plus noise.
+priv fn paint(mut r: Lcg, size: u64, lo: f64, hi: f64, noise: f64, shape: Shape) -> sight.image.Img {
+    let img = sight.image.Img.new(size, size, [0, 0, 0])
+    for y in 0..size {
+        for x in 0..size {
+            let hits: u64 = 0
+            for sy in 0..8u64 {
+                for sx in 0..8u64 {
+                    let px = x.to_f64() - 0.5 + (sx.to_f64() + 0.5) / 8.0
+                    let py = y.to_f64() - 0.5 + (sy.to_f64() + 0.5) / 8.0
+                    if covers(shape, px, py) { hits += 1 }
+                }
+            }
+            let f = hits.to_f64() / 64.0
+            let v = std.num.clamp((lo + (hi - lo) * f + noise * r.n()).round(), 0.0, 255.0).to_u8()
+            img.set(x.to_i64(), y.to_i64(), [v, v, v])
+        }
+    }
+    img
+}
+
+priv struct Case { img: sight.image.Img, apex: [f64; 2], pick: [f64; 2] }
+
+priv fn corner(mut r: Lcg, size: u64, noise: f64) -> Case {
+    let ax = size.to_f64() / 2.0 + r.u() * 4.0 - 2.0
+    let ay = size.to_f64() / 2.0 + r.u() * 4.0 - 2.0
+    let start = r.u() * TURN
+    let open = (50.0 + r.u() * 90.0) * std.f64.PI / 180.0
+    let lo = 40.0 + r.u() * 60.0
+    let hi = 150.0 + r.u() * 80.0
+    if r.u() >= 0.5 {
+        let t = lo
+        lo = hi
+        hi = t
+    }
+    let img = paint(mut r, size, lo, hi, noise, .Wedge { apex: [ax, ay], start, open })
+    let px = ax + r.u() * 5.0 - 2.5
+    let py = ay + r.u() * 5.0 - 2.5
+    Case { img: move img, apex: [ax, ay], pick: [px, py] }
+}
+
+priv fn xy(p: [f64; 2]) -> str { "${sight.fmt.fixed(p[0], 4)},${sight.fmt.fixed(p[1], 4)}" }
+
+priv fn line(s: Snapped) -> str {
+    let alts: str = ""
+    for i in 0..s.alternatives.len() {
+        if i > 0 { alts.push(";") }
+        alts.push("${xy(s.alternatives[i].0)} ${sight.fmt.fixed(s.alternatives[i].1, 3)}")
+    }
+    let warning: str = match s.warning { .Some(w) => w.clone(), .None => "-" }
+    let moved = sight.fmt.fixed(s.moved, 4)
+    let sharpness = sight.fmt.fixed(s.sharpness, 4)
+    // A sigma in the thousands comes from a nearly singular fit, where the last bit of a
+    // transcendental moves its leading digits.
+    let sigma: str = if s.sigma_px > 100.0 { "large" } else { sight.fmt.fixed(s.sigma_px, 4) }
+    "${xy(s.from)} ${xy(s.to)} $moved $sharpness $sigma ${s.corner} ${s.kind} [$alts] $warning"
+}
+
+/// The bar of `tests/edge_pair_cylinder.rs`, turned 12 degrees.
+priv fn snap_bar() -> sight.image.Img {
+    let rng = sight.geom.Rng.new(55)
+    let ang = 12.0 * (std.f64.PI / 180.0)
+    let t: [f64; 2] = [ang.cos(), ang.sin()]
+    let n: [f64; 2] = [-t[1], t[0]]
+    let bar = sight.image.Img.new(240, 240, [0, 0, 0])
+    for y in 0..240u64 {
+        for x in 0..240u64 {
+            let hits: u64 = 0
+            for sy in 0..8u64 {
+                for sx in 0..8u64 {
+                    let dx = x.to_f64() - 0.5 + (sx.to_f64() + 0.5) / 8.0 - 120.0
+                    let dy = y.to_f64() - 0.5 + (sy.to_f64() + 0.5) / 8.0 - 120.0
+                    if (dx * t[0] + dy * t[1]).abs() <= 70.0 && (dx * n[0] + dy * n[1]).abs() <= 8.2 { hits += 1 }
+                }
+            }
+            let val = std.num.clamp((42.0 + 175.0 * (hits.to_f64() / 64.0) + 3.0 * rng.gauss()).round(), 0.0, 255.0).to_u8()
+            bar.set(x.to_i64(), y.to_i64(), [val, val, val])
+        }
+    }
+    bar
+}
+
+priv fn bar_picks() -> ([f64; 2], [f64; 2]) {
+    let ang = 12.0 * (std.f64.PI / 180.0)
+    let n: [f64; 2] = [-ang.sin(), ang.cos()]
+    ([120.0 - 8.2 * n[0], 120.0 - 8.2 * n[1]], [120.0 + 8.2 * n[0], 120.0 + 8.2 * n[1]])
+}
+
+priv fn rim_line(img: sight.image.Img, pts: [[f64; 2]], name: str) -> str {
+    try {
+        let s = snap_rim(img, pts, 6.0)?
+        "R $name"
+    } catch { e => "R error: ${e.message()}" }
+}
+
+priv fn produced() -> Vec<str> {
+    let out: Vec<str> = []
+    let r = Lcg { state: 7 }
+    for i in 0..40u64 {
+        let noise: f64 = if i % 2 == 0 { 3.0 } else { 12.0 }
+        let c = corner(mut r, 64, noise)
+        out.push("C $i ${line(snap_with_mode(c.img, c.pick, 6.0, .Corner))}")
+        out.push("C $i ${line(snap_with_mode(c.img, c.pick, 6.0, .Edge))}")
+    }
+    let cross = paint(mut r, 64, 40.0, 200.0, 2.0, .Cross)
+    let flat = paint(mut r, 64, 90.0, 90.0, 0.0, .Nothing)
+    let at: [[f64; 2]; 4] = [[33.0, 31.0], [30.0, 30.0], [1.0, 1.0], [63.0, 40.0]]
+    for k in 0..4u64 {
+        let modes: [SnapMode; 3] = [.Corner, .Edge, .Off]
+        for mode in modes {
+            let s = if k == 1 { snap_with_mode(flat, at[k], 6.0, mode) } else { snap_with_mode(cross, at[k], 6.0, mode) }
+            out.push("X ${line(s)}")
+        }
+    }
+    let disc = paint(mut r, 160, 50.0, 190.0, 3.0, .Disc)
+    let pts: Vec<[f64; 2]> = []
+    for k in 0..10u64 {
+        let t = k.to_f64() / 10.0 * TURN
+        let u = 52.0 * t.cos()
+        let v = 31.0 * t.sin()
+        let jx = r.u() * 3.0 - 1.5
+        let jy = r.u() * 3.0 - 1.5
+        pts.push([81.2 + 0.8 * u - 0.6 * v + jx, 77.6 + 0.6 * u + 0.8 * v + jy])
+    }
+    try {
+        let s = snap_rim(disc, pts, 6.0)?
+        let e = s.ellipse
+        out.push("R ${xy(e.center)} a ${sight.fmt.fixed(e.a, 4)} b ${sight.fmt.fixed(e.b, 4)} major ${xy(e.major)} rms ${sight.fmt.fixed(s.rms_px, 4)} arc ${sight.fmt.fixed(s.arc_deg, 3)} moved ${sight.fmt.fixed(s.moved_median_px, 4)} polarity ${s.polarity}")
+        for p in s.to { out.push("R ${xy(p)}") }
+    } catch { e => out.push("R error: ${e.message()}") }
+    out.push(rim_line(disc, pts[0..4], "four ok"))
+    out.push(rim_line(flat, pts, "flat ok"))
+    let bar = snap_bar()
+    let (p0, p1) = bar_picks()
+    try {
+        let ep = snap_edge_pair(bar, p0, p1, 110.0, 4.0, .Opposite)?
+        out.push("B ${sight.fmt.fixed(ep.separation_px, 5)}")
+    } catch { e => out.push("B error: ${e.message()}") }
+    let modes: [SnapMode; 4] = [.Corner, .Edge, .Rim, .EdgePair]
+    for mode in modes { out.push("B ${line(snap_with_mode(bar, p0, 6.0, mode))}") }
+    out
+}
+
+/// Every line that differs, so one run shows all of them.
+priv fn differing(got: Vec<str>, want: Vec<str>) -> str {
+    let out: str = ""
+    if got.len() != want.len() { out.push("\n${got.len()} lines, not ${want.len()}") }
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] != want[i] { out.push("\n$i got  ${got[i]}\n$i want ${want[i]}") }
+    }
+    out
+}
+
+test "snapping modes give what Rust gives" {
+    let want: Vec<str> = []
+    want.push("C 0 33.0688,32.7535 31.9822,33.7766 1.4925 1.0000 0.0523 true corner [] -")
+    want.push("C 0 33.0688,32.7535 31.9432,33.8053 1.5406 0.9617 0.0538 true edge-intersect [] -")
+    want.push("C 1 30.3945,34.1839 31.6968,33.7664 1.3676 1.0000 0.1132 true corner [] -")
+    want.push("C 1 30.3945,34.1839 31.6219,33.5736 1.3708 0.6568 0.0567 true edge-intersect [] -")
+    want.push("C 2 32.3366,31.5802 33.9763,33.0286 2.1878 1.0000 0.0514 true corner [] -")
+    want.push("C 2 32.3366,31.5802 33.9604,32.8451 2.0583 0.8745 0.0500 true edge-intersect [] -")
+    want.push("C 3 31.7561,33.7831 31.1273,33.3793 0.7473 1.0000 0.0947 true corner [] -")
+    want.push("C 3 31.7561,33.7831 31.0959,33.4972 0.7195 0.8204 0.0531 true edge-intersect [] -")
+    want.push("C 4 28.9971,32.4676 31.4448,31.3734 2.6811 1.0000 0.0500 true corner [] -")
+    want.push("C 4 28.9971,32.4676 31.4351,31.5087 2.6198 0.7815 0.0509 true edge-intersect [] -")
+    want.push("C 5 35.0218,31.8300 33.6681,32.9505 1.7573 1.0000 0.0947 true corner [] -")
+    want.push("C 5 35.0218,31.8300 33.7010,33.4036 2.0544 0.7937 0.0570 true edge-intersect [] -")
+    want.push("C 6 33.7389,30.6882 31.7471,32.9558 3.0181 1.0000 0.0500 true corner [] -")
+    want.push("C 6 33.7389,30.6882 31.5978,32.8060 3.0115 0.8645 0.0486 true edge-intersect [] -")
+    want.push("C 7 32.6365,31.9600 31.7021,33.1824 1.5386 1.0000 0.0868 true corner [] -")
+    want.push("C 7 32.6365,31.9600 31.6994,33.2333 1.5810 0.9985 0.0565 true edge-intersect [] -")
+    want.push("C 8 28.4422,33.6192 30.6998,31.8961 2.8400 1.0000 0.0517 true corner [] -")
+    want.push("C 8 28.4422,33.6192 30.6608,31.9639 2.7680 0.9714 0.0495 true edge-intersect [] -")
+    want.push("C 9 30.7163,35.4488 31.6564,33.1383 2.4944 1.0000 0.0947 true corner [] -")
+    want.push("C 9 30.7163,35.4488 31.8381,33.1675 2.5422 0.9034 0.0552 true edge-intersect [] -")
+    want.push("C 10 30.0607,30.1112 31.1593,30.0943 1.0987 1.0000 0.0670 true corner [] -")
+    want.push("C 10 30.0607,30.1112 31.0933,30.0646 1.0337 0.8278 0.0482 true edge-intersect [] -")
+    want.push("C 11 31.3693,34.2802 32.8590,33.9660 1.5225 1.0000 0.2121 true corner [] -")
+    want.push("C 11 31.3693,34.2802 32.8295,33.7277 1.5611 0.6752 0.0687 true edge-intersect [] -")
+    want.push("C 12 33.1854,32.7340 32.6102,31.6565 1.2215 1.0000 0.0674 true corner [] -")
+    want.push("C 12 33.1854,32.7340 32.6038,31.7282 1.1619 0.9894 0.0372 true edge-intersect [] -")
+    want.push("C 13 31.0076,29.6204 30.9444,31.2565 1.6374 1.0000 0.2350 true corner [] -")
+    want.push("C 13 31.0076,29.6204 30.9123,31.1742 1.5567 0.7747 0.0536 true edge-intersect [] -")
+    want.push("C 14 33.0805,32.5142 32.8597,31.1167 1.4148 1.0000 0.0685 true corner [] -")
+    want.push("C 14 33.0805,32.5142 32.8267,31.0739 1.4625 0.7679 0.0469 true edge-intersect [] -")
+    want.push("C 15 34.7813,30.1228 32.6445,32.2028 2.9820 1.0000 0.1064 true corner [] -")
+    want.push("C 15 34.7813,30.1228 32.6841,32.2910 3.0165 0.9160 0.0515 true edge-intersect [] -")
+    want.push("C 16 34.9056,31.9199 32.7166,30.6481 2.5317 1.0000 0.0471 true corner [] -")
+    want.push("C 16 34.9056,31.9199 32.7448,30.5681 2.5489 0.9826 0.0553 true edge-intersect [] -")
+    want.push("C 17 33.9920,31.1067 33.3366,31.9946 1.1036 1.0000 0.1195 true corner [] -")
+    want.push("C 17 33.9920,31.1067 33.3223,32.0542 1.1603 0.9468 0.0441 true edge-intersect [] -")
+    want.push("C 18 29.4163,31.9567 30.0705,33.7206 1.8813 1.0000 0.0485 true corner [] -")
+    want.push("C 18 29.4163,31.9567 30.0655,33.7361 1.8942 0.9623 0.0394 true edge-intersect [] -")
+    want.push("C 19 30.6024,28.2673 32.3773,30.6943 3.0067 1.0000 0.1672 true corner [] -")
+    want.push("C 19 30.6024,28.2673 32.7341,30.5952 3.1564 0.9352 0.0450 true edge-intersect [] -")
+    want.push("C 20 28.8213,33.7332 30.8910,33.5247 2.0801 1.0000 0.0579 true corner [] -")
+    want.push("C 20 28.8213,33.7332 30.8553,33.5731 2.0403 0.9962 0.0374 true edge-intersect [] -")
+    want.push("C 21 32.2986,34.5921 33.0985,33.1434 1.6547 1.0000 0.0840 true corner [] -")
+    want.push("C 21 32.2986,34.5921 33.0866,32.9413 1.8291 0.8524 0.0477 true edge-intersect [] -")
+    want.push("C 22 33.8168,30.2686 31.4634,30.8885 2.4337 1.0000 0.0492 true corner [] -")
+    want.push("C 22 33.8168,30.2686 31.5027,30.9826 2.4217 0.9973 0.0423 true edge-intersect [] -")
+    want.push("C 23 33.8172,33.2847 31.9047,33.1235 1.9193 1.0000 0.1652 true corner [] -")
+    want.push("C 23 33.8172,33.2847 32.2808,33.0584 1.5530 0.9026 0.0533 true edge-intersect [] -")
+    want.push("C 24 31.5806,32.3093 32.5576,32.9251 1.1548 1.0000 0.0674 true corner [] -")
+    want.push("C 24 31.5806,32.3093 32.5008,32.7957 1.0408 0.7411 0.0537 true edge-intersect [] -")
+    want.push("C 25 31.9594,32.9328 33.0216,30.8593 2.3297 1.0000 0.0985 true corner [] -")
+    want.push("C 25 31.9594,32.9328 33.2250,31.1263 2.2057 0.7567 0.0624 true edge-intersect [] -")
+    want.push("C 26 30.9787,33.9469 32.0760,31.6048 2.5864 1.0000 0.0507 true corner [] -")
+    want.push("C 26 30.9787,33.9469 31.9782,31.4075 2.7290 0.7908 0.0574 true edge-intersect [] -")
+    want.push("C 27 32.8882,32.9661 32.7564,33.2332 0.2978 1.0000 0.1113 true corner [] -")
+    want.push("C 27 32.8882,32.9661 32.6797,33.5517 0.6216 0.8838 0.0552 true edge-intersect [] -")
+    want.push("C 28 34.6063,29.4135 32.3896,30.0910 2.3179 1.0000 0.0475 true corner [] -")
+    want.push("C 28 34.6063,29.4135 32.4296,30.0377 2.2644 0.9951 0.0515 true edge-intersect [] -")
+    want.push("C 29 33.0430,31.4267 33.0223,30.0318 1.3951 1.0000 0.0845 true corner [] -")
+    want.push("C 29 33.0430,31.4267 33.6554,30.2763 1.3033 1.0000 0.0473 true edge-intersect [] -")
+    want.push("C 30 28.3025,28.8622 30.6377,31.3408 3.4054 1.0000 0.0488 true corner [] -")
+    want.push("C 30 28.3025,28.8622 30.6398,31.3258 3.3959 1.0000 0.0515 true edge-intersect [] -")
+    want.push("C 31 35.0569,35.7510 33.2611,33.0915 3.2090 1.0000 large true corner [] -")
+    want.push("C 31 35.0569,35.7510 33.9125,33.1393 2.8514 0.9131 0.0496 true edge-intersect [] -")
+    want.push("C 32 30.5387,32.9168 31.2590,33.7664 1.1139 1.0000 0.0560 true corner [] -")
+    want.push("C 32 30.5387,32.9168 31.2446,33.8439 1.1653 0.8553 0.0513 true edge-intersect [] -")
+    want.push("C 33 35.2477,33.1615 34.0728,33.3596 1.1914 1.0000 0.1334 true corner [] -")
+    want.push("C 33 35.2477,33.1615 33.8344,33.6012 1.4801 0.9817 0.0650 true edge-intersect [] -")
+    want.push("C 34 34.5727,31.1625 32.8965,31.1566 1.6762 1.0000 0.0533 true corner [] -")
+    want.push("C 34 34.5727,31.1625 32.9002,31.2045 1.6730 0.8657 0.0465 true edge-intersect [] -")
+    want.push("C 35 33.3033,34.6888 33.4648,32.8722 1.8238 1.0000 0.1339 true corner [] -")
+    want.push("C 35 33.3033,34.6888 33.6061,32.7927 1.9201 0.6932 0.0539 true edge-intersect [] -")
+    want.push("C 36 29.2737,31.0010 31.7722,30.3626 2.5788 1.0000 0.0742 true corner [] -")
+    want.push("C 36 29.2737,31.0010 31.5979,30.2703 2.4364 0.9833 0.0442 true edge-intersect [] -")
+    want.push("C 37 32.1655,34.6706 33.0323,32.9742 1.9050 1.0000 0.1882 true corner [] -")
+    want.push("C 37 32.1655,34.6706 32.9922,32.9686 1.8921 0.9261 0.0561 true edge-intersect [] -")
+    want.push("C 38 34.2412,33.8025 33.2848,31.5659 2.4325 1.0000 0.0555 true corner [] -")
+    want.push("C 38 34.2412,33.8025 33.1460,31.5425 2.5114 0.7429 0.0608 true edge-intersect [] -")
+    want.push("C 39 30.6667,31.9102 32.0542,32.6844 1.5889 1.0000 1.5689 true corner [] -")
+    want.push("C 39 30.6667,31.9102 32.0645,32.8843 1.7038 0.8303 0.0590 true edge-intersect [] -")
+    want.push("X 33.0000,31.0000 31.0965,32.9012 2.6904 1.0000 large true saddle [] -")
+    want.push("X 33.0000,31.0000 31.2413,32.7548 2.4844 1.0000 0.0354 true edge-intersect [] -")
+    want.push("X 33.0000,31.0000 33.0000,31.0000 0.0000 1.0000 NaN false off [] -")
+    want.push("X 30.0000,30.0000 30.0000,30.0000 0.0000 0.0000 NaN false none [] no corner within 6 px: the pick is on a plain surface or along a straight edge. Pick where two edges meet, or keep the pick with a larger --sigma")
+    want.push("X 30.0000,30.0000 30.0000,30.0000 0.0000 0.0000 NaN false none [] fewer than two distinct edge orientations found in search window")
+    want.push("X 30.0000,30.0000 30.0000,30.0000 0.0000 1.0000 NaN false off [] -")
+    want.push("X 1.0000,1.0000 1.0000,1.0000 0.0000 0.0000 NaN false none [] no corner within 6 px: the pick is on a plain surface or along a straight edge. Pick where two edges meet, or keep the pick with a larger --sigma")
+    want.push("X 1.0000,1.0000 1.0000,1.0000 0.0000 0.0000 NaN false none [] fewer than two distinct edge orientations found in search window")
+    want.push("X 1.0000,1.0000 1.0000,1.0000 0.0000 1.0000 NaN false off [] -")
+    want.push("X 63.0000,40.0000 63.0000,40.0000 0.0000 0.0000 NaN false none [] no corner within 6 px: the pick is on a plain surface or along a straight edge. Pick where two edges meet, or keep the pick with a larger --sigma")
+    want.push("X 63.0000,40.0000 63.0000,40.0000 0.0000 0.0000 NaN false none [] fewer than two distinct edge orientations found in search window")
+    want.push("X 63.0000,40.0000 63.0000,40.0000 0.0000 1.0000 NaN false off [] -")
+    want.push("R 81.1805,77.5914 a 52.0196 b 31.0338 major 0.7998,0.6003 rms 0.0452 arc 320.037 moved 0.4352 polarity -1")
+    want.push("R 122.1202,109.6163")
+    want.push("R 104.2881,117.4311")
+    want.push("R 76.9352,111.1664")
+    want.push("R 51.7895,92.7604")
+    want.push("R 36.6538,67.4195")
+    want.push("R 40.2334,45.6307")
+    want.push("R 58.3799,37.6778")
+    want.push("R 86.3156,44.5462")
+    want.push("R 112.4149,64.3513")
+    want.push("R 125.4467,86.8908")
+    want.push("R error: rim snapping needs at least 5 points around the ellipse")
+    want.push("R flat ok")
+    want.push("B 16.39942")
+    want.push("B 121.7049,111.9792 121.7049,111.9792 0.0000 0.0000 NaN false none [] the corners within 6 px did not settle to a point: blurred or a curve. Keep the pick with a larger --sigma")
+    want.push("B 121.7049,111.9792 121.7049,111.9792 0.0000 0.0000 NaN false none [] fewer than two distinct edge orientations found in search window")
+    want.push("B 121.7049,111.9792 121.7049,111.9792 0.0000 0.0000 NaN false rim [] rim snapping requires at least 5 points; use snap_rim")
+    want.push("B 121.7049,111.9792 121.7049,111.9792 0.0000 0.0000 NaN false edge-pair [] edge-pair snapping requires two opposing picks; use snap_edge_pair")
+    let got = produced()
+    std.test.assert_eq("lines", differing(got, want), "")
+}
+
+test "snaps synthetic corners to a tenth of a pixel" {
+    let r = Lcg { state: 7 }
+    let n = 300u64
+    let cases: Vec<Case> = []
+    for _ in 0..n { cases.push(corner(mut r, 64, 3.0)) }
+    let errs: Vec<f64> = []
+    let missed: u64 = 0
+    for c in cases {
+        let s = snap_point(c.img, c.pick, 6.0)
+        if s.corner {
+            errs.push(((s.to[0] - c.apex[0]) * (s.to[0] - c.apex[0]) + (s.to[1] - c.apex[1]) * (s.to[1] - c.apex[1])).sqrt())
+        } else {
+            missed += 1
+        }
+    }
+    errs.sort_by(|a, b| sight.linalg.total_order(a, b))
+    assert missed <= n / 50
+    assert errs[errs.len() / 2] < 0.1
+}
+
+priv fn solve_auto() -> bool needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let r = Lcg { state: 7 }
+    let c = corner(mut r, 64, 1.0)
+    let dir = "/tmp/sight_snap_tests"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let frame = "$dir/a.png"
+    sight.image.save_png(c.img, frame)?
+    let pick = "[${c.pick[0]},${c.pick[1]}]"
+    let text = "{\"views\":{\"a\":{\"frame\":\"$frame\"}},\"points\":{\"p\":{\"a\":$pick},\"q\":{\"a\":$pick,\"snap\":false}}}"
+    let scene_path = "$dir/scene.json"
+    try { std.sys.Fs.write(scene_path, std.bytes.of_str(text))? } catch { _ => () }
+    let sc = sight.cli.load(scene_path)?
+    let (solved, summary) = auto(sc, scene_path)
+    let .Some(p) = solved.point_pixel("p", "a") else { return false }
+    if (p[0] - c.apex[0]).hypot(p[1] - c.apex[1]) >= 0.3 { return false }
+    if !(solved.point_pixel("q", "a") is .Some(q) && q[0] == c.pick[0] && q[1] == c.pick[1]) { return false }
+    if !(sc.point_pixel("p", "a") is .Some(k) && k[0] == c.pick[0] && k[1] == c.pick[1]) { return false }
+    let .Some(said) = summary else { return false }
+    if !(said.get("picks") is .Some(n) && n.as_u64() == .Some(1)) { return false }
+    sc.snap = .Some(false)
+    let (_, none) = auto(sc, scene_path)
+    none.is_none()
+}
+
+test "solves snap picks to corners unless told not to" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        assert try { solve_auto()? } catch { _ => false }
+    }
+}
+
+priv fn parses(text: str, want: SnapMode) -> bool {
+    try { SnapMode.parse(text)? == want } catch { _ => false }
+}
+
+test "snap mode parse and helpers" {
+    assert parses("off", .Off)
+    assert parses("corner", .Corner)
+    assert parses("auto", .Corner)
+    assert parses("edge", .Edge)
+    assert parses("rim", .Rim)
+    assert parses("edge-pair", .EdgePair)
+    assert !parses("bogus", .Off)
+    let bar = snap_bar()
+    let pick: [f64; 2] = [100.25, 110.75]
+    let off = snap_with_mode(bar, pick, 6.0, .Off)
+    assert off.to[0] == 100.25 && off.to[1] == 110.75
+    assert off.kind == "off"
+    assert !off.corner
+    assert off.warning.is_none()
+}
