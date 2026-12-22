@@ -1,0 +1,188 @@
+namespace sight.features
+
+// The Rust module tests of `features/`. Those about shared pointers and weak references have no
+// counterpart: the cache hands out copies.
+
+priv fn scalar_tables(a: [f32], na: u64, b: [f32], nb: u64) -> (Vec<RowBest>, Vec<RowBest>) {
+    let rows: Vec<RowBest> = Vec.filled(na, RowBest { s1: -2.0, s2: -2.0, j: 0 })
+    let cols: Vec<RowBest> = Vec.filled(nb, RowBest { s1: -2.0, s2: -2.0, j: 0 })
+    for i in 0..na {
+        for j in 0..nb {
+            let l: [f32; 8] = [0.0f32; 8]
+            for k in 0..128u64 { l[k % 8] += a[i * 128 + k] * b[j * 128 + k] }
+            let s = ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))
+            keep_best(mut rows, i, s, j.to_u32())
+            keep_best(mut cols, j, s, i.to_u32())
+        }
+    }
+    (rows, cols)
+}
+
+priv fn keep_best(mut t: Vec<RowBest>, at: u64, s: f32, other: u32) {
+    let r = t[at]
+    if s > r.s1 {
+        t[at] = RowBest { s1: s, s2: r.s1, j: other }
+    } else if s > r.s2 {
+        t[at] = RowBest { s1: r.s1, s2: s, j: r.j }
+    }
+}
+
+/// Non-dyadic inputs with repeated rows and an incomplete final descriptor.
+priv fn ramp(len: u64, tail: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 1..1 + len * 128 + tail { v.push((i % 11).to_f32() / 117.0) }
+    v
+}
+
+test "tiled matching keeps the scalar ties, boundaries and tails" {
+    let sizes: [u64; 14] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 67]
+    for m in sizes {
+        for n in sizes {
+            let a = ramp(m, n)
+            let b = ramp(n, m)
+            let (rows, cols) = match_tables(a, b)
+            if m == 0 || n == 0 {
+                assert(rows.is_empty() && cols.is_empty())
+                continue
+            }
+            let (want_rows, want_cols) = scalar_tables(a, m, b, n)
+            assert(rows.len() == m && cols.len() == n)
+            for i in 0..m {
+                let x = rows[i]
+                let y = want_rows[i]
+                assert(x.s1.to_bits() == y.s1.to_bits() && x.s2.to_bits() == y.s2.to_bits() && x.j == y.j)
+            }
+            for i in 0..n {
+                let x = cols[i]
+                let y = want_cols[i]
+                assert(x.s1.to_bits() == y.s1.to_bits() && x.s2.to_bits() == y.s2.to_bits() && x.j == y.j)
+            }
+        }
+    }
+}
+
+test "the gradient cache is bit exact at edges and interior" {
+    let v: Vec<f32> = []
+    for i in 0..61 * 47u64 { v.push((i * 103 % 257).to_f32() / 256.0) }
+    let g = Gray { w: 61, h: 47, v }
+    let field = Gradients.new(g, true)
+    let direct = Gradients.new(g, false)
+    let points: [(f32, f32)] = [(1.1, 0.2), (30.0, 20.8), (59.7, 45.5)]
+    for (x, y) in points {
+        let angles = orientations(g, field, x, y, 1.9)
+        let again = orientations(g, direct, x, y, 1.9)
+        assert(angles.len() == again.len())
+        for k in 0..angles.len() {
+            assert(angles[k] == again[k])
+            let a = describe(g, field, x, y, 1.9, angles[k])
+            let b = rootsift_desc(g, x, y, 1.9, angles[k])
+            for i in 0..128 { assert(a[i] == b[i]) }
+        }
+    }
+}
+
+/// A bright column over a flat background of `bg`.
+priv fn stripe(bg: f32) -> Gray {
+    let v: Vec<f32> = []
+    for i in 0..128u64 {
+        v.push(if i % 16 >= 6 && i % 16 < 8 { 0.4 + 0.01 * (i / 16).to_f32() } else { bg })
+    }
+    Gray { w: 16, h: 8, v }
+}
+
+priv fn column_mask() -> sight.auto_types.MaskImage {
+    let foreground: Vec<u8> = []
+    for i in 0..32u64 { foreground.push(if i % 8 == 3 { 1u8 } else { 0u8 }) }
+    sight.auto_types.MaskImage { width: 8, height: 4, foreground }
+}
+
+test "masked CDFs ignore the background and fill empty tiles" {
+    let a = masked_clahe(stripe(0.0), 4, 2.5, .Some(column_mask()))
+    let b = masked_clahe(stripe(1.0), 4, 2.5, .Some(column_mask()))
+    for y in 0..8u64 {
+        for x in 6..8u64 {
+            let i = 16 * y + x
+            assert(a.v[i] == b.v[i])
+            assert(a.v[i] > 0.0)
+        }
+    }
+    assert(a.v[7 * 16 + 6] > a.v[6])
+    let c = masked_clahe(stripe(0.44), 4, 2.5, .Some(column_mask()))
+    let global = masked_clahe(stripe(0.44), 1, 2.5, .Some(column_mask()))
+    assert(c.v[0] == global.v[0])
+    assert(c.v[0] > 0.0)
+    let foreground: Vec<u8> = [1]
+    let full = sight.auto_types.MaskImage { width: 1, height: 1, foreground }
+    let plain = clahe(stripe(0.0), 4, 2.5)
+    let covered = masked_clahe(stripe(0.0), 4, 2.5, .Some(full))
+    for i in 0..128u64 { assert(plain.v[i] == covered.v[i]) }
+}
+
+priv fn job(path: str) -> sight.auto_types.IngestedPacket {
+    let frames: Vec<sight.auto_types.FrameEntry> = [
+        sight.auto_types.FrameEntry { path: path.clone() },
+        sight.auto_types.FrameEntry { path: path.clone() },
+    ]
+    sight.auto_types.IngestedPacket { feature_cache: FeatureCache.new(), frames }
+}
+
+test "retained pixels preserve sub-byte luma and follow the source path" {
+    provide { std.sys.MemFs } {
+        let packet = job("memory-only-frame.jpg")
+        let v: Vec<f32> = Vec.filled(4, 0.0387f32)
+        packet.feature_cache.remember_still(
+            0,
+            "memory-only-frame.jpg",
+            sight.image.Img.new(2, 2, [9, 10, 11]),
+            v,
+            .Some(sight.image.FocalHint { pixels: 72.5, calibrated: true }),
+        )
+        let .Some(g) = packet.frame_gray(0) else {
+            assert(false)
+            return
+        }
+        assert(g.v.len() == 4 && g.v[3] == 0.0387)
+        assert(packet.focal_hint(0) == .Some(72.5))
+        assert(packet.frame_rgb(0).is_some() && packet.source_image(0).is_some())
+        assert(packet.feature_cache.cold().rgb(0, "memory-only-frame.jpg").is_none())
+        packet.frames[0].path = "changed.jpg"
+        assert(packet.source_image(0).is_none())
+        assert(packet.focal_hint(0).is_none())
+    }
+}
+
+test "the same path is read again by another job" {
+    provide { std.sys.MemFs } {
+        let path = "scratch/frame-cache.png"
+        try { sight.image.save_png(sight.image.Img.new(8, 8, [0, 0, 0]), path)? } catch { _ => assert(false) }
+        let first = job(path)
+        let .Some(old) = first.frame_gray(0) else {
+            assert(false)
+            return
+        }
+        assert(old.v[0] == 0.0)
+        first.remember_gray(0, old, .None)
+        let xy: Vec<[f32; 2]> = [[1.0, 2.0]]
+        let rgb: Vec<[u8; 3]> = [[0, 0, 0]]
+        first.remember_samples(0, FrameSamples { xy, rgb })
+        assert(first.cached_samples(1).is_none())
+        let .Some(samples) = first.cached_samples(0) else {
+            assert(false)
+            return
+        }
+        assert(samples.xy[0] == [1.0, 2.0])
+        try { sight.image.save_png(sight.image.Img.new(8, 8, [255, 255, 255]), path)? } catch { _ => assert(false) }
+        let second = job(path)
+        let .Some(fresh) = second.frame_gray(0) else {
+            assert(false)
+            return
+        }
+        assert(fresh.v[0] > 0.99)
+        assert(second.cached_samples(0).is_none())
+        let .Some(kept) = first.frame_gray(0) else {
+            assert(false)
+            return
+        }
+        assert(kept.v[0] == 0.0)
+    }
+}
