@@ -1,0 +1,459 @@
+/// Candidate initialisation, control resection and warm starting.
+namespace sight.solve
+
+struct OneView {
+    st: sight.problem.Start,
+    fov: f64,
+}
+
+/// Solves the one view that sees every picked point, then places the other cameras around it.
+fn one_view_start(
+    sc: sight.scene.Scene,
+    c: sight.problem.Compiled,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    seed: u64,
+    like: sight.problem.Start,
+) -> Option<OneView> needs { sight.Par } {
+    let picked = c.n() - c.unpicked.len()
+    let whole: Vec<u64> = []
+    for v in 0..c.nv() { if c.seen[v].len() == picked { whole.push(v) } }
+    if whole.is_empty() { return .None }
+    let v0 = if whole.contains(seed) { seed } else { whole[0] }
+    let sub = one_view_scene(sc, c.views[v0])
+    let solved = (try fit(sub, sizes, priors, true, .None)).ok()
+    let .Some(one) = solved else { return .None }
+    let cam0 = one.prob.cam(one.c, one.p, 0)
+    let x: Vec<[f64; 3]> = []
+    for r in 0..c.refs.len() {
+        let .Some(at) = one.c.ref_index.get_cloned(c.refs[r].clone()) else { return .None }
+        x.push(one.prob.at(one.p, at))
+    }
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..c.nv() {
+        if v == v0 {
+            cams.push(cam0)
+            continue
+        }
+        let .Some(cam) = turned_camera(c, x, cam0, v0, v) else { return .None }
+        cams.push(cam)
+    }
+    let radii: Vec<f64> = []
+    for i in 0..c.circles.len() {
+        let radius = 0.0
+        for j in 0..one.c.circles.len() {
+            if one.c.circles[j].name == c.circles[i].name {
+                radius = one.p[one.prob.ro + j]
+                break
+            }
+        }
+        radii.push(radius)
+    }
+    for r in radii { if r.is_nan() || r <= 0.0 { return .None } }
+    let fov = 2.0 * (c.sizes[v0][0] / 2.0 / cam0.f).atan() * sight.geom.RAD
+    let st = sight.problem.Start {
+        wps: [],
+        x: move x,
+        radii: move radii,
+        orphans: like.orphans.clone(),
+        loose: like.loose.clone(),
+        notes: like.notes.clone(),
+        ranges: .None,
+        cams: .Some(move cams),
+    }
+    .Some(OneView { st: move st, fov })
+}
+
+/// The scene reduced to what view `name` saw, with its lens freed.
+fn one_view_scene(sc: sight.scene.Scene, name: str) -> sight.scene.Scene {
+    let sub = sc.clone()
+    sub.state = .None
+    sub.measures = []
+    let views: std.OrderedMap<str, sight.scene.ViewSpec> = std.OrderedMap.new()
+    if sc.views.get_cloned(name.clone()) is .Some(spec) {
+        let freed = spec.clone()
+        freed.lens = .None
+        freed.lens_sigma = .None
+        views.insert(name.clone(), move freed)
+    }
+    sub.views = move views
+    let points: std.OrderedMap<str, std.OrderedMap<str, sight.json.Value>> = std.OrderedMap.new()
+    for i in 0..sc.points.len() {
+        let kept: std.OrderedMap<str, sight.json.Value> = std.OrderedMap.new()
+        if sc.points.value_view_at(i) is .Some(marks) {
+            for j in 0..marks.len() {
+                let .Some(key) = marks.key_view_at(j) else { continue }
+                let .Some(value) = marks.value_view_at(j) else { continue }
+                if key == name || key == "sigmaPx" { kept.insert(key.to_owned(), value.to_owned()) }
+            }
+        }
+        if sc.points.key_view_at(i) is .Some(point) { points.insert(point.to_owned(), move kept) }
+    }
+    sub.points = move points
+    let circles: std.OrderedMap<str, sight.scene.CircleSpec> = std.OrderedMap.new()
+    for i in 0..sc.circles.len() {
+        let .Some(key) = sc.circles.key_view_at(i) else { continue }
+        let .Some(spec) = sc.circles.value_view_at(i) else { continue }
+        let circle = spec.to_owned()
+        circle.rim = only_view<Vec<[f64; 2]>>(spec.rim, name)
+        circles.insert(key.to_owned(), move circle)
+    }
+    sub.circles = move circles
+    sub.shadows = []
+    for i in 0..sc.shadows.len() {
+        if sc.shadows[i].view == name { sub.shadows.push(sc.shadows[i].clone()) }
+    }
+    let cylinders: std.OrderedMap<str, sight.scene.CylinderSpec> = std.OrderedMap.new()
+    for i in 0..sc.cylinders.len() {
+        let .Some(key) = sc.cylinders.key_view_at(i) else { continue }
+        let .Some(spec) = sc.cylinders.value_view_at(i) else { continue }
+        let cylinder = spec.to_owned()
+        cylinder.limbs = only_view<[[[f64; 2]; 2]; 2]>(spec.limbs, name)
+        if !cylinder.limbs.is_empty() { cylinders.insert(key.to_owned(), move cylinder) }
+    }
+    sub.cylinders = move cylinders
+    sub
+}
+
+fn only_view<V: std.Clone>(per_view: std.OrderedMap<str, V>, name: str) -> std.OrderedMap<str, V> {
+    let out: std.OrderedMap<str, V> = std.OrderedMap.new()
+    if per_view.get_cloned(name.clone()) is .Some(value) { out.insert(name.clone(), move value) }
+    out
+}
+
+/// The camera of view `v`, found by turning the solved camera about the points in 24 steps.
+fn turned_camera(
+    c: sight.problem.Compiled,
+    x: [[f64; 3]],
+    cam0: sight.geom.Camera,
+    v0: u64,
+    v: u64,
+) -> Option<sight.geom.Camera> {
+    if c.seen[v].len() < 4 { return .None }
+    let world: Vec<[f64; 3]> = []
+    let image: Vec<[f64; 2]> = []
+    for i in 0..c.seen[v].len() {
+        let .Some(r) = c.seen[v].key_view_at(i) else { continue }
+        let .Some(q) = c.seen[v].value_view_at(i) else { continue }
+        world.push(x[r + 0])
+        image.push([q[0] + 0.0, q[1] + 0.0])
+    }
+    let mid: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..world.len() { mid = sight.geom.add(mid, world[i], 1.0 / world.len().to_f64()) }
+    let (w, h) = (c.sizes[v][0], c.sizes[v][1])
+    let f = match c.specs[v].fov_deg {
+        .Some(fd) => w / 2.0 / (fd / 2.0 / sight.geom.RAD).tan(),
+        .None => cam0.f * w / c.sizes[v0][0],
+    }
+    let best: Option<Posed> = .None
+    for k in 0..24 {
+        let back = sight.geom.rz(-(15.0 * k.to_f64()))
+        let r = sight.geom.mul3(cam0.r, back)
+        let moved = sight.geom.sub(mid, sight.geom.mv3(back, mid))
+        let t = sight.geom.add(sight.geom.mv3(cam0.r, moved), cam0.t, 1.0)
+        let guess = sight.geom.Camera { f, cx: w / 2.0, cy: h / 2.0, r, t, k1: 0.0 }
+        let cam = sight.geom.refine_camera(guess, world, image, true)
+        let rms = rms_px(cam, world, image)
+        let better = match best { .Some(b) => rms < b.rms, .None => true }
+        if rms.is_finite() && better && all_in_front(cam, world) {
+            best = .Some(Posed { rms, cam })
+        }
+    }
+    if best is .Some(b) { return .Some(b.cam) }
+    .None
+}
+
+fn rms_px(cam: sight.geom.Camera, world: [[f64; 3]], image: [[f64; 2]]) -> f64 {
+    let total: f64 = -0.0
+    for i in 0..std.num.min(world.len(), image.len()) {
+        let (at, _) = cam.project(world[i])
+        let d = sight.geom.dist2(at, image[i])
+        total += d * d
+    }
+    (total / world.len().to_f64()).sqrt()
+}
+
+fn all_in_front(cam: sight.geom.Camera, world: [[f64; 3]]) -> bool {
+    for i in 0..world.len() {
+        let (_, depth) = cam.project(world[i])
+        if !(depth > 0.0) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+struct Posed {
+    rms: f64,
+    cam: sight.geom.Camera,
+}
+
+/// One start of the resection search: focal length, elevation, azimuth and whether focal is held.
+@derive(Copy)
+struct PnpStart {
+    f: f64,
+    el: f64,
+    az: f64,
+    fix: bool,
+}
+
+fn focal_for(w: f64, fov_deg: f64) -> f64 { w / 2.0 / (fov_deg / 2.0 / sight.geom.RAD).tan() }
+
+fn pnp_starts(fs: [f64], fov: Option<f64>) -> Vec<PnpStart> {
+    let starts: Vec<PnpStart> = []
+    let elevations: [f64; 7] = [8.0, 20.0, 35.0, 50.0, 65.0, 80.0, 89.0]
+    for i in 0..fs.len() {
+        for e in 0..7 {
+            for k in 0..12 {
+                let az = 30.0 * k.to_f64()
+                starts.push(PnpStart { f: fs[i], el: elevations[e], az, fix: true })
+                if fov.is_some() { starts.push(PnpStart { f: fs[i], el: elevations[e], az, fix: false }) }
+            }
+        }
+    }
+    starts
+}
+
+fn centre_of(world: [[f64; 3]]) -> [f64; 3] {
+    let sum: [f64; 3] = [-0.0, -0.0, -0.0]
+    for i in 0..world.len() {
+        for k in 0..3 { sum[k] += world[i][k] }
+    }
+    let n = world.len().to_f64()
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+
+/// Camera poses that explain `world` as `image`, best first, one per distinct solution.
+fn pnp(world: [[f64; 3]], image: [[f64; 2]], w: f64, h: f64, fov: Option<f64>) -> Vec<Posed> needs { sight.Par } {
+    let cen = centre_of(world)
+    let spread = 5.0
+    for i in 0..world.len() { spread = std.f64.max(spread, (world[i][0] - cen[0]).hypot(world[i][1] - cen[1])) }
+    let fs: Vec<f64> = match fov {
+        .Some(fd) => [focal_for(w, fd)],
+        .None => [focal_for(w, 25.0), focal_for(w, 45.0), focal_for(w, 65.0), focal_for(w, 85.0)],
+    }
+    let starts = pnp_starts(fs, fov)
+    let found = sight.scheduler.map(starts.len(), |i| {
+        let s = starts[i]
+        let range = spread * s.f / (0.3 * w)
+        let sa = (s.az / sight.geom.RAD).sin()
+        let ca = (s.az / sight.geom.RAD).cos()
+        let se = (s.el / sight.geom.RAD).sin()
+        let ce = (s.el / sight.geom.RAD).cos()
+        let eye = [cen[0] - range * sa * ce, cen[1] - range * ca * ce, cen[2] + range * se]
+        let guess = sight.geom.Camera.look_at(eye, cen, s.f, w / 2.0, h / 2.0)
+        let cam = sight.geom.refine_camera(guess, world, image, s.fix)
+        let rms = rms_px(cam, world, image)
+        if rms.is_finite() && cam.f > 0.0 && all_in_front(cam, world) {
+            Option<Posed>.Some(Posed { rms, cam })
+        } else {
+            Option<Posed>.None
+        }
+    })
+    let best: Vec<Posed> = []
+    for i in 0..fs.len() {
+        for fix in [true, false] {
+            let low: Option<Posed> = .None
+            for j in 0..starts.len() {
+                if starts[j].f != fs[i] || starts[j].fix != fix { continue }
+                let .Some(pose) = found[j] else { continue }
+                if low is .Some(l) && sight.linalg.total_order(pose.rms, l.rms) is .Less { low = .Some(pose) }
+                if low.is_none() { low = .Some(pose) }
+            }
+            if low is .Some(pose) { best.push(pose) }
+        }
+    }
+    best.sort_by(|a, b| sight.linalg.total_order(a.rms, b.rms))
+    let kept: Vec<Posed> = []
+    for i in 0..best.len() {
+        if is_new_pose(kept, best[i].cam, cen) { kept.push(best[i]) }
+    }
+    kept
+}
+
+fn is_new_pose(kept: [Posed], cam: sight.geom.Camera, cen: [f64; 3]) -> bool {
+    for i in 0..kept.len() {
+        let other = kept[i].cam
+        let apart = sight.geom.norm(sight.geom.sub(other.center(), cam.center()))
+        let reach = sight.geom.norm(sight.geom.sub(other.center(), cen))
+        if !((other.f / cam.f - 1.0).abs() > 0.05 || apart > 0.02 * reach) { return false }
+    }
+    true
+}
+
+struct Placed {
+    r: u64,
+    at: [f64; 3],
+}
+
+/// Starts from map positions: each view is resected on the controls it saw.
+fn control_starts(c: sight.problem.Compiled, like: sight.problem.Start) -> Vec<sight.problem.Start> needs { sight.Par } {
+    let placed: Vec<Placed> = []
+    for i in 0..c.controls.len() {
+        let k = c.controls[i]
+        if k.xy is .Some(xy) { placed.push(Placed { r: k.r, at: [xy[0], xy[1], k.z.unwrap_or(0.0)] }) }
+    }
+    if placed.len() < 3 { return [] }
+    let per_view: Vec<Vec<Posed>> = []
+    for v in 0..c.nv() {
+        let world: Vec<[f64; 3]> = []
+        let image: Vec<[f64; 2]> = []
+        for i in 0..placed.len() {
+            if c.seen[v].get_cloned(placed[i].r) is .Some(q) {
+                world.push(placed[i].at)
+                image.push([q[0], q[1]])
+            }
+        }
+        let fov = c.specs[v].firm_fov()
+        if world.len() < 4 && !(world.len() >= 3 && fov.is_some()) { return [] }
+        let cams = pnp(world, image, c.sizes[v][0], c.sizes[v][1], fov)
+        if cams.is_empty() { return [] }
+        per_view.push(move cams)
+    }
+    let most: u64 = 0
+    for v in 0..per_view.len() { most = std.num.max(most, per_view[v].len()) }
+    let out: Vec<sight.problem.Start> = []
+    for i in 0..most {
+        let state = sight.scene.State.default()
+        for v in 0..per_view.len() {
+            state.cameras.insert(c.views[v].clone(), per_view[v][std.num.min(i, per_view[v].len() - 1)].cam)
+        }
+        for j in 0..placed.len() { state.positions.insert(c.refs[placed[j].r].clone(), placed[j].at) }
+        if warm_start(c, state, like) is .Some(st) { out.push(st.clone()) }
+    }
+    out
+}
+
+struct Ring {
+    centre: [f64; 3],
+    radius: f64,
+}
+
+/// The circle at height `z` that the rim picks of circle `i` fall on.
+fn ring_at(c: sight.problem.Compiled, cams: [sight.geom.Camera], i: u64, z: f64) -> Option<Ring> {
+    let hits: Vec<[f64; 3]> = []
+    for k in 0..c.circles[i].rims.len() {
+        let cam = cams[c.circles[i].rims[k].v]
+        let o = cam.center()
+        for j in 0..c.circles[i].rims[k].pts.len() {
+            let d = cam.ray(c.circles[i].rims[k].pts[j])
+            let t = (z - o[2]) / d[2]
+            if d[2].abs() > 1e-9 && t > 0.0 { hits.push(sight.geom.add(o, d, t)) }
+        }
+    }
+    if hits.len() < 3 { return .None }
+    let count = hits.len().to_f64()
+    let m: [f64; 3] = [0.0, 0.0, 0.0]
+    for j in 0..hits.len() { m = sight.geom.add(m, hits[j], 1.0 / count) }
+    let total: f64 = -0.0
+    for j in 0..hits.len() { total += (hits[j][0] - m[0]).hypot(hits[j][1] - m[1]) }
+    let radius = total / count
+    if radius.is_finite() && radius > 0.0 { .Some(Ring { centre: m, radius }) } else { .None }
+}
+
+/// Moves each level circle's centre and radius to where the current cameras put its rim.
+fn reseed_circles(c: sight.problem.Compiled, prob: sight.problem.Problem, p: [f64]) -> Vec<f64> {
+    let q = std.slice.to_vec(p)
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..c.nv() { cams.push(prob.cam(c, p, v)) }
+    for i in 0..c.circles.len() {
+        if c.circles[i].vertical { continue }
+        let at = prob.xo + 3 * c.circles[i].r
+        let .Some(ring) = ring_at(c, cams, i, p[at + 2]) else { continue }
+        q[at] = ring.centre[0]
+        q[at + 1] = ring.centre[1]
+        q[prob.ro + i] = ring.radius
+    }
+    q
+}
+
+/// Where point `r` sits according to the cameras: the closest point of its rays, or one ray taken
+/// to the height the point is known to be at.
+fn triangulate_seed(c: sight.problem.Compiled, cams: [sight.geom.Camera], r: u64, dz: f64) -> Option<[f64; 3]> {
+    let os: Vec<[f64; 3]> = []
+    let ds: Vec<[f64; 3]> = []
+    for v in 0..c.nv() {
+        if c.seen[v].get_cloned(r) is .Some(q) {
+            os.push(cams[v].center())
+            ds.push(cams[v].ray(q))
+        }
+    }
+    if os.len() >= 2 {
+        let a: Vec<Vec<f64>> = [Vec.filled(3, 0.0f64), Vec.filled(3, 0.0f64), Vec.filled(3, 0.0f64)]
+        let b: Vec<f64> = [0.0, 0.0, 0.0]
+        for k in 0..os.len() {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let unit = if i == j { 1.0 } else { 0.0 }
+                    let m = unit - ds[k][i] * ds[k][j]
+                    a[i][j] += m
+                    b[i] += m * os[k][j]
+                }
+            }
+        }
+        if sight.linalg.solve_small(a, b) is .Some(s) { return .Some([s[0], s[1], s[2]]) }
+    }
+    if os.is_empty() || ds[0][2].abs() < 1e-6 { return .None }
+    let zt = dz + level_of(c, r)
+    .Some(sight.geom.add(os[0], ds[0], (zt - os[0][2]) / ds[0][2]))
+}
+
+/// The stated height of the first level holding point `r`, or zero.
+fn level_of(c: sight.problem.Compiled, r: u64) -> f64 {
+    for i in 0..c.levels.len() {
+        if c.levels[i].refs.contains(r) { return c.levels[i].z.unwrap_or(0.0) }
+    }
+    0.0
+}
+
+/// A start from an earlier solution; `.None` when a camera or a point cannot be recovered.
+fn warm_start(c: sight.problem.Compiled, state: sight.scene.State, like: sight.problem.Start) -> Option<sight.problem.Start> {
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..c.views.len() {
+        let .Some(cam) = state.cameras.get_cloned(c.views[v].clone()) else { return .None }
+        cams.push(cam)
+    }
+    let dz = 0.0
+    if !c.abs_z {
+        if state.positions.get_cloned(c.refs[c.datum_ref].clone()) is .Some(p) { dz = p[2] }
+    }
+    let seeded: Vec<Option<[f64; 3]>> = []
+    for r in 0..c.refs.len() {
+        if state.positions.get_cloned(c.refs[r].clone()) is .Some(p) {
+            seeded.push(.Some(p))
+            continue
+        }
+        if c.unpicked.contains(r) {
+            seeded.push(.None)
+            continue
+        }
+        let .Some(p) = triangulate_seed(c, cams, r, dz) else { return .None }
+        seeded.push(.Some(p))
+    }
+    c.seed_unpicked_metric(mut seeded)
+    let x: Vec<[f64; 3]> = []
+    for i in 0..seeded.len() { x.push(seeded[i].unwrap_or([0.0, 0.0, 0.0])) }
+    let radii: Vec<f64> = []
+    for i in 0..c.circles.len() {
+        let held = if i < like.radii.len() { like.radii[i] } else { 1.0 }
+        radii.push(state.radii.get_cloned(c.circles[i].name.clone()).unwrap_or(held))
+    }
+    for i in 0..c.circles.len() {
+        if c.circles[i].vertical || state.radii.contains(c.circles[i].name.clone()) { continue }
+        let at = c.circles[i].r
+        if state.positions.contains(c.refs[at].clone()) { continue }
+        let z = x[at][2]
+        let .Some(ring) = ring_at(c, cams, i, z) else { continue }
+        x[at] = [ring.centre[0], ring.centre[1], z]
+        radii[i] = ring.radius
+    }
+    .Some(sight.problem.Start {
+        wps: [],
+        x: move x,
+        radii: move radii,
+        orphans: like.orphans.clone(),
+        loose: like.loose.clone(),
+        notes: like.notes.clone(),
+        ranges: .None,
+        cams: .Some(move cams),
+    })
+}

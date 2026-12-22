@@ -1,0 +1,395 @@
+/// Fit orchestration: candidate starts, optimisation, robust weighting and inference.
+namespace sight.solve
+
+/// A solved scene with everything inference needs.
+pub struct Fit {
+    pub c: sight.problem.Compiled,
+    pub prob: sight.problem.Problem,
+    pub p: Vec<f64>,
+    pub notes: Vec<str>,
+    pub chi2: f64,
+    pub dof: i64,
+    pub vf: f64,
+    pub cov: Option<sight.linalg.Mat>,
+    pub scov: Option<sight.linalg.SchurCov>,
+    pub rows: Vec<sight.linalg.SparseRow>,
+    /// Weighted Jacobian columns; empty above 400 parameters.
+    pub cols: Vec<Vec<f64>>,
+    pub labels: Vec<sight.problem.Label>,
+    pub data_rows: u64,
+    pub ms: f64,
+}
+
+struct Candidate {
+    st: sight.problem.Start,
+    prob: sight.problem.Problem,
+    cost: f64,
+}
+
+/// One initial guess, or why it failed.
+struct Attempt {
+    st: Option<sight.problem.Start>,
+    why: str,
+}
+
+struct Seeding {
+    cands: Vec<Candidate>,
+    why: str,
+}
+
+fn cost_of(c: sight.problem.Compiled, prob: sight.problem.Problem, p: [f64]) -> f64 {
+    let total: f64 = -0.0
+    for r in prob.residuals(c, p) { total += r * r }
+    total
+}
+
+struct Reweighted {
+    w: Vec<f64>,
+    any: bool,
+}
+
+fn irls_weights(c: sight.problem.Compiled, prob: sight.problem.Problem, p: [f64], tukey: bool) -> Reweighted {
+    let unweighted = prob.clone()
+    unweighted.weights = []
+    let r = unweighted.residuals(c, p)
+    let w: Vec<f64> = Vec.filled(r.len(), 1.0)
+    let any = false
+    let pt_views: Vec<u64> = Vec.filled(c.n(), 0u64)
+    let vw_pts: Vec<u64> = Vec.filled(c.nv(), 0u64)
+    for i in 0..c.obs.len() {
+        pt_views[c.obs[i].r] += 1
+        vw_pts[c.obs[i].v] += 1
+    }
+    let k_huber = 2.8
+    let c_tukey = 4.685
+    for i in 0..c.obs.len() {
+        let o = c.obs[i]
+        let e = r[2 * i].hypot(r[2 * i + 1])
+        if !e.is_finite() {
+            w[2 * i] = 1e-3
+            w[2 * i + 1] = 1e-3
+            any = true
+            continue
+        }
+        let can_zero = tukey && pt_views[o.r] >= 3 && vw_pts[o.v] >= 6
+        let wi = if can_zero {
+            if e >= c_tukey {
+                1e-3
+            } else if e > 1.5 {
+                let u = e / c_tukey
+                std.f64.max(1.0 - u * u, 1e-3)
+            } else {
+                1.0
+            }
+        } else if e > k_huber {
+            (k_huber / e).sqrt()
+        } else {
+            1.0
+        }
+        if wi < 1.0 {
+            w[2 * i] = wi
+            w[2 * i + 1] = wi
+            any = true
+        }
+    }
+    let row = 2 * c.obs.len()
+    for ci in 0..c.circles.len() {
+        for ri in 0..c.circles[ci].rims.len() {
+            let picks = c.circles[ci].rims[ri].pts.len()
+            for _ in 0..picks {
+                let e = r[row].hypot(r[row + 1])
+                if e > k_huber {
+                    let wi = if tukey && picks >= 10 && e >= c_tukey { 1e-3 } else { (k_huber / e).sqrt() }
+                    w[row] = wi
+                    w[row + 1] = wi
+                    any = true
+                }
+                row += 2
+            }
+            if c.circles[ci].rims[ri].arc >= 200.0 { row += 1 }
+        }
+    }
+    Reweighted { w: move w, any }
+}
+
+/// Solves a scene. `inner` marks a helper solve, which skips the rank diagnosis and the one-view
+/// start; `warm` is an earlier answer to start from.
+pub fn fit(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    inner: bool,
+    warm: Option<sight.scene.State>,
+) -> Fit needs { sight.Par } fails { sight.Error } {
+    let t_start = std.perf.now_ns()
+    let c = sight.problem.Compiled.new(sc, sizes, priors)?
+    let hints = c.hints()
+    let seed = c.seed_view(hints)
+    let seed_tilts: Vec<f64> = match hints[seed].tilt {
+        .Some(t) => [t],
+        .None => if !c.horizons.is_empty() {
+            [45.0, 60.0, 70.0, 78.0, 85.0]
+        } else {
+            [15.0, 30.0, 45.0, 60.0, 75.0]
+        },
+    }
+    let unknown_lens = false
+    for v in 0..c.specs.len() {
+        if c.specs[v].firm_fov().is_none() && c.specs[v].range_m.is_none() { unknown_lens = true }
+    }
+    let fovs: Vec<Option<f64>> = if unknown_lens {
+        [.None, .Some(20.0), .Some(45.0), .Some(75.0)]
+    } else {
+        [.None]
+    }
+    let seed_rolls: Vec<f64> = if hints[seed].has_ellipse && !hints[seed].sure {
+        [hints[seed].rolls[0]]
+    } else {
+        hints[seed].rolls.clone()
+    }
+    let seeding = candidates_from(c, hints, seed, pairs_of(seed_tilts, seed_rolls), fovs)
+    let cands = std.mem.replace(mut seeding.cands, [])
+    let like = if cands.len() > 0 { cands[0].st.clone() } else { bare_start(c) }
+    let at: u64 = 0
+    for st in control_starts(c, like) {
+        let prob = sight.problem.Problem.build(c, st, .None)
+        let cost = cost_of(c, prob, prob.start)
+        if cost.is_finite() {
+            let slot = std.num.min(at, cands.len())
+            insert_at(mut cands, slot, Candidate { st: st.clone(), prob: move prob, cost })
+        }
+        at += 1
+    }
+    if cands.is_empty() {
+        fail sight.invalid(if seeding.why == "" { "no starting cameras: check the views and points" } else { seeding.why })
+    }
+    let spare: Vec<Candidate> = []
+    if cands.len() > 4 {
+        spare = split_after(mut cands, 4)
+    }
+    if !inner && c.nv() > 1 && fovs.len() > 1 {
+        if one_view_start(sc, c, sizes, priors, seed, like) is .Some(one) {
+            add_candidate(c, mut cands, one.st.clone(), .Some(one.fov))
+        }
+    }
+    if warm is .Some(state) {
+        if warm_start(c, state, like) is .Some(st) { add_candidate(c, mut cands, st.clone(), .None) }
+    }
+    let best = run_best(c, move cands)
+    let .Some(found) = best else { fail sight.invalid("no start converged: check the views and points") }
+    let best = found
+    if !c.circles.is_empty() {
+        let q = reseed_circles(c, best.prob, best.p)
+        let (again, cost) = lm_sparse(c, best.prob, q, 160)
+        if cost < best.cost {
+            best.p = again.clone()
+            best.cost = cost
+        }
+    }
+    if !spare.is_empty() && misfit(c, best.prob, best.p) > 4.0 {
+        spare.truncate(12)
+        if run_best(c, move spare) is .Some(other) {
+            if other.cost < best.cost { best = other.clone() }
+        }
+    }
+    if hints[seed].has_ellipse && c.specs[seed].tilt_deg.is_none() && misfit(c, best.prob, best.p) > 4.0 {
+        let rolls: Vec<f64> = [hints[seed].rolls[0]]
+        if !hints[seed].sure {
+            rolls.push(0.0)
+            rolls.push(-8.0)
+            rolls.push(8.0)
+        }
+        let again = candidates_from(c, hints, seed, pairs_of([15.0, 30.0, 45.0, 60.0, 75.0], rolls), fovs)
+        let more = std.mem.replace(mut again.cands, [])
+        more.truncate(6)
+        if run_best(c, move more) is .Some(other) {
+            if other.cost < best.cost { best = other.clone() }
+        }
+    }
+    let prob = best.prob.clone()
+    let p = best.p.clone()
+    if c.robust && !c.obs.is_empty() {
+        reweight(c, mut prob, mut p, false, 5)
+        if c.robust_mode == .Tukey || c.robust_mode == .Auto { reweight(c, mut prob, mut p, true, 4) }
+    }
+    infer(move c, move prob, move p, best.st.notes.clone(), inner, t_start)
+}
+
+fn infer(
+    move c: sight.problem.Compiled,
+    move prob: sight.problem.Problem,
+    move p: Vec<f64>,
+    move notes: Vec<str>,
+    inner: bool,
+    t_start: u64,
+) -> Fit needs { sight.Par } {
+    let (rows, labels, data_rows) = prob.linearize_sparse(c, p, true)
+    let gauge = rows.len() - data_rows
+    let chi2: f64 = -0.0
+    for i in 0..data_rows {
+        let weighted = rows[i].res * rows[i].weight
+        chi2 += weighted * weighted
+    }
+    let dof = data_rows.to_i64() - (prob.p.to_i64() - gauge.to_i64())
+    let vf = if dof > 0 { std.f64.max(chi2 / dof.to_f64(), 1.0) } else { 1.0 }
+    let sys = sight.linalg.SchurSystem.assemble(prob.partition.clone(), rows)
+    let scov = sight.linalg.SchurCov.build(sys, !inner)
+    let cov: Option<sight.linalg.Mat> = .None
+    let cols: Vec<Vec<f64>> = []
+    if prob.p <= 400 {
+        if scov is .Some(s) { cov = .Some(s.to_dense()) }
+        for _ in 0..prob.p { cols.push(Vec.filled(rows.len(), 0.0)) }
+        for ri in 0..rows.len() {
+            for e in 0..rows[ri].entries.len() {
+                let (k, v) = rows[ri].entries[e]
+                cols[k][ri] = v * rows[ri].weight
+            }
+        }
+    }
+    let ms = (std.perf.now_ns() - t_start).to_f64() / 1e6
+    Fit { c: move c, prob: move prob, p: move p, notes: move notes, chi2, dof, vf, cov: move cov, scov: move scov,
+          rows: move rows, cols: move cols, labels: move labels, data_rows, ms }
+}
+
+fn pairs_of(tilts: [f64], rolls: [f64]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for t in 0..tilts.len() {
+        for r in 0..rolls.len() { out.push((tilts[t], rolls[r])) }
+    }
+    out
+}
+
+fn attempt(c: sight.problem.Compiled, hints: [sight.problem.Hint], seed: u64, tilt: f64, roll: f64) -> Attempt {
+    try {
+        let st = c.initialize(hints, seed, tilt, roll)?
+        Attempt { st: .Some(move st), why: "" }
+    } catch {
+        e => Attempt { st: .None, why: e.message() },
+    }
+}
+
+/// Every start at every candidate lens whose cost is finite, cheapest first.
+fn candidates_from(
+    c: sight.problem.Compiled,
+    hints: [sight.problem.Hint],
+    seed: u64,
+    inits: [(f64, f64)],
+    fovs: [Option<f64>],
+) -> Seeding needs { sight.Par } {
+    let attempts = sight.scheduler.map(inits.len(), |i| {
+        let (tilt, roll) = inits[i]
+        attempt(c, hints, seed, tilt, roll)
+    })
+    let cands: Vec<Candidate> = []
+    let why = ""
+    for i in 0..attempts.len() {
+        match attempts[i].st {
+            .Some(st) => {
+                for f in 0..fovs.len() { add_candidate(c, mut cands, st.clone(), fovs[f]) }
+            },
+            .None => why = attempts[i].why.clone(),
+        }
+    }
+    cands.sort_by(|a, b| sight.linalg.total_order(a.cost, b.cost))
+    Seeding { cands: move cands, why }
+}
+
+fn add_candidate(c: sight.problem.Compiled, mut cands: Vec<Candidate>, move st: sight.problem.Start, fov: Option<f64>) {
+    let prob = sight.problem.Problem.build(c, st, fov)
+    let cost = cost_of(c, prob, prob.start)
+    if cost.is_finite() { cands.push(Candidate { st: move st, prob: move prob, cost }) }
+}
+
+fn insert_at(mut cands: Vec<Candidate>, slot: u64, move cand: Candidate) {
+    cands.push(move cand)
+    let i = cands.len() - 1
+    while i > slot {
+        cands.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+/// Keeps the first `keep` candidates and returns the rest in order.
+fn split_after(mut cands: Vec<Candidate>, keep: u64) -> Vec<Candidate> {
+    let rest: Vec<Candidate> = []
+    while cands.len() > keep {
+        if cands.try_remove(keep) is .Some(x) { rest.push(x.clone()) }
+    }
+    rest
+}
+
+fn bare_start(c: sight.problem.Compiled) -> sight.problem.Start {
+    sight.problem.Start {
+        wps: [],
+        x: Vec.filled(c.n(), [0.0, 0.0, 0.0]),
+        radii: Vec.filled(c.circles.len(), 1.0),
+        orphans: [],
+        loose: [],
+        notes: [],
+        ranges: .None,
+        cams: .None,
+    }
+}
+
+struct Optimum {
+    st: sight.problem.Start,
+    prob: sight.problem.Problem,
+    p: Vec<f64>,
+    cost: f64,
+}
+
+struct Descent {
+    p: Vec<f64>,
+    cost: f64,
+}
+
+/// Optimises every candidate and keeps the first of the cheapest finite ones.
+fn run_best(c: sight.problem.Compiled, move cands: Vec<Candidate>) -> Option<Optimum> needs { sight.Par } {
+    let fits = sight.scheduler.map(cands.len(), |i| {
+        let (p, cost) = lm_sparse(c, cands[i].prob, cands[i].prob.start, 160)
+        Descent { p: move p, cost }
+    })
+    let best: Option<u64> = .None
+    let low = 0.0
+    for i in 0..fits.len() {
+        let cost = fits[i].cost
+        if !cost.is_finite() { continue }
+        if best.is_none() || sight.linalg.total_order(cost, low) is .Less {
+            best = .Some(i)
+            low = cost
+        }
+    }
+    let .Some(i) = best else { return .None }
+    .Some(Optimum { st: cands[i].st.clone(), prob: cands[i].prob.clone(), p: fits[i].p.clone(), cost: low })
+}
+
+/// Reduced chi-squared over everything but the gauge rows.
+fn misfit(c: sight.problem.Compiled, prob: sight.problem.Problem, p: [f64]) -> f64 {
+    let (r, labels) = prob.residual_labels(c, p)
+    let m: u64 = 0
+    for i in 0..labels.len() { if labels[i].class != .Gauge { m += 1 } }
+    let g = r.len() - m
+    let total: f64 = -0.0
+    for i in 0..m { total += r[i] * r[i] }
+    total / std.f64.max(m.to_f64() - (prob.p.to_f64() - g.to_f64()), 1.0)
+}
+
+/// Iteratively reweighted least squares until the weights stop moving, at most `rounds` times.
+fn reweight(c: sight.problem.Compiled, mut prob: sight.problem.Problem, mut p: Vec<f64>, tukey: bool, rounds: u64) needs { sight.Par } {
+    for _ in 0..rounds {
+        let next = irls_weights(c, prob, p, tukey)
+        let changed = prob.weights.is_empty() == next.any
+        for i in 0..std.num.min(prob.weights.len(), next.w.len()) {
+            if (prob.weights[i] - next.w[i]).abs() > 1e-3 { changed = true }
+        }
+        prob.weights = if next.any { next.w.clone() } else { [] }
+        if !changed { break }
+        let (q, _) = lm_sparse(c, prob, p, 80)
+        p = q.clone()
+    }
+}
+
+/// `x` to three decimals, or null.
+fn r3(x: f64) -> sight.json.Value {
+    if x.is_finite() { .Float((x * 1000.0).round() / 1000.0) } else { .Null }
+}

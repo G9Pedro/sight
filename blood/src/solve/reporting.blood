@@ -1,0 +1,1143 @@
+/// Control rejection and the native solve report.
+namespace sight.solve
+
+/// A map position that was set aside, and how far chi-squared fell without it.
+pub struct Rejection {
+    pub point: str,
+    pub drop: f64,
+}
+
+/// A fit after set-aside of map positions that disagree with the rest.
+pub struct Screened {
+    pub fit: Fit,
+    pub gone: Vec<Rejection>,
+}
+
+/// The JSON a solve prints and the state it leaves in the scene.
+pub struct Report {
+    pub json: sight.json.Value,
+    pub state: sight.scene.State,
+}
+
+pub struct Reported {
+    pub report: Report,
+    pub fit: Fit,
+}
+
+fn dot_from_negative_zero(a: [f64], b: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for i in 0..std.num.min(a.len(), b.len()) { s += a[i] * b[i] }
+    s
+}
+
+/// The chi-squared the fit would lose without the rows of one map position.
+fn drop_of(fit: Fit, cov: sight.linalg.SchurCov, rows: [u64]) -> f64 needs { sight.Par } {
+    let m = rows.len()
+    let jr: Vec<Vec<f64>> = []
+    for n in 0..m {
+        let i = rows[n]
+        let v: Vec<f64> = Vec.filled(fit.prob.p, 0.0)
+        let w = fit.rows[i].weight
+        for e in 0..fit.rows[i].entries.len() {
+            let (k, val) = fit.rows[i].entries[e]
+            v[k] = val * w
+        }
+        jr.push(move v)
+    }
+    let cj: Vec<Vec<f64>> = []
+    for n in 0..m { cj.push(cov.mul_vec(jr[n])) }
+    let a = sight.linalg.Mat.zeros(m)
+    for u in 0..m {
+        for v in 0..m {
+            let identity = if u == v { 1.0 + 1e-9 } else { 0.0 }
+            a.add(u, v, identity - dot_from_negative_zero(jr[u], cj[v]))
+        }
+    }
+    let rk: Vec<f64> = []
+    for n in 0..m { rk.push(fit.rows[rows[n]].res * fit.rows[rows[n]].weight) }
+    let .Some(l) = sight.linalg.cholesky(a) else { return 0.0 }
+    let q = sight.linalg.chol_inverse(l).mul_vec(rk)
+    dot_from_negative_zero(rk, q)
+}
+
+/// What setting each map position aside would take off chi-squared, in row order.
+fn control_drops(fit: Fit) -> Vec<Rejection> needs { sight.Par } {
+    let .Some(cov) = fit.scov else { return [] }
+    let at: std.Map<str, u64> = std.Map.new()
+    let names: Vec<str> = []
+    let rows: Vec<Vec<u64>> = []
+    for i in 0..fit.labels.len() {
+        if fit.labels[i].class != .Control { continue }
+        let item = fit.labels[i].item.clone()
+        if at.get_cloned(item.clone()) is .Some(j) {
+            rows[j].push(i)
+        } else {
+            at.insert(item.clone(), names.len())
+            names.push(move item)
+            rows.push([i])
+        }
+    }
+    let out: Vec<Rejection> = []
+    for j in 0..names.len() { out.push(Rejection { point: names[j].clone(), drop: drop_of(fit, cov, rows[j]) }) }
+    out
+}
+
+fn state_of(fit: Fit) -> sight.scene.State {
+    let st = sight.scene.State.default()
+    for v in 0..fit.c.nv() { st.cameras.insert(fit.c.views[v].clone(), fit.cam(v)) }
+    for r in 0..fit.c.n() { st.positions.insert(fit.c.refs[r].clone(), fit.at(r)) }
+    for i in 0..fit.c.circles.len() {
+        st.radii.insert(fit.c.circles[i].name.clone(), fit.p[fit.prob.ro + i])
+        if fit.prob.azidx[i] is .Some(ai) { st.circle_azimuths.insert(fit.c.circles[i].name.clone(), fit.p[ai]) }
+    }
+    if fit.scov.is_some() && fit.c.n() <= 200 && fit.c.nv() <= 40 {
+        for v in 0..fit.c.nv() {
+            let per_point: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+            for r in 0..fit.c.n() {
+                if fit.reproj_sigma_px(v, r) is .Some(sigma) { per_point.insert(fit.c.refs[r].clone(), sigma) }
+            }
+            if !per_point.is_empty() { st.reproj_sigma_px.insert(fit.c.views[v].clone(), move per_point) }
+        }
+    }
+    st
+}
+
+/// How many map positions state a place.
+fn placed_controls(sc: sight.scene.Scene) -> u64 {
+    let n: u64 = 0
+    for i in 0..sc.control.len() {
+        if sc.control[i].xy.is_some() || sc.control[i].lng_lat.is_some() { n += 1 }
+    }
+    n
+}
+
+fn without_control(sc: sight.scene.Scene, name: str) -> sight.scene.Scene {
+    let trial = sc.clone()
+    trial.control = []
+    for i in 0..sc.control.len() {
+        if sc.control[i].point != name { trial.control.push(sc.control[i].clone()) }
+    }
+    trial
+}
+
+/// The first of the largest drops.
+fn worst_drop(drops: [Rejection]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let high = 0.0
+    for i in 0..drops.len() {
+        if best.is_none() || sight.linalg.total_order(drops[i].drop, high) is .Greater {
+            best = .Some(i)
+            high = drops[i].drop
+        }
+    }
+    best
+}
+
+/// Fits, then sets aside one at a time the map positions the rest disagree with.
+pub fn fit_rejecting(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    warm: Option<sight.scene.State>,
+) -> Screened needs { sight.Par } fails { sight.Error } {
+    let f = fit(sc, sizes, priors, false, warm)?
+    let n0 = placed_controls(sc)
+    let gone: Vec<Rejection> = []
+    if sc.reject is .Some(false) || n0 < 7 { return Screened { fit: move f, gone: move gone } }
+    let limit = std.num.max(n0 / 5, 1)
+    let cur = sc.clone()
+    while gone.len() < limit && placed_controls(cur) > 6 {
+        let drops = control_drops(f)
+        let .Some(i) = worst_drop(drops) else { break }
+        let name = drops[i].point.clone()
+        if drops[i].drop < 30.0 { break }
+        let trial = without_control(cur, name)
+        let held = state_of(f)
+        let solved = (try fit(trial, sizes, priors, false, .Some(move held))).ok()
+        let .Some(g) = solved else { break }
+        let real = f.chi2 - g.chi2
+        if real < 30.0 || real < 0.2 * f.chi2 || g.dof <= 0 { break }
+        gone.push(Rejection { point: move name, drop: real })
+        cur = move trial
+        f = g.clone()
+    }
+    Screened { fit: move f, gone: move gone }
+}
+
+/// The solve report. `issues` are the messages of the scene's correspondence checks, which lead
+/// the warnings; `full` adds every point and bar.
+pub fn report(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    issues: [str],
+    full: bool,
+) -> Report needs { sight.Par } fails { sight.Error } {
+    let done = report_with_fit(sc, sizes, priors, issues, full)?
+    done.report.clone()
+}
+
+fn solved_range(fit: Fit, cam: sight.geom.Camera) -> f64 {
+    sight.geom.norm(sight.geom.sub(cam.center(), fit.at(fit.c.origin_ref)))
+}
+
+fn residual_warnings(fit: Fit, cams: [sight.geom.Camera], mut warnings: Vec<str>) -> Vec<(f64, str)> {
+    let sigma_limit = 3.0 * fit.vf.sqrt()
+    let worst: Vec<(f64, str)> = []
+    for i in 0..fit.c.obs.len() {
+        let o = fit.c.obs[i]
+        let (q, _) = cams[o.v].project(fit.at(o.r))
+        let px = sight.geom.dist2(q, o.q)
+        let point: view str = fit.c.refs[o.r]
+        let shot: view str = fit.c.views[o.v]
+        worst.push((px, "$point@$shot"))
+        let r = o.residual(q)
+        if r[0].hypot(r[1]) > std.f64.max(sigma_limit, 3.5) && px > 3.0 {
+            warnings.push("\"$point\" in view \"$shot\" is ${sight.fmt.fixed(px, 1)} px from where the fit puts it (${sight.fmt.fixed(q[0], 0)}, ${sight.fmt.fixed(q[1], 0)}): re-pick it, or run `sight pick $point@$shot=-` to drop it if it is not the same feature as in the other views")
+        }
+    }
+    worst.sort_by(|a, b| sight.linalg.total_order(b.0, a.0))
+    worst
+}
+
+/// Views whose lens ran away with no field of view to hold it. Returns whether any did.
+fn runaway_warnings(fit: Fit, cams: [sight.geom.Camera], mut warnings: Vec<str>) -> bool {
+    let runaway = false
+    for v in 0..fit.c.nv() {
+        if fit.c.specs[v].fov_deg.is_some() { continue }
+        let hfov = cams[v].hfov_deg(fit.c.sizes[v][0])
+        let range = solved_range(fit, cams[v])
+        let range_runaway = match fit.c.specs[v].range_m {
+            .Some(rm) => rm > 0.0 && (range > 2.2 * rm || range < 0.4 * rm),
+            .None => false,
+        }
+        if !(hfov < 6.0 || range_runaway) { continue }
+        runaway = true
+        let expected = match fit.c.specs[v].range_m {
+            .Some(rm) => " vs rangeM ${sight.fmt.fixed(rm, 0)} m",
+            .None => "",
+        }
+        warnings.push("ORTHOGRAPHIC DEGENERACY: view \"${fit.c.views[v]}\" solved to ${sight.fmt.fixed(hfov, 1)} deg HFOV (range ${sight.fmt.fixed(range, 0)} m$expected) with no --fov prior; narrow-FOV runaway biases depths and heights. Pass --fov DEG (and --fov-sigma) for the camera/drone lens")
+    }
+    runaway
+}
+
+/// The widest pixel distance between two points over the views that see both.
+fn shared_px_sep(fit: Fit, a: u64, b: u64) -> f64 {
+    let widest = 0.0
+    for v in 0..fit.c.nv() {
+        let .Some(qa) = fit.c.seen[v].get_cloned(a) else { continue }
+        let .Some(qb) = fit.c.seen[v].get_cloned(b) else { continue }
+        widest = std.f64.max(widest, sight.geom.dist2(qa, qb))
+    }
+    widest
+}
+
+fn collapsed_edges(fit: Fit, angle: [u64; 3], kind: str, lengths: [f64; 2], mut warnings: Vec<str>) {
+    let a = angle[0]
+    let b = angle[1]
+    let cc = angle[2]
+    let ends: [u64; 2] = [a, cc]
+    for e in 0..2 {
+        let u = ends[e]
+        let len = lengths[e]
+        let px_sep = shared_px_sep(fit, u, b)
+        if len < 0.05 && (px_sep > 4.0 || len < 0.01) {
+            warnings.push("COLLAPSED RIGHT ANGLE: edge \"${fit.c.refs[u]}\"- \"${fit.c.refs[b]}\" in $kind ${fit.c.refs[a]}-${fit.c.refs[b]}-${fit.c.refs[cc]} collapsed to ${sight.fmt.fixed(len, 3)} m (picked ${sight.fmt.fixed(px_sep, 0)} px apart); right-angle constraints have zero residual at zero length. Add a scale bar or wider view")
+        }
+    }
+}
+
+fn plan_distance(a: [f64; 3], b: [f64; 3]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+
+fn right_angle_warnings(fit: Fit, mut warnings: Vec<str>) {
+    for i in 0..fit.c.angles.len() {
+        let t = fit.c.angles[i]
+        let lengths: [f64; 2] = [plan_distance(fit.at(t[0]), fit.at(t[1])), plan_distance(fit.at(t[2]), fit.at(t[1]))]
+        collapsed_edges(fit, t, "right-angle", lengths, mut warnings)
+    }
+    for i in 0..fit.c.angles_3d.len() {
+        let t = fit.c.angles_3d[i]
+        let lengths: [f64; 2] = [span(fit, t[0], t[1]), span(fit, t[2], t[1])]
+        collapsed_edges(fit, t, "3D right-angle", lengths, mut warnings)
+    }
+}
+
+fn shape_of_answer_warnings(fit: Fit, cams: [sight.geom.Camera], mut warnings: Vec<str>) {
+    let orphans = fit.prob.orphans.len()
+    if orphans > 0 {
+        let names: Vec<str> = []
+        for i in 0..std.num.min(orphans, 6) { names.push(fit.c.refs[fit.prob.orphans[i]].clone()) }
+        let more = if orphans > 6 { " (+${orphans - 6} more)" } else { "" }
+        warnings.push("UNCONSTRAINED POINTS (z pulled to datum): ${std.text.join(names, ", ")}$more appear in one view with no level/vertical/plane height constraint and drift toward z = 0. Pick them in a second view or bind them to a level/vertical/plane")
+    }
+    for i in 0..fit.c.verticals.len() {
+        let (a, b) = (fit.c.verticals[i].0, fit.c.verticals[i].1)
+        if fit.at(b)[2] - fit.at(a)[2] < 0.0 {
+            warnings.push("\"${fit.c.refs[b]}\" was given as straight above \"${fit.c.refs[a]}\" but comes out below it: the fit may be upside down (give a view's `up`), or the pair is the wrong way round")
+        }
+    }
+    let nv = fit.c.nv()
+    if nv > 1 {
+        for a in 0..nv {
+            let widest = 0.0
+            for b in 0..nv {
+                if a == b { continue }
+                let cosine = sight.geom.dot(sight.geom.row(cams[a].r, 2), sight.geom.row(cams[b].r, 2)).abs()
+                widest = std.f64.max(widest, std.f64.min(cosine, 1.0).acos() * sight.geom.RAD)
+            }
+            if widest < 10.0 {
+                warnings.push("view \"${fit.c.views[a]}\" looks from within ${sight.fmt.fixed(widest, 0)} degrees of every other view: it adds little depth. Heights and depths need views 15 degrees or more apart")
+            }
+        }
+    }
+    for i in 0..fit.c.circles.len() {
+        for k in 0..fit.c.circles[i].rims.len() {
+            let arc = fit.c.circles[i].rims[k].arc
+            if arc < 200.0 {
+                warnings.push("rim of circle \"${fit.c.circles[i].name}\" in view \"${fit.c.views[fit.c.circles[i].rims[k].v]}\" goes round ${sight.fmt.fixed(arc, 0)} degrees: under half a circle gives no tilt and a loose diameter. Pick it out to its widest points on both sides")
+            }
+        }
+    }
+}
+
+fn joins(a: u64, b: u64, x: u64, y: u64) -> bool { (x == a && y == b) || (x == b && y == a) }
+
+fn barred(fit: Fit, a: u64, b: u64) -> bool {
+    for i in 0..fit.c.bars.len() { if joins(a, b, fit.c.bars[i].a, fit.c.bars[i].b) { return true } }
+    false
+}
+
+fn upright(fit: Fit, i: u64) -> bool {
+    for k in 0..fit.c.verticals.len() {
+        let (a, b) = (fit.c.verticals[k].0, fit.c.verticals[k].1)
+        if joins(fit.c.bars[i].a, fit.c.bars[i].b, a, b) { return true }
+    }
+    false
+}
+
+/// Whether anything in a single view says how steeply its camera looks down.
+fn tilt_is_held(fit: Fit) -> bool {
+    if !fit.c.rects.is_empty() || !fit.c.horizons.is_empty() || fit.c.specs[0].tilt_sigma_deg.is_some() {
+        return true
+    }
+    for i in 0..fit.c.angles.len() {
+        let t = fit.c.angles[i]
+        if barred(fit, t[0], t[1]) && barred(fit, t[1], t[2]) { return true }
+    }
+    for i in 0..fit.c.circles.len() {
+        if fit.c.circles[i].vertical { continue }
+        for k in 0..fit.c.circles[i].rims.len() { if fit.c.circles[i].rims[k].arc >= 200.0 { return true } }
+    }
+    let mast = false
+    let level = false
+    for i in 0..fit.c.bars.len() {
+        if upright(fit, i) { mast = true } else { level = true }
+    }
+    mast && level
+}
+
+fn tilt_warnings(fit: Fit, cams: [sight.geom.Camera], tilt_err: [f64], mut warnings: Vec<str>) {
+    if fit.c.nv() == 1 {
+        if !tilt_is_held(fit) {
+            warnings.push("TILT NOT FIXED: one view, and nothing says how steeply the camera looks down, so a length along the view can be off by tens of percent. Add one: a level circle picked round more than half (`sight circle`); a known rectangle (`sight rect`); a rectangle with both sides as bars and a right angle (`sight right`); a vertical pair of known height next to a level bar; the horizon (`sight horizon`); or `--tilt D --tilt-sigma S` on the view. `sight next` ranks them")
+        }
+        return
+    }
+    let loose: Vec<str> = []
+    for v in 0..fit.c.nv() {
+        if tilt_err[v] > 5.0 {
+            loose.push("\"${fit.c.views[v]}\" (${sight.fmt.fixed(cams[v].tilt_from_nadir_deg(), 0)} +- ${sight.fmt.fixed(tilt_err[v], 0)} deg)")
+        }
+    }
+    if !loose.is_empty() && fit.c.has_up() {
+        warnings.push("TILT NOT FIXED: view ${std.text.join(loose, ", ")}. Long-lens views from two directions leave the tilt open, and every height and length along a view with it. Add a view from a third direction, a vertical pair of known rise, a known rectangle (`sight rect`), or `--tilt 0 --tilt-sigma 2` on a straight-down frame")
+    }
+}
+
+/// The first level with a stated height that holds point `r`.
+fn stated_level(fit: Fit, r: u64) -> Option<u64> {
+    for i in 0..fit.c.levels.len() {
+        if fit.c.levels[i].refs.contains(r) && fit.c.levels[i].z.is_some() { return .Some(i) }
+    }
+    .None
+}
+
+fn right_angled(fit: Fit, a: u64, b: u64) -> bool {
+    for i in 0..fit.c.angles.len() {
+        let t = fit.c.angles[i]
+        let has_a = t[0] == a || t[1] == a || t[2] == a
+        let has_b = t[0] == b || t[1] == b || t[2] == b
+        if has_a && has_b { return true }
+    }
+    false
+}
+
+/// A bar seen in one view only and lying along it magnifies any height difference of its ends.
+fn bar_along_view_warning(fit: Fit, cams: [sight.geom.Camera], i: u64, mut warnings: Vec<str>) {
+    let a = fit.c.bars[i].a
+    let b = fit.c.bars[i].b
+    let only: Vec<u64> = []
+    for v in 0..fit.c.nv() {
+        if fit.c.seen[v].contains(a) || fit.c.seen[v].contains(b) { only.push(v) }
+    }
+    if only.len() != 1 || !fit.c.seen[only[0]].contains(a) || !fit.c.seen[only[0]].contains(b) { return }
+    if stated_level(fit, a) is .Some(x) {
+        if stated_level(fit, b) is .Some(y) {
+            if x != y { return }
+        }
+    }
+    if right_angled(fit, a, b) { return }
+    let fwd = sight.geom.row(cams[only[0]].r, 2)
+    let fh = fwd[0].hypot(fwd[1])
+    let pa = fit.at(a)
+    let pb = fit.at(b)
+    let plan = (pb[0] - pa[0]).hypot(pb[1] - pa[1])
+    if fh < 1e-6 || plan < 1e-6 { return }
+    let along = (((pb[0] - pa[0]) * fwd[0] + (pb[1] - pa[1]) * fwd[1]) / (plan * fh)).abs()
+    let per_m = fh / std.f64.max(fwd[2].abs(), 0.05) * along
+    if per_m > 0.4 {
+        warnings.push("BAR ALONG THE VIEW: bar \"${fit.c.bars[i].name}\" is in view \"${fit.c.views[only[0]]}\" alone and runs along it: every 0.1 m its ends differ in height changes it by ${sight.fmt.fixed(per_m * 0.1, 2)} m (${sight.fmt.fixed(per_m * 10.0 / fit.c.bars[i].l, 1)}%), and every length scaled from it. Pick both ends at one height (tyres on the ground, both ends of a roof), put each end in a level group with its z, or take the scale from an object across the view")
+    }
+}
+
+fn bar_warnings(fit: Fit, cams: [sight.geom.Camera], mut warnings: Vec<str>) {
+    for i in 0..fit.c.bars.len() { bar_along_view_warning(fit, cams, i, mut warnings) }
+    for i in 0..fit.c.bars.len() {
+        let fitted = span(fit, fit.c.bars[i].a, fit.c.bars[i].b)
+        if (fitted - fit.c.bars[i].l).abs() > 3.0 * fit.c.bars[i].sigma {
+            warnings.push("bar \"${fit.c.bars[i].name}\" is ${sight.fmt.display(fit.c.bars[i].l)} m but the fit makes it ${sight.fmt.fixed(fitted, 2)} m: the scale objects disagree, or this one is not what it was taken for")
+        }
+    }
+}
+
+/// The scale and rectangle rows that miss by more than three sigmas.
+fn scale_witnesses(fit: Fit) -> Vec<sight.json.Value> {
+    let out: Vec<sight.json.Value> = []
+    for i in 0..std.num.min(fit.rows.len(), fit.labels.len()) {
+        let class = fit.labels[i].class
+        if !((class == .Scale || class == .Rect) && fit.rows[i].res.abs() > 3.0) { continue }
+        let m = sight.json.Map.new()
+        m.put("source", fit.labels[i].item)
+        m.put("residualSigma", fit.rows[i].res)
+        out.push(.Object(move m))
+    }
+    out
+}
+
+/// What one measure came to, kept for the lens scan and the final checks.
+struct Value {
+    label: str,
+    value: f64,
+    local_error: f64,
+    unit: str,
+}
+
+struct Measured {
+    entries: Vec<sight.json.Value>,
+    values: Vec<Value>,
+    states: std.OrderedMap<str, sight.scene.MeasureState>,
+}
+
+fn error_key(unit: str) -> str { if unit == "deg" { "errorDeg" } else { "errorM" } }
+
+fn history_of(prev: Option<sight.scene.State>, label: str) -> Vec<[f64; 3]> {
+    let .Some(s) = prev else { return [] }
+    let .Some(old) = s.measures.get_view(label.clone()) else { return [] }
+    old.history.clone()
+}
+
+/// What the previous solve said about `label`, when it differs.
+fn changed_from(prev: Option<sight.scene.State>, label: str, value: f64, err: f64) -> Option<str> {
+    let .Some(s) = prev else { return .None }
+    let .Some(old) = s.measures.get_view(label.clone()) else { return .None }
+    if (value - old.value).abs() > 1e-4 || (err - old.error_m).abs() > 1e-4 {
+        return .Some("${sight.fmt.fixed(old.value, 3)} +- ${sight.fmt.fixed(old.error_m, 3)}")
+    }
+    .None
+}
+
+fn needs_size_check(kind: str) -> bool {
+    kind == "distance" || kind == "diameter" || kind == "rise" || kind == "height" || kind == "length"
+}
+
+fn measure_one(
+    fit: Fit,
+    m: sight.scene.MeasureSpec,
+    prev: Option<sight.scene.State>,
+    solves: u64,
+    mut out: Measured,
+) fails { sight.Error } {
+    let quantity = fit.quantity(m)?
+    let unit = quantity.unit()
+    let value = quantity.value(fit.p)
+    let gradient: Option<Vec<f64>> = (try quantity.gradient(fit.p)).ok()
+    let err = std.f64.NAN
+    let share: Vec<Share> = []
+    if gradient is .Some(g) {
+        if fit.scov is .Some(cov) { err = (fit.vf * cov.quad_form(g)).sqrt() * quantity.widening() }
+        share = fit.dominant_gradient(g, 3)
+    }
+    let label = m.label()
+    let o = sight.json.Map.new()
+    o.put("name", label)
+    o.set("value", r3(value))
+    o.put("unit", unit)
+    o.put(error_key(unit), err)
+    if !share.is_empty() {
+        o.put("limitedBy", "${share[0].class}: ${share[0].item} (${sight.fmt.fixed(share[0].share * 100.0, 0)}%)")
+    }
+    if unit == "m" && needs_size_check(m.kind) && !(err <= 2.0 * value.abs()) {
+        o.set("value", .Null)
+        o.put("cannotTell", "the fit puts it at ${sight.fmt.fixed(value, 3)} +- ${sight.fmt.fixed(err, 3)} m, an error over twice the size: this is a diagnostic, not a measurement. Follow limitedBy and next")
+    }
+    if m.truth is .Some(t) {
+        o.put("truth", t)
+        o.set("miss", r3(value - t))
+    }
+    let history = history_of(prev, label)
+    if changed_from(prev, label, value, err) is .Some(was) { o.put("was", was) }
+    let fresh = true
+    if !history.is_empty() {
+        let last = history[history.len() - 1]
+        fresh = (last[1] - value).abs() > 1e-6 || (last[2] - err).abs() > 1e-6
+    }
+    if fresh { history.push([solves.to_f64(), value, err]) }
+    out.states.insert(label.clone(), sight.scene.MeasureState { value, error_m: err, history: move history })
+    out.values.push(Value { label: move label, value, local_error: err, unit })
+    out.entries.push(.Object(move o))
+}
+
+/// The same scene solved with the one view's lens held at another width.
+struct Scan {
+    fov: f64,
+    chi2: f64,
+    values: Vec<f64>,
+}
+
+fn scan_lens(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    name: str,
+    fov: f64,
+) -> Option<Scan> needs { sight.Par } {
+    if fov > 130.0 { return .None }
+    let alt = sc.clone()
+    alt.state = .None
+    let .Some(spec) = sc.views.get_cloned(name.clone()) else { return .None }
+    let held = spec.clone()
+    held.fov_deg = .Some(fov)
+    held.fov_sigma_deg = .Some(fov * 0.005)
+    held.range_m = .None
+    alt.views.insert(name.clone(), move held)
+    let solved = (try fit(alt, sizes, priors, true, .None)).ok()
+    let .Some(other) = solved else { return .None }
+    let values: Vec<f64> = []
+    for i in 0..sc.measures.len() { values.push(value_or_nan(other, sc.measures[i])) }
+    .Some(Scan { fov, chi2: other.chi2, values: move values })
+}
+
+fn value_or_nan(fit: Fit, m: sight.scene.MeasureSpec) -> f64 {
+    let found = (try fit.quantity(m)).ok()
+    let .Some(q) = found else { return std.f64.NAN }
+    q.value(fit.p)
+}
+
+fn scan_weight(fit: Fit, chi2: f64) -> f64 { (-(std.f64.max(chi2 - fit.chi2, 0.0)) / (2.0 * fit.vf)).exp() }
+
+struct Spread {
+    label: str,
+    lo: f64,
+    hi: f64,
+}
+
+/// Widens each error by how far the measure moves over the lenses the picks allow.
+fn widen_by_lens(fit: Fit, rows: [Scan], near: [u64], mut measured: Measured) -> Option<Spread> {
+    let widest: Option<Spread> = .None
+    for i in 0..measured.values.len() {
+        let label = measured.values[i].label.clone()
+        let value = measured.values[i].value
+        let unit = measured.values[i].unit.clone()
+        let sw = 1.0
+        let s2 = 0.0
+        for r in 0..rows.len() {
+            let w = scan_weight(fit, rows[r].chi2)
+            if rows[r].values[i].is_finite() {
+                sw += w
+                let d = rows[r].values[i] - value
+                s2 += w * (d * d)
+            }
+        }
+        let spread = (s2 / sw).sqrt()
+        let key = error_key(unit)
+        let cur = number_at(measured.entries[i], key)
+        if spread.is_finite() && spread > cur && cur > 0.0 {
+            measured.entries[i].put(key, spread)
+            measured.entries[i].put("limitedBy", "lens: the picks fit a range of lens widths (see lensScan)")
+            if measured.states.get_view(label.clone()) is .Some(s) {
+                let history = s.history.clone()
+                if !history.is_empty() { history[history.len() - 1][2] = spread }
+                let next = sight.scene.MeasureState { value: s.value, error_m: spread, history: move history }
+                measured.states.insert(label.clone(), move next)
+            }
+        }
+        if unit != "m" { continue }
+        let lo = value
+        let hi = value
+        for n in 0..near.len() {
+            lo = std.f64.min(lo, rows[near[n]].values[i])
+            hi = std.f64.max(hi, rows[near[n]].values[i])
+        }
+        let wider = match widest { .Some(w) => hi - lo > w.hi - w.lo, .None => true }
+        if (hi - lo) / std.f64.max(value.abs(), 1e-6) > 0.1 && hi - lo > 0.5 && wider {
+            widest = .Some(Spread { label: move label, lo, hi })
+        }
+    }
+    widest
+}
+
+/// The number at `key`, NaN when it is null or missing.
+fn number_at(v: sight.json.Value, key: str) -> f64 {
+    let .Some(found) = v.get(key) else { return std.f64.NAN }
+    found.as_f64().unwrap_or(std.f64.NAN)
+}
+
+struct ScanRow {
+    at: f64,
+    entry: sight.json.Value,
+}
+
+fn scan_row(fov: f64, chi2: f64, values: [f64], best: bool) -> ScanRow {
+    let list: Vec<sight.json.Value> = []
+    for i in 0..values.len() { list.push(r3(values[i])) }
+    let m = sight.json.Map.new()
+    m.set("hfovDeg", r3(fov))
+    m.set("chi2", r3(chi2))
+    m.set("values", .Array(move list))
+    if best { m.put("best", true) }
+    let entry: sight.json.Value = .Object(move m)
+    let at = number_at(entry, "hfovDeg")
+    ScanRow { at: if at.is_nan() { 0.0 } else { at }, entry: move entry }
+}
+
+/// For one view with no stated lens: what the measures do across the lens widths.
+fn lens_scan(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    fit: Fit,
+    cam: sight.geom.Camera,
+    mut measured: Measured,
+    mut warnings: Vec<str>,
+) -> sight.json.Value needs { sight.Par } {
+    let name = fit.c.views[0].clone()
+    let fov0 = cam.hfov_deg(fit.c.sizes[0][0])
+    let ks: [f64; 6] = [0.5, 0.63, 0.8, 1.25, 1.6, 2.0]
+    let found = sight.scheduler.map(6, |i| scan_lens(sc, sizes, priors, name, fov0 * ks[i]))
+    let rows: Vec<Scan> = []
+    for i in 0..found.len() {
+        if found[i] is .Some(s) { rows.push(s.clone()) }
+    }
+    let near: Vec<u64> = []
+    for r in 0..rows.len() {
+        if scan_weight(fit, rows[r].chi2) > (-1.35f64).exp() { near.push(r) }
+    }
+    if widen_by_lens(fit, rows, near, mut measured) is .Some(w) {
+        let lo_fov = std.f64.INFINITY
+        let hi_fov = 0.0
+        for n in 0..near.len() {
+            lo_fov = std.f64.min(lo_fov, rows[near[n]].fov)
+            hi_fov = std.f64.max(hi_fov, rows[near[n]].fov)
+        }
+        lo_fov = std.f64.min(lo_fov, fov0)
+        hi_fov = std.f64.max(hi_fov, fov0)
+        warnings.push("LENS NOT FIXED: the picks agree about as well with a lens ${sight.fmt.fixed(lo_fov, 0)} to ${sight.fmt.fixed(hi_fov, 0)} degrees wide, and \"${w.label}\" runs ${sight.fmt.fixed(w.lo, 1)} to ${sight.fmt.fixed(w.hi, 1)} m between them (the error covers it). Fix the lens: `--fov D` on the view when the camera is known; the horizon plus a level circle seen whole; the horizon plus a large rectangle with both sides as bars; or a second view")
+    }
+    let all: Vec<ScanRow> = []
+    for r in 0..rows.len() { all.push(scan_row(rows[r].fov, rows[r].chi2, rows[r].values, false)) }
+    let ours: Vec<f64> = []
+    for i in 0..measured.values.len() { ours.push(measured.values[i].value) }
+    all.push(scan_row(fov0, fit.chi2, ours, true))
+    all.sort_by(|a, b| sight.linalg.total_order(a.at, b.at))
+    let out: Vec<sight.json.Value> = []
+    for i in 0..all.len() { out.push(all[i].entry.clone()) }
+    .Array(move out)
+}
+
+/// Withholds every value the covariance does not support and says which may be trusted to an inch.
+fn settle_measures(
+    fit: Fit,
+    runaway: bool,
+    mut measured: Measured,
+    mut assessment: sight.reliability.Assessment,
+    mut warnings: Vec<str>,
+) {
+    let reference = 0.0
+    for i in 0..fit.c.bars.len() { reference = std.f64.max(reference, fit.c.bars[i].l) }
+    for i in 0..fit.c.rects.len() {
+        reference = std.f64.max(reference, std.f64.max(fit.c.rects[i].w, fit.c.rects[i].h))
+    }
+    let rank_verified = fit.verified_rank()
+    for i in 0..measured.values.len() {
+        let label = measured.values[i].label.clone()
+        let value = measured.values[i].value
+        let unit = measured.values[i].unit.clone()
+        let key = error_key(unit)
+        let sigma = number_at(measured.entries[i], key)
+        let valid = resolved(value, measured.values[i].local_error, sigma)
+        if !valid || (runaway && !rank_verified) {
+            measured.entries[i].set("value", .Null)
+            measured.entries[i].set(key, .Null)
+            measured.entries[i].put("cannotTell", "unresolved covariance or camera gauge: add independent scale and lens controls")
+            let _ = measured.states.remove(label.clone())
+        }
+        let extreme = unit == "m" && value.is_finite() && sight.reliability.extreme_span(value, reference)
+        if extreme {
+            assessment.review("extremeScaleRatio")
+            warnings.push("$label is over 10,000 times the largest reference dimension. Check units, depth and camera geometry.")
+        }
+        let number = false
+        let empty = true
+        if measured.entries[i].get("value") is .Some(v) {
+            number = v.is_number()
+            empty = v.is_null()
+        }
+        if empty { assessment.block("unresolvedMeasurement") }
+        measured.entries[i].put("subInchReady", !extreme && valid && unit == "m" && number && sigma < 0.025)
+    }
+}
+
+fn view_entry(fit: Fit, cam: sight.geom.Camera, v: u64, tilt_err: f64) -> sight.json.Value {
+    let count: u64 = 0
+    let squares: f64 = -0.0
+    for i in 0..fit.c.obs.len() {
+        let o = fit.c.obs[i]
+        if o.v != v { continue }
+        let (q, _) = cam.project(fit.at(o.r))
+        let d = sight.geom.dist2(q, o.q)
+        squares += d * d
+        count += 1
+    }
+    let up = fit.c.has_up()
+    let m = sight.json.Map.new()
+    m.put("name", fit.c.views[v])
+    m.put("points", count)
+    m.set("rmsPx", r3((squares / std.num.max(count, 1).to_f64()).sqrt()))
+    m.set("tiltDeg", if up { r3(cam.tilt_from_nadir_deg()) } else { .Null })
+    m.set("tiltErrorDeg", if up { r3(tilt_err) } else { .Null })
+    m.set("azimuthDeg", r3(cam.look_azimuth_deg()))
+    m.set("rangeM", r3(solved_range(fit, cam)))
+    m.set("hfovDeg", r3(cam.hfov_deg(fit.c.sizes[v][0])))
+    .Object(move m)
+}
+
+fn triple(x: [f64; 3]) -> sight.json.Value {
+    let items: Vec<sight.json.Value> = [r3(x[0]), r3(x[1]), r3(x[2])]
+    .Array(move items)
+}
+
+fn point_errors(fit: Fit, r: u64) -> sight.json.Value {
+    let at = fit.prob.xo + 3 * r
+    triple([fit.parameter_error(at), fit.parameter_error(at + 1), fit.parameter_error(at + 2)])
+}
+
+/// Where point `r` would be seen in every view that has it in front.
+fn backprojections(fit: Fit, cams: [sight.geom.Camera], r: u64) -> sight.json.Value {
+    let pt = fit.at(r)
+    let m = sight.json.Map.new()
+    for v in 0..fit.c.nv() {
+        let (q, depth) = cams[v].project(pt)
+        if depth > 0.0 && q[0].is_finite() && q[1].is_finite() {
+            let pair: Vec<sight.json.Value> = [r3(q[0]), r3(q[1])]
+            m.set(fit.c.views[v], .Array(move pair))
+        }
+    }
+    .Object(move m)
+}
+
+fn put_occluded(fit: Fit, cams: [sight.geom.Camera], mut out: sight.json.Map) {
+    if fit.c.unpicked.is_empty() { return }
+    let projected = sight.json.Map.new()
+    let occluded = sight.json.Map.new()
+    for r in 0..fit.c.n() {
+        if !fit.c.unpicked.contains(r) { continue }
+        let bp = backprojections(fit, cams, r)
+        let entry = sight.json.Map.new()
+        entry.set("xyz", triple(fit.at(r)))
+        entry.set("errorM", point_errors(fit, r))
+        entry.set("backprojections", bp.clone())
+        projected.set(fit.c.refs[r], move bp)
+        occluded.set(fit.c.refs[r], .Object(move entry))
+    }
+    out.set("backprojections", .Object(move projected))
+    out.set("occluded", .Object(move occluded))
+}
+
+fn put_points_and_bars(fit: Fit, cams: [sight.geom.Camera], mut out: sight.json.Map) {
+    let centres: std.Map<u64, bool> = std.Map.new()
+    for i in 0..fit.c.circles.len() { centres.insert(fit.c.circles[i].r, true) }
+    let points = sight.json.Map.new()
+    for r in 0..fit.c.n() {
+        if centres.contains(r) { continue }
+        let entry = sight.json.Map.new()
+        entry.set("xyz", triple(fit.at(r)))
+        entry.set("errorM", point_errors(fit, r))
+        if fit.c.unpicked.contains(r) {
+            entry.put("occluded", true)
+            entry.set("backprojections", backprojections(fit, cams, r))
+        }
+        points.set(fit.c.refs[r], .Object(move entry))
+    }
+    out.set("points", .Object(move points))
+    let bars: Vec<sight.json.Value> = []
+    for i in 0..fit.c.bars.len() {
+        let m = sight.json.Map.new()
+        m.put("name", fit.c.bars[i].name)
+        m.put("known", fit.c.bars[i].l)
+        m.set("fitted", r3(span(fit, fit.c.bars[i].a, fit.c.bars[i].b)))
+        m.put("source", fit.c.bars[i].source)
+        bars.push(.Object(move m))
+    }
+    out.set("bars", .Array(move bars))
+}
+
+fn put_circles(fit: Fit, mut out: sight.json.Map) {
+    if fit.c.circles.is_empty() { return }
+    let list: Vec<sight.json.Value> = []
+    for i in 0..fit.c.circles.len() {
+        let widening = 1.0
+        if fit.c.circles[i].diameter.is_none() {
+            let arc = 0.0
+            for k in 0..fit.c.circles[i].rims.len() { arc = std.f64.max(arc, fit.c.circles[i].rims[k].arc) }
+            widening = sight.geom.arc_widening(arc)
+        }
+        let at = fit.prob.ro + i
+        let m = sight.json.Map.new()
+        m.put("name", fit.c.circles[i].name)
+        m.put("orientation", if fit.c.circles[i].vertical { "vertical" } else { "level" })
+        m.set("diameterM", r3(2.0 * fit.p[at]))
+        m.set("errorM", r3(2.0 * fit.parameter_error(at) * widening))
+        list.push(.Object(move m))
+    }
+    out.set("circles", .Array(move list))
+}
+
+fn put_sun(fit: Fit, mut out: sight.json.Map) {
+    if fit.c.shadows.is_empty() { return }
+    let suno = fit.prob.suno
+    let sun = sight.json.Map.new()
+    for g in 0..fit.c.sun_groups.len() {
+        let sv = sight.problem.sun_vec(fit.p[suno + 2 * g], fit.p[suno + 2 * g + 1])
+        let az_deg = (sv[1].atan2(sv[0]) * sight.geom.RAD + 360.0) % 360.0
+        let el_deg = bounded(sv[2], -1.0, 1.0).asin() * sight.geom.RAD
+        let az_err = fit.parameter_error(suno + 2 * g) * sight.geom.RAD
+        let el_err = fit.parameter_error(suno + 2 * g + 1) * sight.geom.RAD
+        let shadows: Vec<sight.json.Value> = []
+        for i in 0..fit.c.shadows.len() {
+            let sh = fit.c.shadows[i].clone()
+            if sh.group != g { continue }
+            let dh = sight.geom.unit(sight.geom.sub(fit.at(sh.top), fit.at(sh.tip)))
+            let angle = bounded(sight.geom.dot(dh, sv), -1.0, 1.0).acos() * sight.geom.RAD
+            let m = sight.json.Map.new()
+            m.put("top", fit.c.refs[sh.top])
+            m.put("tip", fit.c.refs[sh.tip])
+            m.put("view", fit.c.views[sh.view])
+            m.set("angleErrDeg", r3(angle))
+            shadows.push(.Object(move m))
+        }
+        let m = sight.json.Map.new()
+        m.set("azimuthDeg", r3(az_deg))
+        m.set("elevationDeg", r3(el_deg))
+        m.set("elevationErrorDeg", r3(el_err))
+        m.set("azimuthErrorDeg", r3(az_err))
+        m.set("shadows", .Array(move shadows))
+        sun.set(fit.c.sun_groups[g], .Object(move m))
+    }
+    out.set("sun", .Object(move sun))
+}
+
+/// The apex height, sag and radius of a fitted profile over `[lo, hi]` along it.
+struct Profile {
+    apex: f64,
+    sag: f64,
+    radius: f64,
+}
+
+fn parabola_profile(p0: f64, p1: f64, p2: f64, lo: f64, hi: f64) -> Profile {
+    let span_m = std.f64.max(hi - lo, 0.0)
+    let u_mid = 0.5 * (lo + hi)
+    let z_ends = 0.5 * (parabola_z(p0, p1, p2, lo) + parabola_z(p0, p1, p2, hi))
+    let apex = parabola_z(p0, p1, p2, u_mid)
+    if p2.abs() > 1e-9 {
+        let uv = -p1 / (2.0 * p2)
+        if uv >= lo - span_m && uv <= hi + span_m { apex = parabola_z(p0, p1, p2, uv) }
+    }
+    let radius = if p2.abs() > 1e-9 { 1.0 / (2.0 * p2.abs()) } else { std.f64.NAN }
+    Profile { apex, sag: (apex - z_ends).abs(), radius }
+}
+
+fn parabola_z(p0: f64, p1: f64, p2: f64, u: f64) -> f64 { p0 + p1 * u + p2 * u * u }
+
+fn arc_z(p0: f64, p1: f64, rad: f64, sign: f64, u: f64) -> f64 {
+    let d = u - p0
+    p1 + sign * std.f64.max(rad * rad - d * d, 0.0).sqrt()
+}
+
+fn circle_profile(p0: f64, p1: f64, p2: f64, mean_z: f64, lo: f64, hi: f64) -> Profile {
+    let rad = p2.abs()
+    let sign = if mean_z >= p1 { 1.0 } else { -1.0 }
+    let apex = p1 + sign * rad
+    let z_ends = 0.5 * (arc_z(p0, p1, rad, sign, lo) + arc_z(p0, p1, rad, sign, hi))
+    Profile { apex, sag: (apex - z_ends).abs(), radius: rad }
+}
+
+fn catenary_z(p0: f64, p1: f64, p2: f64, u: f64) -> f64 {
+    let (rise, _, _) = sight.problem.catenary_term(p2, u - p0)
+    p1 + rise
+}
+
+fn catenary_profile(p0: f64, p1: f64, p2: f64, lo: f64, hi: f64) -> Profile {
+    let z_ends = 0.5 * (catenary_z(p0, p1, p2, lo) + catenary_z(p0, p1, p2, hi))
+    let radius = if p2.abs() > 1e-9 { 1.0 / p2.abs() } else { std.f64.NAN }
+    Profile { apex: p1, sag: (p1 - z_ends).abs(), radius }
+}
+
+fn curve_entry(fit: Fit, ci: u64, datum_z: f64) -> sight.json.Value {
+    let (orig, tang, side, offset) = fit.prob.curve_plane_basis(fit.c, fit.p, ci)
+    let at = fit.prob.curve_profile_off(fit.c, ci)
+    let p0 = fit.p[at]
+    let p1 = fit.p[at + 1]
+    let p2 = fit.p[at + 2]
+    let kind = fit.c.curves[ci].kind
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let sum_z = 0.0
+    let ss = 0.0
+    let count = fit.c.curves[ci].refs.len()
+    for i in 0..count {
+        let pt = fit.at(fit.c.curves[ci].refs[i])
+        let ex = pt[0] - orig[0]
+        let ey = pt[1] - orig[1]
+        let u = tang[0] * ex + tang[1] * ey
+        let v = side[0] * ex + side[1] * ey
+        lo = std.f64.min(lo, u)
+        hi = std.f64.max(hi, u)
+        sum_z += pt[2]
+        let pe = match kind {
+            .Parabola => pt[2] - parabola_z(p0, p1, p2, u),
+            .Circle => (u - p0).hypot(pt[2] - p1) - p2,
+            .Catenary => pt[2] - catenary_z(p0, p1, p2, u),
+        }
+        let out_of_plane = v - offset
+        ss += out_of_plane * out_of_plane + pe * pe
+    }
+    let n = std.num.max(count, 1).to_f64()
+    let profile = match kind {
+        .Parabola => parabola_profile(p0, p1, p2, lo, hi),
+        .Circle => circle_profile(p0, p1, p2, sum_z / n, lo, hi),
+        .Catenary => catenary_profile(p0, p1, p2, lo, hi),
+    }
+    let m = sight.json.Map.new()
+    m.put("name", fit.c.curves[ci].name)
+    m.put("kind", kind.as_str())
+    m.set("spanM", r3(std.f64.max(hi - lo, 0.0)))
+    m.set("sagM", r3(profile.sag))
+    m.set("apexZ", r3(profile.apex - datum_z))
+    m.set("radiusM", r3(profile.radius))
+    m.set("rmsM", r3((ss / n).sqrt()))
+    .Object(move m)
+}
+
+fn put_curves(fit: Fit, mut out: sight.json.Map) {
+    if fit.c.curves.is_empty() { return }
+    let datum_z = if fit.c.abs_z { 0.0 } else { fit.at(fit.c.datum_ref)[2] }
+    let list: Vec<sight.json.Value> = []
+    for ci in 0..fit.c.curves.len() { list.push(curve_entry(fit, ci, datum_z)) }
+    out.set("curves", .Array(move list))
+}
+
+fn bay_entry(fit: Fit, bi: u64) -> sight.json.Value {
+    let bo = fit.prob.bayo + 6 * bi
+    let orig: [f64; 3] = [fit.p[bo], fit.p[bo + 1], fit.p[bo + 2]]
+    let dir = sight.problem.sun_vec(fit.p[bo + 3], fit.p[bo + 4])
+    let pitch = fit.p[bo + 5]
+    let pitch_err = fit.parameter_error(bo + 5)
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for i in 0..fit.c.bays[bi].indices.len() {
+        lo = std.f64.min(lo, fit.c.bays[bi].indices[i])
+        hi = std.f64.max(hi, fit.c.bays[bi].indices[i])
+    }
+    let count = fit.c.bays[bi].refs.len()
+    let ss: f64 = -0.0
+    for i in 0..std.num.min(count, fit.c.bays[bi].indices.len()) {
+        let ik = fit.c.bays[bi].indices[i]
+        let d = sight.geom.sub(fit.at(fit.c.bays[bi].refs[i]), sight.geom.add(orig, dir, ik * pitch))
+        ss += sight.geom.dot(d, d)
+    }
+    let m = sight.json.Map.new()
+    m.put("name", fit.c.bays[bi].name)
+    m.set("pitchM", r3(pitch))
+    m.set("pitchErrorM", r3(pitch_err))
+    m.set("totalSpanM", r3(pitch.abs() * (hi - lo)))
+    m.put("count", count)
+    m.set("rmsM", r3((ss / std.num.max(count, 1).to_f64()).sqrt()))
+    .Object(move m)
+}
+
+fn put_bays(fit: Fit, mut out: sight.json.Map) {
+    if fit.c.bays.is_empty() { return }
+    let list: Vec<sight.json.Value> = []
+    for bi in 0..fit.c.bays.len() { list.push(bay_entry(fit, bi)) }
+    out.set("bays", .Array(move list))
+}
+
+fn cylinder_entry(fit: Fit, cams: [sight.geom.Camera], cyi: u64) -> sight.json.Value {
+    let centre = fit.prob.cyl_center_xy(fit.p, cyi)
+    let cx = centre[0]
+    let cy = centre[1]
+    let ri = fit.prob.cyl_rad_idx[cyi]
+    let rad = fit.p[ri]
+    let diam_err = 2.0 * fit.parameter_error(ri)
+    let ss_px = 0.0
+    let n_px: u64 = 0
+    let ranges = sight.json.Map.new()
+    for li in 0..fit.c.cylinders[cyi].limbs.len() {
+        let limb = fit.c.cylinders[cyi].limbs[li]
+        let es = sight.problem.eval_cylinder_limb(cams[limb.v], cx, cy, rad, limb, fit.prob.cyl_limb_flip[cyi][li], 1.0)
+        for k in 0..4 {
+            ss_px += es[k] * es[k]
+            n_px += 1
+        }
+        let eye = cams[limb.v].center()
+        ranges.set(fit.c.views[limb.v], r3((cx - eye[0]).hypot(cy - eye[1])))
+    }
+    let m = sight.json.Map.new()
+    m.put("name", fit.c.cylinders[cyi].name)
+    m.set("cx", r3(cx))
+    m.set("cy", r3(cy))
+    m.set("diameterM", r3(2.0 * rad))
+    m.set("errorM", r3(diam_err))
+    m.set("rmsPx", r3((ss_px / std.num.max(n_px, 1).to_f64()).sqrt()))
+    m.set("rangeM", .Object(move ranges))
+    .Object(move m)
+}
+
+fn put_cylinders(fit: Fit, cams: [sight.geom.Camera], mut out: sight.json.Map) {
+    if fit.c.cylinders.is_empty() { return }
+    let list: Vec<sight.json.Value> = []
+    for cyi in 0..fit.c.cylinders.len() { list.push(cylinder_entry(fit, cams, cyi)) }
+    out.set("cylinders", .Array(move list))
+}
+
+fn set_aside_warning(gone: Rejection) -> str {
+    "set aside the map position of \"${gone.point}\": the rest disagree with it (chi-squared drops ${sight.fmt.fixed(gone.drop, 0)} without it). It is probably matched to a look-alike corner, or the corner moved: zoom on it in the frame and on the map, fix its match, or give \"reject\": false to keep it"
+}
+
+/// The report together with the fit it came from, so that explaining it repeats nothing.
+pub fn report_with_fit(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    issues: [str],
+    full: bool,
+) -> Reported needs { sight.Par } fails { sight.Error } {
+    let screened = fit_rejecting(sc, sizes, priors, sc.state)?
+    let fit: view Fit = screened.fit
+    let nv = fit.c.nv()
+    let warnings: Vec<str> = []
+    for i in 0..issues.len() { warnings.push(issues[i].clone()) }
+    for i in 0..fit.notes.len() { warnings.push(fit.notes[i].clone()) }
+    for i in 0..screened.gone.len() { warnings.push(set_aside_warning(screened.gone[i])) }
+    if fit.dof <= 0 {
+        warnings.push("no redundancy (as many unknowns as readings): nothing checks the picks; errors come from the stated sigmas alone. Add points seen in more views, or more constraints")
+    }
+    if fit.scov.is_none() {
+        warnings.push("the fit is not held in every direction (a camera, a point or a group has nothing fixing it): no errors could be worked out")
+    }
+    let diagnostics = fit.geometry_diagnostics()
+    for i in 0..diagnostics.warnings.len() { warnings.push(diagnostics.warnings[i].clone()) }
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..nv { cams.push(fit.cam(v)) }
+    let worst = residual_warnings(fit, cams, mut warnings)
+    if fit.vf > 4.0 {
+        warnings.push("the picks and constraints disagree by ${sight.fmt.fixed(fit.vf.sqrt(), 1)} times their stated sigmas; every error is widened by that. Look at the largest residuals first")
+    }
+    let runaway = runaway_warnings(fit, cams, mut warnings)
+    right_angle_warnings(fit, mut warnings)
+    shape_of_answer_warnings(fit, cams, mut warnings)
+    let tilt_err: Vec<f64> = []
+    for v in 0..nv { tilt_err.push(fit.tilt_error(v)) }
+    tilt_warnings(fit, cams, tilt_err, mut warnings)
+    bar_warnings(fit, cams, mut warnings)
+    let witnesses = scale_witnesses(fit)
+    if !witnesses.is_empty() {
+        warnings.push("INCONSISTENT SCALE: inspect scaleResiduals and verify the object identity and dimensions independently")
+    }
+    if fit.catalog_only() {
+        warnings.push("UNVERIFIED OBJECT SCALE: catalog dimensions alone fix the scale. Pixels alone cannot detect a misidentified object. Supply an independent anchor")
+    }
+    let assessment = sight.reliability.Assessment.fit(fit, runaway, !witnesses.is_empty())
+    let solves: u64 = 1
+    if sc.state is .Some(s) { solves = s.solves + 1 }
+    let measured = Measured { entries: [], values: [], states: std.OrderedMap.new() }
+    for i in 0..sc.measures.len() { measure_one(fit, sc.measures[i], sc.state, solves, mut measured)? }
+    let scan: sight.json.Value = .Null
+    if nv == 1 && fit.c.specs[0].fov_deg.is_none() && !sc.measures.is_empty() {
+        scan = lens_scan(sc, sizes, priors, fit, cams[0], mut measured, mut warnings)
+    }
+    settle_measures(fit, runaway, mut measured, mut assessment, mut warnings)
+    if !warnings.is_empty() { assessment.review("warnings") }
+    if assessment.blocked() {
+        for i in 0..measured.entries.len() { measured.entries[i].put("subInchReady", false) }
+    }
+    let views: Vec<sight.json.Value> = []
+    for v in 0..nv { views.push(view_entry(fit, cams[v], v, tilt_err[v])) }
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.set("reliability", assessment.json())
+    out.put("solve", solves)
+    out.set("ms", r3(fit.ms))
+    out.set("measures", .Array(measured.entries.clone()))
+    let summary = sight.json.Map.new()
+    summary.set("chi2", r3(fit.chi2))
+    summary.put("dof", fit.dof)
+    summary.set("varianceFactor", r3(fit.vf))
+    out.set("fit", .Object(move summary))
+    out.set("views", .Array(move views))
+    let top: Vec<sight.json.Value> = []
+    for i in 0..std.num.min(worst.len(), 3) {
+        let pair: Vec<sight.json.Value> = [.String(worst[i].1.clone()), r3(worst[i].0)]
+        top.push(.Array(move pair))
+    }
+    out.set("worstPx", .Array(move top))
+    out.set("scaleFusion", fit.scale_fusion_json())
+    out.set("scaleResiduals", .Array(move witnesses))
+    out.put("warnings", warnings)
+    if !diagnostics.rank.is_null() { out.set("diagnostics", diagnostics.rank.clone()) }
+    if !screened.gone.is_empty() {
+        let rejected: Vec<sight.json.Value> = []
+        for i in 0..screened.gone.len() {
+            let m = sight.json.Map.new()
+            m.put("point", screened.gone[i].point)
+            m.set("chi2Drop", r3(screened.gone[i].drop))
+            rejected.push(.Object(move m))
+        }
+        out.set("rejected", .Array(move rejected))
+    }
+    if !scan.is_null() { out.set("lensScan", move scan) }
+    put_occluded(fit, cams, mut out)
+    if full { put_points_and_bars(fit, cams, mut out) }
+    put_circles(fit, mut out)
+    put_sun(fit, mut out)
+    put_curves(fit, mut out)
+    put_bays(fit, mut out)
+    put_cylinders(fit, cams, mut out)
+    let state = state_of(fit)
+    state.solves = solves
+    state.measures = measured.states.clone()
+    if sc.state is .Some(s) { state.journal = s.journal.clone() }
+    let report = Report { json: .Object(move out), state: move state }
+    Reported { report: move report, fit: screened.fit.clone() }
+}

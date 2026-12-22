@@ -1,0 +1,39 @@
+/// The unit tests of `src/reliability.rs`.
+namespace sight.reliability
+
+priv fn assessed(text: str) -> sight.json.Value fails { sight.Error } {
+    Assessment.reconstruction(sight.json.parse(text)?).json()
+}
+
+priv fn string_at(v: sight.json.Value, path: str) -> str {
+    let .Some(found) = v.pointer(path) else { return "" }
+    let .Some(s) = found.as_str() else { return "" }
+    s.to_owned()
+}
+
+test "a large survey is different from a giant scale jump" {
+    assert extreme_span(2012911.075, 6.058)
+    assert !extreme_span(2012911.075, 1000.0)
+    assert !extreme_span(2012911.075, 0.0)
+}
+
+test "stable residuals do not verify a shared fixed lens" {
+    let fixed = r#"{"runtime":{"captureDiagnostics":{"fixedIntrinsicsAssumed":true,"views":[{"registered":true,"affine":{},"repeatedDescriptorFraction":0.0,"flags":[]}]}}}"#
+    let free = r#"{"runtime":{"captureDiagnostics":{"fixedIntrinsicsAssumed":false,"views":[{"registered":true,"affine":{},"repeatedDescriptorFraction":0.0,"flags":[]}]}}}"#
+    try {
+        let report = assessed(fixed)?
+        assert string_at(report, "/status") == "review"
+        assert string_at(report, "/cautions/0") == "verifyFixedIntrinsicsAcrossFrames"
+        assert string_at(assessed(free)?, "/status") == "conditional"
+    } catch { e => { assert e.message() == "" } }
+}
+
+test "periodic features surface even when registration succeeds" {
+    let text = r#"{"runtime":{"registered":12,"frames":12,"captureDiagnostics":{"views":[{"registered":true,"affine":{},"repeatedDescriptorFraction":0.9,"flags":["repeatedTexture"]}]}}}"#
+    try {
+        let report = assessed(text)?
+        assert string_at(report, "/status") == "review"
+        assert string_at(report, "/cautions/0") == "repeatedTexture"
+        assert string_at(report, "/cautions/1") == ""
+    } catch { e => { assert e.message() == "" } }
+}

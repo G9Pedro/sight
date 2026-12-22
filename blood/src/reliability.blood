@@ -1,0 +1,136 @@
+/// Separate successful command execution from the evidence behind its output.
+/// Codes are stable for automation. Warnings retain human-readable detail.
+namespace sight.reliability
+
+/// The reasons not to rely on a result, and the reasons to check it.
+@derive(Default)
+pub struct Assessment {
+    blockers: Vec<str>,
+    cautions: Vec<str>,
+}
+
+pub fn Assessment.new() -> Assessment { Assessment { blockers: [], cautions: [] } }
+
+pub fn Assessment.block(mut a: Assessment, code: str) { add_once(mut a.blockers, code) }
+
+pub fn Assessment.review(mut a: Assessment, code: str) { add_once(mut a.cautions, code) }
+
+pub fn Assessment.blocked(a: Assessment) -> bool { !a.blockers.is_empty() }
+
+fn add_once(mut codes: Vec<str>, code: str) {
+    for i in 0..codes.len() { if codes[i] == code { return } }
+    codes.push(code.clone())
+}
+
+/// `{"status","blockers","cautions","action"}`.
+pub fn Assessment.json(a: Assessment) -> sight.json.Value {
+    let (status, action) = if a.blocked() {
+        ("blocked", "Do not rely on this result. Resolve the blockers and refit.")
+    } else if !a.cautions.is_empty() {
+        ("review", "Check warnings and verify against independent observations.")
+    } else {
+        ("conditional", "Check the required tolerance and independently verify scale and calibration.")
+    }
+    let m = sight.json.Map.new()
+    m.put("status", status)
+    m.put("blockers", a.blockers)
+    m.put("cautions", a.cautions)
+    m.put("action", action)
+    .Object(move m)
+}
+
+/// What a solved fit says about itself; the caller adds what the report found.
+pub fn Assessment.fit(fit: sight.solve.Fit, runaway: bool, scale_conflict: bool) -> Assessment {
+    let check = Assessment.new()
+    if !fit.verified_rank() { check.block("unverifiedRank") }
+    if runaway { check.block("cameraRunaway") }
+    if fit.dof <= 0 { check.block("noRedundancy") }
+    if !fit.chi2.is_finite() || !fit.vf.is_finite() || fit.vf > 4.0 { check.block("inconsistentResiduals") }
+    if !fit.prob.loose.is_empty() || !fit.prob.orphans.is_empty() { check.block("unconstrainedPoints") }
+    if scale_conflict { check.block("scaleConflict") }
+    if fit.catalog_only() { check.block("unverifiedObjectScale") }
+    check
+}
+
+/// What an automatic reconstruction result says about itself.
+pub fn Assessment.reconstruction(result: sight.json.Value) -> Assessment {
+    let check = Assessment.new()
+    if text_is(result, "/status", "unavailable") {
+        check.block("unavailable")
+        return check
+    }
+    if text_is(result, "/frame", "arbitrary_scale") { check.review("unknownMetricScale") }
+    if count_at(result, "/runtime/registered") < count_at(result, "/runtime/frames") {
+        check.review("partialRegistration")
+    }
+    if length_at(result, "/warnings") > 0 { check.review("warnings") }
+    // Camera motion can absorb a changing focal length or optical center.
+    // A small fit residual cannot independently confirm a fixed-lens input.
+    if flag_at(result, "/runtime/captureDiagnostics/fixedIntrinsicsAssumed") {
+        check.review("verifyFixedIntrinsicsAcrossFrames")
+    }
+    if length_at(result, "/runtime/captureDiagnostics/views") == 0 { check.review("insufficientDiagnostics") }
+    if result.pointer("/runtime/captureDiagnostics/views") is .Some(views) {
+        if views.as_array() is .Some(items) {
+            for i in 0..items.len() { check_view(mut check, items[i]) }
+        }
+    }
+    check
+}
+
+fn check_view(mut check: Assessment, shot: sight.json.Value) {
+    if !flag_at(shot, "/registered") { return }
+    if null_at(shot, "/affine") || null_at(shot, "/repeatedDescriptorFraction") {
+        check.review("insufficientDiagnostics")
+    }
+    let .Some(flags) = shot.get("flags") else { return }
+    let .Some(items) = flags.as_array() else { return }
+    for i in 0..items.len() {
+        let code = match items[i].as_str() {
+            .Some(f) => known_flag(f),
+            .None => "captureWarning",
+        }
+        check.review(code)
+    }
+}
+
+fn known_flag(flag: str) -> str {
+    if flag == "repeatedTexture" { return "repeatedTexture" }
+    if flag == "radialScale" { return "radialScale" }
+    if flag == "centerShift" { return "centerShift" }
+    if flag == "shear" { return "shear" }
+    "captureWarning"
+}
+
+fn text_is(v: sight.json.Value, path: str, expected: str) -> bool {
+    let .Some(found) = v.pointer(path) else { return false }
+    let .Some(text) = found.as_str() else { return false }
+    text == expected
+}
+
+fn flag_at(v: sight.json.Value, path: str) -> bool {
+    let .Some(found) = v.pointer(path) else { return false }
+    found.as_bool() is .Some(true)
+}
+
+fn count_at(v: sight.json.Value, path: str) -> u64 {
+    let .Some(found) = v.pointer(path) else { return 0 }
+    found.as_u64().unwrap_or(0)
+}
+
+fn length_at(v: sight.json.Value, path: str) -> u64 {
+    let .Some(found) = v.pointer(path) else { return 0 }
+    let .Some(items) = found.as_array() else { return 0 }
+    items.len()
+}
+
+fn null_at(v: sight.json.Value, path: str) -> bool {
+    let .Some(found) = v.pointer(path) else { return true }
+    found.is_null()
+}
+
+/// Deliberately a review heuristic, never a fixed upper bound in metres.
+/// A survey may legitimately cover many times the length of a scale bar.
+pub fn extreme_span(value: f64, reference: f64) -> bool {
+    reference > 0.0 && value.abs() / reference > 10000.0
+}

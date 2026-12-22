@@ -1,0 +1,189 @@
+/// Dense reference and sparse production Levenberg-Marquardt steps.
+namespace sight.solve
+
+/// The residual function a dense optimisation minimises.
+fn squared_norm(r: [f64]) -> f64 {
+    let total: f64 = -0.0
+    for x in r { total += x * x }
+    total
+}
+
+/// Numeric Jacobian columns of `f` at `p`, central or forward from `r0 = f(p)`.
+pub fn jac_cols(p: [f64], r0: [f64], central: bool, f: |[f64]| -> Vec<f64>) -> Vec<Vec<f64>> {
+    let cols: Vec<Vec<f64>> = []
+    for k in 0..p.len() {
+        let q = std.slice.to_vec(p)
+        let col: Vec<f64> = []
+        if central {
+            let h = 1e-5 * std.f64.max(p[k].abs(), 1.0)
+            q[k] = p[k] + h
+            let a = f(q)
+            q[k] = p[k] - h
+            let b = f(q)
+            for i in 0..std.num.min(a.len(), b.len()) { col.push((a[i] - b[i]) / (2.0 * h)) }
+        } else {
+            let h = 1e-7 * std.f64.max(p[k].abs(), 1.0)
+            q[k] = p[k] + h
+            let a = f(q)
+            for i in 0..std.num.min(a.len(), r0.len()) { col.push((a[i] - r0[i]) / h) }
+        }
+        cols.push(move col)
+    }
+    cols
+}
+
+struct Entry {
+    at: u64,
+    v: f64,
+}
+
+fn nonzeros(col: [f64]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..col.len() {
+        if col[i] != 0.0 { out.push(Entry { at: i, v: col[i] }) }
+    }
+    out
+}
+
+/// `JᵀJ` from Jacobian columns.
+pub fn normal(cols: [Vec<f64>]) -> sight.linalg.Mat needs { sight.Par } {
+    let p = cols.len()
+    let nz = sight.scheduler.map(p, |k| nonzeros(cols[k]))
+    let rows = sight.scheduler.map(p, |i| {
+        let out: Vec<f64> = Vec.filled(p, 0.0)
+        for j in i..p {
+            if !overlap(nz[i], nz[j]) { continue }
+            let s = 0.0
+            for e in 0..nz[i].len() { s += nz[i][e].v * cols[j][nz[i][e].at] }
+            out[j] = s
+        }
+        out
+    })
+    let m = sight.linalg.Mat.zeros(p)
+    for i in 0..p {
+        for j in i..p {
+            m.a[i * p + j] = rows[i][j]
+            m.a[j * p + i] = rows[i][j]
+        }
+    }
+    m
+}
+
+fn overlap(a: [Entry], b: [Entry]) -> bool {
+    !a.is_empty() && !b.is_empty() && a[a.len() - 1].at >= b[0].at && b[b.len() - 1].at >= a[0].at
+}
+
+/// Dense Levenberg-Marquardt on `f`; returns the parameters and their cost.
+pub fn lm(start: [f64], iters: u64, f: |[f64]| -> Vec<f64>) -> (Vec<f64>, f64) needs { sight.Par } {
+    let p = std.slice.to_vec(start)
+    let r = f(p)
+    let cost = squared_norm(r)
+    if !cost.is_finite() { return (p, std.f64.INFINITY) }
+    let lambda = 1e-3
+    let n = p.len()
+    for _ in 0..iters {
+        let cols = jac_cols(p, r, false, f)
+        let jtj = normal(cols)
+        let g: Vec<f64> = []
+        for c in 0..cols.len() {
+            let s: f64 = -0.0
+            for i in 0..std.num.min(cols[c].len(), r.len()) { s += cols[c][i] * r[i] }
+            g.push(-s)
+        }
+        let improved = false
+        for _ in 0..12 {
+            let a = jtj.clone()
+            for i in 0..n {
+                a.a[i * n + i] += lambda * std.f64.max(jtj.a[i * n + i], 1e-12) + 1e-12
+            }
+            let .Some(l) = sight.linalg.cholesky(a) else {
+                lambda *= 10.0
+                continue
+            }
+            let d = sight.linalg.chol_solve(l, g)
+            let q = stepped(p, d)
+            let rq = f(q)
+            let cq = squared_norm(rq)
+            if cq.is_finite() && cq < cost {
+                let rel = (cost - cq) / std.f64.max(cost, 1e-300)
+                p = q.clone()
+                r = rq.clone()
+                cost = cq
+                lambda = std.f64.max(lambda / 3.0, 1e-12)
+                improved = true
+                if rel < 1e-12 { return (p, cost) }
+                break
+            }
+            lambda *= 4.0
+        }
+        if !improved { break }
+    }
+    (p, cost)
+}
+
+fn stepped(p: [f64], d: [f64]) -> Vec<f64> {
+    let q: Vec<f64> = []
+    for i in 0..std.num.min(p.len(), d.len()) { q.push(p[i] + d[i]) }
+    q
+}
+
+/// The cost decrease the linear model predicts for the step `d`.
+fn linear_gain(rows: [sight.linalg.SparseRow], d: [f64]) -> f64 {
+    let gain = 0.0
+    for i in 0..rows.len() {
+        let w2 = rows[i].weight * rows[i].weight
+        if w2.is_nan() || w2 <= 0.0 { continue }
+        let jd: f64 = -0.0
+        for e in 0..rows[i].entries.len() {
+            let (k, v) = rows[i].entries[e]
+            jd += v * d[k]
+        }
+        gain += w2 * (-2.0 * rows[i].res * jd - jd * jd)
+    }
+    gain
+}
+
+/// Levenberg-Marquardt over the landmark-eliminated system of a problem.
+pub fn lm_sparse(c: sight.problem.Compiled, prob: sight.problem.Problem, start: [f64], iters: u64) -> (Vec<f64>, f64) needs { sight.Par } {
+    let p = std.slice.to_vec(start)
+    let cost = cost_of(c, prob, p)
+    if !cost.is_finite() { return (p, std.f64.INFINITY) }
+    let lambda = 1e-3
+    let nu: f64 = 2.0
+    for _ in 0..iters {
+        let (rows, _, _) = prob.linearize_sparse(c, p, false)
+        let sys = sight.linalg.SchurSystem.assemble(prob.partition.clone(), rows)
+        let improved = false
+        for _ in 0..14 {
+            let .Some(d) = sys.solve_damped(lambda) else {
+                lambda = std.f64.min(lambda * 8.0, 1e12)
+                continue
+            }
+            let q = stepped(p, d)
+            let cq = cost_of(c, prob, q)
+            if cq.is_finite() && cq < cost {
+                let lin_gain = linear_gain(rows, d)
+                let rho = if lin_gain > 1e-18 { (cost - cq) / lin_gain } else { 0.5 }
+                let rel = (cost - cq) / std.f64.max(cost, 1e-300)
+                p = q.clone()
+                cost = cq
+                let t = 2.0 * rho - 1.0
+                let factor = std.f64.max(1.0 - t * t * t, 1.0 / 3.0)
+                lambda = bounded(lambda * factor, 1e-12, 1e10)
+                nu = 2.0
+                improved = true
+                if rel < 1e-13 { return (p, cost) }
+                break
+            }
+            lambda = std.f64.min(lambda * nu, 1e12)
+            nu = std.f64.min(nu * 2.0, 64.0)
+        }
+        if !improved { break }
+    }
+    (p, cost)
+}
+
+/// `f64::clamp`: a NaN stays NaN.
+fn bounded(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}

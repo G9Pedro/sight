@@ -1,0 +1,418 @@
+/// Propagation, observability and scale diagnostics.
+namespace sight.solve
+
+/// Numerical gradient for caller-supplied scalar functions. Invalid differences are preserved so
+/// callers can tell them from a zero slope.
+pub fn Fit.grad(fit: Fit, f: |[f64]| -> f64) -> Vec<f64> {
+    let q = fit.p.clone()
+    let out: Vec<f64> = Vec.with_capacity(fit.p.len())
+    for k in 0..fit.p.len() {
+        let h = 1e-6 * std.f64.max(fit.p[k].abs(), 1.0)
+        let v = q[k]
+        q[k] = v + h
+        let a = f(q)
+        q[k] = v - h
+        let b = f(q)
+        q[k] = v
+        out.push((a - b) / (2.0 * h))
+    }
+    out
+}
+
+/// The covariance times `g`; `.None` without a covariance or with a gradient that is not finite.
+pub fn Fit.cov_mul(fit: Fit, g: [f64]) -> Option<Vec<f64>> {
+    if g.len() != fit.p.len() || !sight.linalg.all_finite(g) { return .None }
+    if fit.scov is .Some(s) { return .Some(s.mul_vec(g)) }
+    if fit.cov is .Some(m) { return .Some(m.mul_vec(g)) }
+    .None
+}
+
+/// The one-sigma error of `f` at the solution; NaN when it cannot be estimated.
+pub fn Fit.error(fit: Fit, f: |[f64]| -> f64) -> f64 { fit.gradient_error(fit.grad(f)) }
+
+pub fn Fit.gradient_error(fit: Fit, g: [f64]) -> f64 {
+    let .Some(cg) = fit.cov_mul(g) else { return std.f64.NAN }
+    let sum: f64 = -0.0
+    for i in 0..std.num.min(g.len(), cg.len()) { sum += g[i] * cg[i] }
+    let variance = fit.vf * sum
+    // A negative or non-finite variance is a failed estimate. Clamping it to zero would claim
+    // perfect precision.
+    if variance.is_finite() && variance >= 0.0 { variance.sqrt() } else { std.f64.NAN }
+}
+
+pub fn Fit.parameter_error(fit: Fit, parameter: u64) -> f64 {
+    if parameter >= fit.p.len() { return std.f64.NAN }
+    let g: Vec<f64> = Vec.filled(fit.p.len(), 0.0)
+    g[parameter] = 1.0
+    fit.gradient_error(g)
+}
+
+/// Where point `r` lands in view `v`, when it is in front of that camera.
+fn prediction(fit: Fit, v: u64, r: u64) -> Option<sight.problem.Reprojection> {
+    if v >= fit.c.nv() || r >= fit.c.n() { return .None }
+    let jl = sight.geom.so3_left_jac([fit.p[7 * v], fit.p[7 * v + 1], fit.p[7 * v + 2]])
+    let seen = fit.prob.reproject(fit.p, v, fit.cam(v), jl, fit.p[7 * v + 6].exp(), r, .None)
+    match seen {
+        .Seen { .. } => .Some(seen),
+        .Behind(_) => .None,
+    }
+}
+
+/// The one-sigma pixel error of point `r` as predicted in view `v`.
+pub fn Fit.reproj_sigma_px(fit: Fit, v: u64, r: u64) -> Option<[f64; 2]> {
+    let .Some(projected) = prediction(fit, v, r) else { return .None }
+    prediction_sigma(fit, projected)
+}
+
+fn prediction_sigma(fit: Fit, projected: sight.problem.Reprojection) -> Option<[f64; 2]> {
+    let .Some(cov) = fit.scov else { return .None }
+    let .Seen { ex, ey, .. } = projected else { return .None }
+    let across = row_sigma(fit, cov, ex)
+    let down = row_sigma(fit, cov, ey)
+    let .Some(a) = across else { return .None }
+    let .Some(d) = down else { return .None }
+    .Some([a, d])
+}
+
+fn row_sigma(fit: Fit, cov: sight.linalg.SchurCov, row: [(u64, f64)]) -> Option<f64> {
+    let gradient: Vec<f64> = Vec.filled(fit.p.len(), 0.0)
+    for k in 0..row.len() {
+        let (i, value) = row[k]
+        gradient[i] = value
+    }
+    let variance = fit.vf * cov.quad_form(gradient)
+    if !variance.is_finite() || variance < 0.0 { return .None }
+    .Some(variance.sqrt())
+}
+
+pub fn Fit.cam(fit: Fit, v: u64) -> sight.geom.Camera { fit.prob.cam(fit.c, fit.p, v) }
+
+pub fn Fit.at(fit: Fit, r: u64) -> [f64; 3] { fit.prob.at(fit.p, r) }
+
+/// The variance each residual row puts into a gradient's estimate.
+pub struct Contributions {
+    pub total: f64,
+    pub parts: Vec<f64>,
+}
+
+pub fn Fit.gradient_contributions(fit: Fit, gradient: [f64]) -> Option<Contributions> {
+    let .Some(u) = fit.cov_mul(gradient) else { return .None }
+    let parts: Vec<f64> = Vec.with_capacity(fit.rows.len())
+    let total = 0.0
+    for i in 0..fit.rows.len() {
+        let s: f64 = -0.0
+        for e in 0..fit.rows[i].entries.len() {
+            let (k, v) = fit.rows[i].entries[e]
+            s += v * u[k]
+        }
+        let weighted = s * fit.rows[i].weight
+        let part = weighted * weighted * fit.vf
+        total += part
+        parts.push(part)
+    }
+    .Some(Contributions { total, parts: move parts })
+}
+
+pub fn Fit.contributions(fit: Fit, f: |[f64]| -> f64) -> Option<Contributions> {
+    fit.gradient_contributions(fit.grad(f))
+}
+
+/// One source of a measurement's variance and its share of the total.
+pub struct Share {
+    pub class: str,
+    pub item: str,
+    pub share: f64,
+}
+
+/// The `top` largest sources of the variance along `gradient`; clicks are grouped by view.
+pub fn Fit.dominant_gradient(fit: Fit, gradient: [f64], top: u64) -> Vec<Share> {
+    let .Some(found) = fit.gradient_contributions(gradient) else { return [] }
+    if found.total.is_nan() || found.total <= 0.0 { return [] }
+    let at: std.Map<str, u64> = std.Map.new()
+    let by: Vec<Share> = []
+    for i in 0..std.num.min(fit.labels.len(), found.parts.len()) {
+        let class = fit.labels[i].class.name()
+        let item = if fit.labels[i].class == .Click {
+            "clicks in view ${after_at(fit.labels[i].item)}"
+        } else {
+            fit.labels[i].item.clone()
+        }
+        let key = "$class\n$item"
+        if at.get_cloned(key.clone()) is .Some(j) {
+            by[j].share += found.parts[i]
+        } else {
+            at.insert(move key, by.len())
+            by.push(Share { class, item: move item, share: 0.0 + found.parts[i] })
+        }
+    }
+    for j in 0..by.len() { by[j].share = by[j].share / found.total }
+    by.sort_by(|a, b| sight.linalg.total_order(b.share, a.share))
+    by.truncate(top)
+    by
+}
+
+pub fn Fit.dominant(fit: Fit, f: |[f64]| -> f64, top: u64) -> Vec<Share> { fit.dominant_gradient(fit.grad(f), top) }
+
+/// The text after the last `@`, or all of it.
+fn after_at(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 64 { return text[i + 1..].clone() }
+    }
+    text.clone()
+}
+
+pub fn Fit.tilt_error(fit: Fit, v: u64) -> f64 {
+    if v >= fit.c.nv() { return std.f64.NAN }
+    let i = 7 * v
+    let .Some(tilt) = fit.cam(v).tilt_gradient([fit.p[i], fit.p[i + 1], fit.p[i + 2]]) else { return std.f64.NAN }
+    let g: Vec<f64> = Vec.filled(fit.p.len(), 0.0)
+    for k in 0..3 { g[i + k] = tilt[k] }
+    fit.gradient_error(g)
+}
+
+/// Warnings about directions the scene does not hold.
+pub struct Diagnostics {
+    pub warnings: Vec<str>,
+    /// The rank report, or null without a rank diagnosis.
+    pub rank: sight.json.Value,
+}
+
+/// `{x:.2e}`: three significant digits of the exact value, ties to even. For `x >= 1`.
+fn scientific2(x: f64) -> str {
+    if !x.is_finite() { return sight.fmt.display(x) }
+    let exact = std.bytes.of_str(sight.fmt.fixed(x, 60))
+    let digits: Vec<u64> = []
+    let point = exact.len()
+    for i in 0..exact.len() {
+        if exact[i] == 46 {
+            point = i
+        } else if exact[i] >= 48 && exact[i] <= 57 {
+            digits.push((exact[i] - 48).to_u64())
+        }
+    }
+    let first: u64 = 0
+    while first < digits.len() && digits[first] == 0 { first += 1 }
+    if first == digits.len() { return "0.00e0" }
+    let lead = digits[first] * 100 + digit(digits, first + 1) * 10 + digit(digits, first + 2)
+    let next = digit(digits, first + 3)
+    let rest = false
+    for i in first + 4..digits.len() { if digits[i] != 0 { rest = true } }
+    if next > 5 || (next == 5 && (rest || lead % 2 == 1)) { lead += 1 }
+    let exponent = point.to_i64() - first.to_i64() - 1
+    if lead == 1000 {
+        lead = 100
+        exponent += 1
+    }
+    "${lead / 100}.${lead / 10 % 10}${lead % 10}e$exponent"
+}
+
+fn digit(digits: [u64], i: u64) -> u64 { if i < digits.len() { digits[i] } else { 0 } }
+
+struct Mode {
+    entry: sight.json.Value,
+    names: Vec<str>,
+}
+
+/// One weakly held direction: its relative eigenvalue and the parameters that move in it.
+fn weak_mode(fit: Fit, cov: sight.linalg.SchurCov, ev: f64, vector: [f64]) -> Mode {
+    let order: Vec<u64> = []
+    for i in 0..vector.len() { order.push(i) }
+    order.sort_by(|a, b| sight.linalg.total_order(vector[b].abs(), vector[a].abs()))
+    let names: Vec<str> = []
+    for i in 0..std.num.min(order.len(), 3) {
+        if vector[order[i]].abs() > 0.15 { names.push(fit.prob.param_label(fit.c, cov.part.global_of[order[i]])) }
+    }
+    let m = sight.json.Map.new()
+    m.put("relEig", ev)
+    m.put("params", names)
+    Mode { entry: .Object(move m), names: move names }
+}
+
+fn rank_report(fit: Fit, cov: sight.linalg.SchurCov, mut warnings: Vec<str>) -> sight.json.Value {
+    let .Some(diag) = cov.rank_diag else { return .Null }
+    let modes: Vec<sight.json.Value> = []
+    let first: Vec<str> = []
+    for i in 0..std.num.min(diag.null_modes.len(), 3) {
+        let (ev, vector) = (diag.null_modes[i].0, diag.null_modes[i].1.clone())
+        let mode = weak_mode(fit, cov, ev, vector)
+        if i == 0 { first = mode.names.clone() }
+        modes.push(mode.entry.clone())
+    }
+    if diag.rank < diag.dim && !first.is_empty() {
+        warnings.push("RANK DEFICIENCY: reduced system rank ${diag.rank}/${diag.dim} (cond ${scientific2(diag.cond_norm)}); weakly constrained mode involves ${std.text.join(first, ", ")}")
+    }
+    let m = sight.json.Map.new()
+    m.put("rank", diag.rank)
+    m.put("dim", diag.dim)
+    m.put("schurBlocks", cov.part.n_b)
+    m.put("condNorm", diag.cond_norm)
+    m.put("ridge", cov.ridge)
+    m.set("weakModes", .Array(move modes))
+    .Object(move m)
+}
+
+/// Whether the plan view is nearly a line, or all the points nearly a plane.
+fn shape_warnings(fit: Fit, mut warnings: Vec<str>) {
+    let n = fit.c.n()
+    if n < 3 { return }
+    let pts: Vec<[f64; 3]> = []
+    for r in 0..n { pts.push(fit.at(r)) }
+    let mu: [f64; 3] = [0.0, 0.0, 0.0]
+    for r in 0..n { mu = sight.geom.add(mu, pts[r], 1.0 / n.to_f64()) }
+    let cov2: Vec<Vec<f64>> = [Vec.filled(2, 0.0f64), Vec.filled(2, 0.0f64)]
+    let cov3: Vec<Vec<f64>> = [Vec.filled(3, 0.0f64), Vec.filled(3, 0.0f64), Vec.filled(3, 0.0f64)]
+    for r in 0..n {
+        let d = sight.geom.sub(pts[r], mu)
+        for i in 0..2 {
+            for j in 0..2 { cov2[i][j] += d[i] * d[j] }
+        }
+        for i in 0..3 {
+            for j in 0..3 { cov3[i][j] += d[i] * d[j] }
+        }
+    }
+    let (v2, _) = sight.linalg.sym_eig(cov2)
+    if v2[1] > 1e-6 && v2[0] / v2[1] < 1e-4 {
+        warnings.push("COLLINEARITY WARNING: scene points are nearly collinear in plan; cross-axis angles, tilt, and lateral scale may be poorly constrained")
+    }
+    let (v3, _) = sight.linalg.sym_eig(cov3)
+    let unfixed = true
+    for v in 0..fit.c.specs.len() { if fit.c.specs[v].firm_fov().is_some() { unfixed = false } }
+    if fit.c.nv() >= 2 && n >= 6 && v3[2] > 1e-6 && v3[0] / v3[2] < 1e-5 && unfixed {
+        warnings.push("COPLANARITY NOTE: all 3D points are nearly coplanar with unfixed lenses; focal length may be coupled with range unless a known --fov, horizon, or out-of-plane point is added")
+    }
+}
+
+/// Points whose rays from every view pair meet at under three degrees.
+fn parallax_warnings(fit: Fit, mut warnings: Vec<str>) {
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..fit.c.nv() { cams.push(fit.cam(v)) }
+    let weak: Vec<str> = []
+    for r in 0..fit.c.n() {
+        let vs: Vec<u64> = []
+        for v in 0..fit.c.nv() { if fit.c.seen[v].contains(r) { vs.push(v) } }
+        if vs.len() < 2 { continue }
+        let x = fit.at(r)
+        let widest = 0.0
+        for i in 0..vs.len() {
+            let di = sight.geom.unit(sight.geom.sub(x, cams[vs[i]].center()))
+            for j in i + 1..vs.len() {
+                let dj = sight.geom.unit(sight.geom.sub(x, cams[vs[j]].center()))
+                let angle = bounded(sight.geom.dot(di, dj), -1.0, 1.0).acos() * sight.geom.RAD
+                widest = std.f64.max(widest, angle)
+            }
+        }
+        if widest < 3.0 && weak.len() < 4 { weak.push("${fit.c.refs[r]} (${sight.fmt.fixed(widest, 1)} deg)") }
+    }
+    if !weak.is_empty() {
+        warnings.push("WEAK TRIANGULATION ANGLE: ${std.text.join(weak, ", ")} seen under < 3 deg parallax; add a wider-baseline view for sub-inch depth")
+    }
+}
+
+pub fn Fit.geometry_diagnostics(fit: Fit) -> Diagnostics {
+    let warnings: Vec<str> = []
+    let rank: sight.json.Value = .Null
+    if fit.scov is .Some(cov) {
+        if !cov.degenerate_blocks.is_empty() {
+            let names: Vec<str> = []
+            for i in 0..std.num.min(cov.degenerate_blocks.len(), 5) {
+                let k = cov.part.block_of[cov.degenerate_blocks[i]][0]
+                names.push(fit.c.refs[(k - fit.prob.xo) / 3].clone())
+            }
+            warnings.push("RANK DEFICIENCY (points): ${std.text.join(names, ", ")} has poorly constrained 3D depth (parallel rays or single view)")
+        }
+        rank = rank_report(fit, cov, mut warnings)
+    }
+    shape_warnings(fit, mut warnings)
+    parallax_warnings(fit, mut warnings)
+    Diagnostics { warnings: move warnings, rank: move rank }
+}
+
+struct Fusion {
+    anchors: Vec<sight.json.Value>,
+    chi2: f64,
+    weight: f64,
+}
+
+/// Folds one independent scale reading into the fusion.
+fn fuse(mut f: Fusion, known: f64, fitted: f64, sigma: f64, kind: str, name: str, source: sight.json.Value) {
+    let miss = fitted - known
+    let z = miss / sigma
+    f.chi2 += z * z
+    let rel = sigma / std.f64.max(known, 1e-9)
+    f.weight += 1.0 / (rel * rel)
+    let m = sight.json.Map.new()
+    m.put("kind", kind)
+    m.put("name", name)
+    m.set("knownM", r3(known))
+    m.set("fittedM", r3(fitted))
+    m.set("missM", r3(miss))
+    m.set("sigmaM", r3(sigma))
+    m.set("z", r3(z))
+    m.set("source", source.clone())
+    f.anchors.push(.Object(move m))
+}
+
+fn fuse_rect(fit: Fit, mut f: Fusion, i: u64) {
+    let pts = fit.c.rects[i].pts
+    let w_fit = 0.5 * (span(fit, pts[1], pts[0]) + span(fit, pts[2], pts[3]))
+    let h_fit = 0.5 * (span(fit, pts[2], pts[1]) + span(fit, pts[3], pts[0]))
+    let zw = (w_fit - fit.c.rects[i].w) / fit.c.rects[i].w_sigma
+    let zh = (h_fit - fit.c.rects[i].h) / fit.c.rects[i].h_sigma
+    f.chi2 += zw * zw + zh * zh
+    let rel_w = fit.c.rects[i].w_sigma / std.f64.max(fit.c.rects[i].w, 1e-9)
+    let rel_h = fit.c.rects[i].h_sigma / std.f64.max(fit.c.rects[i].h, 1e-9)
+    f.weight += 2.0 / (rel_w * rel_w) + 2.0 / (rel_h * rel_h)
+    let m = sight.json.Map.new()
+    m.put("kind", "rect")
+    m.put("name", fit.c.rects[i].name)
+    m.set("knownW", r3(fit.c.rects[i].w))
+    m.set("fittedW", r3(w_fit))
+    m.set("knownH", r3(fit.c.rects[i].h))
+    m.set("fittedH", r3(h_fit))
+    m.set("zW", r3(zw))
+    m.set("zH", r3(zh))
+    m.put("source", fit.c.rects[i].source)
+    f.anchors.push(.Object(move m))
+}
+
+fn span(fit: Fit, a: u64, b: u64) -> f64 { sight.geom.norm(sight.geom.sub(fit.at(a), fit.at(b))) }
+
+fn optional_text(t: Option<str>) -> sight.json.Value {
+    match t { .Some(s) => .String(s.clone()), .None => .Null }
+}
+
+/// Every stated length against its fitted value, and the scale error they give together.
+pub fn Fit.scale_fusion_json(fit: Fit) -> sight.json.Value {
+    let f = Fusion { anchors: [], chi2: 0.0, weight: 0.0 }
+    for i in 0..fit.c.bars.len() {
+        fuse(mut f, fit.c.bars[i].l, span(fit, fit.c.bars[i].a, fit.c.bars[i].b), fit.c.bars[i].sigma,
+             "bar", fit.c.bars[i].name, .String(fit.c.bars[i].source.clone()))
+    }
+    for i in 0..fit.c.rects.len() { fuse_rect(fit, mut f, i) }
+    for i in 0..fit.c.circles.len() {
+        let .Some(d) = fit.c.circles[i].diameter else { continue }
+        fuse(mut f, d, 2.0 * fit.p[fit.prob.ro + i], fit.c.circles[i].sigma,
+             "circle", fit.c.circles[i].name, optional_text(fit.c.circles[i].source.clone()))
+    }
+    for i in 0..fit.c.cylinders.len() {
+        let .Some(d) = fit.c.cylinders[i].diameter else { continue }
+        fuse(mut f, d, 2.0 * fit.p[fit.prob.cyl_rad_idx[i]], fit.c.cylinders[i].sigma,
+             "cylinder", fit.c.cylinders[i].name, optional_text(fit.c.cylinders[i].source.clone()))
+    }
+    for i in 0..fit.c.bays.len() {
+        let .Some(pitch) = fit.c.bays[i].pitch else { continue }
+        fuse(mut f, pitch, fit.p[fit.prob.bayo + 6 * i + 5], fit.c.bays[i].pitch_sigma,
+             "bay", fit.c.bays[i].name, optional_text(fit.c.bays[i].source.clone()))
+    }
+    let fused = if f.weight > 0.0 { (1.0 / f.weight).sqrt() } else { std.f64.NAN }
+    let m = sight.json.Map.new()
+    let count = f.anchors.len()
+    m.set("anchors", .Array(f.anchors.clone()))
+    m.put("anchorCount", count)
+    m.set("anchorChi2", r3(f.chi2))
+    m.set("fusedScaleRelSigma", r3(fused))
+    .Object(move m)
+}

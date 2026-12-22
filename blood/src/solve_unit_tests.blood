@@ -1,0 +1,56 @@
+/// The unit tests of `src/solve/measurement.rs` and `src/solve/evidence.rs`.
+namespace sight.solve
+
+priv fn worst_derivative_gap(q: Quantity, start: [f64]) -> f64 fails { sight.Error } {
+    let p: Vec<f64> = []
+    for i in 0..start.len() { p.push(start[i]) }
+    let exact = q.gradient(p)?
+    let worst = 0.0
+    for i in 0..p.len() {
+        let saved = p[i]
+        p[i] = saved + 1e-6
+        let above = q.value(p)
+        p[i] = saved - 1e-6
+        let below = q.value(p)
+        p[i] = saved
+        worst = std.f64.max(worst, (exact[i] - (above - below) / 2e-6).abs())
+    }
+    worst
+}
+
+test "quantity derivatives agree with central differences" {
+    let p: Vec<f64> = [2.1, 0.35, -0.9, 0.1, -1.6, 0.4, -0.75, 1.9, 3.3]
+    let quantities: Vec<Quantity> = [
+        .Angle { a: 0, b: 3, c: 6, planar: true },
+        .Angle { a: 0, b: 3, c: 6, planar: false },
+        .Length { a: 0, b: 3, planar: true },
+        .Length { a: 0, b: 3, planar: false },
+        .Coordinate { index: 0, origin: .None },
+        .Coordinate { index: 2, origin: .Some(5) },
+        .Coordinate { index: 2, origin: .Some(2) },
+        .Diameter { radius: 3, widening: 2.0 },
+    ]
+    for i in 0..quantities.len() {
+        let gap = (try worst_derivative_gap(quantities[i], p)).ok()
+        assert gap is .Some(_)
+        if gap is .Some(g) { assert g < 1e-7 }
+    }
+}
+
+test "degenerate angles cannot claim zero uncertainty" {
+    let q: Quantity = .Angle { a: 0, b: 3, c: 6, planar: false }
+    let folded: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0]
+    let zero: Vec<f64> = Vec.filled(9, 0.0f64)
+    assert (try q.gradient(folded)).ok().is_none()
+    assert (try q.gradient(zero)).ok().is_none()
+    assert q.value(zero).is_nan()
+}
+
+test "collapsed covariance stays unresolved after widening" {
+    let bad: [f64; 4] = [0.0, -1.0, std.f64.NAN, std.f64.INFINITY]
+    for i in 0..4 {
+        assert !resolved(2012911.075, bad[i], 0.001)
+        assert !resolved(2012911.075, 0.001, bad[i])
+    }
+    assert resolved(1.2, 0.00001, 0.00002)
+}

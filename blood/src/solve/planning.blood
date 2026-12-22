@@ -1,0 +1,544 @@
+/// Variance attribution and discrete candidate observation planning.
+namespace sight.solve
+
+fn matches(m: sight.scene.MeasureSpec, which: Option<str>) -> bool {
+    let .Some(w) = which else { return true }
+    if m.label() == w { return true }
+    match m.name { .Some(n) => n == w, .None => false }
+}
+
+fn no_such_measure(sc: sight.scene.Scene, which: Option<str>) -> sight.Error {
+    let .Some(w) = which else {
+        return sight.invalid("no measures: add one with `sight measure <scene> distance A B`")
+    }
+    let labels: Vec<str> = []
+    for i in 0..sc.measures.len() { labels.push(sc.measures[i].label()) }
+    sight.invalid("no measure named \"$w\" (measures: ${std.text.join(labels, ", ")})")
+}
+
+struct Totals {
+    name: str,
+    value: f64,
+}
+
+fn accumulate(mut totals: Vec<Totals>, mut at: std.Map<str, u64>, key: str, name: str, value: f64) {
+    if at.get_cloned(key.clone()) is .Some(j) {
+        totals[j].value += value
+    } else {
+        at.insert(key.clone(), totals.len())
+        totals.push(Totals { name: name.clone(), value: 0.0 + value })
+    }
+}
+
+fn by_class(fit: Fit, parts: [f64]) -> Vec<Totals> {
+    let totals: Vec<Totals> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for i in 0..std.num.min(fit.labels.len(), parts.len()) {
+        let name = fit.labels[i].class.name()
+        accumulate(mut totals, mut at, name, name, parts[i])
+    }
+    totals.sort_by(|a, b| sight.linalg.total_order(b.value, a.value))
+    totals
+}
+
+/// Totals per source of error; the clicks of a view count as one source.
+fn by_item(fit: Fit, parts: [f64]) -> Vec<Totals> {
+    let totals: Vec<Totals> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for i in 0..std.num.min(fit.labels.len(), parts.len()) {
+        let class = fit.labels[i].class.name()
+        let item = if fit.labels[i].class == .Click {
+            "clicks in view ${after_at(fit.labels[i].item)}"
+        } else {
+            fit.labels[i].item.clone()
+        }
+        accumulate(mut totals, mut at, "$class\n$item", "$class: $item", parts[i])
+    }
+    totals.sort_by(|a, b| sight.linalg.total_order(b.value, a.value))
+    totals
+}
+
+fn chain_of(fit: Fit, parts: [f64], total: f64, widen: f64, err: f64) -> Vec<sight.json.Value> {
+    let items = by_item(fit, parts)
+    let chain: Vec<sight.json.Value> = []
+    for i in 0..std.num.min(items.len(), 6) {
+        let v = items[i].value
+        if !(v / total > 0.01) { continue }
+        let local = std.f64.max(total - 0.75 * v, 0.0).sqrt() * widen
+        let halved = if err > total.sqrt() * widen * (1.0 + 1e-6) { err } else { local }
+        let m = sight.json.Map.new()
+        m.put("source", items[i].name)
+        m.set("share", r3(v / total))
+        m.set("ifHalved", r3(halved))
+        chain.push(.Object(move m))
+    }
+    chain
+}
+
+fn stated_size(what: str, size: f64, sigma: f64, source: Option<str>) -> str {
+    let from = match source { .Some(s) => s.clone(), .None => "" }
+    "$what = ${sight.fmt.display(size)} m +- ${sight.fmt.display(sigma)} ($from)"
+}
+
+/// Everything the scale comes from, one line each.
+fn scale_sources(fit: Fit) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..fit.c.bars.len() {
+        let b = fit.c.bars[i].clone()
+        out.push("${b.name} = ${sight.fmt.display(b.l)} m +- ${sight.fmt.display(b.sigma)} (${b.source})")
+    }
+    for i in 0..fit.c.rects.len() {
+        let rc = fit.c.rects[i].clone()
+        out.push("rect ${rc.name} = ${sight.fmt.display(rc.w)}x${sight.fmt.display(rc.h)} m +- ${sight.fmt.display(rc.w_sigma)} (${rc.source})")
+    }
+    for i in 0..fit.c.circles.len() {
+        let ci = fit.c.circles[i].clone()
+        if ci.diameter is .Some(d) { out.push(stated_size("${ci.name} diameter", d, ci.sigma, ci.source)) }
+    }
+    for i in 0..fit.c.cylinders.len() {
+        let cy = fit.c.cylinders[i].clone()
+        if cy.diameter is .Some(d) { out.push(stated_size("${cy.name} cylinder diameter", d, cy.sigma, cy.source)) }
+    }
+    for i in 0..fit.c.bays.len() {
+        let b = fit.c.bays[i].clone()
+        if b.pitch is .Some(pk) { out.push(stated_size("${b.name} bay pitch", pk, b.pitch_sigma, b.source)) }
+    }
+    out
+}
+
+fn not_sub_inch(o: sight.json.Value) -> sight.json.Value {
+    let out = o.clone()
+    out.put("subInchReady", false)
+    out
+}
+
+/// One measure's report entry with where its error comes from.
+fn explained(fit: Fit, m: sight.scene.MeasureSpec, o: sight.json.Value) -> sight.json.Value fails { sight.Error } {
+    let quantity = fit.quantity(m)?
+    let widen = quantity.widening()
+    let key = if quantity.unit() == "m" { "errorM" } else { "errorDeg" }
+    let err = number_at(o, key)
+    if err.is_nan() { return o.clone() }
+    let g = fit.measurement_gradient(m)?
+    let .Some(found) = fit.gradient_contributions(g) else { return not_sub_inch(o) }
+    let total = found.total
+    if !total.is_finite() || total <= 0.0 { return not_sub_inch(o) }
+    let classes = by_class(fit, found.parts)
+    let shares: Vec<sight.json.Value> = []
+    for i in 0..classes.len() {
+        if !(classes[i].value / total > 0.005) { continue }
+        let pair: Vec<sight.json.Value> = [.String(classes[i].name.clone()), r3(classes[i].value / total)]
+        shares.push(.Array(move pair))
+    }
+    let out = o.clone()
+    out.set("byClass", .Array(move shares))
+    out.set("chain", .Array(chain_of(fit, found.parts, total, widen, err)))
+    out.put("scaleFrom", scale_sources(fit))
+    if widen > 1.0 { out.put("note", "widened ${sight.fmt.fixed(widen, 1)}x for a rim picked round less than half") }
+    out
+}
+
+fn field(v: sight.json.Value, key: str) -> sight.json.Value {
+    let .Some(found) = v.get(key) else { return .Null }
+    found.to_owned()
+}
+
+/// Why the measures, or the one named `which`, are as uncertain as they are.
+pub fn explain(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    issues: [str],
+    which: Option<str>,
+) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let done = report_with_fit(sc, sizes, priors, issues, false)?
+    let fit: view Fit = done.fit
+    let json: view sight.json.Value = done.report.json
+    let list: Vec<u64> = []
+    for i in 0..sc.measures.len() { if matches(sc.measures[i], which) { list.push(i) } }
+    if list.is_empty() { fail no_such_measure(sc, which) }
+    let measures = field(json, "measures")
+    let out: Vec<sight.json.Value> = []
+    for n in 0..list.len() {
+        let index = list[n]
+        let .Some(o) = measures.at(index) else { continue }
+        out.push(explained(fit, sc.measures[index], o)?)
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.set("explain", .Array(move out))
+    m.set("reliability", field(json, "reliability"))
+    m.set("fit", field(json, "fit"))
+    m.set("varianceFactor", r3(fit.vf))
+    m.set("scaleFusion", fit.scale_fusion_json())
+    m.set("diagnostics", field(json, "diagnostics"))
+    m.set("warnings", field(json, "warnings"))
+    m.set("scaleResiduals", field(json, "scaleResiduals"))
+    .Object(move m)
+}
+
+/// Something that could be added to the scene: new rows of readings, or a new view.
+struct Action {
+    what: str,
+    cmd: str,
+    rows: Vec<Vec<(u64, f64)>>,
+    camera: Option<sight.geom.Camera>,
+}
+
+fn dot_sparse(row: [(u64, f64)], x: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for i in 0..row.len() {
+        let (j, v) = row[i]
+        s += v * x[j]
+    }
+    s
+}
+
+/// How much each measure's variance would fall with the unit-sigma readings in `rows`.
+fn gain(
+    cov: sight.linalg.SchurCov,
+    size: u64,
+    vf: f64,
+    us: [Vec<f64>],
+    rows: [Vec<(u64, f64)>],
+) -> Vec<f64> needs { sight.Par } {
+    let k = rows.len()
+    let ca: Vec<Vec<f64>> = []
+    for i in 0..k {
+        let v: Vec<f64> = Vec.filled(size, 0.0)
+        for e in 0..rows[i].len() {
+            let (j, val) = rows[i][e]
+            v[j] = val
+        }
+        ca.push(cov.mul_vec(v))
+    }
+    let s: Vec<Vec<f64>> = []
+    for i in 0..k {
+        let row: Vec<f64> = []
+        for j in 0..k { row.push(dot_sparse(rows[i], ca[j]) + if i == j { 1.0 } else { 0.0 }) }
+        s.push(move row)
+    }
+    let out: Vec<f64> = []
+    for n in 0..us.len() {
+        let au: Vec<f64> = []
+        for i in 0..k { au.push(dot_sparse(rows[i], us[n])) }
+        let drop = match sight.linalg.solve_small(s, au) {
+            .Some(x) => vf * dot_from_negative_zero(au, x),
+            .None => 0.0,
+        }
+        out.push(drop)
+    }
+    out
+}
+
+/// The variance of each measure with one more view from `cam`, assuming it shows every point.
+fn new_view_variance(fit: Fit, cam: sight.geom.Camera, gs: [Vec<f64>]) -> Option<Vec<f64>> needs { sight.Par } {
+    let p0 = fit.p.len()
+    let pn = p0 + 7
+    if pn > 420 { return .None }
+    let system = sight.linalg.SchurSystem.assemble(fit.prob.partition.clone(), fit.rows)
+    let info = system.to_dense_normal()
+    let big = sight.linalg.Mat.zeros(pn)
+    for i in 0..p0 {
+        for j in 0..p0 { big.set(i, j, info.at(i, j)) }
+    }
+    let xo = fit.prob.xo
+    for r in 0..fit.c.n() {
+        let .Some(projection) = cam.linearize_visible(fit.at(r), 0.0) else { continue }
+        let u = projection.pixel[0]
+        let v = projection.pixel[1]
+        if u < 0.0 || v < 0.0 || u > fit.c.sizes[0][0] || v > fit.c.sizes[0][1] { continue }
+        // This trial varies R and t independently. Capture guidance instead rotates the whole
+        // camera frame, including t.
+        let rotation = sight.geom.left_rotation(projection.camera, projection.rotated)
+        for k in 0..2 {
+            let row: [(u64, f64); 10] = [(0u64, 0.0f64); 10]
+            for j in 0..10 {
+                let (column, derivative) = if j < 3 {
+                    (p0 + j, rotation[k][j])
+                } else if j < 6 {
+                    (p0 + j, projection.camera[k][j - 3])
+                } else if j == 6 {
+                    (p0 + 6, projection.log_focal[k])
+                } else {
+                    (xo + 3 * r + j - 7, projection.world[k][j - 7])
+                }
+                row[j] = (column, derivative / fit.c.click)
+            }
+            for a in 0..10 {
+                let (i, x) = row[a]
+                for b in 0..10 {
+                    let (j, y) = row[b]
+                    big.add(i, j, x * y)
+                }
+            }
+        }
+    }
+    for j in 0..7 { big.add(p0 + j, p0 + j, 1e-6) }
+    let .Some(ridged) = sight.linalg.cholesky_ridged(big) else { return .None }
+    let out: Vec<f64> = []
+    for n in 0..gs.len() {
+        let gg = gs[n].clone()
+        while gg.len() < pn { gg.push(0.0) }
+        let x = sight.linalg.chol_solve(ridged.0, gg)
+        out.push(fit.vf * dot_from_negative_zero(gg, x))
+    }
+    .Some(out)
+}
+
+/// Picking a point where the fit already expects it, in a view that lacks it.
+fn pick_actions(fit: Fit, scene_path: str, mut acts: Vec<Action>) {
+    let centres: std.Map<u64, bool> = std.Map.new()
+    for i in 0..fit.c.circles.len() { centres.insert(fit.c.circles[i].r, true) }
+    for v in 0..fit.c.nv() {
+        let w = fit.c.sizes[v][0]
+        let h = fit.c.sizes[v][1]
+        for r in 0..fit.c.n() {
+            if fit.c.seen[v].contains(r) || centres.contains(r) { continue }
+            let .Some(predicted) = prediction(fit, v, r) else { continue }
+            let .Seen { pixel, ex, ey } = predicted else { continue }
+            let q = pixel
+            if !(q[0] >= 0.0 && q[1] >= 0.0 && q[0] <= w && q[1] <= h) { continue }
+            let .Some(seen) = prediction(fit, v, r) else { continue }
+            let .Some(sigma) = prediction_sigma(fit, seen) else { continue }
+            // Every fitted column, including radial calibration when it is free.
+            let across: Vec<(u64, f64)> = []
+            for i in 0..ex.len() {
+                let (j, value) = ex[i]
+                across.push((j, value / fit.c.click))
+            }
+            let down: Vec<(u64, f64)> = []
+            for i in 0..ey.len() {
+                let (j, value) = ey[i]
+                down.push((j, value / fit.c.click))
+            }
+            let point: view str = fit.c.refs[r]
+            let shot: view str = fit.c.views[v]
+            let x = sight.fmt.fixed(q[0], 1)
+            let y = sight.fmt.fixed(q[1], 1)
+            let rows: Vec<Vec<(u64, f64)>> = [move across, move down]
+            acts.push(Action {
+                what: "pick \"$point\" in view \"$shot\": the fit puts it at ($x, $y) +- ${sight.fmt.fixed(2.0 * sigma[0].hypot(sigma[1]), 1)} px",
+                cmd: "sight pick $scene_path $point@$shot=$x,$y",
+                rows: move rows,
+                camera: .None,
+            })
+        }
+    }
+}
+
+fn lens_actions(fit: Fit, scene_path: str, mut acts: Vec<Action>) {
+    for v in 0..fit.c.nv() {
+        if fit.c.specs[v].firm_fov().is_some() { continue }
+        let shot: view str = fit.c.views[v]
+        let row: Vec<(u64, f64)> = [(7 * v + 5, 100.0), (7 * v + 6, 100.0)]
+        let rows: Vec<Vec<(u64, f64)>> = [move row]
+        acts.push(Action {
+            what: "give the lens of view \"$shot\" (horizontal field of view to 1%, from the camera model and zoom)",
+            cmd: "sight view $scene_path $shot --fov <deg>",
+            rows: move rows,
+            camera: .None,
+        })
+    }
+}
+
+fn bar_actions(fit: Fit, scene_path: str, mut acts: Vec<Action>) {
+    for i in 0..fit.c.bars.len() {
+        let b = fit.c.bars[i].clone()
+        if !(b.sigma / b.l > 0.005) { continue }
+        let tight = std.f64.max(b.l * 0.002, 0.005)
+        let delta = sight.geom.sub(fit.at(b.a), fit.at(b.b))
+        let distance = sight.geom.norm(delta)
+        if distance <= 1e-12 || !distance.is_finite() { continue }
+        let row: Vec<(u64, f64)> = []
+        for axis in 0..3 { row.push((fit.prob.xo + 3 * b.a + axis, 1.0 * delta[axis] / distance / tight)) }
+        for axis in 0..3 { row.push((fit.prob.xo + 3 * b.b + axis, -1.0 * delta[axis] / distance / tight)) }
+        let rows: Vec<Vec<(u64, f64)>> = [move row]
+        acts.push(Action {
+            what: "tighten scale bar \"${b.name}\" (currently +- ${sight.fmt.fixed(b.sigma, 3)} m) or add a tighter known object (ISO container, pallet, wheel rim, license plate)",
+            cmd: "sight bar $scene_path ${fit.c.refs[b.a]} ${fit.c.refs[b.b]} <known> --sigma ${sight.fmt.fixed(tight, 3)}",
+            rows: move rows,
+            camera: .None,
+        })
+    }
+}
+
+fn horizon_actions(fit: Fit, cams: [sight.geom.Camera], scene_path: str, mut acts: Vec<Action>) {
+    for v in 0..fit.c.nv() {
+        let held = false
+        for i in 0..fit.c.horizons.len() { if fit.c.horizons[i].0 == v { held = true } }
+        if held { continue }
+        let camera = cams[v]
+        let tilt = camera.tilt_from_nadir_deg()
+        let vfov = 2.0 * (fit.c.sizes[v][1] / 2.0 / camera.f).atan() * sight.geom.RAD
+        let .Some(gradient) = camera.tilt_gradient([fit.p[7 * v], fit.p[7 * v + 1], fit.p[7 * v + 2]]) else { continue }
+        if !(90.0 - tilt < vfov / 2.0) { continue }
+        let first: Vec<(u64, f64)> = []
+        for k in 0..3 { first.push((7 * v + k, gradient[k] / 0.3)) }
+        let second = first.clone()
+        let rows: Vec<Vec<(u64, f64)>> = [move first, move second]
+        let shot: view str = fit.c.views[v]
+        let y = fit.c.sizes[v][1] / 2.0 - camera.f * ((90.0 - tilt) / sight.geom.RAD).tan()
+        acts.push(Action {
+            what: "pick the horizon in view \"$shot\" (it should be in the frame, near y = ${sight.fmt.fixed(y, 0)})",
+            cmd: "sight horizon $scene_path $shot X1,Y1 X2,Y2",
+            rows: move rows,
+            camera: .None,
+        })
+    }
+}
+
+fn levelled(fit: Fit, r: u64) -> bool {
+    for i in 0..fit.c.levels.len() { if fit.c.levels[i].refs.contains(r) { return true } }
+    false
+}
+
+fn level_actions(fit: Fit, scene_path: str, mut acts: Vec<Action>) {
+    let xo = fit.prob.xo
+    let dr = fit.c.datum_ref
+    let group = match fit.c.datum_name { .Some(g) => g.clone(), .None => "ground" }
+    for r in 0..fit.c.n() {
+        if levelled(fit, r) || r == dr { continue }
+        let point: view str = fit.c.refs[r]
+        let datum: view str = fit.c.refs[dr]
+        let row: Vec<(u64, f64)> = [(xo + 3 * r + 2, 1.0 / 0.03), (xo + 3 * dr + 2, -1.0 / 0.03)]
+        let rows: Vec<Vec<(u64, f64)>> = [move row]
+        acts.push(Action {
+            what: "if \"$point\" is at the height of \"$datum\" (both on the ground, say), say so",
+            cmd: "sight level $scene_path $group $datum $point",
+            rows: move rows,
+            camera: .None,
+        })
+    }
+}
+
+fn view_actions(fit: Fit, cams: [sight.geom.Camera], scene_path: str, mut acts: Vec<Action>) {
+    let mid: [f64; 3] = [0.0; 3]
+    for r in 0..fit.c.n() { mid = sight.geom.add(mid, fit.at(r), 1.0 / fit.c.n().to_f64()) }
+    let base = cams[0]
+    let rel = sight.geom.sub(base.center(), mid)
+    let horiz = rel[0].hypot(rel[1])
+    let labels: [str; 5] = [
+        "45 degrees to the side",
+        "90 degrees to the side",
+        "45 degrees other side",
+        "30 degrees steeper",
+        "45 degrees aside and 25 degrees steeper",
+    ]
+    let turns: [f64; 5] = [45.0, 90.0, -45.0, 0.0, 45.0]
+    let steeper: [f64; 5] = [0.0, 0.0, 0.0, 30.0, 25.0]
+    let dist = sight.geom.norm(rel)
+    for k in 0..5 {
+        let az = rel[1].atan2(rel[0]) + turns[k] / sight.geom.RAD
+        let elev = std.f64.min(rel[2].atan2(horiz) + steeper[k] / sight.geom.RAD, 89.0 / sight.geom.RAD)
+        let eye: [f64; 3] = [
+            mid[0] + dist * elev.cos() * az.cos(),
+            mid[1] + dist * elev.cos() * az.sin(),
+            mid[2] + dist * elev.sin(),
+        ]
+        let cam = sight.geom.Camera.look_at(eye, mid, base.f, base.cx, base.cy)
+        let no_rows: Vec<Vec<(u64, f64)>> = []
+        acts.push(Action {
+            what: "add a frame from ${labels[k]} of view \"${fit.c.views[0]}\", showing the same points",
+            cmd: "sight view $scene_path <name> --frame <png>, then `sight connect $scene_path --apply` or pick the same points",
+            rows: move no_rows,
+            camera: .Some(cam),
+        })
+    }
+}
+
+struct Scored {
+    score: f64,
+    after: Vec<f64>,
+    act: u64,
+}
+
+fn score(
+    fit: Fit,
+    cov: sight.linalg.SchurCov,
+    gs: [Vec<f64>],
+    us: [Vec<f64>],
+    var0: [f64],
+    action: Action,
+    index: u64,
+) -> Scored needs { sight.Par } {
+    let after: Vec<f64> = []
+    if action.camera is .Some(cam) {
+        match new_view_variance(fit, cam, gs) {
+            .Some(found) => { after = found.clone() }
+            .None => { for i in 0..var0.len() { after.push(var0[i]) } }
+        }
+    } else {
+        let drops = gain(cov, fit.prob.p, fit.vf, us, action.rows)
+        for i in 0..drops.len() { after.push(std.f64.max(var0[i] - drops[i], 0.0)) }
+    }
+    let total: f64 = -0.0
+    for i in 0..std.num.min(after.len(), var0.len()) {
+        total += if var0[i] > 0.0 { 1.0 - (after[i] / var0[i]).sqrt() } else { 0.0 }
+    }
+    Scored { score: total, after: move after, act: index }
+}
+
+/// The picks, facts and views that would cut the errors of the measures most.
+pub fn next(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+    which: Option<str>,
+    scene_path: str,
+    top: u64,
+) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let screened = fit_rejecting(sc, sizes, priors, sc.state)?
+    let fit: view Fit = screened.fit
+    let .Some(cov) = fit.scov else {
+        fail sight.invalid("no covariance: the fit is not held in every direction; read the warnings of `sight solve` first")
+    }
+    let targets: Vec<u64> = []
+    for i in 0..sc.measures.len() { if matches(sc.measures[i], which) { targets.push(i) } }
+    if targets.is_empty() { fail sight.invalid("no measures to improve: add one with `sight measure`") }
+    let widens: Vec<f64> = []
+    for n in 0..targets.len() { widens.push(fit.quantity(sc.measures[targets[n]])?.widening()) }
+    let gs: Vec<Vec<f64>> = []
+    for n in 0..targets.len() { gs.push(fit.measurement_gradient(sc.measures[targets[n]])?) }
+    let us: Vec<Vec<f64>> = []
+    for n in 0..gs.len() { us.push(cov.mul_vec(gs[n])) }
+    let var0: Vec<f64> = []
+    for n in 0..gs.len() { var0.push(fit.vf * dot_from_negative_zero(gs[n], us[n])) }
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..fit.c.nv() { cams.push(fit.cam(v)) }
+    let acts: Vec<Action> = []
+    pick_actions(fit, scene_path, mut acts)
+    lens_actions(fit, scene_path, mut acts)
+    bar_actions(fit, scene_path, mut acts)
+    horizon_actions(fit, cams, scene_path, mut acts)
+    level_actions(fit, scene_path, mut acts)
+    view_actions(fit, cams, scene_path, mut acts)
+    let scored: Vec<Scored> = []
+    for i in 0..acts.len() { scored.push(score(fit, cov, gs, us, var0, acts[i], i)) }
+    scored.sort_by(|a, b| sight.linalg.total_order(b.score, a.score))
+    let list: Vec<sight.json.Value> = []
+    for n in 0..std.num.min(scored.len(), top) {
+        if !(scored[n].score > 1e-3) { continue }
+        let i = scored[n].act
+        let after: Vec<sight.json.Value> = []
+        for t in 0..targets.len() {
+            let entry: Vec<sight.json.Value> = [
+                .String(sc.measures[targets[t]].label()),
+                r3(var0[t].sqrt() * widens[t]),
+                r3(scored[n].after[t].sqrt() * widens[t]),
+            ]
+            after.push(.Array(move entry))
+        }
+        let m = sight.json.Map.new()
+        m.put("do", acts[i].what)
+        m.put("cmd", acts[i].cmd)
+        m.set("gain", r3(scored[n].score))
+        m.set("errorM", .Array(move after))
+        list.push(.Object(move m))
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.set("next", .Array(move list))
+    m.put("note", "errorM lists [measure, now, after]. Gains assume the new picks are as good as the old ones; a new view assumes every point is visible in it")
+    .Object(move m)
+}

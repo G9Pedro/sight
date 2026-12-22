@@ -1,0 +1,162 @@
+/// Scene names resolved once: a measurement and its differential share the same coordinates,
+/// datum, units and parameter layout.
+namespace sight.solve
+
+/// A measurement as a function of the parameter vector.
+@derive(Copy)
+pub enum Quantity {
+    Coordinate { index: u64, origin: Option<u64> }
+    Diameter { radius: u64, widening: f64 }
+    Length { a: u64, b: u64, planar: bool }
+    Angle { a: u64, b: u64, c: u64, planar: bool }
+}
+
+fn direction(p: [f64], a: u64, b: u64, planar: bool) -> [f64; 3] {
+    [p[a] - p[b], p[a + 1] - p[b + 1], if planar { 0.0 } else { p[a + 2] - p[b + 2] }]
+}
+
+fn extent(v: [f64; 3], planar: bool) -> f64 {
+    if planar { v[0].hypot(v[1]) } else { sight.geom.norm(v) }
+}
+
+pub fn Quantity.value(q: Quantity, p: [f64]) -> f64 {
+    match q {
+        .Coordinate { index, origin } => {
+            let base = match origin { .Some(i) => p[i], .None => 0.0 }
+            p[index] - base
+        },
+        .Diameter { radius, .. } => 2.0 * p[radius],
+        .Length { a, b, planar } => extent(direction(p, a, b, planar), planar),
+        .Angle { a, b, c, planar } => {
+            let u = direction(p, a, b, planar)
+            let v = direction(p, c, b, planar)
+            let product = extent(u, planar) * extent(v, planar)
+            if product <= 0.0 || !product.is_finite() { return std.f64.NAN }
+            bounded(sight.geom.dot(u, v) / product, -1.0, 1.0).acos() * sight.geom.RAD
+        },
+    }
+}
+
+/// The exact differential of `value`.
+pub fn Quantity.gradient(q: Quantity, p: [f64]) -> Vec<f64> fails { sight.Error } {
+    let g: Vec<f64> = Vec.filled(p.len(), 0.0)
+    match q {
+        .Coordinate { index, origin } => {
+            g[index] = 1.0
+            if origin is .Some(i) { g[i] -= 1.0 }
+        },
+        .Diameter { radius, .. } => g[radius] = 2.0,
+        .Length { a, b, planar } => {
+            let d = q.value(p)
+            if !d.is_finite() || d <= 1e-12 {
+                fail sight.geometry("undefined length derivative at coincident endpoints")
+            }
+            let v = direction(p, a, b, planar)
+            for k in 0..3 {
+                g[a + k] = v[k] / d
+                g[b + k] = -g[a + k]
+            }
+        },
+        .Angle { a, b, c, planar } => {
+            let u = direction(p, a, b, planar)
+            let v = direction(p, c, b, planar)
+            let lu = extent(u, planar)
+            let lv = extent(v, planar)
+            let axis = sight.geom.cross(u, v)
+            let area = sight.geom.norm(axis)
+            if !(lu > 1e-12 && lv > 1e-12 && area.is_finite() && area > 1e-12 * lu * lv) {
+                fail sight.geometry("undefined angle derivative at coincident or collinear points")
+            }
+            // Differentiating about the unit normal avoids dividing by sqrt(1 - cos²) after
+            // rounding near parallel rays.
+            let normal: [f64; 3] = [axis[0] / area, axis[1] / area, axis[2] / area]
+            let du = sight.geom.cross(u, normal)
+            let dv = sight.geom.cross(normal, v)
+            for k in 0..3 {
+                g[a + k] = sight.geom.RAD * du[k] / (lu * lu)
+                g[c + k] = sight.geom.RAD * dv[k] / (lv * lv)
+                g[b + k] = -g[a + k] - g[c + k]
+            }
+        },
+    }
+    g
+}
+
+/// The first parameter of the point or circle `name`.
+fn point_param(fit: Fit, m: sight.scene.MeasureSpec, name: str) -> u64 fails { sight.Error } {
+    let .Some(i) = fit.c.ref_index.get_cloned(name.clone()) else {
+        fail sight.invalid("measure ${m.label()}: no point or circle named \"$name\"")
+    }
+    fit.prob.xo + 3 * i
+}
+
+fn endpoint_param(fit: Fit, m: sight.scene.MeasureSpec, name: Option<str>, what: str) -> u64 fails { sight.Error } {
+    let .Some(n) = name else { fail sight.invalid("measure ${m.label()}: \"${m.kind}\" needs $what") }
+    point_param(fit, m, n)?
+}
+
+fn second(fit: Fit, m: sight.scene.MeasureSpec) -> u64 fails { sight.Error } {
+    endpoint_param(fit, m, m.b.clone(), "b")?
+}
+
+fn diameter_of(fit: Fit, m: sight.scene.MeasureSpec) -> Quantity fails { sight.Error } {
+    for i in 0..fit.c.circles.len() {
+        if fit.c.circles[i].name != m.a { continue }
+        let widening = 1.0
+        if fit.c.circles[i].diameter.is_none() {
+            let arc = 0.0
+            for k in 0..fit.c.circles[i].rims.len() { arc = std.f64.max(arc, fit.c.circles[i].rims[k].arc) }
+            widening = sight.geom.arc_widening(arc)
+        }
+        return .Diameter { radius: fit.prob.ro + i, widening }
+    }
+    for i in 0..fit.c.cylinders.len() {
+        if fit.c.cylinders[i].name == m.a { return .Diameter { radius: fit.prob.cyl_rad_idx[i], widening: 1.0 } }
+    }
+    fail sight.invalid("measure ${m.label()}: no circle or cylinder named \"${m.a}\"")
+}
+
+/// What the scene's measure `m` asks for, in the parameters of `fit`.
+pub fn Fit.quantity(fit: Fit, m: sight.scene.MeasureSpec) -> Quantity fails { sight.Error } {
+    let kind = m.kind.clone()
+    if kind == "diameter" { return diameter_of(fit, m)? }
+    if (kind == "z" || kind == "height") && m.b.is_none() {
+        let origin: Option<u64> = if fit.c.abs_z { .None } else { .Some(fit.prob.xo + 3 * fit.c.datum_ref + 2) }
+        return .Coordinate { index: point_param(fit, m, m.a)? + 2, origin }
+    }
+    if kind == "x" || kind == "y" {
+        let axis: u64 = if kind == "y" { 1 } else { 0 }
+        return .Coordinate { index: point_param(fit, m, m.a)? + axis, origin: .None }
+    }
+    if kind == "distance" || kind == "length" || kind == "plan" {
+        let a = point_param(fit, m, m.a)?
+        let b = second(fit, m)?
+        return .Length { a, b, planar: kind == "plan" }
+    }
+    if kind == "rise" || kind == "height" {
+        let origin = point_param(fit, m, m.a)? + 2
+        return .Coordinate { index: second(fit, m)? + 2, origin: .Some(origin) }
+    }
+    if kind == "angle" || kind == "angle3d" {
+        let a = point_param(fit, m, m.a)?
+        let b = second(fit, m)?
+        let c = endpoint_param(fit, m, m.c.clone(), "c (the angle is at b)")?
+        return .Angle { a, b, c, planar: kind == "angle" }
+    }
+    fail sight.invalid("measure kind \"$kind\": use distance, plan, rise, z, x, y, diameter, angle or angle3d")
+}
+
+/// The unit a quantity is reported in.
+pub fn Quantity.unit(q: Quantity) -> str {
+    match q { .Angle { .. } => "deg", _ => "m" }
+}
+
+/// How much a partly seen rim widens the error of a diameter.
+pub fn Quantity.widening(q: Quantity) -> f64 {
+    match q { .Diameter { widening, .. } => widening, _ => 1.0 }
+}
+
+/// Exact differential for every named measurement in the scene contract.
+pub fn Fit.measurement_gradient(fit: Fit, m: sight.scene.MeasureSpec) -> Vec<f64> fails { sight.Error } {
+    fit.quantity(m)?.gradient(fit.p)?
+}

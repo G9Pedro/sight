@@ -1,0 +1,27 @@
+/// Evidence checks common to native reports and held-out proposal tests.
+namespace sight.solve
+
+/// Whether every direction of the fit is held: an unridged covariance of full rank.
+pub fn Fit.verified_rank(fit: Fit) -> bool {
+    let .Some(cov) = fit.scov else { return false }
+    if !(cov.ridge == 0.0 && cov.degenerate_blocks.is_empty()) { return false }
+    let .Some(diag) = cov.rank_diag else { return false }
+    diag.rank == diag.dim
+}
+
+/// Whether a catalog identification supplies the entire scale, which reprojection cannot verify.
+/// Call after rejection, so only surviving controls count.
+pub fn Fit.catalog_only(fit: Fit) -> bool {
+    let c: view sight.problem.Compiled = fit.c
+    if c.bars.is_empty() || !c.rects.is_empty() || c.controls.len() >= 2 { return false }
+    for i in 0..c.bars.len() { if c.bars[i].source == "given" { return false } }
+    for i in 0..c.circles.len() { if c.circles[i].diameter.is_some() { return false } }
+    for i in 0..c.cylinders.len() { if c.cylinders[i].diameter.is_some() { return false } }
+    for i in 0..c.bays.len() { if c.bays[i].pitch.is_some() { return false } }
+    true
+}
+
+/// Lens sensitivity can widen a valid estimate, never repair a singular one.
+fn resolved(value: f64, local: f64, reported: f64) -> bool {
+    value.is_finite() && local.is_finite() && local > 0.0 && reported.is_finite() && reported > 0.0
+}
