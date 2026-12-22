@@ -1,0 +1,247 @@
+/// The MPEG-4 bit reader and the layer, VOP and short video headers.
+namespace sight.video.mpeg4
+
+pub struct Bits {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+pub fn Bits.new(move data: Vec<u8>) -> Bits { Bits { data: move data, pos: 0 } }
+
+pub fn Bits.left(b: Bits) -> u64 { b.data.len() * 8 - b.pos }
+
+pub fn Bits.skip(mut b: Bits, n: u64) fails { sight.Error } {
+    sight.video.check(n <= b.left(), "truncated MPEG-4 data")?
+    b.pos += n
+}
+
+/// One to 24 bits. Zero extension is only for the VLC lookahead, which must still consume its
+/// full code length through the checked skip.
+@inline
+pub fn Bits.peek(b: Bits, n: u64) -> u32 {
+    let i = b.pos >> 3
+    let len = b.data.len()
+    let v: u64 = 0
+    if i + 8 <= len {
+        v = std.bytes.load_u64_le(b.data, i).swap_bytes()
+    } else {
+        for k in 0..8u64 {
+            v = v << 8
+            if i + k < len { v = v | b.data[i + k].to_u64() }
+        }
+    }
+    (((v << (b.pos & 7)) >> 32).to_u32()) >> (32 - n).to_u32()
+}
+
+pub fn Bits.get(mut b: Bits, n: u64) -> u32 fails { sight.Error } {
+    if n == 0 { return 0 }
+    sight.video.check(n <= 24, "invalid MPEG-4 field width")?
+    let v = b.peek(n)
+    b.skip(n)?
+    v
+}
+
+pub fn Bits.flag(mut b: Bits) -> bool fails { sight.Error } { b.get(1)? != 0 }
+
+pub fn Bits.marker(mut b: Bits) fails { sight.Error } {
+    sight.video.check(b.flag()?, "missing MPEG-4 marker")?
+}
+
+pub fn Bits.signed(mut b: Bits, n: u64) -> i32 fails { sight.Error } {
+    let x = b.get(n)?.to_i32()
+    if x >= (1i32 << (n - 1).to_i32()) { x - (1i32 << n.to_i32()) } else { x }
+}
+
+pub fn Bits.vlc(mut b: Bits, table: [[u16; 3]]) -> u32 fails { sight.Error } {
+    let w = b.peek(16)
+    for row in table {
+        let n = row[1].to_u64()
+        if w >> (16 - n).to_u32() == row[0].to_u32() {
+            b.skip(n)?
+            return row[2].to_u32()
+        }
+    }
+    fail sight.invalid("invalid MPEG-4 VLC")
+}
+
+pub fn Bits.quant(mut b: Bits) -> i32 fails { sight.Error } {
+    let q = b.get(5)?.to_i32()
+    sight.video.check(q > 0, "zero MPEG-4 quantizer")?
+    q
+}
+
+pub fn log2(n: u64) -> u64 {
+    let below = if n == 0 { 0u64 } else { n - 1 }
+    std.num.max(64 - below.leading_zeros(), 1)
+}
+
+@derive(Copy)
+pub struct Layer {
+    width: u64,
+    height: u64,
+    resolution: u64,
+    custom: bool,
+    matrices: [[u8; 64]; 2],
+    resync: bool,
+    short: bool,
+}
+
+pub fn Layer.parse(data: [u8]) -> Layer fails { sight.Error } {
+    let b = Bits.new(copied(data, 0))
+    b.skip(9)?
+    let version: u32 = 1
+    if b.flag()? {
+        version = b.get(4)?
+        b.skip(3)?
+    }
+    if b.get(4)? == 15 { b.skip(16)? }
+    if b.flag()? {
+        sight.video.check(b.get(2)? == 1, "MPEG-4 needs 4:2:0")?
+        b.skip(1)?
+        if b.flag()? { b.skip(79)? }
+    }
+    sight.video.check(b.get(2)? == 0, "non-rectangular MPEG-4 layer")?
+    b.marker()?
+    let resolution = b.get(16)?.to_u64()
+    sight.video.check(resolution != 0, "zero MPEG-4 clock")?
+    b.marker()?
+    if b.flag()? { b.skip(log2(resolution))? }
+    b.marker()?
+    let width = b.get(13)?.to_u64()
+    b.marker()?
+    let height = b.get(13)?.to_u64()
+    b.marker()?
+    sight.video.check(
+        width > 0 && height > 0 && (width | height) & 1 == 0 && width * height <= 35651584,
+        "invalid MPEG-4 dimensions",
+    )?
+    sight.video.check(!b.flag()? && b.flag()?, "interlaced or overlapping MPEG-4 prediction")?
+    let sprite: u64 = if version == 1 { 1 } else { 2 }
+    sight.video.check(b.get(sprite)? == 0, "MPEG-4 sprites unsupported")?
+    if b.flag()? {
+        sight.video.check(b.get(4)? == 5 && b.get(4)? == 8, "non-8-bit MPEG-4 layer")?
+    }
+    let matrices: [[u8; 64]; 2] = [DEFAULT_INTRA_QUANT_MATRIX, DEFAULT_NONINTRA_QUANT_MATRIX]
+    let custom = b.flag()?
+    if custom {
+        for m in 0..2u64 {
+            if b.flag()? { b.matrix(mut matrices[m])? }
+        }
+    }
+    sight.video.check(version == 1 || !b.flag()?, "MPEG-4 quarter-sample prediction unsupported")?
+    sight.video.check(b.flag()?, "MPEG-4 complexity estimation unsupported")?
+    let resync = !b.flag()?
+    sight.video.check(!b.flag()?, "partitioned MPEG-4 video unsupported")?
+    sight.video.check(version == 1 || b.get(2)? == 0, "MPEG-4 newpred or reduced resolution unsupported")?
+    sight.video.check(!b.flag()?, "scalable MPEG-4 video unsupported")?
+    Layer { width, height, resolution, custom, matrices, resync, short: false }
+}
+
+/// A transmitted weighting matrix. A zero repeats the last weight to the end.
+pub fn Bits.matrix(mut b: Bits, mut mat: [u8; 64]) fails { sight.Error } {
+    let last: u8 = 0
+    let repeat = false
+    for k in 0..64u64 {
+        if !repeat {
+            let v = b.get(8)?.to_u8()
+            if v == 0 {
+                sight.video.check(last != 0, "empty MPEG-4 quantization matrix")?
+                repeat = true
+            } else {
+                last = v
+            }
+        }
+        mat[ZIGZAG[k]] = last
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    I,
+    P,
+    B,
+}
+
+@derive(Copy)
+pub struct Header {
+    kind: Kind,
+    time: i64,
+    round: bool,
+    dc_limit: i32,
+    quant: i32,
+    fcode: [u64; 2],
+}
+
+pub struct Clock {
+    base: i64,
+    previous: i64,
+}
+
+const DC_LIMITS: [i32; 8] = [32, 13, 15, 17, 19, 21, 23, 0]
+
+/// The header of a VOP, or nothing for one that is not coded.
+pub fn Clock.parse(mut c: Clock, mut b: Bits, layer: Layer) -> Option<Header> fails { sight.Error } {
+    let coding = b.get(2)?
+    let kind: Kind = match coding {
+        0 => .I,
+        1 => .P,
+        2 => .B,
+        _ => fail sight.invalid("sprite VOP"),
+    }
+    let seconds: i64 = 0
+    while b.flag()? {
+        seconds += 1
+        sight.video.check(seconds < 65536, "excessive VOP time increment")?
+    }
+    b.marker()?
+    let tick = b.get(log2(layer.resolution))?.to_u64()
+    sight.video.check(tick < layer.resolution, "invalid MPEG-4 clock increment")?
+    b.marker()?
+    let base: i64 = 0
+    if coding == 2 {
+        base = c.previous + seconds
+    } else {
+        c.previous = c.base
+        c.base += seconds
+        base = c.base
+    }
+    if !b.flag()? { return .None }
+    let time = base * layer.resolution.to_i64() + tick.to_i64()
+    let round = coding == 1 && b.flag()?
+    let dc_limit = DC_LIMITS[b.get(3)?.to_u64()]
+    let quant = b.quant()?
+    let fcode: [u64; 2] = [1, 1]
+    if coding != 0 { fcode[0] = b.get(3)?.to_u64() }
+    if coding == 2 { fcode[1] = b.get(3)?.to_u64() }
+    sight.video.check(fcode[0] != 0 && fcode[1] != 0, "zero MPEG-4 fcode")?
+    .Some(Header { kind, time, round, dc_limit, quant, fcode })
+}
+
+/// The layer and picture header of an H.263 baseline picture.
+pub fn short_header(mut b: Bits) -> (Layer, Header) fails { sight.Error } {
+    sight.video.check(b.get(22)? == 32, "missing short video start code")?
+    let time = b.get(8)?.to_i64()
+    sight.video.check(b.get(2)? == 2, "invalid short video marker")?
+    b.skip(3)?
+    let width: u64 = 0
+    let height: u64 = 0
+    match b.get(3)? {
+        1 => { width = 128; height = 96 },
+        2 => { width = 176; height = 144 },
+        3 => { width = 352; height = 288 },
+        4 => { width = 704; height = 576 },
+        5 => { width = 1408; height = 1152 },
+        _ => fail sight.invalid("unsupported short video size"),
+    }
+    let kind: Kind = if b.flag()? { .P } else { .I }
+    sight.video.check(b.get(4)? == 0, "unsupported short video tools")?
+    let quant = b.quant()?
+    sight.video.check(!b.flag()?, "invalid short video type")?
+    while b.flag()? { b.skip(8)? }
+    let layer = Layer {
+        width, height, resolution: 0, custom: false,
+        matrices: [DEFAULT_INTRA_QUANT_MATRIX, DEFAULT_NONINTRA_QUANT_MATRIX],
+        resync: false, short: true,
+    }
+    (layer, Header { kind, time, round: false, dc_limit: 32, quant, fcode: [1, 1] })
+}

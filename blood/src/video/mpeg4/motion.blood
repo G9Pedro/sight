@@ -1,0 +1,316 @@
+/// Half-sample prediction and direct or interpolated B-VOPs (7.6).
+namespace sight.video.mpeg4
+
+@derive(Copy)
+pub struct Motion {
+    skip: bool,
+    vectors: [[i32; 2]; 4],
+}
+
+pub fn Motion.still() -> Motion { Motion { skip: false, vectors: [[0; 2]; 4] } }
+
+/// The state of the picture being reconstructed.
+pub struct Reconstruction {
+    layer: Layer,
+    h: Header,
+    pic: Picture,
+    pred: Vec<Vec<Prediction>>,
+    prev_mv: [[i32; 2]; 2],
+    quant: i32,
+    packet: u64,
+}
+
+pub fn Reconstruction.new(layer: Layer, h: Header, move pic: Picture) -> Reconstruction {
+    let pred: Vec<Vec<Prediction>> = []
+    for c in 0..3u64 {
+        let n = pic.stride / 16 * if c == 0 { 8u64 } else { 2u64 }
+        let line: Vec<Prediction> = []
+        for _ in 0..n { line.push(Prediction.outside()) }
+        pred.push(move line)
+    }
+    Reconstruction { layer, h, pic: move pic, pred: move pred, prev_mv: [[0; 2]; 2], quant: h.quant, packet: 0 }
+}
+
+pub fn Reconstruction.into_picture(move r: Reconstruction) -> Picture { r.pic }
+
+pub fn Reconstruction.change_quant(mut r: Reconstruction, d: i32) {
+    r.quant = std.num.clamp(r.quant + d, 1, 31)
+}
+
+pub fn Reconstruction.packet_header(mut r: Reconstruction, mut b: Bits, i: u64) fails { sight.Error } {
+    if i == 0 { return }
+    if r.layer.short {
+        let pad = (8 - b.pos % 8) % 8
+        if b.left() >= 17 + pad && b.peek(17 + pad) == 1 {
+            b.skip(17 + pad + 7)?
+            r.quant = b.quant()?
+            r.packet = i
+        }
+    } else if r.layer.resync {
+        let padding = 8 - b.pos % 8
+        let marker: u64 = 16 + match r.h.kind {
+            .I => 1u64,
+            .P => r.h.fcode[0],
+            .B => std.num.max(std.num.max(r.h.fcode[0], r.h.fcode[1]), 2),
+        }
+        if b.peek(padding) == (1u32 << (padding - 1).to_u32()) - 1 && b.left() >= padding + marker {
+            let saved = b.pos
+            b.skip(padding)?
+            if b.peek(marker) != 1 {
+                b.pos = saved
+                return
+            }
+            b.skip(marker)?
+            sight.video.check(
+                b.get(log2(r.pic.motion.len()))?.to_u64() == i,
+                "invalid MPEG-4 video packet address",
+            )?
+            r.quant = b.quant()?
+            sight.video.check(!b.flag()?, "extended MPEG-4 packet headers unsupported")?
+            r.packet = i
+            r.prev_mv = [[0; 2]; 2]
+            for c in 0..3u64 {
+                for k in 0..r.pred[c].len() { r.pred[c][k] = Prediction.outside() }
+            }
+        }
+    }
+}
+
+pub fn Reconstruction.macroblock(mut r: Reconstruction, mut b: Bits, i: u64, d: Decoder) fails { sight.Error } {
+    r.packet_header(mut b, i)?
+    if r.h.kind == .B { return r.b_block(mut b, i, d)? }
+    let inter = r.h.kind == .P
+    let code: u32 = 0
+    loop {
+        if inter && b.flag()? {
+            r.pic.motion[i].skip = true
+            return r.compensate(i, [.Some([[0; 2]; 4]), .None], d)?
+        }
+        code = b.vlc(if inter { MCBPC_P[..] } else { MCBPC_I[..] })?
+        if code / 4 != 5 { break }
+    }
+    let mode = code / 4
+    let intra = mode >= 3
+    let ac = intra && !r.layer.short && b.flag()?
+    let cbpy = b.vlc(CBPY)? ^ if intra { 0u32 } else { 15u32 }
+    let cbp = (cbpy << 2) | (code & 3)
+    let prev_q = r.quant
+    if mode == 1 || mode == 4 { r.change_quant(DQUANT[b.get(2)?.to_u64()]) }
+    if !intra {
+        let vectors = r.p_vectors(mut b, i, mode == 2)?
+        r.compensate(i, [.Some(vectors), .None], d)?
+    }
+    let dc = intra && (if i == r.packet { r.quant } else { prev_q }) < r.h.dc_limit
+    r.blocks(mut b, i, cbp, intra, ac, dc, d)?
+}
+
+const DQUANT: [i32; 4] = [-1, -2, 1, 2]
+
+pub fn vector(mut b: Bits, pred: [i32; 2], fcode: u64) -> [i32; 2] fails { sight.Error } {
+    let out = pred
+    let scale: i32 = 1i32 << (fcode - 1).to_i32()
+    for k in 0..2u64 {
+        let delta = b.vlc(MVD)?.to_i32() - 32
+        if delta != 0 {
+            let residual = b.get(fcode - 1)?.to_i32()
+            let magnitude = (delta.abs() - 1) * scale + 1 + residual
+            let diff = if delta < 0 { -magnitude } else { magnitude }
+            out[k] = ((out[k] + diff + 32 * scale) & (64 * scale - 1)) - 32 * scale
+        }
+    }
+    out
+}
+
+const ROUNDING: [i32; 16] = [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2]
+
+pub fn chroma(mv: [[i32; 2]; 4]) -> [i32; 2] {
+    // Table 7-10 also gives the one-vector rule when all four agree.
+    let out: [i32; 2] = [0; 2]
+    for c in 0..2u64 {
+        let sum = mv[0][c] + mv[1][c] + mv[2][c] + mv[3][c]
+        out[c] = 2 * (sum >> 4) + ROUNDING[(sum & 15).to_u64()]
+    }
+    out
+}
+
+/// The candidate vector of the 8x8 block at `(x, y)`, when the packet holds it.
+pub fn Reconstruction.neighbour(r: Reconstruction, x: i64, y: i64) -> Option<[i32; 2]> {
+    let w = (r.pic.stride / 16).to_i64()
+    if x < 0 || x >= w * 2 || y < 0 { return .None }
+    let m = ((y / 2) * w + x / 2).to_u64()
+    if m < r.packet { return .None }
+    .Some(r.pic.motion[m].vectors[((x & 1) + 2 * (y & 1)).to_u64()])
+}
+
+const ABOVE_RIGHT: [i64; 4] = [2, 1, 1, -1]
+
+pub fn median(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+pub fn Reconstruction.predict(r: Reconstruction, i: u64, k: u64) -> [i32; 2] {
+    let w = r.pic.stride / 16
+    let x = ((i % w) * 2 + (k & 1)).to_i64()
+    let y = ((i / w) * 2 + (k >> 1)).to_i64()
+    let left = r.neighbour(x - 1, y)
+    let top = r.neighbour(x, y - 1)
+    let right = r.neighbour(x + ABOVE_RIGHT[k], y - 1)
+    let count: u64 = 0
+    let only: [i32; 2] = [0; 2]
+    let a: [i32; 2] = [0; 2]
+    let b: [i32; 2] = [0; 2]
+    let c: [i32; 2] = [0; 2]
+    if left is .Some(v) { a = v; only = v; count += 1 }
+    if top is .Some(v) { b = v; only = v; count += 1 }
+    if right is .Some(v) { c = v; only = v; count += 1 }
+    if count == 1 { return only }
+    [median(a[0], b[0], c[0]), median(a[1], b[1], c[1])]
+}
+
+pub fn Reconstruction.p_vectors(mut r: Reconstruction, mut b: Bits, i: u64, four: bool) -> [[i32; 2]; 4] fails { sight.Error } {
+    let n: u64 = if four { 4 } else { 1 }
+    for k in 0..n {
+        let v = vector(mut b, r.predict(i, k), r.h.fcode[0])?
+        if four { r.pic.motion[i].vectors[k] = v } else { r.pic.motion[i].vectors = [v; 4] }
+    }
+    r.pic.motion[i].vectors
+}
+
+pub fn Reconstruction.b_block(mut r: Reconstruction, mut b: Bits, i: u64, d: Decoder) fails { sight.Error } {
+    if i % (r.pic.stride / 16) == 0 { r.prev_mv = [[0; 2]; 2] }
+    let col = Motion.still()
+    let past_time: i64 = 0
+    let future_time: i64 = 0
+    if d.past is .Some(p) { past_time = p.time } else { fail sight.invalid("missing MPEG-4 B references") }
+    if d.future is .Some(f) {
+        col = f.motion[i]
+        future_time = f.time
+    } else {
+        fail sight.invalid("missing MPEG-4 B references")
+    }
+    if col.skip { return r.compensate(i, [.Some([[0; 2]; 4]), .None], d)? }
+    let implicit = b.flag()?
+    let mode: u64 = 0
+    let cbp: u32 = 0
+    if !implicit {
+        let has_cbp = !b.flag()?
+        while !b.flag()? {
+            mode += 1
+            sight.video.check(mode <= 3, "invalid MPEG-4 B prediction mode")?
+        }
+        if has_cbp { cbp = b.get(6)? }
+        if mode != 0 && cbp != 0 && b.flag()? { r.change_quant(if b.flag()? { 2 } else { -2 }) }
+    }
+    let m: [Option<[[i32; 2]; 4]>; 2] = [.None, .None]
+    if mode == 0 {
+        let delta: [i32; 2] = [0; 2]
+        if !implicit { delta = vector(mut b, [0, 0], 1)? }
+        let trb = r.h.time - past_time
+        let trd = future_time - past_time
+        sight.video.check(trb > 0 && trd > trb, "invalid MPEG-4 direct prediction interval")?
+        let forward: [[i32; 2]; 4] = [[0; 2]; 4]
+        let backward: [[i32; 2]; 4] = [[0; 2]; 4]
+        for k in 0..4u64 {
+            for c in 0..2u64 {
+                let v = col.vectors[k][c]
+                forward[k][c] = (v.to_i64() * trb / trd).to_i32() + delta[c]
+                backward[k][c] = if delta[c] == 0 {
+                    (v.to_i64() * (trb - trd) / trd).to_i32()
+                } else {
+                    forward[k][c] - v
+                }
+            }
+        }
+        m = [.Some(forward), .Some(backward)]
+    } else {
+        for dir in 0..2u64 {
+            if mode != dir + 2 {
+                let v = vector(mut b, r.prev_mv[dir], r.h.fcode[dir])?
+                r.prev_mv[dir] = v
+                m[dir] = .Some([v; 4])
+            }
+        }
+    }
+    r.compensate(i, m, d)?
+    r.blocks(mut b, i, cbp, false, false, false, d)?
+}
+
+/// Predicts the macroblock from the anchors named by `mvs`, averaging when both are.
+pub fn Reconstruction.compensate(
+    mut r: Reconstruction,
+    i: u64,
+    mvs: [Option<[[i32; 2]; 4]>; 2],
+    d: Decoder,
+) fails { sight.Error } {
+    let average = false
+    for dir in 0..2u64 {
+        if mvs[dir] is .Some(vectors) {
+            // A P-VOP predicts forward from the newest anchor, a B-VOP from the one before it.
+            let older = dir == 0 && r.h.kind == .B
+            if older {
+                if d.past is .Some(src) { r.predict_from(src, i, vectors, average) } else { fail sight.invalid("missing prediction reference") }
+            } else if (dir == 0 && r.h.kind == .P) || (dir == 1 && r.h.kind == .B) {
+                if d.future is .Some(src) { r.predict_from(src, i, vectors, average) } else { fail sight.invalid("missing prediction reference") }
+            } else {
+                fail sight.invalid("missing prediction reference")
+            }
+            average = true
+        }
+    }
+}
+
+pub fn Reconstruction.predict_from(mut r: Reconstruction, src: Picture, i: u64, vectors: [[i32; 2]; 4], average: bool) {
+    let mw = r.pic.stride / 16
+    let mx = i % mw
+    let my = i / mw
+    let round: i32 = if r.h.round { 1 } else { 0 }
+    let shared = chroma(vectors)
+    for k in 0..4u64 {
+        block(mut r.pic.planes[0], src.planes[0], src.stride, src.rows, mx * 16 + k % 2 * 8, my * 16 + k / 2 * 8, vectors[k], round, average)
+    }
+    for c in 1..3u64 {
+        block(mut r.pic.planes[c], src.planes[c], src.stride / 2, src.rows / 2, mx * 8, my * 8, shared, round, average)
+    }
+}
+
+@inline
+pub fn sample(pixels: [u8], stride: u64, rows: u64, x: i32, y: i32) -> i32 {
+    let cy = std.num.clamp(y, 0, rows.to_i32() - 1).to_u64()
+    let cx = std.num.clamp(x, 0, stride.to_i32() - 1).to_u64()
+    pixels[cy * stride + cx].to_i32()
+}
+
+/// One 8x8 block at `(x, y)` displaced by the half-sample vector `v`.
+pub fn block(
+    mut dst: [u8],
+    pixels: [u8],
+    stride: u64,
+    rows: u64,
+    x: u64,
+    y: u64,
+    v: [i32; 2],
+    round: i32,
+    average: bool,
+) {
+    let dx = v[0] >> 1
+    let dy = v[1] >> 1
+    let half_x = v[0] & 1 != 0
+    let half_y = v[1] & 1 != 0
+    for j in y..y + 8 {
+        let b = j.to_i32() + dy
+        for u in x..x + 8 {
+            let a = u.to_i32() + dx
+            let p = sample(pixels, stride, rows, a, b)
+            let value: i32 = if !half_x && !half_y {
+                p
+            } else if !half_y {
+                (p + sample(pixels, stride, rows, a + 1, b) + 1 - round) >> 1
+            } else if !half_x {
+                (p + sample(pixels, stride, rows, a, b + 1) + 1 - round) >> 1
+            } else {
+                (p + sample(pixels, stride, rows, a + 1, b) + sample(pixels, stride, rows, a, b + 1)
+                    + sample(pixels, stride, rows, a + 1, b + 1) + 2 - round) >> 2
+            }
+            let at = j * stride + u
+            dst[at] = if average { ((dst[at].to_i32() + value + 1) >> 1).to_u8() } else { value.to_u8() }
+        }
+    }
+}

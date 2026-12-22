@@ -1,0 +1,151 @@
+/// The Rust suite's MPEG-4 streams and digests from `oracle/mpeg4.rs fixtures`.
+namespace sight.video.mpeg4
+
+priv fn nibble(c: u8) -> u8 { if c >= 97 { c - 87 } else { c - 48 } }
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for i in 0..b.len() / 2 { out.push((nibble(b[2 * i]) << 4) | nibble(b[2 * i + 1])) }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv(seed: u64, bytes: [u8]) -> u64 {
+    let h = seed
+    for b in bytes { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
+}
+
+const BASIS_HASH: u64 = 14695981039346656037
+
+priv fn outcome(mut d: Decoder, data: [u8]) -> str {
+    let out = try { d.decode(data, true)? } catch { e => return "${e.code()} ${e.message()}" }
+    if out is .Some(y) {
+        let h = BASIS_HASH
+        for c in 0..3u64 { h = fnv(h, y.planes[c]) }
+        let full: u64 = if y.full_range { 1 } else { 0 }
+        "${y.width}x${y.height} $full ${y.matrix_coefficients} $h"
+    } else {
+        "none"
+    }
+}
+
+const ESDS: str = "00000000038080803f0001000480808031201100000000030d40000026fe058080801f000001b0f1000001b5a913000001000000012008d48d08002d01040414183f068080800102"
+const CONFIG: str = "000001b0f1000001b5a913000001000000012008d48d08002d01040414183f"
+
+const SHORT: str = "00008002040326a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc26a2a2a2a2b5e13515151515af09a8a8a8a8ad784d454545456bc000000801606023fffffffffffc0"
+
+const SAMPLES: [str; 9] = [
+    "000001b3001007000001b611813e0b8c068381e00709207701e0bfeb2d1e339d1f274e3ef17ab1f2b545c9527cbd24565ec26fa763f93a1dc518de6ffdf7069060380c01c108104218f87695906e81d2ff79a50c24607a23660fc4812d25520c391295eb6c7c1ba915f965358cc1c32c7cf8d81a841061d30d2780744a4c0c5e2460370034789474c895d00f03c5e1007f12f0404ad2bcd683ebff379e6632361e17cf32c05a64420603a95805583c0ff7f478a819af8380e780f403c3bd0782fedfe21e81f06105402aa248d02203707206c402ce83c1c04f3c0ab3e148308c982183c040ea0c240f818404cce58da4084240fc7f7e5d07e3be68fdbbf4a9d24081f1e309c7e06c7d99efe178ff5b4b9319bb45a1c83272f4808101bd4b9af6c4eaa5c1f2a070209609701c0aa1fa74ed3010c10217093e1f2404411f81f2761527d107edb5d7be11c180341803c2183c0ff82072a42f06e01c2e4cc8fb5a2e2f89c7c5e993a41eb45e3e56c0fcbb4789441613aa6f2affbeccb9f6af9bc321841821028046061ee30ac03c1c3f1ea5a3ed93079194c91b6532b6932569b4eaa97ee636cb5f916a2064ccfe5dc168e81080e830295517829c0e8860701480cd2706100108460700703c0ff8eac7824832b641465ffaad56d0849980f926c4caefdb698a3efb5f055094a4bffa614f2b0611984c088248e820086080d0370218f2042c0502b1ea7052681c57e0f98cf88ec7c4155955b2a7defd4bf6ff530ff89734c87cc0060288462e03a3e4cc0903c1e3199e687005f9adab0808958917414821ec1dc6cbaf62503d166c0d8300c151226a4480a106d55e517d93304700f03c91a48993254fa21b4d67920fd96c7e10be0dc8a8bff760f07625a757f4d898bdbf997410030400520308e0f0f01f84316980783ff941e3e00b0702bc18131ba0f01fc9807ab0786ff752f819c260cd0288740f0d008a7681858e8210702ac0d03808838382d06090680f07ff283c7c0160e05783026363940e06b410de240e05503c0ff820f1b00e87c0f1bffb87c0f9bff5bf",
+    "000001b657c08853c184a00d0685c0d41a178421f8f80faa1fa8df0f7eab4785f3f3b3fea0a48cf4f0818b00c12c4afcf2bf5bf5006c778a546fbf2550462589347a5ffb2a90343bccdb15496e31d1383c07f9a0f01fdf83c07f4e0c1041e03fb10612d583c0ffcf020f810150920c248078341207e10403c20aa040801a0833c0ca04aa3f550480783803c48123a3ef0943d54a95030e879e0c81a03170914184804000e078080cc7c3b00e12150302840ffbd4b8b95837c208900de08401e5e07bc0dc83f1faa0401200ffc7b449a085ef2bbf8abc0118bdef",
+    "000001b69381926fd48f87cac0e17fb5556fbf4b1aba6fbf6e1b90d021506b4200900f03ff28079784312d5170fa7c7a01e5e01f20fe974050d2ea25c54af2d9e03a3cf55783b900215fc79aac1b20f048043fd2e1f4f42e9d6d5828155bef7ffef177afe5aa62af4d038195",
+    "000001b69581921fdd9256e9efff25c6d3b43297589a3293ad9c0512b80a303fbe0532912b9b9f6bd217e632d31f1d9ae029747500e28e360a7c066d32907c38026f",
+    "000001b3001007000001b629c09f084240326692d0648ac14747225fc194593181eab2e83f652276922b49a9537b449892ab63f25d5eb53deffb7f8178fc1920308c250208431f0ed2b206c20abf79a50c24607a23660fc4812d25520c391295eb6c7c1ba915f965358cc1c32c7cf9a1e83250603cab1bd0823c540c25807506e0208e928909c465208201c3f03825e17f03e2f695cac01abbe6f3ccc574a8743fcc56c1f50740c1047a25032968187b07c3e0655f801d80180e0510fdbb01847f841f806e843be0651120e014c0c581f829c0d289bca019990185a0b2cfc03c2130ad40f0472f4f8a13317ea625f54dbe6da51f561007b07e3c695897e4a257ae7da6596b3582cfce3c1841b53b00c230070301e0421e66602adac69a2e1f0f843d4e3dfaacc2e1fa757e6c1040f2b109b67ca7020b77feff82024698bbad67a186c2383c140720cc81c2fa901c5e5d13e8f8bdad06e8f93a61f8f12f8412e2f48c81a1e8f93b1fccb552b6986d45f7d4569bca6430830f4182103028b181e2b00f118aa335324907e01bacb69cbf58cc549930f92d569596ee4e34d34dfd466ff9333ef1d0212a05383c0ff06074bc3f06d00e10c4a05008c0c391e26102832b64108101b1181474212455f6aec565e5aa937c7df05536af6b42517fc40dd30a0325600d50605109293158280210e84a0863c89c7ac16fc149a10c038b878070184154cfdbb9552b2c615ea5fd4de670b07e970b669906e118180e0361701d055262e2e61a5db030250fbdb15e8292087a240e71562b06531283c1404f60302246c73172e89c1f0a01b0b5201d4a901420781b552af7803d234ca44c23e15254c91b1f89610be3f693c6f35a1e03713ab1dfe6087e55537dbcd2f89bfa0cf7c420c2102901843df6e6c0781810420ef11d80b954bd5e887be62957b107a36577b6ac8f2ec1880afff5287a99f68358f0d0434aca66d37dbf0fd849e538a1b55f637f8a34ab4b71adcbb3956bd90802d1e26f355aadc1e7ffb568dfaf8b645e2ff99c531190b6251f83075f0240e0ecc0d049061101df060998fc183af81207076618920c2203be0c130e0900e2bd07cb801c407c0f07fe08900c0ae641e2e00d0616bf",
+    "000001b69981920a6ee616a18da421fab6e28bccf55db552d8c667cab13bbd34b7fbc63b21474cd1ef",
+    "000001b6a8c0c909ef2df761b536feebe0ef58518de8ed4aca14358c8f409196f58518def740a6623d20a3df",
+    "000001b657c08854cb8bd4c556aa9b665ce77bd061978b87bfc1ee4fdb5bbe983be6fc46ccc1dec4f4cab1e037010c7aab07a3c503d807f9e53aa1b1e0176b4e2b5140f0f77d8a4798a6296b7478b31ad1f816a06010ffe3e00d06543b050ab5b00e0fd38180c8184a00f061204a061f972a824fc7fe1e2b00fc042ffa08ff654aaf8299c2583041123c5e0f0300e8fea9944a06c518d028c1bc0c10a5d170bdef",
+    "000001b69581924ff74f2b55ef556a3ead47814f8d222c19e8ebd7e055a96d1d37cf4abf23744494f0860af4640986bf",
+]
+
+const PICTURES: [str; 9] = [
+    "32x32 0 2 4468622556688966613",
+    "32x32 0 2 1123122138998613257",
+    "32x32 0 2 16875796361256415038",
+    "32x32 0 2 9984072170605610749",
+    "32x32 0 2 2446328851048041502",
+    "32x32 0 2 12319773491611585125",
+    "32x32 0 2 11895902741471130295",
+    "32x32 0 2 14373584101920889556",
+    "32x32 0 2 16639490975416123768",
+]
+
+test "the esds descriptor yields the decoder specific bytes" {
+    let found = config(unhex(ESDS))?
+    let expected = unhex(CONFIG)
+    assert found.len() == expected.len()
+    for i in 0..found.len() { assert found[i] == expected[i] }
+}
+
+test "intra, predicted and reordered bidirectional pictures match the Rust release" {
+    let d = Decoder.new(unhex(CONFIG))?
+    for k in 0..9u64 { assert outcome(mut d, unhex(SAMPLES[k])) == PICTURES[k] }
+}
+
+test "short header intra then predicted pictures stay red" {
+    let stream = unhex(SHORT)
+    let d = Decoder.new([])?
+    for range in [(0u64, 325u64), (325, stream.len())] {
+        let out = d.decode(stream[range.0..range.1], true)?
+        if out is .Some(y) {
+            assert y.width == 128 && y.height == 96
+            let expected: [u8; 3] = [81, 90, 240]
+            for c in 0..3u64 {
+                for i in 0..y.planes[c].len() { assert y.planes[c][i] == expected[c] }
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn config_fails(bytes: [u8]) -> bool {
+    try { let _ = config(bytes)? } catch { _ => return true }
+    false
+}
+
+priv fn refused(config_bytes: [u8], data: [u8]) -> bool {
+    try {
+        let d = Decoder.new(config_bytes)?
+        let _ = d.decode(data, true)?
+    } catch { _ => return true }
+    false
+}
+
+test "malformed descriptors and VOPs fail" {
+    assert config_fails([])
+    assert config_fails([0, 0, 0, 0, 3, 255, 255, 255, 255])
+    assert config_fails([0, 0, 0, 0, 3, 3, 0, 0, 64])
+    let configured = unhex(CONFIG)
+    let first = unhex(SAMPLES[0])
+    let cuts: [u64; 6] = [0, 1, 3, 6, 9, first.len() / 2]
+    for n in cuts { assert refused(configured, first[..n]) }
+    let layer: [u8; 5] = [0, 0, 1, 32, 1]
+    assert refused(layer, [])
+}
+
+priv fn after(config_bytes: [u8], samples: Vec<Vec<u8>>, k: u64, bad: [u8]) -> str {
+    try {
+        let d = Decoder.new(config_bytes)?
+        for i in 0..k { let _ = try { d.decode(samples[i], false)? } catch { _ => .None } }
+        outcome(mut d, bad)
+    } catch { e => "${e.code()} ${e.message()}" }
+}
+
+/// Every cut and every inverted byte of each sample, folded in order.
+priv fn damaged(config_bytes: [u8], samples: Vec<Vec<u8>>) -> u64 {
+    let h = BASIS_HASH
+    for k in 0..samples.len() {
+        let length = samples[k].len()
+        for n in 0..length {
+            h = fnv(h, std.bytes.of_str(after(config_bytes, samples, k, samples[k][..n])))
+        }
+        for n in 0..length {
+            let bad = samples[k].clone()
+            bad[n] = bad[n] ^ 255
+            h = fnv(h, std.bytes.of_str(after(config_bytes, samples, k, bad)))
+        }
+    }
+    h
+}
+
+test "damaged samples end as they do in Rust" {
+    let samples: Vec<Vec<u8>> = []
+    for k in 0..9u64 { samples.push(unhex(SAMPLES[k])) }
+    assert damaged(unhex(CONFIG), samples) == 10051677200032314692
+    let stream = unhex(SHORT)
+    let head: Vec<u8> = []
+    let tail: Vec<u8> = []
+    for i in 0..stream.len() { if i < 325 { head.push(stream[i]) } else { tail.push(stream[i]) } }
+    assert damaged([], [move head, move tail]) == 14475763678284193784
+}

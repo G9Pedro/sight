@@ -1,0 +1,216 @@
+/// ISO/IEC 14496-2 rectangular Simple and Advanced Simple video. MP4 carries a single VOP per
+/// sample. The last two I/P anchors and their coded motion fields serve interpolated and
+/// direct B prediction.
+namespace sight.video.mpeg4
+
+// ISO/IEC 14496-1 descriptors use up to four length bytes. FFmpeg reserves all four even for
+// very short payloads.
+pub struct Descriptor { tag: u8, start: u64, end: u64 }
+
+/// The descriptor at `at`, inside `data[..end]`.
+pub fn descriptor(data: [u8], at: u64, end: u64) -> Descriptor fails { sight.Error } {
+    if at >= end { fail sight.invalid("missing MPEG-4 descriptor") }
+    let tag = data[at]
+    let pos = at + 1
+    let size: u64 = 0
+    for _ in 0..4 {
+        if pos >= end { fail sight.invalid("short MPEG-4 descriptor length") }
+        let b = data[pos]
+        pos += 1
+        size = (size << 7) | (b & 127).to_u64()
+        if b & 128 == 0 {
+            if size > end - pos { fail sight.invalid("short MPEG-4 descriptor") }
+            return Descriptor { tag, start: pos, end: pos + size }
+        }
+    }
+    fail sight.invalid("invalid MPEG-4 descriptor length")
+}
+
+/// The decoder-specific bytes of an `esds` box.
+pub fn config(esds: [u8]) -> Vec<u8> fails { sight.Error } {
+    if esds.len() < 4 { fail sight.invalid("truncated esds") }
+    let es = descriptor(esds, 4, esds.len())?
+    sight.video.check(es.tag == 3 && es.end - es.start >= 3, "invalid ES descriptor")?
+    let flags = esds[es.start + 2]
+    let pos = es.start + 3 + if flags & 128 != 0 { 2u64 } else { 0u64 }
+    if flags & 64 != 0 {
+        if pos >= es.end { fail sight.invalid("missing ES URL length") }
+        pos += 1 + esds[pos].to_u64()
+    }
+    if flags & 32 != 0 { pos += 2 }
+    if pos > es.end { fail sight.invalid("invalid ES descriptor flags") }
+    let visual = descriptor(esds, pos, es.end)?
+    sight.video.check(
+        visual.tag == 4 && visual.end - visual.start >= 13 && esds[visual.start + 1] >> 2 == 4,
+        "invalid visual decoder descriptor",
+    )?
+    let at = visual.start + 13
+    let out: Vec<u8> = []
+    while at < visual.end {
+        let child = descriptor(esds, at, visual.end)?
+        if child.tag == 5 {
+            for i in child.start..child.end { out.push(esds[i]) }
+            return out
+        }
+        at = child.end
+    }
+    // A short-header stream or a stream carrying VOL in-band has no DSI.
+    out
+}
+
+pub struct Picture {
+    time: i64,
+    planes: [Vec<u8>; 3],
+    motion: Vec<Motion>,
+    stride: u64,
+    rows: u64,
+}
+
+pub fn zeroed(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+pub fn Picture.new(l: Layer, time: i64) -> Picture {
+    let stride = (l.width + 15) / 16 * 16
+    let rows = (l.height + 15) / 16 * 16
+    let size = stride * rows
+    let motion: Vec<Motion> = []
+    for _ in 0..size / 256 { motion.push(Motion.still()) }
+    Picture { time, planes: [zeroed(size), zeroed(size / 4), zeroed(size / 4)], motion: move motion, stride, rows }
+}
+
+pub fn Picture.raster(p: Picture, l: Layer) -> sight.video.Yuv420 {
+    sight.video.Yuv420 {
+        width: l.width,
+        height: l.height,
+        planes: [p.cropped(0, l), p.cropped(1, l), p.cropped(2, l)],
+        full_range: false,
+        matrix_coefficients: 2,
+    }
+}
+
+pub fn Picture.cropped(p: Picture, c: u64, l: Layer) -> Vec<u8> {
+    let shift: u64 = if c == 0 { 0 } else { 1 }
+    let w = l.width >> shift
+    let h = l.height >> shift
+    let stride = p.stride >> shift
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w { out.push(p.planes[c][y * stride + x]) }
+    }
+    out
+}
+
+pub struct Decoder {
+    layer: Option<Layer>,
+    clock: Clock,
+    past: Option<Picture>,
+    future: Option<Picture>,
+    intra: RunLevels,
+    inter: RunLevels,
+}
+
+pub fn Decoder.new(config: [u8]) -> Decoder fails { sight.Error } {
+    let d = Decoder {
+        layer: .None,
+        clock: Clock { base: 0, previous: 0 },
+        past: .None,
+        future: .None,
+        intra: RunLevels.new(INTRA),
+        inter: RunLevels.new(INTER),
+    }
+    let _ = d.headers(config)?
+    d
+}
+
+/// Reads the headers ahead of the first VOP and says where its data starts.
+pub fn Decoder.headers(mut d: Decoder, data: [u8]) -> Option<u64> fails { sight.Error } {
+    let at: u64 = 0
+    while at + 3 <= data.len() {
+        if data[at] != 0 || data[at + 1] != 0 || data[at + 2] != 1 {
+            at += 1
+            continue
+        }
+        if at + 3 >= data.len() { fail sight.invalid("truncated MPEG-4 start code") }
+        let code = data[at + 3]
+        let rest = at + 4
+        if code >= 0x20 && code <= 0x2f {
+            d.layer = .Some(Layer.parse(data[rest..])?)
+        } else if code == 0xb6 {
+            return .Some(rest)
+        }
+        at = rest
+    }
+    .None
+}
+
+pub fn copied(data: [u8], from: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() - from)
+    for i in from..data.len() { out.push(data[i]) }
+    out
+}
+
+pub fn Decoder.current_layer(d: Decoder, missing: str) -> Layer fails { sight.Error } {
+    if d.layer is .Some(l) { return l }
+    fail sight.invalid(missing)
+}
+
+/// Decodes one sample. A picture comes back only when `export` asks for it.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], export: bool) -> Option<sight.video.Yuv420> fails { sight.Error } {
+    let b = Bits.new(copied(data, 0))
+    let h: Header = Header { kind: .I, time: 0, round: false, dc_limit: 0, quant: 0, fcode: [1, 1] }
+    if b.left() >= 22 && b.peek(22) == 32 {
+        let short = short_header(mut b)?
+        d.layer = .Some(short.0)
+        h = short.1
+    } else {
+        let start = d.headers(data)?
+        if start is .Some(from) {
+            b = Bits.new(copied(data, from))
+        } else {
+            fail sight.invalid("missing MPEG-4 VOP")
+        }
+        let l = d.current_layer("missing MPEG-4 VOL")?
+        let parsed = d.clock.parse(mut b, l)?
+        if parsed is .Some(found) {
+            h = found
+        } else {
+            if d.future is .Some(frame) {
+                sight.video.check(frame.stride >= l.width && frame.rows >= l.height, "inconsistent MPEG-4 layer")?
+                return if export { .Some(frame.raster(l)) } else { .None }
+            }
+            fail sight.invalid("uncoded initial MPEG-4 VOP")
+        }
+    }
+    let l = d.current_layer("missing MPEG-4 layer")?
+    // B-VOPs are never anchors. After seeking to an I-VOP in an open GOP its leading B-VOPs may
+    // still reference the previous GOP. They are outside the requested interval and have no
+    // bearing on the following prediction chain.
+    if h.kind == .B && !export { return .None }
+    let pic = Picture.new(l, h.time)
+    if h.kind == .P {
+        if d.future is .Some(r) { same_size(pic, r)? } else { fail sight.invalid("missing MPEG-4 P reference") }
+    } else if h.kind == .B {
+        if d.past is .None { fail sight.invalid("missing past MPEG-4 reference") }
+        if d.future is .None { fail sight.invalid("missing future MPEG-4 reference") }
+        if d.past is .Some(r) { same_size(pic, r)? }
+        if d.future is .Some(r) { same_size(pic, r)? }
+    }
+    let state = Reconstruction.new(l, h, move pic)
+    for i in 0..state.pic.motion.len() {
+        try {
+            state.macroblock(mut b, i, d)?
+        } catch { e => fail e.context("macroblock $i, bit ${b.pos}") }
+    }
+    let out: Option<sight.video.Yuv420> = if export { .Some(state.pic.raster(l)) } else { .None }
+    if h.kind != .B {
+        d.past = std.mem.replace(mut d.future, .Some(state.into_picture()))
+    }
+    out
+}
+
+pub fn same_size(a: Picture, b: Picture) fails { sight.Error } {
+    sight.video.check(a.stride == b.stride && a.rows == b.rows, "MPEG-4 reference size changed")?
+}
