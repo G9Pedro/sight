@@ -1,0 +1,229 @@
+/// Every constant below was printed by `oracle/edge_cad.rs` against the Rust release.
+namespace sight.edge_cad
+
+const HASH0: u64 = 694585388115804101
+const HASH1: u64 = 6017129283196596101
+const HASH2: u64 = 17704033329287556069
+const FULL: str = "{\"status\":\"estimated\",\"centerM\":[-2.096695718050125e-5,-4.738032526865581e-5,8.135789482643926e-5],\"sizeM\":[0.24005516493884627,0.18008500584317608,0.07975092185639196],\"dimensions\":[{\"name\":\"width\",\"valueM\":0.24005516493884627,\"sigmaM\":0.0005282243087428933,\"interval2SigmaM\":[0.23899871632136047,0.24111161355633207],\"qc\":\"inside\"},{\"name\":\"height\",\"valueM\":0.18008500584317608,\"sigmaM\":0.0005487024859267417,\"interval2SigmaM\":[0.1789876008713226,0.18118241081502956],\"qc\":\"inside\"},{\"name\":\"depth\",\"valueM\":0.07975092185639196,\"sigmaM\":0.001525656890099865,\"interval2SigmaM\":[0.07669960807619224,0.08280223563659168],\"qc\":\"inside\"},{\"name\":\"boreDiameter\",\"valueM\":0.06398267139909392,\"sigmaM\":0.0007940466132429703,\"interval2SigmaM\":[0.062394578172607976,0.06557076462557986],\"qc\":\"outside\"}],\"boreDiameterM\":0.06398267139909392,\"stepPath\":\"/tmp/sight_edge_cad_tests/fit.step\",\"closedSolids\":1,\"faces\":7,\"samples\":360,\"supportedContours\":21,\"rmsPx\":0.21970816043846297,\"worstContourRmsPx\":0.28057769101294694,\"scaleSigmaRel\":0.0,\"conditionalOn\":\"Fixed cameras except supplied scale uncertainty, axes, extrusion topology, correct edge identity and pixel noise. No manufacturing certification.\"}"
+const AGAIN: str = "error: /tmp/sight_edge_cad_tests/fit.step: File exists (os error 17)"
+const UNCERTAIN: str = "{\"status\":\"estimated\",\"centerM\":[-2.096695718050125e-5,-4.738032526865581e-5,8.135789482643926e-5],\"sizeM\":[0.24005516493884627,0.18008500584317608,0.07975092185639196],\"dimensions\":[{\"name\":\"width\",\"valueM\":0.24005516493884627,\"sigmaM\":0.007221000963355559,\"interval2SigmaM\":[0.22561316301213516,0.2544971668655574],\"qc\":\"indeterminate\"},{\"name\":\"height\",\"valueM\":0.18008500584317608,\"sigmaM\":0.005430342789791937,\"interval2SigmaM\":[0.16922432026359222,0.19094569142275994],\"qc\":\"indeterminate\"},{\"name\":\"depth\",\"valueM\":0.07975092185639196,\"sigmaM\":0.002837572471243527,\"interval2SigmaM\":[0.0740757769139049,0.08542606679887901],\"qc\":\"inside\"},{\"name\":\"boreDiameter\",\"valueM\":0.06398267139909392,\"sigmaM\":0.0020772371168045834,\"interval2SigmaM\":[0.05982819716548475,0.06813714563270308],\"qc\":\"outside\"}],\"boreDiameterM\":0.06398267139909392,\"stepPath\":null,\"closedSolids\":1,\"faces\":7,\"samples\":360,\"supportedContours\":21,\"rmsPx\":0.21970816043846297,\"worstContourRmsPx\":0.28057769101294694,\"scaleSigmaRel\":0.03,\"conditionalOn\":\"Fixed cameras except supplied scale uncertainty, axes, extrusion topology, correct edge identity and pixel noise. No manufacturing certification.\"}"
+const DOMINATED: str = "{\"status\":\"unavailable\",\"reason\":\"scale uncertainty dominates the fitted size\"}"
+const TIGHT: str = "{\"status\":\"estimated\",\"centerM\":[-2.096695718050125e-5,-4.738032526865581e-5,8.135789482643926e-5],\"sizeM\":[0.24005516493884627,0.18008500584317608,0.07975092185639196],\"dimensions\":[{\"name\":\"width\",\"valueM\":0.24005516493884627,\"sigmaM\":0.00026475544242506385,\"interval2SigmaM\":[0.23952565405399615,0.2405846758236964],\"qc\":\"inside\"},{\"name\":\"height\",\"valueM\":0.18008500584317608,\"sigmaM\":0.0002783775195796344,\"interval2SigmaM\":[0.1795282508040168,0.18064176088233536],\"qc\":\"inside\"},{\"name\":\"depth\",\"valueM\":0.07975092185639196,\"sigmaM\":0.0007871819296232987,\"interval2SigmaM\":[0.07817655799714536,0.08132528571563856],\"qc\":\"inside\"},{\"name\":\"boreDiameter\",\"valueM\":0.06398267139909392,\"sigmaM\":0.000392425789464517,\"interval2SigmaM\":[0.06319781982016488,0.06476752297802295],\"qc\":\"outside\"}],\"boreDiameterM\":0.06398267139909392,\"stepPath\":null,\"closedSolids\":1,\"faces\":7,\"samples\":360,\"supportedContours\":21,\"rmsPx\":0.21970816043846297,\"worstContourRmsPx\":0.28057769101294694,\"scaleSigmaRel\":0.0,\"conditionalOn\":\"Fixed cameras except supplied scale uncertainty, axes, extrusion topology, correct edge identity and pixel noise. No manufacturing certification.\"}"
+const BOX: str = "{\"status\":\"estimated\",\"centerM\":[-2.975075049466691e-5,-6.040736815044475e-5,7.32866165972829e-5],\"sizeM\":[0.2400666006070722,0.18009936238078034,0.07968464506266239],\"dimensions\":[{\"name\":\"width\",\"valueM\":0.2400666006070722,\"sigmaM\":0.0005394857084008789,\"interval2SigmaM\":[0.23898762919027045,0.24114557202387393],\"qc\":null},{\"name\":\"height\",\"valueM\":0.18009936238078034,\"sigmaM\":0.0005606585029901654,\"interval2SigmaM\":[0.1789780453748,0.18122067938676067],\"qc\":null},{\"name\":\"depth\",\"valueM\":0.07968464506266239,\"sigmaM\":0.001610456941914293,\"interval2SigmaM\":[0.0764637311788338,0.08290555894649097],\"qc\":null}],\"boreDiameterM\":null,\"stepPath\":null,\"closedSolids\":1,\"faces\":6,\"samples\":216,\"supportedContours\":18,\"rmsPx\":0.218417569323329,\"worstContourRmsPx\":0.2787463939919452,\"scaleSigmaRel\":0.0,\"conditionalOn\":\"Fixed cameras except supplied scale uncertainty, axes, extrusion topology, correct edge identity and pixel noise. No manufacturing certification.\"}"
+const FAR: str = "{\"status\":\"unavailable\",\"reason\":\"view 0: fewer than four supported silhouette edges\"}"
+const BEHIND: str = "{\"status\":\"unavailable\",\"reason\":\"view 0: part crosses camera plane\"}"
+const SCALE_RANGE: str = "error: scaleSigmaRel must be a fractional standard deviation in [0,1)"
+const SIGMA_RANGE: str = "error: expected positive extrusion, interior bore, 2..32 views and sigmaPx in [0.1,2]"
+const ONE_VIEW: str = "error: expected positive extrusion, interior bore, 2..32 views and sigmaPx in [0.1,2]"
+const BORE_BIG: str = "error: expected positive extrusion, interior bore, 2..32 views and sigmaPx in [0.1,2]"
+const TINY: str = "error: expected positive extrusion, interior bore, 2..32 views and sigmaPx in [0.1,2]"
+const QC_SHORT: str = "error: QC requires one positive nominal and tolerance per size and optional diameter"
+const QC_ZERO: str = "error: QC requires one positive nominal and tolerance per size and optional diameter"
+const CAMERA: str = "error: invalid calibrated camera"
+const SAME_IMAGE: str = "error: duplicate camera center or duplicate image"
+const SAME_CENTER: str = "error: duplicate camera center or duplicate image"
+const NO_FILE: str = "error: /tmp/sight_edge_cad_tests/none.png: No such file or directory (os error 2)"
+const UNKNOWN: str = "error: unknown field `extra`"
+const UNKNOWN_VIEW: str = "error: views: [0]: unknown field `extra`"
+
+const DIR: str = "/tmp/sight_edge_cad_tests"
+
+priv fn hash(img: sight.image.Img) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in img.px { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+/// Numbers within 1e-7 of the Rust ones (the rim goes through sin and cos); all else equal.
+priv fn close(got: sight.json.Value, want: sight.json.Value) -> bool {
+    match want {
+        .Float(w) => {
+            let .Some(g) = got.as_f64() else { return false }
+            (g - w).abs() <= 1e-7 * std.f64.max(w.abs(), 1.0)
+        }
+        .Array(items) => {
+            let .Some(others) = got.as_array() else { return false }
+            if others.len() != items.len() { return false }
+            for i in 0..items.len() { if !close(others[i], items[i]) { return false } }
+            true
+        }
+        .Object(map) => {
+            let .Some(other) = got.as_object() else { return false }
+            if other.len() != map.len() { return false }
+            for i in 0..map.len() {
+                if other.key_at(i) != map.key_at(i) || !close(other.value_at(i), map.value_at(i)) { return false }
+            }
+            true
+        }
+        _ => text_of(got) == text_of(want),
+    }
+}
+
+priv fn text_of(v: sight.json.Value) -> str { try { v.compact()? } catch { _ => "" } }
+
+/// An independent slab intersection, with the near circular cut and its interior shaded like the
+/// background. No edge predictions are reused.
+priv fn render(cam: sight.geom.Camera) -> sight.image.Img {
+    let img = sight.image.Img.new(320, 320, [16, 16, 16])
+    let eye = cam.center()
+    let half: [f64; 3] = [0.12, 0.09, 0.04]
+    for y in 0..320u64 {
+        for x in 0..320u64 {
+            let ray = cam.ray([x.to_f64(), y.to_f64()])
+            let lo: f64 = 0.0
+            let hi: f64 = f64.INFINITY
+            for k in 0..3u64 {
+                let a = (-half[k] - eye[k]) / ray[k]
+                let b = (half[k] - eye[k]) / ray[k]
+                lo = std.f64.max(lo, std.f64.min(a, b))
+                hi = std.f64.min(hi, std.f64.max(a, b))
+            }
+            if lo < hi && (eye[0] + lo * ray[0]).hypot(eye[1] + lo * ray[1]) >= 0.032 {
+                img.set(x.to_i64(), y.to_i64(), [240, 240, 240])
+            }
+        }
+    }
+    img
+}
+
+/// Writes the three pictures under `dir` and returns the request the oracle starts from.
+priv fn scene(dir: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { _ => () }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => fail sight.invalid("no scratch directory") }
+    let eyes: [[f64; 3]; 3] = [[0.24, 0.18, 0.6], [-0.28, 0.2, 0.55], [0.21, -0.32, 0.52]]
+    let hashes: [u64; 3] = [HASH0, HASH1, HASH2]
+    let views: Vec<sight.json.Value> = []
+    for i in 0..3u64 {
+        let camera = sight.geom.Camera.look_at(eyes[i], [0.0, 0.0, 0.0], 610.0, 160.0, 160.0)
+        let path = "$dir/$i.png"
+        let img = render(camera)
+        assert hash(img) == hashes[i]
+        sight.image.save_png(img, path)?
+        let view = sight.json.Map.new()
+        view.put("camera", camera)
+        view.put("image", path)
+        views.push(.Object(move view))
+    }
+    let base = sight.json.parse("{\"centerM\":[0.001,-0.002,0.001],\"sizeM\":[0.244,0.178,0.082],\"sigmaPx\":0.6,\"boreDiameterM\":0.068,\"stepPath\":\"$dir/fit.step\",\"qc\":{\"nominalM\":[0.24,0.18,0.08,0.09],\"toleranceM\":[0.008,0.008,0.008,0.003]}}")?
+    base.set("views", .Array(move views))
+    base
+}
+
+/// What a request answers once the solid is taken as written and sound.
+priv fn answer(input: sight.json.Value) -> str needs { std.sys.Fs, sight.Par } {
+    try {
+        let request: Request = sight.json.Decode.decode(input)?
+        let faces: u64 = if request.bore_diameter_m is .Some(_) { 7 } else { 6 }
+        let report = match measure(move request)? {
+            .Unavailable(report) => report.clone(),
+            .Fitted(part) => part.view().publish("solid", 1, 0, faces)?,
+        }
+        report.compact()?
+    } catch { e => "error: ${e.message()}" }
+}
+
+priv fn same(got: str, want: str) -> bool {
+    if want.starts_with("error: ") { return got == want }
+    try { close(sight.json.parse(got)?, sight.json.parse(want)?) } catch { _ => false }
+}
+
+/// The base request without a STEP path and with one member replaced.
+priv fn with(base: sight.json.Value, key: str, json: str) -> sight.json.Value fails { sight.Error } {
+    let v = base.clone()
+    v.set("stepPath", .Null)
+    v.set(key, sight.json.parse(json)?)
+    v
+}
+
+/// The base request with one member of one view replaced.
+priv fn with_view(base: sight.json.Value, at: u64, key: str, json: str) -> sight.json.Value fails { sight.Error } {
+    let views: Vec<sight.json.Value> = []
+    let .Some(all) = base.get("views") else { fail sight.invalid("no views") }
+    let .Some(items) = all.as_array() else { fail sight.invalid("no views") }
+    for i in 0..items.len() {
+        let view = items[i].clone()
+        if i == at { view.set(key, sight.json.parse(json)?) }
+        views.push(move view)
+    }
+    let v = base.clone()
+    v.set("stepPath", .Null)
+    v.set("views", .Array(move views))
+    v
+}
+
+priv fn view_member(base: sight.json.Value, at: u64, key: str) -> str fails { sight.Error } {
+    let .Some(found) = base.pointer("/views/$at/$key") else { fail sight.invalid("no member") }
+    found.compact()?
+}
+
+test "a bored extrusion is measured from pixels and judged as the Rust release does" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let base = scene(DIR)?
+        assert same(answer(base), FULL)
+        assert answer(base) == AGAIN
+        assert std.sys.Fs.read("$DIR/fit.step")?.len() == 5
+        assert same(answer(with(base, "scaleSigmaRel", "0.03")?), UNCERTAIN)
+        assert same(answer(with(base, "scaleSigmaRel", "0.6")?), DOMINATED)
+        assert same(answer(with(base, "sigmaPx", "0.1")?), TIGHT)
+        let boxed = with(base, "boreDiameterM", "null")?
+        boxed.set("qc", .Null)
+        assert same(answer(boxed), BOX)
+        assert same(answer(with(base, "centerM", "[0.2,0.2,0.0]")?), FAR)
+        assert same(answer(with(base, "sizeM", "[5.0,5.0,5.0]")?), BEHIND)
+        std.sys.Fs.remove_tree(DIR)?
+    }
+}
+
+test "requests are refused as the Rust release refuses them" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let dir = "${DIR}_refused"
+        let base = scene(dir)?
+        assert answer(with(base, "scaleSigmaRel", "1.0")?) == SCALE_RANGE
+        assert answer(with(base, "sigmaPx", "3.0")?) == SIGMA_RANGE
+        let first = base.pointer("/views/0")
+        let .Some(one) = first else { fail sight.invalid("no view") }
+        assert answer(with(base, "views", "[${one.compact()?}]")?) == ONE_VIEW
+        assert answer(with(base, "boreDiameterM", "0.2")?) == BORE_BIG
+        assert answer(with(base, "sizeM", "[0.0,0.1,0.1]")?) == TINY
+        assert answer(with(base, "qc", "{\"nominalM\":[1,1,1],\"toleranceM\":[0.008,0.008,0.008,0.003]}")?) == QC_SHORT
+        assert answer(with(base, "qc", "{\"nominalM\":[0.24,0.18,0.08,0.09],\"toleranceM\":[1,1,1,0]}")?) == QC_ZERO
+        let camera = sight.json.parse(view_member(base, 1, "camera")?)?
+        camera.set("f", sight.json.Value.Unsigned(0))
+        assert answer(with_view(base, 1, "camera", camera.compact()?)?) == CAMERA
+        assert answer(with_view(base, 1, "image", view_member(base, 0, "image")?)?) == SAME_IMAGE
+        assert answer(with_view(base, 1, "camera", view_member(base, 0, "camera")?)?) == SAME_CENTER
+        assert answer(with_view(base, 1, "image", "\"$dir/none.png\"")?) == std.text.replace(NO_FILE, DIR, dir)
+        assert answer(with(base, "extra", "1")?) == UNKNOWN
+        assert answer(with_view(base, 0, "extra", "1")?) == UNKNOWN_VIEW
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn seen(x: f64) -> Seen {
+    let camera = sight.geom.Camera.look_at([x, 0.0, 0.7], [0.0, 0.0, 0.0], 450.0, 160.0, 160.0)
+    Seen { camera, image: render(camera) }
+}
+
+priv fn refusal(views: [Seen]) -> str needs { sight.Par } {
+    let x: Vec<f64> = [0.0, 0.0, 0.0, 0.24, 0.18, 0.08]
+    try {
+        let _ = fit(views, move x, 0.5)?
+        "fitted"
+    } catch { e => e.message() }
+}
+
+test "two views of the same front face cannot determine thickness" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        assert refusal([seen(-0.02), seen(0.02)]).contains("rank deficient")
+    }
+}
+
+test "no edges no measurement" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let camera = sight.geom.Camera.look_at([0.2, 0.3, 0.5], [0.0, 0.0, 0.0], 450.0, 160.0, 160.0)
+        let blank = sight.image.Img.new(320, 320, [60, 60, 60])
+        assert refusal([Seen { camera, image: move blank }]).contains("supported silhouette")
+        assert !valid([0.0, 0.0, 0.0, 0.1, 0.1, 0.1, 0.11])
+        assert band(0.101, 0.001, 0.1, 0.002) == "indeterminate"
+    }
+}

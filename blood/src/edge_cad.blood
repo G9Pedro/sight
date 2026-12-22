@@ -1,0 +1,450 @@
+/// Fit the silhouette of a rectangular extrusion, with optional centered through bore, directly
+/// in calibrated images. No point cloud is involved.
+///
+/// The STEP solid belongs to `sight.cad`: [[measure]] fits the part, the caller writes and checks
+/// the solid from [[Fitted]], and [[Fitted.publish]] stores it and answers.
+namespace sight.edge_cad
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+pub struct Request {
+    @sight.json.Encode(key: "centerM") center_m: [f64; 3],
+    @sight.json.Encode(key: "sizeM") size_m: [f64; 3],
+    @sight.json.Encode(key: "boreDiameterM", optional: true) bore_diameter_m: Option<f64>,
+    views: Vec<View>,
+    @sight.json.Encode(key: "sigmaPx") sigma_px: f64,
+    @sight.json.Encode(key: "scaleSigmaRel", optional: true) scale_sigma_rel: f64,
+    @sight.json.Encode(key: "stepPath", optional: true) step_path: Option<str>,
+    @sight.json.Encode(optional: true) qc: Option<Qc>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct View {
+    image: str,
+    camera: sight.geom.Camera,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct Qc {
+    @sight.json.Encode(key: "nominalM") nominal_m: Vec<f64>,
+    @sight.json.Encode(key: "toleranceM") tolerance_m: Vec<f64>,
+}
+
+/// A resolved fit that still needs its solid. The part is an axis aligned box with a bore along Z.
+pub struct Fitted {
+    pub center: [f64; 3]
+    pub size: [f64; 3]
+    pub bore_radius: Option<f64>
+    /// Edge samples behind the fit.
+    pub inliers: u64
+    pub sigma_center: f64
+    pub sigma_size: [f64; 3]
+    x: Vec<f64>
+    std: Vec<f64>
+    groups: u64
+    rms_px: f64
+    worst_rms: f64
+    scale_sigma_rel: f64
+    step_path: Option<str>
+    qc: Option<Qc>
+}
+
+pub enum Outcome {
+    Unavailable { report: sight.json.Value }
+    Fitted { part: Box<Fitted> }
+}
+
+struct Seen { camera: sight.geom.Camera, image: sight.image.Img }
+
+priv fn valid(x: [f64]) -> bool {
+    for v in x { if !(v.is_finite() && v.abs() < 1e7) { return false } }
+    for i in 3..x.len() { if !(x[i] > 1e-6) { return false } }
+    x.len() == 6 || x[6] + 1e-6 < std.f64.min(x[3], x[4])
+}
+
+priv fn gradient(img: sight.image.Img, p: [f64; 2], n: [f64; 2], i: i64) -> f64 {
+    let d = i.to_f64() * 0.5
+    let ahead = d + 0.75
+    let behind = d - 0.75
+    (img.gray(p[0] + n[0] * ahead, p[1] + n[1] * ahead) - img.gray(p[0] + n[0] * behind, p[1] + n[1] * behind)).abs()
+}
+
+/// Signed displacement of a locally unique gradient peak. Local integration removes most
+/// pixel-phase bias on a bilinearly interpolated step.
+priv fn peak(img: sight.image.Img, p: [f64; 2], n: [f64; 2], range: i64) -> Option<f64> {
+    let margin = range.to_f64() + 2.0
+    if !(p[0] >= margin && p[0] < img.w.to_f64() - margin && p[1] >= margin && p[1] < img.h.to_f64() - margin) {
+        return .None
+    }
+    let best: i64 = 0
+    let height: f64 = 0.0
+    let at: i64 = -2 * range
+    while at <= 2 * range {
+        let g = gradient(img, p, n, at)
+        if g > height {
+            best = at
+            height = g
+        }
+        at += 1
+    }
+    if height < 18.0 || best.abs() >= 2 * range { return .None }
+    let other: i64 = -2 * range
+    while other <= 2 * range {
+        if (other - best).abs() > 5 && gradient(img, p, n, other) > 0.8 * height { return .None }
+        other += 1
+    }
+    let sum: f64 = 0.0
+    let moment: f64 = 0.0
+    let i = best - 4
+    while i <= best + 4 {
+        let w = gradient(img, p, n, i)
+        sum += w
+        moment += i.to_f64() * w
+        i += 1
+    }
+    .Some(0.5 * moment / sum)
+}
+
+@derive(Copy)
+struct Hit { jac: [f64; 7], delta: f64 }
+
+/// A point of the part: `center + size * fraction + diameter * radial`, and the model direction
+/// of the edge through it.
+@derive(Copy)
+struct Sample { fraction: [f64; 3], radial: [f64; 2], tangent: [f64; 3] }
+
+priv fn observe(seen: Seen, x: [f64], at: Sample, range: i64) -> Option<Hit> {
+    let cam = seen.camera
+    let diameter: f64 = if x.len() > 6 { x[6] } else { 0.0 }
+    let world: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let around: f64 = if k < 2 { at.radial[k] * diameter } else { 0.0 }
+        world[k] = x[k] + at.fraction[k] * x[k + 3] + around
+    }
+    let (uv, z) = cam.project_ideal(world)
+    if z <= 1e-6 { return .None }
+    let distorted = cam.distort_with_jac(uv)
+    let pixel = distorted.0
+    let lens = distorted.1
+    let dx: [f64; 3] = [0.0; 3]
+    let dy: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let du = (cam.f * cam.r[k] - (uv[0] - cam.cx) * cam.r[k + 6]) / z
+        let dv = (cam.f * cam.r[k + 3] - (uv[1] - cam.cy) * cam.r[k + 6]) / z
+        dx[k] = lens[0][0] * du + lens[0][1] * dv
+        dy[k] = lens[1][0] * du + lens[1][1] * dv
+    }
+    let a = sight.geom.dot(dx, at.tangent)
+    let b = sight.geom.dot(dy, at.tangent)
+    let len = a.hypot(b)
+    if len < 8.0 { return .None }
+    let n: [f64; 2] = [-b / len, a / len]
+    let .Some(delta) = peak(seen.image, pixel, n, range) else { return .None }
+    let jac: [f64; 7] = [0.0; 7]
+    for k in 0..3u64 {
+        jac[k] = n[0] * dx[k] + n[1] * dy[k]
+        jac[k + 3] = jac[k] * at.fraction[k]
+    }
+    jac[6] = jac[0] * at.radial[0] + jac[1] * at.radial[1]
+    .Some(Hit { jac, delta })
+}
+
+struct Normal {
+    h: sight.linalg.Mat
+    rhs: Vec<f64>
+    hits: u64
+    squared: f64
+    groups: u64
+    worst_rms: f64
+}
+
+/// Adds one contour. A whole edge counts as at most one independent scalar sample.
+priv fn Normal.accumulate(mut s: Normal, hits: [Hit], scale: f64) {
+    let squared: f64 = 0.0
+    let n = s.rhs.len()
+    for hit in hits {
+        let ratio = hit.delta / scale
+        let w = 1.0 / (hits.len().to_f64() * (1.0 + ratio * ratio))
+        for i in 0..n {
+            s.rhs[i] += hit.jac[i] * hit.delta * w
+            for j in 0..n { s.h.add(i, j, hit.jac[i] * hit.jac[j] * w) }
+        }
+        squared += hit.delta * hit.delta
+    }
+    s.worst_rms = std.f64.max(s.worst_rms, (squared / hits.len().to_f64()).sqrt())
+    s.squared += squared
+    s.hits += hits.len()
+    s.groups += 1
+}
+
+/// The silhouette edges of the box along axis `k`, sampled at twelve points each.
+priv fn add_box_edges(mut sys: Normal, seen: Seen, x: [f64], eye: [f64; 3], k: u64, range: i64, scale: f64) {
+    let i = (k + 1) % 3
+    let j = (k + 2) % 3
+    let sides: [f64; 2] = [-0.5, 0.5]
+    for si in sides {
+        for sj in sides {
+            // Silhouette edges separate a visible and a hidden face.
+            if (eye[i] * si > x[i + 3] * 0.25) == (eye[j] * sj > x[j + 3] * 0.25) { continue }
+            let tangent: [f64; 3] = [0.0; 3]
+            tangent[k] = x[k + 3]
+            let hits: Vec<Hit> = []
+            for s in 1..13u64 {
+                let fraction: [f64; 3] = [0.0; 3]
+                fraction[i] = si
+                fraction[j] = sj
+                fraction[k] = (s.to_f64() - 6.5) / 15.0
+                if observe(seen, x, Sample { fraction, radial: [0.0, 0.0], tangent }, range) is .Some(hit) { hits.push(hit) }
+            }
+            if hits.len() >= 7 { sys.accumulate(hits, scale) }
+        }
+    }
+}
+
+/// The bore rim on the face turned to the camera, if enough of it shows.
+priv fn add_rim(mut sys: Normal, seen: Seen, x: [f64], eye: [f64; 3], range: i64, scale: f64) -> bool {
+    if !(x.len() == 7 && eye[2].abs() > x[5] * 0.5) { return false }
+    let z: f64 = if eye[2] >= 0.0 { 0.5 } else { -0.5 }
+    let hits: Vec<Hit> = []
+    for i in 0..48u64 {
+        let (s, c) = (6.28318530717958647692 * i.to_f64() / 48.0).sin_cos()
+        let sample = Sample {
+            fraction: [0.0, 0.0, z],
+            radial: [0.5 * c, 0.5 * s],
+            tangent: [-s * x[6], c * x[6], 0.0],
+        }
+        if observe(seen, x, sample, range) is .Some(hit) { hits.push(hit) }
+    }
+    if hits.len() < 30 { return false }
+    sys.accumulate(hits, scale)
+    true
+}
+
+priv fn linearize(views: [Seen], x: [f64], range: i64, scale: f64) -> Normal fails { sight.Error } {
+    let sys = Normal {
+        h: sight.linalg.Mat.zeros(x.len()),
+        rhs: Vec.filled(x.len(), 0.0),
+        hits: 0,
+        squared: 0.0,
+        groups: 0,
+        worst_rms: 0.0,
+    }
+    let rims: u64 = 0
+    for idx in 0..views.len() {
+        let cam = views[idx].camera
+        let c: [f64; 3] = [x[0], x[1], x[2]]
+        let eye = sight.geom.sub(cam.center(), c)
+        let reach: f64 = -0.0
+        for k in 0..3u64 { reach += cam.r[k + 6].abs() * x[k + 3] * 0.5 }
+        if cam.project_ideal(c).1 - reach <= 1e-6 { fail sight.invalid("view $idx: part crosses camera plane") }
+        let start = sys.groups
+        for k in 0..3u64 { add_box_edges(mut sys, views[idx], x, eye, k, range, scale) }
+        if sys.groups - start < 4 { fail sight.invalid("view $idx: fewer than four supported silhouette edges") }
+        if add_rim(mut sys, views[idx], x, eye, range, scale) { rims += 1 }
+    }
+    if x.len() == 7 && rims < 2 { fail sight.invalid("need two clearly visible bore rims") }
+    if sight.linalg.analyze_normalized_rank(sys.h, 1e-8).rank < x.len() {
+        fail sight.invalid("rank deficient silhouette geometry")
+    }
+    sys
+}
+
+struct Solution { x: Vec<f64>, system: Normal, std: Vec<f64> }
+
+/// Checks that the converged fit is consistent and resolved, and attaches its uncertainties.
+priv fn resolved(move x: Vec<f64>, move sys: Normal, l: sight.linalg.Mat, sigma: f64) -> Solution needs { sight.Par } fails { sight.Error } {
+    if sys.worst_rms > 3.0 * sigma {
+        let worst = sight.fmt.fixed(sys.worst_rms, 3)
+        fail sight.invalid("inconsistent edge, worst RMS $worst px exceeds 3 sigma")
+    }
+    let cov = sight.linalg.chol_inverse(l)
+    let noise = std.f64.max(sigma, (sys.squared / sys.hits.to_f64()).sqrt())
+    let std_dev: Vec<f64> = []
+    for i in 0..x.len() { std_dev.push(cov.at(i, i).sqrt() * noise) }
+    for s in std_dev { if !s.is_finite() || s <= 0.0 { fail sight.invalid("size is unresolved at two sigma") } }
+    for i in 3..x.len() { if x[i] <= 2.0 * std_dev[i] { fail sight.invalid("size is unresolved at two sigma") } }
+    if x.len() == 7 {
+        for i in 3..5u64 {
+            if x[i] - x[6] <= 2.0 * (std_dev[i] + std_dev[6]) { fail sight.invalid("bore clearance unresolved at two sigma") }
+        }
+    }
+    Solution { x: move x, system: move sys, std: move std_dev }
+}
+
+/// Damped Gauss-Newton on the silhouette edges, with a wide search for the first five rounds.
+priv fn fit(views: [Seen], move x: Vec<f64>, sigma: f64) -> Solution needs { sight.Par } fails { sight.Error } {
+    for iter in 0..30u64 {
+        let (range, scale): (i64, f64) = if iter < 5 { (10, 5.0) } else { (4, 1.5 * sigma) }
+        let sys = linearize(views, x, range, scale)?
+        let .Some(l) = sight.linalg.cholesky(sys.h) else { fail sight.invalid("singular edge normal matrix") }
+        let step = sight.linalg.chol_solve(l, sys.rhs)
+        let pushed = sys.h.mul_vec(step)
+        let squared: f64 = -0.0
+        for i in 0..step.len() { squared += step[i] * pushed[i] }
+        if iter >= 5 && squared.sqrt() < 0.02 * sys.groups.to_f64().sqrt() {
+            return resolved(move x, move sys, l, sigma)?
+        }
+        for i in 0..step.len() { x[i] += 0.8 * step[i] }
+        if !valid(x) { fail sight.invalid("invalid extrusion during optimization") }
+    }
+    fail sight.invalid("edge fit did not converge")
+}
+
+priv fn band(value: f64, sigma: f64, nominal: f64, tolerance: f64) -> str {
+    let d = (value - nominal).abs()
+    if d + 2.0 * sigma <= tolerance {
+        "inside"
+    } else if d - 2.0 * sigma > tolerance {
+        "outside"
+    } else {
+        "indeterminate"
+    }
+}
+
+priv fn check_request(req: Request, x: [f64]) fails { sight.Error } {
+    if !(req.scale_sigma_rel >= 0.0 && req.scale_sigma_rel < 1.0) {
+        fail sight.invalid("scaleSigmaRel must be a fractional standard deviation in [0,1)")
+    }
+    if !valid(x) || !(req.sigma_px >= 0.1 && req.sigma_px <= 2.0) || req.views.len() < 2 || req.views.len() > 32 {
+        fail sight.invalid("expected positive extrusion, interior bore, 2..32 views and sigmaPx in [0.1,2]")
+    }
+    if req.qc is .Some(q) {
+        if !positive(q.nominal_m, x.len() - 3) || !positive(q.tolerance_m, x.len() - 3) {
+            fail sight.invalid("QC requires one positive nominal and tolerance per size and optional diameter")
+        }
+    }
+}
+
+priv fn positive(v: [f64], count: u64) -> bool {
+    if v.len() != count { return false }
+    for n in v { if n <= 0.0 { return false } }
+    true
+}
+
+priv fn calibrated(cam: sight.geom.Camera) -> bool {
+    let a = sight.geom.row(cam.r, 0)
+    let b = sight.geom.row(cam.r, 1)
+    let c = sight.geom.row(cam.r, 2)
+    !(cam.f <= 0.0)
+        && (sight.geom.norm(a) - 1.0).abs() < 1e-5
+        && (sight.geom.norm(b) - 1.0).abs() < 1e-5
+        && sight.geom.dot(a, b).abs() < 1e-5
+        && sight.geom.norm(sight.geom.sub(sight.geom.cross(a, b), c)) < 1e-5
+}
+
+/// Checks and loads the views; two from one place or with one picture add nothing.
+priv fn load_views(views: [View]) -> Vec<Seen> needs { std.sys.Fs } fails { sight.Error } {
+    let out: Vec<Seen> = []
+    for view in views {
+        let cam = view.camera
+        if !calibrated(cam) { fail sight.invalid("invalid calibrated camera") }
+        let image = sight.image.load(view.image)?
+        for other in out {
+            let near = sight.geom.norm(sight.geom.sub(other.camera.center(), cam.center())) < 1e-6
+            if near || (other.image.w == image.w && other.image.h == image.h && other.image.px == image.px) {
+                fail sight.invalid("duplicate camera center or duplicate image")
+            }
+        }
+        out.push(Seen { camera: cam, image: move image })
+    }
+    out
+}
+
+priv fn unavailable(reason: str) -> Outcome {
+    let m = sight.json.Map.new()
+    m.put("status", "unavailable")
+    m.put("reason", reason)
+    .Unavailable(.Object(move m))
+}
+
+/// Fits the request. An unresolved fit is an answer, not a failure.
+pub fn measure(move req: Request) -> Outcome needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let x: Vec<f64> = []
+    for v in req.center_m { x.push(v) }
+    for v in req.size_m { x.push(v) }
+    if req.bore_diameter_m is .Some(d) { x.push(d) }
+    check_request(req, x)?
+    let views = load_views(req.views)?
+    let solution = try { fit(views, move x, req.sigma_px)? } catch { e => return unavailable(e.message()) }
+    let x = solution.x.clone()
+    let std_dev = solution.std.clone()
+    // Shared scale uncertainty does not diminish with added views. The common factor affects
+    // both diameters equally in the clearance check.
+    for i in 3..x.len() {
+        std_dev[i] = std_dev[i].hypot(x[i] * req.scale_sigma_rel)
+        if 2.0 * std_dev[i] >= x[i] { return unavailable("scale uncertainty dominates the fitted size") }
+    }
+    let bore_radius: Option<f64> = if x.len() > 6 { .Some(0.5 * x[6]) } else { .None }
+    let part = Fitted {
+        center: [x[0], x[1], x[2]],
+        size: [x[3], x[4], x[5]],
+        bore_radius,
+        inliers: solution.system.hits,
+        sigma_center: std.f64.max(std.f64.max(std_dev[0], std_dev[1]), std_dev[2]),
+        sigma_size: [std_dev[3], std_dev[4], std_dev[5]],
+        groups: solution.system.groups,
+        rms_px: (solution.system.squared / solution.system.hits.to_f64()).sqrt(),
+        worst_rms: solution.system.worst_rms,
+        scale_sigma_rel: req.scale_sigma_rel,
+        step_path: req.step_path.clone(),
+        qc: req.qc.clone(),
+        x: move x,
+        std: move std_dev,
+    }
+    .Fitted(Box.new(move part))
+}
+
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { sight.Error } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)? } catch {
+        e => fail sight.invalid("$path: ${sight.codec.os_text(e)}")
+    }
+    try {
+        defer { try { std.sys.Fs.close(fd)? } catch { _ => () } }
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch { e => fail sight.Error.Io { path: .None, text: sight.codec.os_text(e) } }
+}
+
+priv fn dimension(f: Fitted, i: u64) -> sight.json.Value {
+    let names: [str; 4] = ["width", "height", "depth", "boreDiameter"]
+    let k = i - 3
+    let (value, sigma) = (f.x[i], f.std[i])
+    let interval: [f64; 2] = [value - 2.0 * sigma, value + 2.0 * sigma]
+    let m = sight.json.Map.new()
+    m.put("name", names[k])
+    m.put("valueM", value)
+    m.put("sigmaM", sigma)
+    m.put("interval2SigmaM", interval)
+    match f.qc {
+        .Some(q) => m.put("qc", band(value, sigma, q.nominal_m[k], q.tolerance_m[k])),
+        .None => m.set("qc", .Null),
+    }
+    .Object(move m)
+}
+
+/// Takes the solid written for this part and what checking it counted, stores it when asked,
+/// and reports the measurement.
+pub fn Fitted.publish(f: Fitted, solid: str, solids: u64, open_shells: u64, faces: u64) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    if solids != 1 || open_shells != 0 || faces != f.x.len() { fail sight.invalid("unexpected STEP topology") }
+    if f.step_path is .Some(path) { write_new(path, std.bytes.of_str(solid))? }
+    let dimensions: Vec<sight.json.Value> = []
+    for i in 3..f.x.len() { dimensions.push(dimension(f, i)) }
+    let bore: Option<f64> = if f.x.len() > 6 { .Some(f.x[6]) } else { .None }
+    let m = sight.json.Map.new()
+    m.put("status", "estimated")
+    m.put("centerM", f.center)
+    m.put("sizeM", f.size)
+    m.set("dimensions", .Array(move dimensions))
+    m.put("boreDiameterM", bore)
+    m.put("stepPath", f.step_path)
+    m.put("closedSolids", solids)
+    m.put("faces", faces)
+    m.put("samples", f.inliers)
+    m.put("supportedContours", f.groups)
+    m.put("rmsPx", f.rms_px)
+    m.put("worstContourRmsPx", f.worst_rms)
+    m.put("scaleSigmaRel", f.scale_sigma_rel)
+    m.put("conditionalOn", "Fixed cameras except supplied scale uncertainty, axes, extrusion topology, correct edge identity and pixel noise. No manufacturing certification.")
+    .Object(move m)
+}
