@@ -82,13 +82,18 @@ priv fn match_blocks(a: [f32], b: [f32], mut rows: [RowBest], mut cols: [RowBest
                 let r1 = zero
                 let r2 = zero
                 let r3 = zero
-                for k in 0..16 {
-                    let x = std.simd.f32x8.load_slice(b, j * 128 + 8 * k)
-                    let y = std.simd.f32x8.load_slice(b, next * 128 + 8 * k)
-                    let v0 = std.simd.f32x8.load_slice(a, i * 128 + 8 * k)
-                    let v1 = std.simd.f32x8.load_slice(a, i * 128 + 128 + 8 * k)
-                    let v2 = std.simd.f32x8.load_slice(a, i * 128 + 256 + 8 * k)
-                    let v3 = std.simd.f32x8.load_slice(a, i * 128 + 384 + 8 * k)
+                // Fixed-length views let the loads in the inner loop skip their bounds checks.
+                let tx = b[j * 128..j * 128 + 128]
+                let ty = b[next * 128..next * 128 + 128]
+                let q = a[i * 128..i * 128 + 512]
+                for k in 0..16u64 {
+                    let at = 8 * (k & 15)
+                    let x = std.simd.f32x8.load_slice(tx, at)
+                    let y = std.simd.f32x8.load_slice(ty, at)
+                    let v0 = std.simd.f32x8.load_slice(q, at)
+                    let v1 = std.simd.f32x8.load_slice(q, 128 + at)
+                    let v2 = std.simd.f32x8.load_slice(q, 256 + at)
+                    let v3 = std.simd.f32x8.load_slice(q, 384 + at)
                     l0 = v0 * x + l0
                     r0 = v0 * y + r0
                     l1 = v1 * x + l1
