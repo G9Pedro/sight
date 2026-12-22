@@ -1,0 +1,100 @@
+/// Averaging relative rotations on SO(3).
+namespace sight.sfm
+
+/// The rotation vector of `r`.
+pub fn log_so3(r: [f64; 9]) -> [f64; 3] {
+    let cos_th = std.f64.clamp((r[0] + r[4] + r[8] - 1.0) * 0.5, -1.0, 1.0)
+    let th = cos_th.acos()
+    let v: [f64; 3] = [r[7] - r[5], r[2] - r[6], r[3] - r[1]]
+    if th < 1e-7 {
+        [0.5 * v[0], 0.5 * v[1], 0.5 * v[2]]
+    } else {
+        let s = th / (2.0 * th.sin())
+        [s * v[0], s * v[1], s * v[2]]
+    }
+}
+
+/// Robust Gauss-Newton over `(i, j, R_ij, weight)` edges with `R_j = R_ij R_i`. The `fixed`
+/// rotations (the first one when none is) stay put.
+pub fn average_rotations_so3(
+    n: u64, edges: [(u64, u64, [f64; 9], f64)], init: [[f64; 9]], fixed: [bool], iters: u64,
+) -> Vec<[f64; 9]> needs { sight.Par } {
+    if n < 2 || edges.len() == 0 || init.len() != n { return init.to_vec() }
+    let rots = init.to_vec()
+    let anchored = fixed.to_vec()
+    if anchored.len() != n { anchored = Vec.filled(n, false) }
+    let some = false
+    for i in 0..n { if anchored[i] { some = true } }
+    if !some { anchored[0] = true }
+    let dim = 3 * n
+    for it in 0..iters {
+        let coarse = it < iters / 2
+        let scale_r: f64 = if coarse { 5.0 * (std.f64.PI / 180.0) } else { 1.5 * (std.f64.PI / 180.0) }
+        let h = sight.linalg.Mat.zeros(dim)
+        let g: Vec<f64> = Vec.filled(dim, 0.0)
+        for e in 0..edges.len() {
+            let (i, j, r_ij, w_base) = edges[e]
+            if i >= n || j >= n || i == j || w_base.is_nan() || w_base <= 0.0 { continue }
+            let r_pred = sight.geom.mul3(r_ij, rots[i])
+            let r_err_mat = sight.geom.mul3(r_pred, sight.geom.tr3(rots[j]))
+            let r_err = log_so3(r_err_mat)
+            let q = sight.geom.norm(r_err) / scale_r
+            let w_rob: f64 = if coarse {
+                1.0 / (1.0 + q * q)
+            } else {
+                let d = 1.0 + q * q
+                1.0 / (d * d)
+            }
+            let w = w_base * w_rob
+            for row in 0..3 {
+                let re = r_err[row]
+                let a: [f64; 3] = [r_ij[3 * row], r_ij[3 * row + 1], r_ij[3 * row + 2]]
+                for u in 0..3 {
+                    g[3 * i + u] += w * a[u] * re
+                    for v in 0..3 { h.add(3 * i + u, 3 * i + v, w * a[u] * a[v]) }
+                    h.add(3 * i + u, 3 * j + row, -w * a[u])
+                    h.add(3 * j + row, 3 * i + u, -w * a[u])
+                }
+                g[3 * j + row] -= w * re
+                h.add(3 * j + row, 3 * j + row, w)
+            }
+        }
+        for i in 0..n {
+            for k in 0..3 {
+                let idx = 3 * i + k
+                if anchored[i] {
+                    for c in 0..dim {
+                        h.a[idx * dim + c] = 0.0
+                        h.a[c * dim + idx] = 0.0
+                    }
+                    h.a[idx * dim + idx] = 1.0
+                    g[idx] = 0.0
+                } else {
+                    h.a[idx * dim + idx] += 1e-9
+                }
+            }
+        }
+        let neg_g: Vec<f64> = Vec.with_capacity(dim)
+        for k in 0..dim { neg_g.push(-g[k]) }
+        let .Some(factor) = sight.linalg.cholesky_ridged(h) else { break }
+        let step = sight.linalg.chol_solve(factor.0, neg_g)
+        if !sight.linalg.all_finite(step) { break }
+        let max_step: f64 = 0.0
+        for i in 0..n {
+            if anchored[i] { continue }
+            let w: [f64; 3] = [step[3 * i], step[3 * i + 1], step[3 * i + 2]]
+            let wn = sight.geom.norm(w)
+            let held = if wn > 0.35 { scale3(w, 0.35 / wn) } else { w }
+            max_step = std.f64.max(max_step, sight.geom.norm(held))
+            rots[i] = sight.geom.mul3(sight.geom.rodrigues(held), rots[i])
+        }
+        if max_step < 1e-6 { break }
+    }
+    rots
+}
+
+pub fn rot_angle_between(r1: [f64; 9], r2: [f64; 9]) -> f64 {
+    let m = sight.geom.mul3(r1, sight.geom.tr3(r2))
+    let tr = m[0] + m[4] + m[8]
+    std.f64.clamp((tr - 1.0) * 0.5, -1.0, 1.0).acos()
+}

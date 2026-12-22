@@ -1,0 +1,821 @@
+/// Fit and validate similarity transforms before merging sparse components.
+namespace sight.sfm
+
+/// `x -> s R x + t`, from the frame of one component to that of another.
+@derive(Copy)
+pub struct Sim3 { s: f64, r: [f64; 9], t: [f64; 3] }
+
+pub fn Sim3.point(sim: Sim3, x: [f64; 3]) -> [f64; 3] {
+    let rx = sight.geom.mv3(sim.r, x)
+    [sim.s * rx[0] + sim.t[0], sim.s * rx[1] + sim.t[1], sim.s * rx[2] + sim.t[2]]
+}
+
+/// A camera of the source component expressed in the target's frame.
+pub fn Sim3.pose(sim: Sim3, r_b: [f64; 9], t_b: [f64; 3]) -> ([f64; 9], [f64; 3]) {
+    let r_a = sight.geom.mul3(r_b, sight.geom.tr3(sim.r))
+    let rt = sight.geom.mv3(r_a, sim.t)
+    let t_a: [f64; 3] = [sim.s * t_b[0] - rt[0], sim.s * t_b[1] - rt[1], sim.s * t_b[2] - rt[2]]
+    (r_a, t_a)
+}
+
+pub fn Sim3.inverse(sim: Sim3) -> Sim3 {
+    let inv_s = 1.0 / sim.s
+    let rt = sight.geom.tr3(sim.r)
+    let t = scale3(sight.geom.mv3(rt, sim.t), -inv_s)
+    Sim3 { s: inv_s, r: rt, t }
+}
+
+priv fn sim3_from_3pts(src: [[f64; 3]; 3], dst: [[f64; 3]; 3]) -> Option<Sim3> {
+    let ms: [f64; 3] = [0.0; 3]
+    let md: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        for j in 0..3 {
+            ms[j] += src[k][j] / 3.0
+            md[j] += dst[k][j] / 3.0
+        }
+    }
+    let cov: [f64; 9] = [0.0; 9]
+    let variance: f64 = 0.0
+    for k in 0..3 {
+        let a = sight.geom.sub(src[k], ms)
+        let b = sight.geom.sub(dst[k], md)
+        variance += sight.geom.dot(a, a) / 3.0
+        for i in 0..3 { for j in 0..3 { cov[3 * i + j] += b[i] * a[j] / 3.0 } }
+    }
+    if variance.is_nan() || variance <= 1e-12 { return .None }
+    let (u, s, v) = svd3(cov)
+    let r = sight.geom.mul3(u, sight.geom.tr3(v))
+    let scale = (s[0] + s[1] + s[2]) / variance
+    if !(scale.is_finite() && scale > 1e-5 && scale < 1e5) { return .None }
+    let rm = sight.geom.mv3(r, ms)
+    let t: [f64; 3] = [md[0] - scale * rm[0], md[1] - scale * rm[1], md[2] - scale * rm[2]]
+    for i in 0..9 { if !r[i].is_finite() { return .None } }
+    for i in 0..3 { if !t[i].is_finite() { return .None } }
+    .Some(Sim3 { s: scale, r, t })
+}
+
+/// The scale `s` that puts `w + s u` on the ray `d`, when the point then lies ahead.
+pub fn scale_from_ray(w: [f64; 3], u: [f64; 3], d: [f64; 3]) -> Option<f64> {
+    let ud = sight.geom.dot(u, d)
+    let wd = sight.geom.dot(w, d)
+    let up = sight.geom.sub(u, scale3(d, ud))
+    let wp = sight.geom.sub(w, scale3(d, wd))
+    let den = sight.geom.dot(up, up)
+    if den.is_nan() || den <= 1e-10 { return .None }
+    let s = -sight.geom.dot(wp, up) / den
+    if !(s.is_finite() && s > 1e-4 && s < 1e4) { return .None }
+    let depth = wd + s * ud
+    if depth > 1e-6 { .Some(s) } else { .None }
+}
+
+/// A keypoint of one component's view that may see a point of the other.
+@derive(Copy)
+pub struct BridgeSight { view_at: u64, kp: u64, track: u64, xyz: [f64; 3], w: f64 }
+
+pub struct BridgeObs { obs_a_in_b: Vec<BridgeSight>, obs_b_in_a: Vec<BridgeSight> }
+
+priv fn pixel_gap(rc: Recon, r: [f64; 9], t: [f64; 3], o: BridgeSight) -> Option<[f64; 2]> {
+    let lens = rc.views[o.view_at].lens
+    let .Some(q) = sight.ba.project_px_aspect(r, t, rc.lenses[lens], rc.lens_aspects[lens], o.xyz) else {
+        return .None
+    }
+    let px = rc.views[o.view_at].px[o.kp]
+    .Some([q[0] - px[0], q[1] - px[1]])
+}
+
+/// The MSAC score of a similarity over the bridge sightings and how many tracks agree.
+pub fn eval_sim3(sim: Sim3, main: Recon, other: Recon, bridge: BridgeObs) -> (f64, u64) {
+    let thr = main.thr_px
+    let thr2 = thr * thr
+    let score: f64 = 0.0
+    let hit: Vec<bool> = Vec.filled(main.tracks.len(), false)
+    for i in 0..bridge.obs_a_in_b.len() {
+        let o = bridge.obs_a_in_b[i]
+        let (r_a, t_a) = sim.pose(other.views[o.view_at].r, other.views[o.view_at].t)
+        let e: f64 = match pixel_gap(other, r_a, t_a, o) {
+            .Some(g) => g[0].hypot(g[1]),
+            .None => std.f64.INFINITY,
+        }
+        if e < thr {
+            score += o.w * e * e
+            hit[o.track] = true
+        } else {
+            score += o.w * thr2
+        }
+    }
+    for i in 0..bridge.obs_b_in_a.len() {
+        let o = bridge.obs_b_in_a[i]
+        let x_a = sim.point(o.xyz)
+        let e = main.err_px(o.view_at, o.kp, x_a)
+        if e < thr {
+            score += o.w * e * e
+            hit[o.track] = true
+        } else {
+            score += o.w * thr2
+        }
+    }
+    let tracks: u64 = 0
+    for i in 0..hit.len() { if hit[i] { tracks += 1 } }
+    (score, tracks)
+}
+
+priv fn perturb(base: Sim3, d: [f64; 7]) -> Sim3 {
+    let s = base.s * d[0].exp()
+    let r = sight.geom.mul3(sight.geom.rodrigues([d[1], d[2], d[3]]), base.r)
+    let t: [f64; 3] = [base.t[0] + d[4], base.t[1] + d[5], base.t[2] + d[6]]
+    Sim3 { s, r, t }
+}
+
+/// `(dx, dy, weight)` of every bridge sighting under `cur`.
+priv fn bridge_residuals(
+    cur: Sim3, main: Recon, other: Recon, bridge: BridgeObs, huber_px: f64,
+) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = Vec.with_capacity(bridge.obs_a_in_b.len() + bridge.obs_b_in_a.len())
+    for i in 0..bridge.obs_a_in_b.len() {
+        let o = bridge.obs_a_in_b[i]
+        let (r_a, t_a) = cur.pose(other.views[o.view_at].r, other.views[o.view_at].t)
+        match pixel_gap(other, r_a, t_a, o) {
+            .Some(g) => out.push((g[0], g[1], o.w)),
+            .None => out.push((1e3 * huber_px, 1e3 * huber_px, o.w)),
+        }
+    }
+    for i in 0..bridge.obs_b_in_a.len() {
+        let o = bridge.obs_b_in_a[i]
+        let x_a = cur.point(o.xyz)
+        let lens = main.views[o.view_at].lens
+        let q = sight.ba.project_px_aspect(
+            main.views[o.view_at].r, main.views[o.view_at].t, main.lenses[lens], main.lens_aspects[lens], x_a,
+        )
+        match q {
+            .Some(p) => {
+                let px = main.views[o.view_at].px[o.kp]
+                out.push((p[0] - px[0], p[1] - px[1], o.w))
+            },
+            .None => out.push((1e3 * huber_px, 1e3 * huber_px, o.w)),
+        }
+    }
+    out
+}
+
+priv fn bridge_cost(cur: Sim3, main: Recon, other: Recon, bridge: BridgeObs, huber_px: f64) -> f64 {
+    let res = bridge_residuals(cur, main, other, bridge, huber_px)
+    let total: f64 = -0.0
+    for i in 0..res.len() {
+        let (rx, ry, pw) = res[i]
+        let e = rx.hypot(ry)
+        total += pw * if e <= huber_px { e * e } else { 2.0 * huber_px * e - huber_px * huber_px }
+    }
+    total
+}
+
+/// Levenberg-Marquardt over the seven parameters of a similarity, with a numeric Jacobian.
+priv fn refine_sim3(
+    mut sim: Sim3, main: Recon, other: Recon, bridge: BridgeObs, huber_px: f64, iters: u64,
+) {
+    let cur_cost = bridge_cost(sim, main, other, bridge, huber_px)
+    let lambda: f64 = 1e-3
+    let eps = 1e-6
+    for iter in 0..iters {
+        let r0 = bridge_residuals(sim, main, other, bridge, huber_px)
+        let gate: f64 = if iter < iters / 2 { 8.0 * main.thr_px } else { 4.0 * main.thr_px }
+        let cols: Vec<Vec<(f64, f64)>> = Vec.with_capacity(7)
+        for p in 0..7 {
+            let d: [f64; 7] = [0.0; 7]
+            d[p] = eps
+            let rp = bridge_residuals(perturb(sim, d), main, other, bridge, huber_px)
+            let column: Vec<(f64, f64)> = Vec.with_capacity(r0.len())
+            for i in 0..r0.len() { column.push(((rp[i].0 - r0[i].0) / eps, (rp[i].1 - r0[i].1) / eps)) }
+            cols.push(move column)
+        }
+        let h: [[f64; 7]; 7] = [[0.0; 7]; 7]
+        let g: [f64; 7] = [0.0; 7]
+        for i in 0..r0.len() {
+            let (rx, ry, pw) = r0[i]
+            let e = rx.hypot(ry)
+            if e > gate { continue }
+            let w = pw * if e <= huber_px { 1.0 } else { huber_px / e }
+            for a in 0..7 {
+                let (jax, jay) = cols[a][i]
+                g[a] += w * (jax * rx + jay * ry)
+                for b in a..7 {
+                    let (jbx, jby) = cols[b][i]
+                    let val = w * (jax * jbx + jay * jby)
+                    h[a][b] += val
+                    if a != b { h[b][a] += val }
+                }
+            }
+        }
+        let accepted = false
+        for _ in 0..6 {
+            let hd: Vec<Vec<f64>> = Vec.with_capacity(7)
+            for a in 0..7 {
+                let line: Vec<f64> = Vec.with_capacity(7)
+                for b in 0..7 { line.push(h[a][b]) }
+                line[a] += lambda * std.f64.max(h[a][a], 1e-6)
+                hd.push(move line)
+            }
+            let ng: [f64; 7] = [-g[0], -g[1], -g[2], -g[3], -g[4], -g[5], -g[6]]
+            let .Some(step) = sight.linalg.solve_small(hd, ng) else {
+                lambda *= 10.0
+                continue
+            }
+            if !sight.linalg.all_finite(step) || step[0].abs() > 2.0 {
+                lambda *= 10.0
+                continue
+            }
+            let cand = perturb(sim, [step[0], step[1], step[2], step[3], step[4], step[5], step[6]])
+            if !(cand.s.is_finite() && cand.s > 1e-4 && cand.s < 1e4) {
+                lambda *= 10.0
+                continue
+            }
+            let c = bridge_cost(cand, main, other, bridge, huber_px)
+            if c < cur_cost {
+                let rel = (cur_cost - c) / std.f64.max(cur_cost, 1e-300)
+                sim = cand
+                cur_cost = c
+                lambda = std.f64.max(lambda * 0.3, 1e-9)
+                accepted = rel > 1e-9
+                break
+            }
+            lambda *= 10.0
+        }
+        if !accepted { break }
+    }
+}
+
+/// A view to search, under the pose it would have in the frame of the points.
+@derive(Copy)
+struct PosedView { view_at: u64, r: [f64; 9], t: [f64; 3], lens: [f64; 7], asp: f64 }
+
+priv fn angle_gap(a: f32, b: f32) -> f32 {
+    let d = a - b
+    while d > std.f32.PI { d -= 2.0f32 * std.f32.PI }
+    while d < -std.f32.PI { d += 2.0f32 * std.f32.PI }
+    d.abs()
+}
+
+/// Project the well-placed points of `src` into each posed view of `dst` and keep the keypoints
+/// whose descriptor and orientation match. `carry` takes a point into the views' frame.
+priv fn match_side(
+    src: Recon,
+    dst: Recon,
+    posed: [PosedView],
+    carry: Option<Sim3>,
+    features: [sight.auto_types.FeatureSet],
+    by_frame: [Option<u64>],
+    rad_px: f64,
+    min_cos: f32,
+) -> Vec<BridgeSight> {
+    let rad2 = rad_px * rad_px
+    let cell_sz = std.f64.max(rad_px, 4.0)
+    let ang_tol: f32 = 30.0f32 * (std.f32.PI / 180.0f32)
+    let out: Vec<BridgeSight> = []
+    for pv in 0..posed.len() {
+        let at = posed[pv]
+        let vd = at.view_at
+        let .Some(fd) = by_frame[vd] else { continue }
+        if features[fd].keypoints.is_empty() { continue }
+        let (w_img, h_img) = dst.lens_dims[dst.views[vd].lens]
+        let grid: std.Map<(i32, i32), Vec<u64>> = std.Map.new()
+        for k in 0..features[fd].keypoints.len() {
+            let x = features[fd].keypoints[k].x.to_f64()
+            let y = features[fd].keypoints[k].y.to_f64()
+            grid.push_entry(((x / cell_sz).floor().to_i32(), (y / cell_sz).floor().to_i32()), k)
+        }
+        let scores: Vec<(f32, u64, u64, [f64; 3], f64)> = []
+        for ti in 0..src.tracks.len() {
+            if !src.tracks[ti].has || src.tracks[ti].angle < src.min_angle { continue }
+            let xyz = src.tracks[ti].xyz
+            let xw: [f64; 3] = match carry { .Some(s) => s.point(xyz), .None => xyz }
+            let .Some(q) = sight.ba.project_px_aspect(at.r, at.t, at.lens, at.asp, xw) else { continue }
+            if !(q[0] >= 0.0 && q[0] < w_img && q[1] >= 0.0 && q[1] < h_img) { continue }
+            let gx = (q[0] / cell_sz).floor().to_i32()
+            let gy = (q[1] / cell_sz).floor().to_i32()
+            let found = false
+            let b1: f32 = 0.0
+            let b2: f32 = 0.0
+            let bk: u64 = 0
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let key: (i32, i32) = (gx + dx.to_i32() - 1, gy + dy.to_i32() - 1)
+                    let .Some(keys) = grid.get_view(key) else { continue }
+                    for n in 0..keys.len() {
+                        let kd = keys[n]
+                        let ex = features[fd].keypoints[kd].x.to_f64() - q[0]
+                        let ey = features[fd].keypoints[kd].y.to_f64() - q[1]
+                        if ex * ex + ey * ey > rad2 { continue }
+                        let c_max: f32 = -2.0
+                        for i in 0..src.tracks[ti].obs.len() {
+                            if !src.tracks[ti].active[i] { continue }
+                            let o = src.tracks[ti].obs[i]
+                            let fs = by_frame[o.0.to_u64()] ?? 0
+                            let j = o.1.to_u64()
+                            if angle_gap(features[fs].keypoints[j].angle, features[fd].keypoints[kd].angle) > ang_tol {
+                                continue
+                            }
+                            let dot = sight.features.dot128(
+                                features[fs].keypoints[j].descriptor,
+                                features[fd].keypoints[kd].descriptor,
+                            )
+                            if dot > c_max { c_max = dot }
+                        }
+                        if c_max >= min_cos {
+                            if !found {
+                                found = true
+                                b1 = c_max
+                                b2 = -2.0f32
+                                bk = kd
+                            } else if c_max > b1 {
+                                b2 = b1
+                                b1 = c_max
+                                bk = kd
+                            } else if c_max > b2 {
+                                b2 = c_max
+                            }
+                        }
+                    }
+                }
+            }
+            if found {
+                let d1 = std.f32.max(2.0f32 - 2.0f32 * b1, 0.0f32)
+                let d2 = std.f32.max(2.0f32 - 2.0f32 * b2, 1e-6f32)
+                if b2 < 0.0f32 || d1 < 0.85f32 * 0.85f32 * d2 || b1 >= 0.92f32 {
+                    let aw = std.f64.clamp(src.tracks[ti].angle / (3.0 * (std.f64.PI / 180.0)), 0.15, 1.0)
+                    scores.push((b1, bk, ti, xyz, aw * aw))
+                }
+            }
+        }
+        scores.sort_by(|a, b| {
+            std.Ordering.then(sight.linalg.total_order(b.0.to_f64(), a.0.to_f64()), a.2.cmp(b.2))
+        })
+        let used: Vec<bool> = Vec.filled(features[fd].keypoints.len(), false)
+        for i in 0..scores.len() {
+            let (_, kd, ti, xyz, w) = scores[i]
+            if !used[kd] {
+                used[kd] = true
+                out.push(BridgeSight { view_at: vd, kp: kd, track: ti, xyz, w })
+            }
+        }
+    }
+    out
+}
+
+priv fn visible_count(
+    r: [f64; 9], t: [f64; 3], l: [f64; 7], asp: f64, dim: (f64, f64), pts: [[f64; 3]],
+) -> u64 {
+    let n: u64 = 0
+    for i in 0..pts.len() {
+        if sight.ba.project_px_aspect(r, t, l, asp, pts[i]) is .Some(q) {
+            if q[0] >= 0.0 && q[0] < dim.0 && q[1] >= 0.0 && q[1] < dim.1 { n += 1 }
+        }
+    }
+    n
+}
+
+/// Every `step`th of the well-placed points, about 400 of them.
+priv fn spread_points(rc: Recon) -> Vec<[f64; 3]> {
+    let step = std.num.max(rc.tracks.len() / 400, 1)
+    let out: Vec<[f64; 3]> = []
+    let seen: u64 = 0
+    for t in 0..rc.tracks.len() {
+        if !rc.tracks[t].has || rc.tracks[t].angle < rc.min_angle { continue }
+        if seen % step == 0 { out.push(rc.tracks[t].xyz) }
+        seen += 1
+    }
+    out
+}
+
+/// The six views that see the most of the other component's points.
+priv fn best_six(move ranked: Vec<(u64, u64)>) -> Vec<u64> {
+    ranked.sort_by(|a, b| std.Ordering.then(b.1.cmp(a.1), a.0.cmp(b.0)))
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(ranked.len(), 6) { out.push(ranked[i].0) }
+    out
+}
+
+/// Bridge sightings found by projecting each component's points into the other's views.
+priv fn guided_bridge_obs(
+    sim: Sim3,
+    main: Recon,
+    other: Recon,
+    features: [sight.auto_types.FeatureSet],
+    rad_px: f64,
+    min_cos: f32,
+) -> BridgeObs {
+    let nv = main.views.len()
+    let by_frame: Vec<Option<u64>> = Vec.filled(nv, .None)
+    for i in 0..features.len() {
+        if features[i].frame_idx < nv { by_frame[features[i].frame_idx] = .Some(i) }
+    }
+    let bnd = closest_temporal_boundary(main, other)
+    let other_pts = spread_points(other)
+    for i in 0..other_pts.len() { other_pts[i] = sim.point(other_pts[i]) }
+    let main_pts = spread_points(main)
+    let main_ranked: Vec<(u64, u64)> = []
+    for v in 0..nv {
+        if !(main.views[v].reg && !other.views[v].reg) { continue }
+        let l = main.views[v].lens
+        let s = visible_count(
+            main.views[v].r, main.views[v].t, main.lenses[l], main.lens_aspects[l], main.lens_dims[l], other_pts,
+        )
+        main_ranked.push((v, s))
+    }
+    let other_ranked: Vec<(u64, u64)> = []
+    for v in 0..other.views.len() {
+        if !(other.views[v].reg && !main.views[v].reg) { continue }
+        let l = other.views[v].lens
+        let (ra, ta) = sim.pose(other.views[v].r, other.views[v].t)
+        let s = visible_count(ra, ta, other.lenses[l], other.lens_aspects[l], other.lens_dims[l], main_pts)
+        other_ranked.push((v, s))
+    }
+    let main_views = best_six(move main_ranked)
+    let other_views = best_six(move other_ranked)
+    if bnd is .Some(b) {
+        let u0 = b.0
+        let v0 = b.1
+        if !holds(main_views, u0) && main.views[u0].reg && !other.views[u0].reg { main_views.push(u0) }
+        if !holds(other_views, v0) && other.views[v0].reg && !main.views[v0].reg { other_views.push(v0) }
+    }
+    let in_other: Vec<PosedView> = []
+    for i in 0..other_views.len() {
+        let v = other_views[i]
+        let (ra, ta) = sim.pose(other.views[v].r, other.views[v].t)
+        let l = other.views[v].lens
+        in_other.push(PosedView { view_at: v, r: ra, t: ta, lens: other.lenses[l], asp: other.lens_aspects[l] })
+    }
+    let in_main: Vec<PosedView> = []
+    for i in 0..main_views.len() {
+        let v = main_views[i]
+        let l = main.views[v].lens
+        in_main.push(PosedView {
+            view_at: v, r: main.views[v].r, t: main.views[v].t, lens: main.lenses[l], asp: main.lens_aspects[l],
+        })
+    }
+    let obs_a_in_b = match_side(main, other, in_other, .None, features, by_frame, rad_px, min_cos)
+    let obs_b_in_a = match_side(other, main, in_main, .Some(sim), features, by_frame, rad_px, min_cos)
+    BridgeObs { obs_a_in_b: move obs_a_in_b, obs_b_in_a: move obs_b_in_a }
+}
+
+priv fn holds(xs: [u64], x: u64) -> bool {
+    for i in 0..xs.len() { if xs[i] == x { return true } }
+    false
+}
+
+priv fn sightings(bridge: BridgeObs) -> u64 { bridge.obs_a_in_b.len() + bridge.obs_b_in_a.len() }
+
+/// Guided sightings at `rad_px`, followed by the track-identity ones.
+priv fn guided_with_base(
+    sim: Sim3,
+    main: Recon,
+    other: Recon,
+    features: [sight.auto_types.FeatureSet],
+    rad_px: f64,
+    min_cos: f32,
+    base: BridgeObs,
+) -> BridgeObs {
+    let gb = guided_bridge_obs(sim, main, other, features, rad_px, min_cos)
+    for i in 0..base.obs_a_in_b.len() { gb.obs_a_in_b.push(base.obs_a_in_b[i]) }
+    for i in 0..base.obs_b_in_a.len() { gb.obs_b_in_a.push(base.obs_b_in_a[i]) }
+    gb
+}
+
+/// Whether `sim` differs from every one of `kept` by more than `deg` degrees or `ratio` in scale.
+priv fn distinct_from(kept: [Sim3], sim: Sim3, deg: f64, ratio: f64) -> bool {
+    for i in 0..kept.len() {
+        let g = kept[i]
+        if !(rot_angle_between(g.r, sim.r) > deg * (std.f64.PI / 180.0)
+            || std.f64.max(g.s / sim.s, sim.s / g.s) > ratio)
+        {
+            return false
+        }
+    }
+    true
+}
+
+struct Guided { sim: Sim3, bridge: BridgeObs }
+
+/// The tracks both components placed, and each side's sightings of the other's points.
+priv fn track_bridge(main: Recon, other: Recon, mut pairs_3d: Vec<([f64; 3], [f64; 3])>) -> BridgeObs {
+    let obs_a_in_b: Vec<BridgeSight> = []
+    let obs_b_in_a: Vec<BridgeSight> = []
+    for ti in 0..main.tracks.len() {
+        let has_a = main.tracks[ti].has
+        let has_b = other.tracks[ti].has
+        let both = has_a && has_b
+        let twice: f64 = if both { 2.0 } else { 1.0 }
+        if both { pairs_3d.push((other.tracks[ti].xyz, main.tracks[ti].xyz)) }
+        if has_a { collect_sightings(main, other, ti, both, twice, mut obs_a_in_b) }
+        if has_b { collect_sightings(other, main, ti, both, twice, mut obs_b_in_a) }
+    }
+    BridgeObs { obs_a_in_b: move obs_a_in_b, obs_b_in_a: move obs_b_in_a }
+}
+
+/// The observations of `from`'s track that fall in views `into` registered.
+priv fn collect_sightings(from: Recon, into: Recon, ti: u64, both: bool, twice: f64, mut out: Vec<BridgeSight>) {
+    let aw = std.f64.clamp(from.tracks[ti].angle / (3.0 * (std.f64.PI / 180.0)), 0.15, 1.0)
+    let w = aw * aw * twice
+    let from_only = false
+    for i in 0..from.tracks[ti].obs.len() {
+        if from.tracks[ti].active[i] && !into.views[from.tracks[ti].obs[i].0.to_u64()].reg { from_only = true }
+    }
+    for i in 0..from.tracks[ti].obs.len() {
+        let o = from.tracks[ti].obs[i]
+        let v = o.0.to_u64()
+        if into.views[v].reg && (both || !from.views[v].reg || from_only) {
+            out.push(BridgeSight { view_at: v, kp: o.1.to_u64(), track: ti, xyz: from.tracks[ti].xyz, w })
+        }
+    }
+}
+
+/// Every similarity worth testing that would carry `other` into `main`.
+priv fn sim3_hypotheses(
+    main: Recon,
+    other: Recon,
+    matches: [sight.auto_types.MatchPair],
+    pairs_3d: [([f64; 3], [f64; 3])],
+    base: BridgeObs,
+) -> Vec<Sim3> needs { sight.Par } {
+    let cands = shared_view_sim3_candidates(main, other, pairs_3d, base)
+    if pairs_3d.len() >= 3 {
+        let count = pairs_3d.len()
+        let rng = sight.geom.Rng.new(main.seed ^ 0x51a3u64 ^ count)
+        let sample: Vec<u64> = Vec.with_capacity(3)
+        let iters = std.num.clamp(count * count, 50, 600)
+        for _ in 0..iters {
+            sample_distinct(mut rng, count, 3, mut sample)
+            let a = pairs_3d[sample[0]]
+            let b = pairs_3d[sample[1]]
+            let c = pairs_3d[sample[2]]
+            if sim3_from_3pts([a.0, b.0, c.0], [a.1, b.1, c.1]) is .Some(sim) { cands.push(sim) }
+        }
+    }
+    let first = boundary_sim3_candidates(other, main, base, false)
+    for i in 0..first.len() { cands.push(first[i]) }
+    let second = boundary_sim3_candidates(main, other, base, true)
+    for i in 0..second.len() { cands.push(second[i]) }
+    let third = epipolar_bridge_sim3_candidates(main, other, matches, base)
+    for i in 0..third.len() { cands.push(third[i]) }
+    cands
+}
+
+/// Try to bring `other` into `main`. Returns the merged reconstruction, the number of tracks that
+/// bridge the two and the scale applied; the reasons for rejection go to `log`.
+pub fn try_merge_component(
+    main: Recon,
+    other: Recon,
+    features: [sight.auto_types.FeatureSet],
+    matches: [sight.auto_types.MatchPair],
+    lens_free: bool,
+    mut log: Vec<str>,
+) -> Option<(Recon, u64, f64)> needs { sight.Par } {
+    let pairs_3d: Vec<([f64; 3], [f64; 3])> = []
+    let base = track_bridge(main, other, mut pairs_3d)
+    let shared_views: u64 = 0
+    for v in 0..main.views.len() { if main.views[v].reg && other.views[v].reg { shared_views += 1 } }
+    let cands = sim3_hypotheses(main, other, matches, pairs_3d, base)
+    let temp_seeds = temporal_continuation_sim3(main, other)
+    let temp_found = false
+    let temp_sim = Sim3 { s: 1.0, r: IDENTITY, t: [0.0; 3] }
+    let temp_total: u64 = 0
+    for i in 0..temp_seeds.len() {
+        let seed = temp_seeds[i]
+        let tot = sightings(guided_bridge_obs(seed, main, other, features, 24.0, 0.87f32))
+        if !temp_found || tot > temp_total {
+            temp_found = true
+            temp_sim = seed
+            temp_total = tot
+        }
+    }
+    let guided: Vec<Guided> = []
+    if temp_found && temp_total >= 12 {
+        let sim = temp_sim
+        let radii: [f64; 3] = [24.0, 10.0, 5.0]
+        let floors: [f32; 3] = [0.87, 0.86, 0.85]
+        for step in 0..3 {
+            let gb = guided_with_base(sim, main, other, features, radii[step], floors[step], base)
+            if sightings(gb) >= 12 { refine_sim3(mut sim, main, other, gb, 0.5 * main.thr_px, 20) }
+        }
+        let gb = guided_with_base(sim, main, other, features, 2.0 * main.thr_px, 0.86f32, base)
+        guided.push(Guided { sim, bridge: move gb })
+    }
+    if !cands.is_empty() {
+        let use_base = sightings(base) >= 6
+        let chosen: Vec<Sim3> = []
+        if use_base {
+            let scored: Vec<(Sim3, f64, u64)> = Vec.with_capacity(cands.len())
+            for i in 0..cands.len() {
+                let (sc, ntr) = eval_sim3(cands[i], main, other, base)
+                scored.push((cands[i], sc, ntr))
+            }
+            scored.sort_by(|a, b| std.Ordering.then(sight.linalg.total_order(a.1, b.1), b.2.cmp(a.2)))
+            for i in 0..scored.len() {
+                if chosen.len() >= 2 { break }
+                if distinct_from(chosen, scored[i].0, 5.0, 1.25) { chosen.push(scored[i].0) }
+            }
+        } else {
+            let dedup: Vec<Sim3> = []
+            for i in 0..cands.len() {
+                if dedup.len() >= 8 { break }
+                if distinct_from(dedup, cands[i], 4.0, 1.2) { dedup.push(cands[i]) }
+            }
+            let scored: Vec<(Sim3, u64)> = []
+            for i in 0..dedup.len() {
+                let tot = sightings(guided_bridge_obs(dedup[i], main, other, features, 18.0, 0.86f32))
+                if tot >= 12 { scored.push((dedup[i], tot)) }
+            }
+            scored.sort_by(|a, b| b.1.cmp(a.1))
+            for i in 0..std.num.min(scored.len(), 2) { chosen.push(scored[i].0) }
+        }
+        for c in 0..chosen.len() {
+            let sim = chosen[c]
+            if use_base { refine_sim3(mut sim, main, other, base, 0.5 * main.thr_px, 25) }
+            let radii: [f64; 2] = [14.0, 6.0]
+            let floors: [f32; 2] = [0.86, 0.85]
+            for step in 0..2 {
+                let gb = guided_with_base(sim, main, other, features, radii[step], floors[step], base)
+                if sightings(gb) >= 12 { refine_sim3(mut sim, main, other, gb, 0.5 * main.thr_px, 20) }
+            }
+            let gb = guided_with_base(sim, main, other, features, 2.0 * main.thr_px, 0.86f32, base)
+            guided.push(Guided { sim, bridge: move gb })
+        }
+    }
+    if guided.is_empty() {
+        log.push("merge skip: no hypotheses (${base.obs_a_in_b.len()}+${base.obs_b_in_a.len()} obs, $shared_views shared)")
+        return .None
+    }
+    let best: Vec<Recon> = []
+    let best_bridge: u64 = 0
+    let best_scale: f64 = 0.0
+    for g in 0..guided.len() {
+        let sim = guided[g].sim
+        let (_, pre_tracks) = eval_sim3(sim, main, other, guided[g].bridge)
+        if pre_tracks < 12 || !(sim.s.is_finite() && sim.s > 1e-4 && sim.s < 1e4) {
+            log.push("merge cand reject pre-BA: $pre_tracks tracks, scale ${sight.fmt.fixed(sim.s, 3)}")
+            continue
+        }
+        if median_recon_speed(main) is .Some(sp_m) {
+            if median_recon_speed(other) is .Some(sp_o) {
+                let ratio = (sim.s * sp_o) / sp_m
+                if !(ratio >= 0.15 && ratio <= 6.5) {
+                    log.push("merge cand reject speed ratio ${sight.fmt.fixed(ratio, 2)} (scale ${sight.fmt.fixed(sim.s, 3)})")
+                    continue
+                }
+            }
+        }
+        let merged = main.clone()
+        let main_mask: Vec<bool> = Vec.with_capacity(merged.views.len())
+        for v in 0..merged.views.len() { main_mask.push(merged.views[v].reg) }
+        adopt_views(mut merged, other, sim)
+        let (cont_pre, cont_msg) = inter_take_continuity_ok(merged, main_mask)
+        if !cont_pre && pre_tracks < 45 {
+            log.push("merge cand reject pre-BA continuity: $cont_msg (pre=$pre_tracks, scale ${sight.fmt.fixed(sim.s, 3)})")
+            continue
+        }
+        let init_gate = 1.5 * merged.thr_px
+        adopt_points(mut merged, other, sim, init_gate)
+        adopt_sightings(mut merged, guided[g].bridge, init_gate)
+        merged.retriangulate()
+        merged.run_ba(true, [], lens_free, 20)
+        let _ = merged.filter()
+        let _ = merged.complete_tracks(features)
+        merged.run_ba(true, [], lens_free, 25)
+        let _ = merged.filter()
+        let err_a = main.mean_error()
+        let err_b = other.mean_error()
+        let err_m = merged.mean_error()
+        let max_err = std.f64.min(1.35 * std.f64.max(err_a, err_b) + 0.35, 1.4)
+        if !err_m.is_finite() || err_m > max_err {
+            log.push("merge reject post-BA reproj ${sight.fmt.fixed(err_m, 3)} > ${sight.fmt.fixed(max_err, 3)}")
+            continue
+        }
+        let jump = merged.max_take_jump_ratio()
+        if jump > 4.0 {
+            log.push("merge reject post-BA jump ratio ${sight.fmt.fixed(jump, 2)}")
+            continue
+        }
+        let bridge_tracks = spanning_tracks(merged, main_mask)
+        let (cont_post, post_msg) = inter_take_continuity_ok(merged, main_mask)
+        if !cont_post && !(bridge_tracks >= 55 && err_m < 0.8) {
+            log.push("merge reject post-BA continuity: $post_msg (reproj=${sight.fmt.fixed(err_m, 3)})")
+            continue
+        }
+        if bridge_tracks < 20 {
+            log.push("merge reject post-BA bridge tracks $bridge_tracks < 20 (pre=$pre_tracks, reproj=${sight.fmt.fixed(err_m, 3)}, $post_msg)")
+            continue
+        }
+        if best.is_empty() || bridge_tracks > best_bridge {
+            best.clear()
+            best.push(move merged)
+            best_bridge = bridge_tracks
+            best_scale = sim.s
+        }
+    }
+    if best.is_empty() { return .None }
+    .Some((best[0].clone(), best_bridge, best_scale))
+}
+
+/// Register in `merged` the views only `other` had.
+priv fn adopt_views(mut merged: Recon, other: Recon, sim: Sim3) {
+    for i in 0..other.order.len() {
+        let v = other.order[i]
+        if merged.views[v].reg { continue }
+        let (r_a, t_a) = sim.pose(other.views[v].r, other.views[v].t)
+        merged.views[v].r = r_a
+        merged.views[v].t = t_a
+        merged.views[v].reg = true
+        merged.views[v].fail_count = 0
+        merged.order.push(v)
+    }
+}
+
+/// Take `other`'s points where `merged` has none, and reactivate sightings that now fit.
+priv fn adopt_points(mut merged: Recon, other: Recon, sim: Sim3, gate: f64) {
+    for ti in 0..merged.tracks.len() {
+        if !merged.tracks[ti].has && other.tracks[ti].has {
+            let x = sim.point(other.tracks[ti].xyz)
+            let nobs = merged.tracks[ti].obs.len()
+            let active: Vec<bool> = Vec.filled(nobs, false)
+            let cnt: u64 = 0
+            for k in 0..nobs {
+                let o = merged.tracks[ti].obs[k]
+                let v = o.0.to_u64()
+                if merged.views[v].reg && merged.err_px(v, o.1.to_u64(), x) < gate {
+                    active[k] = true
+                    cnt += 1
+                }
+            }
+            if cnt >= 2 {
+                merged.tracks[ti].xyz = x
+                merged.tracks[ti].has = true
+                merged.tracks[ti].active = move active
+            }
+        } else if merged.tracks[ti].has {
+            let x = merged.tracks[ti].xyz
+            for k in 0..merged.tracks[ti].obs.len() {
+                let o = merged.tracks[ti].obs[k]
+                let v = o.0.to_u64()
+                if merged.views[v].reg && !merged.tracks[ti].active[k] && merged.err_px(v, o.1.to_u64(), x) < gate {
+                    merged.tracks[ti].active[k] = true
+                }
+            }
+        }
+    }
+}
+
+/// Append to tracks the bridge sightings that fit and whose keypoint no track holds.
+priv fn adopt_sightings(mut merged: Recon, bridge: BridgeObs, gate: f64) {
+    let claimed: Vec<Vec<bool>> = Vec.with_capacity(merged.views.len())
+    for v in 0..merged.views.len() { claimed.push(Vec.filled(merged.views[v].px.len(), false)) }
+    for t in 0..merged.tracks.len() {
+        if !merged.tracks[t].has { continue }
+        for k in 0..merged.tracks[t].obs.len() {
+            if merged.tracks[t].active[k] {
+                let o = merged.tracks[t].obs[k]
+                claimed[o.0.to_u64()][o.1.to_u64()] = true
+            }
+        }
+    }
+    for i in 0..bridge.obs_a_in_b.len() {
+        let o = bridge.obs_a_in_b[i]
+        if !merged.tracks[o.track].has || claimed[o.view_at][o.kp] { continue }
+        if merged.err_px(o.view_at, o.kp, o.xyz) < gate && !track_has_view(merged, o.track, o.view_at) {
+            append_sighting(mut merged, o)
+            claimed[o.view_at][o.kp] = true
+        }
+    }
+    for i in 0..bridge.obs_b_in_a.len() {
+        let o = bridge.obs_b_in_a[i]
+        if !merged.tracks[o.track].has || claimed[o.view_at][o.kp] { continue }
+        let x = merged.tracks[o.track].xyz
+        if merged.err_px(o.view_at, o.kp, x) < gate && !track_has_view(merged, o.track, o.view_at) {
+            append_sighting(mut merged, o)
+            claimed[o.view_at][o.kp] = true
+        }
+    }
+}
+
+priv fn track_has_view(rc: Recon, ti: u64, v: u64) -> bool {
+    for k in 0..rc.tracks[ti].obs.len() { if rc.tracks[ti].obs[k].0.to_u64() == v { return true } }
+    false
+}
+
+priv fn append_sighting(mut rc: Recon, o: BridgeSight) {
+    rc.tracks[o.track].obs.push((o.view_at.to_u32(), o.kp.to_u32()))
+    rc.tracks[o.track].active.push(true)
+}
+
+/// Placed tracks seen both from the main component's views and from the adopted ones.
+priv fn spanning_tracks(rc: Recon, main_mask: [bool]) -> u64 {
+    let n: u64 = 0
+    for t in 0..rc.tracks.len() {
+        if !rc.tracks[t].has { continue }
+        let inside = false
+        let outside = false
+        for k in 0..rc.tracks[t].obs.len() {
+            if !rc.tracks[t].active[k] { continue }
+            if main_mask[rc.tracks[t].obs[k].0.to_u64()] { inside = true } else { outside = true }
+        }
+        if inside && outside { n += 1 }
+    }
+    n
+}

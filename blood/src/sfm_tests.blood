@@ -1,0 +1,751 @@
+/// The tests of tests/sfm.rs; reconstruction values are those `./oracle.sh sfm` printed.
+namespace sight.sfm
+
+priv fn test_lens() -> [f64; 7] { [500.0, (640.0 - 1.0) / 2.0, (480.0 - 1.0) / 2.0, 0.0, 0.0, 0.0, 0.0] }
+
+priv fn test_view(eye: [f64; 3], target: [f64; 3]) -> sight.geom.Camera {
+    sight.geom.Camera.look_at(eye, target, 1.0, 0.0, 0.0)
+}
+
+priv fn triple_in(mut rng: sight.geom.Rng, x: (f64, f64), y: (f64, f64), z: (f64, f64)) -> [f64; 3] {
+    let a = rng.range(x.0, x.1)
+    let b = rng.range(y.0, y.1)
+    let c = rng.range(z.0, z.1)
+    [a, b, c]
+}
+
+priv fn cube(mut rng: sight.geom.Rng, lo: f64, hi: f64) -> [f64; 3] {
+    triple_in(mut rng, (lo, hi), (lo, hi), (lo, hi))
+}
+
+priv fn cloud(mut rng: sight.geom.Rng, n: u64, x: (f64, f64), y: (f64, f64), z: (f64, f64), mut out: Vec<[f64; 3]>) {
+    for _ in 0..n { out.push(triple_in(mut rng, x, y, z)) }
+}
+
+struct Stage { cams: Vec<sight.geom.Camera>, points: Vec<[f64; 3]> }
+
+priv fn stage(ncam: u64, npts: u64, seed: u64) -> Stage {
+    let rng = sight.geom.Rng.new(seed)
+    let cams: Vec<sight.geom.Camera> = []
+    for i in 0..ncam {
+        let a = 0.9 * i.to_f64() / ncam.to_f64() * std.f64.PI
+        cams.push(test_view([4.0 * a.cos(), 4.0 * a.sin(), 0.8 + 0.3 * (i % 3).to_f64()], [0.0; 3]))
+    }
+    let points: Vec<[f64; 3]> = []
+    for _ in 0..npts { points.push(cube(mut rng, -1.0, 1.0)) }
+    Stage { cams: move cams, points: move points }
+}
+
+/// A frame of a descent: its pose, take and time.
+struct Shot { cam: sight.geom.Camera, take: str, at: f64 }
+
+struct Job {
+    packet: sight.auto_types.IngestedPacket,
+    features: Vec<sight.auto_types.FeatureSet>,
+    matches: Vec<sight.auto_types.MatchPair>,
+    /// `keys[view][point]` is the keypoint that saw the point.
+    keys: Vec<Vec<Option<u32>>>,
+}
+
+priv fn test_packet(move frames: Vec<sight.auto_types.FrameEntry>) -> sight.auto_types.IngestedPacket {
+    let l = test_lens()
+    let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+    for _ in 0..frames.len() { masks.push(.None) }
+    let intr = sight.auto_types.Intrinsics { width: 640, height: 480, focal: 500.0, cx: l[1], cy: l[2], fixed: true }
+    sight.auto_types.IngestedPacket {
+        feature_cache: sight.features.FeatureCache.new(),
+        frames: move frames,
+        masks: move masks,
+        intrinsics: .Some(move intr),
+    }
+}
+
+priv fn pair_up(
+    keys: [Vec<Option<u32>>], i: u64, j: u64, npts: u64, mut matches: Vec<sight.auto_types.MatchPair>,
+) {
+    let corr: Vec<[u32; 2]> = []
+    for p in 0..npts {
+        let .Some(a) = keys[i][p] else { continue }
+        let .Some(b) = keys[j][p] else { continue }
+        corr.push([a, b])
+    }
+    if corr.len() >= 20 { matches.push(sight.auto_types.MatchPair { i, j, correspondences: move corr }) }
+}
+
+priv fn test_keypoint(x: f64, y: f64, descriptor: [f32; 128]) -> sight.auto_types.Keypoint {
+    sight.auto_types.Keypoint { x: x.to_f32(), y: y.to_f32(), scale: 2.0, angle: 0.0, response: 1.0, descriptor }
+}
+
+/// Noisy projections of `points` in every camera, at least `margin` inside the image.
+priv fn observe(
+    cams: [sight.geom.Camera], points: [[f64; 3]], descs: [[f32; 128]], noise: f64, mut rng: sight.geom.Rng,
+    margin: f64, mut features: Vec<sight.auto_types.FeatureSet>, mut keys: Vec<Vec<Option<u32>>>,
+) {
+    let l = test_lens()
+    for i in 0..cams.len() {
+        let kps: Vec<sight.auto_types.Keypoint> = []
+        let map: Vec<Option<u32>> = []
+        for p in 0..points.len() {
+            map.push(.None)
+            let .Some(q) = sight.ba.project_px(cams[i].r, cams[i].t, l, points[p]) else { continue }
+            if q[0] >= margin && q[1] >= margin && q[0] < 640.0 - margin && q[1] < 480.0 - margin {
+                map[p] = .Some(kps.len().to_u32())
+                let x = q[0] + noise * rng.gauss()
+                let y = q[1] + noise * rng.gauss()
+                let d: [f32; 128] = if descs.is_empty() { [0.0; 128] } else { descs[p] }
+                kps.push(test_keypoint(x, y, d))
+            }
+        }
+        features.push(sight.auto_types.FeatureSet { frame_idx: i, keypoints: move kps })
+        keys.push(move map)
+    }
+}
+
+priv fn pad2(i: u64) -> str { if i < 10 { "0$i" } else { "$i" } }
+
+priv fn synthetic(sc: Stage, noise: f64, seed: u64) -> Job {
+    let rng = sight.geom.Rng.new(seed)
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    for i in 0..sc.cams.len() {
+        frames.push(sight.auto_types.FrameEntry {
+            id: "v${pad2(i)}", path: "synthetic/v${pad2(i)}.png", width: 640, height: 480, sharpness: 1.0,
+        })
+    }
+    let features: Vec<sight.auto_types.FeatureSet> = []
+    let keys: Vec<Vec<Option<u32>>> = []
+    observe(sc.cams, sc.points, [], noise, mut rng, 0.0, mut features, mut keys)
+    let matches: Vec<sight.auto_types.MatchPair> = []
+    for i in 0..sc.cams.len() {
+        for j in i + 1..sc.cams.len() { pair_up(keys, i, j, sc.points.len(), mut matches) }
+    }
+    Job { packet: test_packet(move frames), features: move features, matches: move matches, keys: move keys }
+}
+
+priv fn rand_unit_desc(mut rng: sight.geom.Rng) -> [f32; 128] {
+    let d: [f32; 128] = [0.0; 128]
+    let s: f32 = 0.0
+    for i in 0..128 {
+        let x = rng.range(0.0, 1.0).to_f32()
+        d[i] = x
+        s += x * x
+    }
+    let inv: f32 = 1.0f32 / std.f32.max(s.sqrt(), 1e-6f32)
+    for i in 0..128 { d[i] *= inv }
+    d
+}
+
+priv fn descent(
+    shots: [Shot], points: [[f64; 3]], mut rng: sight.geom.Rng, noise: f64, seed: u64, cross_take: bool,
+) -> Job {
+    let descs: Vec<[f32; 128]> = []
+    for _ in 0..points.len() { descs.push(rand_unit_desc(mut rng)) }
+    let noise_rng = sight.geom.Rng.new(seed)
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    let cams: Vec<sight.geom.Camera> = []
+    for i in 0..shots.len() {
+        let take = shots[i].take.clone()
+        frames.push(sight.auto_types.FrameEntry {
+            id: "$take-${pad2(i)}", path: "synthetic/$take-${pad2(i)}.png", timestamp_s: .Some(shots[i].at),
+            take: .Some(move take), width: 640, height: 480, sharpness: 1.0,
+        })
+        cams.push(shots[i].cam)
+    }
+    let features: Vec<sight.auto_types.FeatureSet> = []
+    let keys: Vec<Vec<Option<u32>>> = []
+    observe(cams, points, descs, noise, mut noise_rng, 4.0, mut features, mut keys)
+    let matches: Vec<sight.auto_types.MatchPair> = []
+    for i in 0..shots.len() {
+        for j in i + 1..shots.len() {
+            if cross_take || shots[i].take == shots[j].take { pair_up(keys, i, j, points.len(), mut matches) }
+        }
+    }
+    Job { packet: test_packet(move frames), features: move features, matches: move matches, keys: move keys }
+}
+
+/// What the Rust release reconstructs from a job.
+struct Want {
+    reg: str,
+    tracks: u64,
+    inliers: u64,
+    obs: u64,
+    digest: u64,
+    reproj: f64,
+    focal: f64,
+    xyzsum: [f64; 3],
+    centers: Vec<f64>,
+    notes: Vec<str>,
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+/// Within what the two math libraries may differ by after a whole reconstruction.
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * (1.0 + b.abs()) }
+
+/// Registration, the observations of every track and the notes exactly; numbers to 1e-6.
+priv fn expect_model(model: sight.auto_types.SparseModel, want: Want) {
+    let reg = ""
+    for i in 0..model.poses.len() { reg = if model.poses[i].registered { "${reg}1" } else { "${reg}0" } }
+    assert reg == want.reg
+    assert model.tracks.len() == want.tracks && model.inlier_tracks == want.inliers
+    let h: u64 = 14695981039346656037
+    let nobs: u64 = 0
+    let xyz: [f64; 3] = [0.0; 3]
+    for t in 0..model.tracks.len() {
+        h = mix(h, model.tracks[t].obs.len())
+        for k in 0..model.tracks[t].obs.len() {
+            let o = model.tracks[t].obs[k]
+            h = mix(mix(h, o.0), o.1)
+            nobs += 1
+        }
+        for k in 0..3 { xyz[k] += model.tracks[t].xyz[k] }
+    }
+    assert nobs == want.obs
+    assert h == want.digest
+    assert near(model.mean_reproj_px, want.reproj)
+    assert near(model.poses[0].focal, want.focal)
+    for k in 0..3 { assert near(xyz[k], want.xyzsum[k]) }
+    assert want.centers.len() == 3 * model.poses.len()
+    for i in 0..model.poses.len() {
+        let c: [f64; 3] = if model.poses[i].registered { model.poses[i].center() } else { [0.0; 3] }
+        for k in 0..3 { assert near(c[k], want.centers[3 * i + k]) }
+    }
+    assert model.notes.len() == want.notes.len()
+    for i in 0..want.notes.len() { assert model.notes[i] == want.notes[i] }
+}
+
+priv fn solve_job(mut job: Job) -> sight.auto_types.SparseModel needs { sight.Par } {
+    let run = try { reconstruct_sparse(mut job.packet, job.features, job.matches)? }
+    match move run {
+        .Ok(model) => model,
+        .Err(_) => sight.auto_types.SparseModel {},
+    }
+}
+
+priv fn centers_of(model: sight.auto_types.SparseModel) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    for i in 0..model.poses.len() { out.push(model.poses[i].center()) }
+    out
+}
+
+priv fn truth_of(cams: [sight.geom.Camera]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    for i in 0..cams.len() { out.push(sight.auto_types.camera_center_from_w2c(cams[i].r, cams[i].t)) }
+    out
+}
+
+priv fn shot_cams(shots: [Shot]) -> Vec<sight.geom.Camera> {
+    let out: Vec<sight.geom.Camera> = []
+    for i in 0..shots.len() { out.push(shots[i].cam) }
+    out
+}
+
+/// Root mean square error of `a` against `b` after the best similarity between them.
+priv fn umeyama_rms(a: [[f64; 3]], b: [[f64; 3]]) -> f64 {
+    let n = a.len().to_f64()
+    let ma: [f64; 3] = [0.0; 3]
+    let mb: [f64; 3] = [0.0; 3]
+    for i in 0..a.len() {
+        for k in 0..3 {
+            ma[k] += a[i][k] / n
+            mb[k] += b[i][k] / n
+        }
+    }
+    let cov: [f64; 9] = [0.0; 9]
+    let va: f64 = 0.0
+    for p in 0..a.len() {
+        let da = sight.geom.sub(a[p], ma)
+        let db = sight.geom.sub(b[p], mb)
+        va += sight.geom.dot(da, da) / n
+        for i in 0..3 { for j in 0..3 { cov[3 * i + j] += db[i] * da[j] / n } }
+    }
+    let (u, s, v) = svd3(cov)
+    let r = sight.geom.mul3(u, sight.geom.tr3(v))
+    let scale = (s[0] + s[1] + s[2]) / va
+    let err: f64 = 0.0
+    for p in 0..a.len() {
+        let x = sight.geom.mv3(r, sight.geom.sub(a[p], ma))
+        let y: [f64; 3] = [mb[0] + scale * x[0], mb[1] + scale * x[1], mb[2] + scale * x[2]]
+        let d = sight.geom.sub(y, b[p])
+        err += sight.geom.dot(d, d)
+    }
+    (err / n).sqrt()
+}
+
+/// The longest step between consecutive registered cameras over the median step.
+priv fn max_step_ratio(model: sight.auto_types.SparseModel, from: u64, to: u64) -> f64 {
+    let pts: Vec<[f64; 3]> = []
+    for i in from..to { if model.poses[i].registered { pts.push(model.poses[i].center()) } }
+    let steps: Vec<f64> = []
+    for i in 1..pts.len() { steps.push(sight.geom.norm(sight.geom.sub(pts[i], pts[i - 1]))) }
+    if steps.len() < 2 { return 0.0 }
+    let s = steps.clone()
+    s.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let med = s[s.len() / 2]
+    if med <= 1e-12 { return 0.0 }
+    let top: f64 = 0.0
+    for i in 0..steps.len() { top = std.f64.max(top, steps[i]) }
+    top / med
+}
+
+priv fn line_shot(x: f64, y: f64, z: f64, target_x: f64, take: str, at: f64) -> Shot {
+    Shot { cam: test_view([x, y, z], [target_x, 0.0, z]), take: take.clone(), at }
+}
+
+test "svd3 reconstructs its input with proper rotations" {
+    let a: [f64; 9] = [2.0, -1.0, 0.5, 0.3, 1.7, -0.2, -0.4, 0.9, 3.1]
+    let (u, s, v) = svd3(a)
+    assert (det3(u) - 1.0).abs() < 1e-9 && (det3(v) - 1.0).abs() < 1e-9
+    let us: [f64; 9] = [
+        u[0] * s[0], u[1] * s[1], u[2] * s[2],
+        u[3] * s[0], u[4] * s[1], u[5] * s[2],
+        u[6] * s[0], u[7] * s[1], u[8] * s[2],
+    ]
+    let back = sight.geom.mul3(us, sight.geom.tr3(v))
+    for k in 0..9 { assert (back[k] - a[k]).abs() < 1e-9 }
+}
+
+test "p3p recovers the true pose" {
+    let rng = sight.geom.Rng.new(3)
+    for _ in 0..20 {
+        let r = sight.geom.rodrigues(cube(mut rng, -0.6, 0.6))
+        let t = triple_in(mut rng, (-0.5, 0.5), (-0.5, 0.5), (3.0, 6.0))
+        let world: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        for i in 0..3 { world[i] = cube(mut rng, -1.0, 1.0) }
+        let bear: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        for i in 0..3 {
+            let c = sight.geom.mv3(r, world[i])
+            bear[i] = sight.geom.unit([c[0] + t[0], c[1] + t[1], c[2] + t[2]])
+        }
+        let sols = p3p(bear, world)
+        let best: f64 = std.f64.INFINITY
+        for n in 0..sols.len() {
+            let (rs, ts) = sols[n]
+            let e: f64 = 0.0
+            for k in 0..9 { e += (rs[k] - r[k]).abs() }
+            for k in 0..3 { e += (ts[k] - t[k]).abs() }
+            best = std.f64.min(best, e)
+        }
+        assert best < 1e-6
+    }
+}
+
+priv fn normalized_in(c: sight.geom.Camera, x: [f64; 3]) -> [f64; 2] {
+    let p = sight.geom.mv3(c.r, x)
+    let q: [f64; 3] = [p[0] + c.t[0], p[1] + c.t[1], p[2] + c.t[2]]
+    [q[0] / q[2], q[1] / q[2]]
+}
+
+test "the essential matrix recovers the relative pose" {
+    let sc = stage(2, 120, 5)
+    let r1 = sc.cams[0].r
+    let t1 = sc.cams[0].t
+    let rel_r = sight.geom.mul3(sc.cams[1].r, sight.geom.tr3(r1))
+    let rel_t = sight.geom.sub(sc.cams[1].t, sight.geom.mv3(rel_r, t1))
+    let p1: Vec<[f64; 2]> = []
+    let p2: Vec<[f64; 2]> = []
+    for i in 0..sc.points.len() {
+        p1.push(normalized_in(sc.cams[0], sc.points[i]))
+        p2.push(normalized_in(sc.cams[1], sc.points[i]))
+    }
+    let .Some(rs) = ransac_epipolar(p1, p2, 1.0 / 500.0, 9, true, 500) else { assert false; return }
+    assert rs.count >= 118
+    let .Some(pose) = pose_from_essential(rs.model, p1, p2, rs.inliers) else { assert false; return }
+    let (r, t, good) = pose
+    assert good >= 118
+    let rerr: f64 = 0.0
+    for k in 0..9 { rerr += (r[k] - rel_r[k]).abs() }
+    assert rerr < 1e-6
+    assert sight.geom.norm(sight.geom.sub(sight.geom.unit(t), sight.geom.unit(rel_t))) < 1e-6
+    let seen: [([f64; 9], [f64; 3], [f64; 2]); 2] = [(r1, t1, p1[7]), (sc.cams[1].r, sc.cams[1].t, p2[7])]
+    let .Some(x) = triangulate(seen) else { assert false; return }
+    assert sight.geom.norm(sight.geom.sub(x, sc.points[7])) < 1e-8
+}
+
+test "quaternion and center conventions agree" {
+    let cam = test_view([3.0, -2.0, 1.5], [0.2, 0.1, 0.0])
+    let pose = sight.auto_types.CameraPose {
+        r_w2c: cam.r, t_w2c: cam.t, focal: 500.0, cx: 319.5, cy: 239.5, registered: true,
+    }
+    let c = pose.center()
+    assert sight.geom.norm(sight.geom.sub(c, [3.0, -2.0, 1.5])) < 1e-12
+    let c2w = sight.auto_types.qxyzw_to_rot_c2w(pose.qxyzw())
+    let rt = sight.geom.tr3(cam.r)
+    for k in 0..9 { assert (c2w[k] - rt[k]).abs() < 1e-9 }
+    let fwd: [f64; 3] = [c2w[2], c2w[5], c2w[8]]
+    let toward = sight.geom.unit(sight.geom.sub([0.2, 0.1, 0.0], c))
+    assert sight.geom.norm(sight.geom.sub(fwd, toward)) < 1e-9
+    let .Some(target) = pose.project([0.2, 0.1, 0.0]) else { assert false; return }
+    assert (target[0] - 319.5).abs() < 1e-9 && (target[1] - 239.5).abs() < 1e-9
+    let .Some(q) = sight.ba.project_px(cam.r, cam.t, test_lens(), [0.5, 0.3, 0.2]) else { assert false; return }
+    let .Some(p) = pose.project([0.5, 0.3, 0.2]) else { assert false; return }
+    assert (q[0] - p[0]).abs() < 1e-9 && (q[1] - p[1]).abs() < 1e-9
+}
+
+test "incremental sfm recovers cameras up to similarity, as Rust does" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = stage(10, 500, 21)
+        let job = synthetic(sc, 0.3, 22)
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "1111111111", tracks: 500, inliers: 500, obs: 4992, digest: 13256158552212738097,
+            reproj: 0.34028173766576225, focal: 500.0, xyzsum: [-1.4715901879781244, -1.2053524420032165, 1745.1170269306242],
+            centers: [2.1272945487875813e-5, 0.00017898637248872458, 7.599134148615528e-9, 0.9561267200497804, -0.27919694676603846, 0.08239135224580149, 1.8353052787663364, -0.6084191478970831, 0.4216156981475142, 2.567990089405681, -0.22900767630216712, 1.1364685872171454, 3.0977640365572015, -0.638258494912584, 1.8783943703548225, 3.3833705270090517, -1.0704608276929817, 2.732397023348942, 3.398237086752068, -0.7562479569564784, 3.7786530852657205, 3.1439793529655398, -1.1908411426489447, 4.640905383669429, 2.638986232131411, -1.603417083944401, 5.397829929444052, 1.9242626123092526, -1.2268283927299173, 6.13744583743575],
+            notes: [
+                "500 tracks from 45 verified pairs",
+                "guided completion attached 0 observations from 3 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair v00 / v01",
+                "registered 10 of 10 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() == 10
+        assert model.mean_reproj_px < 0.6 && model.inlier_tracks > 300
+        let truth = truth_of(sc.cams)
+        assert umeyama_rms(centers_of(model), truth) < 0.02
+    }
+}
+
+test "bundle adjustment after sfm keeps the cameras and reports covariances" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        provide { std.sys.MemFs } {
+            let sc = stage(10, 500, 21)
+            let job = synthetic(sc, 0.3, 22)
+            let run = try { reconstruct_sparse(mut job.packet, job.features, job.matches)? }
+            let .Ok(model) = move run else { assert false; return }
+            let before = model.mean_reproj_px
+            let adjusted = try { sight.ba.bundle_adjust(mut job.packet, mut model)? }
+            assert adjusted is .Ok(_)
+            assert model.mean_reproj_px <= 1.01 * before
+            let measured: u64 = 0
+            for i in 0..model.poses.len() {
+                for v in model.poses[i].cov_center { assert v.is_finite() }
+                if model.poses[i].cov_center[0] > 0.0 { measured += 1 }
+            }
+            assert measured >= 8
+            assert umeyama_rms(centers_of(model), truth_of(sc.cams)) < 0.02
+        }
+    }
+}
+
+test "disconnected views stay unregistered" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = stage(8, 400, 31)
+        let job = synthetic(sc, 0.2, 32)
+        let rng = sight.geom.Rng.new(33)
+        let lonely: Vec<sight.auto_types.Keypoint> = []
+        for _ in 0..200 {
+            let x = rng.range(0.0, 639.0)
+            let y = rng.range(0.0, 479.0)
+            lonely.push(test_keypoint(x, y, [0.0; 128]))
+        }
+        job.packet.frames.push(sight.auto_types.FrameEntry {
+            id: "lonely", path: "synthetic/lonely.png", width: 640, height: 480, sharpness: 1.0,
+        })
+        job.packet.masks.push(.None)
+        job.features.push(sight.auto_types.FeatureSet { frame_idx: 8, keypoints: move lonely })
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "111111110", tracks: 400, inliers: 400, obs: 3200, digest: 16091336029120340165,
+            reproj: 0.23070874299596567, focal: 500.0, xyzsum: [1.3283201861875455, -9.485281866096756, 1135.465582456092],
+            centers: [-0.0, -0.0, -0.0, 0.9626036249427521, -0.2387484520381454, 0.12652124346626772, 1.8067798757761326, -0.5401500477415153, 0.5700030102243139, 2.4286026339927345, -0.27923862874756816, 1.3947192189394717, 2.749295401232201, -0.6645352464960137, 2.2604559859356783, 2.729467313335153, -1.0615451277385608, 3.1788909186609318, 2.373288528702105, -0.8318436093448769, 4.154762366600623, 1.724359097676577, -1.1793433652590288, 4.8307306218641415, 0.0, 0.0, 0.0],
+            notes: [
+                "400 tracks from 28 verified pairs",
+                "guided completion attached 0 observations from 0 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair v00 / v01",
+                "registered 8 of 9 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.poses.len() == 9 && !model.poses[8].registered && model.registered_count() == 8
+    }
+}
+
+test "the focal length is self calibrated without intrinsics" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = stage(10, 500, 41)
+        let job = synthetic(sc, 0.3, 42)
+        job.packet.intrinsics = .None
+        for m in 0..job.matches.len() {
+            let a: Vec<[f64; 2]> = []
+            let b: Vec<[f64; 2]> = []
+            let i = job.matches[m].i
+            let j = job.matches[m].j
+            for c in 0..job.matches[m].correspondences.len() {
+                let pair = job.matches[m].correspondences[c]
+                let ka = job.features[i].keypoints[pair[0].to_u64()]
+                let kb = job.features[j].keypoints[pair[1].to_u64()]
+                a.push([ka.x.to_f64(), ka.y.to_f64()])
+                b.push([kb.x.to_f64(), kb.y.to_f64()])
+            }
+            job.matches[m].inlier_f = eight_point(a, b, false)
+        }
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "1111111111", tracks: 500, inliers: 500, obs: 5000, digest: 16001796296688988521,
+            reproj: 0.34693918956651854, focal: 499.6506608106826, xyzsum: [-11.098976682302249, 10.991324907804511, 1753.3105149529185],
+            centers: [-0.00020524615754014347, -7.918148217673788e-5, 1.1144818104655442e-8, 0.9531002837250137, -0.2779026722125767, 0.08372312525379524, 1.8295139173546913, -0.6081100361394166, 0.42191195137621085, 2.5596536265642413, -0.22939909475264664, 1.1349668240345823, 3.088378983334193, -0.6401566319705055, 1.8737484830539906, 3.368887026775673, -1.0741611244175522, 2.7230756309533986, 3.3840349519601376, -0.762981954123053, 3.76739981808959, 3.128845300861129, -1.1973371917606037, 4.626577050522031, 2.626423087629742, -1.6105970949980595, 5.379720735456808, 1.914670980036778, -1.2354843709408911, 6.1154223019181995],
+            notes: [
+                "500 tracks from 45 verified pairs",
+                "focal seeds: 493px score 3000 views 6, 384px score 2670 views 6, 768px score 1900 views 6, 1088px score 1398 views 6",
+                "self-calibrated focal 493.0 px",
+                "guided completion attached 0 observations from 0 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair v00 / v01",
+                "registered 10 of 10 views",
+                "sfm lens: focal 499.7/499.2 px, principal (319.8, 240.4), k1 -0.0120, k2 0.0379",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() >= 9 && model.mean_reproj_px < 0.8
+        assert (model.poses[0].focal / 500.0 - 1.0).abs() < 0.05
+    }
+}
+
+test "guided completion recovers withheld observations" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = stage(6, 280, 97)
+        let job = synthetic(sc, 0.1, 98)
+        let last = job.keys.len() - 1
+        let visible: Vec<u64> = []
+        for p in 0..100 {
+            let everywhere = true
+            for v in 0..job.keys.len() { if job.keys[v][p].is_none() { everywhere = false } }
+            if everywhere { visible.push(p) }
+        }
+        assert visible.len() > 30
+        let anchors: Vec<u64> = []
+        let targets: Vec<u64> = []
+        for n in 0..visible.len() {
+            let p = visible[n]
+            for f in 0..job.keys.len() {
+                let .Some(k) = job.keys[f][p] else { continue }
+                job.features[f].keypoints[k.to_u64()].descriptor[p] = 1.0
+            }
+            let .Some(anchor) = job.keys[0][p] else { continue }
+            let .Some(target) = job.keys[last][p] else { continue }
+            anchors.push(anchor.to_u64())
+            targets.push(target.to_u64())
+        }
+        for m in 0..job.matches.len() {
+            if job.matches[m].j != last { continue }
+            let kept: Vec<[u32; 2]> = []
+            for c in 0..job.matches[m].correspondences.len() {
+                let pair = job.matches[m].correspondences[c]
+                let hidden = false
+                for t in 0..targets.len() { if targets[t] == pair[1].to_u64() { hidden = true } }
+                if !hidden { kept.push(pair) }
+            }
+            job.matches[m].correspondences = move kept
+        }
+        for n in 0..targets.len() {
+            let k = targets[n]
+            if n % 3 == 0 { job.features[last].keypoints[k].descriptor = [0.0; 128] }
+            if n % 3 == 1 { job.features[last].keypoints[k].x += 9.0f32 }
+        }
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "111111", tracks: 280, inliers: 280, obs: 1613, digest: 13977052977761516207,
+            reproj: 0.10700121006814206, focal: 500.0, xyzsum: [3.653613634606852, 2.998048441965688, 597.0095877000468],
+            centers: [-0.0, -0.0, -0.0, 0.960542196029478, -0.20075851292505503, 0.19504060257974057, 1.7108020355995848, -0.4823565342179877, 0.7925748848051729, 2.0886040882038674, -0.3503712167059942, 1.7493218704042888, 2.0111816171800907, -0.698475669992251, 2.6835429146271417, 1.4953959079012338, -1.0191842970260985, 3.4779587286087246],
+            notes: [
+                "280 tracks from 15 verified pairs",
+                "guided completion attached 33 observations from 68 projected track-view pairs with unused keypoints within 3 px",
+                "guided completion attached 0 observations from 35 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair v00 / v01",
+                "registered 6 of 6 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() == 6 && model.mean_reproj_px < 0.3
+        let recovered: u64 = 0
+        for n in 0..anchors.len() {
+            let anchored = false
+            let reached = false
+            for t in 0..model.tracks.len() {
+                let first = false
+                let second = false
+                for k in 0..model.tracks[t].obs.len() {
+                    let o = model.tracks[t].obs[k]
+                    if o.0 == 0 && o.1 == anchors[n] { first = true }
+                    if o.0 == last && o.1 == targets[n] { second = true }
+                }
+                if first && !anchored {
+                    anchored = true
+                    reached = second
+                }
+            }
+            assert anchored && reached == (n % 3 == 2)
+            if reached { recovered += 1 }
+        }
+        assert recovered == anchors.len() / 3
+    }
+}
+
+test "a calibrated pair with twenty four inliers can initialize" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = stage(2, 24, 107)
+        let job = synthetic(sc, 0.03, 108)
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "11", tracks: 24, inliers: 24, obs: 48, digest: 8105284673802390973,
+            reproj: 0.01201547251479349, focal: 500.0, xyzsum: [-0.3397220183800936, -0.07282942751635701, 19.218592302537125],
+            centers: [-0.0, -0.0, -0.0, 0.7575947173552304, -0.183465084301726, 0.6249030773185519],
+            notes: [
+                "24 tracks from 1 verified pairs",
+                "guided completion attached 0 observations from 0 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair v00 / v01",
+                "registered 2 of 2 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() == 2 && model.inlier_tracks >= 20 && model.mean_reproj_px < 0.3
+    }
+}
+
+test "near field parallax initializes with a distant background" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(201)
+        let shots: Vec<Shot> = []
+        for i in 0..8 {
+            let z = 20.0 - 0.8 * i.to_f64()
+            shots.push(line_shot(0.05 * i.to_f64(), -12.0, z, 0.0, "take-a", i.to_f64() * 0.5))
+        }
+        let points: Vec<[f64; 3]> = []
+        cloud(mut rng, 100, (-2.5, 2.5), (-1.0, 1.0), (12.0, 22.0), mut points)
+        cloud(mut rng, 350, (-120.0, 120.0), (240.0, 320.0), (-30.0, 80.0), mut points)
+        let job = descent(shots, points, mut rng, 0.2, 202, true)
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "11111111", tracks: 100, inliers: 100, obs: 748, digest: 8186047602353693318,
+            reproj: 0.21639810674133084, focal: 500.0, xyzsum: [4.1082799625659785, 77.80713952277301, 748.0503802707985],
+            centers: [-0.06412672731601109, -0.9907353048987922, 0.0031373309639028965, -0.031840989911646085, -0.494713348603096, 0.0013203006487524519, -0.0, -0.0, -0.0, 0.03141303021475238, 0.5048990229204896, 0.000881308339580844, 0.06948641196434625, 0.9951492705954327, -0.0011607037471588583, 0.10514514903498069, 1.4918198943224075, -0.0011317040448000455, 0.12541449658624976, 1.9973606112665778, 0.0022760220494741313, 0.15687044287518362, 2.488021301873897, 0.001924035394302314],
+            notes: [
+                "450 tracks from 28 verified pairs",
+                "guided completion attached 0 observations from 0 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair take-a-02 / take-a-04",
+                "registered 8 of 8 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() == 8 && model.mean_reproj_px < 0.6
+        assert max_step_ratio(model, 0, 8) < 2.0
+        assert umeyama_rms(centers_of(model), truth_of(shot_cams(shots))) < 0.15
+    }
+}
+
+test "two takes with a distant background register without pnp jumps" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(301)
+        let shots: Vec<Shot> = []
+        for i in 0..8 {
+            let z = 30.0 - 0.9 * i.to_f64()
+            shots.push(line_shot(0.04 * i.to_f64(), -14.0, z, 0.0, "take-a", 1.0 + i.to_f64() * 0.5))
+        }
+        for i in 0..8 {
+            let z = 19.0 - 0.9 * i.to_f64()
+            shots.push(line_shot(0.35 + 0.03 * i.to_f64(), -14.0, z, 0.0, "take-b", 7.0 + i.to_f64() * 0.5))
+        }
+        let points: Vec<[f64; 3]> = []
+        cloud(mut rng, 160, (-3.0, 3.0), (-1.5, 1.5), (10.0, 32.0), mut points)
+        cloud(mut rng, 260, (-140.0, 140.0), (260.0, 340.0), (-40.0, 90.0), mut points)
+        let job = descent(shots, points, mut rng, 0.2, 302, true)
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "1111111111111111", tracks: 420, inliers: 420, obs: 5486, digest: 6447735107511178264,
+            reproj: 0.23419624264513025, focal: 500.0, xyzsum: [2109.0547932411546, -1145.5170030042618, 46063.9631143053],
+            centers: [-0.24183341356305768, -7.5186920752585165, 0.0017562358061791053, -0.2190421616997817, -7.024932909676535, 0.002475484226779282, -0.19765257957848598, -6.531045836301423, 5.299406393151438e-5, -0.17524259042088905, -6.036092731092644, -0.0003036197607707257, -0.1536710230030674, -5.543645209394205, 0.002329309918549407, -0.13179316691528017, -5.048958987855288, -0.0010356114189953348, -0.11056791110346681, -4.555734652727316, -0.0020920449951486054, -0.08768060296535293, -4.061203017108104, -0.0033166263000974938, -0.0492362863580964, -1.4815575106139343, -0.00025621865544878873, -0.03272524276143072, -0.9876550217490069, 0.000780579792387301, -0.015980152744690643, -0.49453474711802126, -0.000532050732267606, -6.772241069306252e-5, -0.0007256343132474802, 0.00023078436439803068, 0.016178969261054037, 0.4930246289255813, 0.0007645013708463033, 0.03206027381131092, 0.9876074805991771, -0.002358723662511797, 0.04911549108219312, 1.4807043238617061, -0.0026637401051772982, 0.06492204146017251, 1.9743613296231652, -0.0019188135951087753],
+            notes: [
+                "420 tracks from 120 verified pairs",
+                "guided completion attached 0 observations from 0 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair take-b-11 / take-b-13",
+                "registered 16 of 16 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() == 16 && model.mean_reproj_px < 0.6
+        assert max_step_ratio(model, 0, 8) < 2.5 && max_step_ratio(model, 8, 16) < 2.5
+        assert umeyama_rms(centers_of(model), truth_of(shot_cams(shots))) < 0.2
+    }
+}
+
+test "a similarity merge joins bridged takes" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(401)
+        let shots: Vec<Shot> = []
+        for i in 0..8 {
+            let z = 24.0 - 0.8 * i.to_f64()
+            shots.push(line_shot(0.03 * i.to_f64(), -12.0, z, 0.0, "take-a", 1.0 + i.to_f64() * 0.5))
+        }
+        for i in 0..8 {
+            let z = 16.0 - 0.8 * i.to_f64()
+            shots.push(line_shot(0.24 + 0.03 * i.to_f64(), -12.0, z, 0.0, "take-b", 6.0 + i.to_f64() * 0.5))
+        }
+        let points: Vec<[f64; 3]> = []
+        cloud(mut rng, 260, (-4.5, 4.5), (-2.5, 4.5), (8.0, 26.0), mut points)
+        let job = descent(shots, points, mut rng, 0.15, 402, false)
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "1111111111111111", tracks: 381, inliers: 381, obs: 2486, digest: 992212871340599750,
+            reproj: 0.15897977746871683, focal: 500.0, xyzsum: [-4.966938076493012, 648.0462563565941, 3118.5006658338075],
+            centers: [-0.09399445672087027, -2.5079770060839737, 0.004096987689720417, -0.07420926791397785, -2.007413124402209, 0.002114125052759294, -0.056377298038572325, -1.5065161568760297, 0.001920472247814554, -0.03666601837830722, -1.0040475738539252, 0.002736373801512329, -0.02075569488133866, -0.5029392872209716, 0.00046103117714739754, -0.0, -0.0, -0.0, 0.01934556887902782, 0.4995214461854166, -0.0009044792361588926, 0.03821133640219326, 1.002727671269713, -0.000743820723100152, 0.057915269928414496, 2.5050343753769804, 0.0007371017681820663, 0.07584023711322019, 3.0062247805492617, 0.0016711602526620342, 0.09396773881118811, 3.5036890779056606, 0.0014646287007328727, 0.11372324398614739, 4.006308376482334, 0.0011330194605164107, 0.13120574209886987, 4.504100923401023, 0.0002873439485790595, 0.14844384389489018, 5.006317303337648, -0.0003311862828256672, 0.16703632972205298, 5.507209928469771, -0.00017893869197910597, 0.1877237417191447, 6.008198355436717, 0.0013426771398851178],
+            notes: [
+                "381 tracks from 56 verified pairs",
+                "multi-component init produced 2 components with view counts [8, 8]",
+                "merged component (+8 views, 28 bridge tracks, scale 1.000)",
+                "primary component initial pair take-a-05 / take-a-07",
+                "guided completion attached 0 observations from 0 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair take-a-05 / take-a-07",
+                "registered 16 of 16 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() == 16 && model.mean_reproj_px < 0.6
+        assert max_step_ratio(model, 0, 8) < 2.5 && max_step_ratio(model, 8, 16) < 2.5
+        assert umeyama_rms(centers_of(model), truth_of(shot_cams(shots))) < 0.15
+    }
+}
+
+test "takes without visual overlap are not falsely merged" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(501)
+        let shots: Vec<Shot> = []
+        for i in 0..8 {
+            let z = 30.0 - 0.8 * i.to_f64()
+            shots.push(line_shot(0.02 * i.to_f64(), -12.0, z, 0.0, "take-a", 1.0 + i.to_f64() * 0.5))
+        }
+        for i in 0..6 {
+            let z = -30.0 - 0.8 * i.to_f64()
+            shots.push(line_shot(100.0 + 0.02 * i.to_f64(), -12.0, z, 100.0, "take-b", 6.0 + i.to_f64() * 0.5))
+        }
+        let points: Vec<[f64; 3]> = []
+        cloud(mut rng, 160, (-3.0, 3.0), (-1.5, 2.0), (22.0, 32.0), mut points)
+        cloud(mut rng, 140, (97.0, 103.0), (-1.5, 2.0), (-36.0, -28.0), mut points)
+        let job = descent(shots, points, mut rng, 0.15, 502, false)
+        let model = solve_job(mut job)
+        let want = Want {
+            reg: "11111111000000", tracks: 160, inliers: 160, obs: 1168, digest: 4934364865438484789,
+            reproj: 0.16748370486184005, focal: 500.0, xyzsum: [-30.82685671115017, 48.841523905731556, 1221.4867199536432],
+            centers: [-0.03463549575094661, -1.4961639744194484, -0.0006788325280186862, -0.024840252939159663, -1.0006340624689867, 0.001381751352163003, -0.014597779799378917, -0.49870849611514306, -3.438758016825481e-5, -0.0, -0.0, -0.0, 0.012917501912881752, 0.49696564685993294, 8.544415529568322e-5, 0.028129751360058772, 0.9982461342258659, -0.0007036940869181031, 0.03613640454560937, 1.4985780770668509, 9.244037201623406e-5, 0.048559940038536954, 1.9970516919796653, -0.0011503977240467076, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            notes: [
+                "300 tracks from 43 verified pairs",
+                "multi-component init produced 2 components with view counts [8, 6]",
+                "merge skip: no hypotheses (0+0 obs, 0 shared)",
+                "primary component initial pair take-a-03 / take-a-05",
+                "guided completion attached 0 observations from 0 projected track-view pairs with unused keypoints within 3 px",
+                "initial pair take-a-03 / take-a-05",
+                "registered 8 of 14 views",
+                "sfm lens: focal 500.0/500.0 px, principal (319.5, 239.5), k1 0.0000, k2 0.0000",
+            ],
+        }
+        expect_model(model, want)
+        assert model.registered_count() == 8 && model.mean_reproj_px < 0.6
+        for i in 0..14 { assert model.poses[i].registered == (i < 8) }
+    }
+}

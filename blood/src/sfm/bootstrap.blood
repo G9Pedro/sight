@@ -1,0 +1,211 @@
+/// Rank seed pairs, estimate a common focal length and compare reconstruction starts.
+namespace sight.sfm
+
+/// A seed pair: the match it comes from, its score and the second camera's pose.
+@derive(Copy)
+pub struct SeedPair { k: u64, score: f64, r: [f64; 9], t: [f64; 3] }
+
+/// The pairs worth starting from, best first. `allowed` restricts both frames when not empty.
+pub fn rank_init_pairs_masked(
+    base: Recon, matches: [sight.auto_types.MatchPair], allowed: [bool], limit: u64,
+) -> Vec<SeedPair> needs { sight.Par } {
+    let n = base.views.len()
+    let all: Vec<u64> = []
+    for k in 0..matches.len() {
+        if matches[k].correspondences.len() < 20 { continue }
+        if !allowed.is_empty() && !(allowed[matches[k].i] && allowed[matches[k].j]) { continue }
+        all.push(k)
+    }
+    all.sort_by(|a, b| {
+        std.Ordering.then(matches[b].correspondences.len().cmp(matches[a].correspondences.len()), a.cmp(b))
+    })
+    let picked: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(matches.len(), false)
+    let per_frame: Vec<u64> = Vec.filled(n, 0)
+    for at in 0..all.len() {
+        let k = all[at]
+        let i = matches[k].i
+        let j = matches[k].j
+        if per_frame[i] < 4 || per_frame[j] < 4 {
+            picked.push(k)
+            seen[k] = true
+            per_frame[i] += 1
+            per_frame[j] += 1
+        }
+    }
+    for at in 0..all.len() {
+        if picked.len() >= limit { break }
+        let k = all[at]
+        if !seen[k] {
+            picked.push(k)
+            seen[k] = true
+        }
+    }
+    let keep = std.num.min(picked.len(), std.num.max(limit, 60))
+    let found: Vec<Option<SeedPair>> = sight.scheduler.map<Option<SeedPair>>(keep, |i| {
+        let k = picked[i]
+        match base.evaluate_pair(matches[k]) {
+            .Some(e) => .Some(SeedPair { k, score: e.0, r: e.1, t: e.2 }),
+            .None => .None,
+        }
+    })
+    let scored: Vec<SeedPair> = []
+    for i in 0..found.len() { if found[i] is .Some(p) { scored.push(p) } }
+    scored.sort_by(|a, b| std.Ordering.then(sight.linalg.partial_order(b.score, a.score), a.k.cmp(b.k)))
+    scored
+}
+
+/// How far `K^T F K` is from an essential matrix at focal `f`, over the better three quarters of
+/// the pairs.
+priv fn focal_cost(fs: [([f64; 9], f64)], f: f64, cx: f64, cy: f64) -> f64 {
+    let k: [f64; 9] = [f, 0.0, cx, 0.0, f, cy, 0.0, 0.0, 1.0]
+    let kt = sight.geom.tr3(k)
+    let costs: Vec<(f64, f64)> = Vec.with_capacity(fs.len())
+    for i in 0..fs.len() {
+        let (fm, w) = fs[i]
+        let e = sight.geom.mul3(sight.geom.mul3(kt, fm), k)
+        let (_, s, _) = svd3(e)
+        let c: f64 = if s[0] > 1e-300 { (s[0] - s[1]) / (s[0] + s[1]) } else { 1.0 }
+        costs.push((c, w))
+    }
+    costs.sort_by(|a, b| sight.linalg.partial_order(a.0, b.0))
+    let keep = std.num.max(costs.len() * 3 / 4, 1)
+    let num: f64 = -0.0
+    let den: f64 = -0.0
+    for i in 0..keep {
+        num += costs[i].0 * costs[i].1
+        den += costs[i].1
+    }
+    num / den
+}
+
+/// The focal length that best explains the fundamental matrices, or `.None` when there are too
+/// few or the minimum sits on the edge of the search range.
+pub fn self_calibrate_focal(
+    packet: sight.auto_types.IngestedPacket, matches: [sight.auto_types.MatchPair],
+) -> Option<f64> needs { sight.Par } {
+    if packet.frames.is_empty() { return .None }
+    let width = packet.frames[0].width
+    let height = packet.frames[0].height
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let d = std.f64.max(w, h)
+    let cx = (w - 1.0) / 2.0
+    let cy = (h - 1.0) / 2.0
+    let fs: Vec<([f64; 9], f64)> = []
+    for i in 0..matches.len() {
+        if matches[i].correspondences.len() < 40 { continue }
+        let at = matches[i].i
+        if at >= packet.frames.len() { continue }
+        if packet.frames[at].width != width || packet.frames[at].height != height { continue }
+        if matches[i].inlier_f is .Some(f) {
+            fs.push((f, matches[i].correspondences.len().to_f64().sqrt()))
+        }
+    }
+    if fs.len() < 3 { return .None }
+    let grid: Vec<f64> = Vec.with_capacity(120)
+    for i in 0..120 { grid.push(d * 0.3 * std.f64.pow(4.0f64 / 0.3, i.to_f64() / 119.0)) }
+    let vals: Vec<f64> = sight.scheduler.map<f64>(grid.len(), |i| focal_cost(fs, grid[i], cx, cy))
+    let k: u64 = 0
+    for i in 1..grid.len() {
+        if sight.linalg.partial_order(vals[i], vals[k]) == .Less { k = i }
+    }
+    let lo = grid[k.saturating_sub(1)]
+    let hi = grid[std.num.min(k + 1, grid.len() - 1)]
+    let g = 0.61803398875
+    for _ in 0..40 {
+        let a = hi - g * (hi - lo)
+        let b = lo + g * (hi - lo)
+        if focal_cost(fs, a, cx, cy) < focal_cost(fs, b, cx, cy) {
+            hi = b
+        } else {
+            lo = a
+        }
+    }
+    let f = 0.5 * (lo + hi)
+    if f.is_finite() && k > 0 && k + 1 < grid.len() { .Some(f) } else { .None }
+}
+
+/// Up to `tries` pairs, at most two from any one combination of takes before filling up.
+priv fn diverse_pairs(
+    base: Recon, matches: [sight.auto_types.MatchPair], pairs: [SeedPair], tries: u64,
+) -> Vec<SeedPair> {
+    let out: Vec<SeedPair> = []
+    let per_take: std.Map<(u64, u64), u64> = std.Map.new()
+    for i in 0..pairs.len() {
+        if out.len() >= tries { break }
+        let p = pairs[i]
+        let a = base.take_id[matches[p.k].i]
+        let b = base.take_id[matches[p.k].j]
+        let key: (u64, u64) = (std.num.min(a, b), std.num.max(a, b))
+        let seen: u64 = 0
+        if per_take.get_view(key) is .Some(c) { seen = c.to_owned() }
+        if seen < 2 {
+            per_take.insert(key, seen + 1)
+            out.push(p)
+        }
+    }
+    for i in 0..pairs.len() {
+        if out.len() >= tries { break }
+        let p = pairs[i]
+        let held = false
+        for x in 0..out.len() { if out[x].k == p.k { held = true } }
+        if !held { out.push(p) }
+    }
+    out
+}
+
+/// Grow from each of the chosen pairs and keep the best: smooth motion first, then the most views,
+/// then the most well-fitted observations. Returns it with the match it started from.
+pub fn attempt(
+    base: Recon,
+    matches: [sight.auto_types.MatchPair],
+    pairs: [SeedPair],
+    max_views: u64,
+    lens_free: bool,
+    tries: u64,
+    allowed: [bool],
+) -> Option<(Recon, u64)> needs { sight.Par } {
+    let n: u64 = base.views.len()
+    if !allowed.is_empty() {
+        n = 0
+        for i in 0..allowed.len() { if allowed[i] { n += 1 } }
+    }
+    let best: Vec<Recon> = []
+    let best_k: u64 = 0
+    let chosen = diverse_pairs(base, matches, pairs, tries)
+    for c in 0..chosen.len() {
+        let p = chosen[c]
+        let rc = base.clone()
+        if !rc.init_from(matches[p.k].i, matches[p.k].j, p.r, p.t) { continue }
+        rc.grow_masked(max_views, lens_free, 15, allowed)
+        let reg = rc.registered()
+        let jump = rc.max_take_jump_ratio()
+        let better = true
+        if !best.is_empty() {
+            let b_jump = best[0].max_take_jump_ratio()
+            let cur_clean = jump <= 4.0
+            let b_clean = b_jump <= 4.0
+            better = if cur_clean != b_clean {
+                cur_clean
+            } else if reg != best[0].registered() {
+                reg > best[0].registered()
+            } else {
+                rc.inlier_score() > best[0].inlier_score()
+            }
+        }
+        if better {
+            best.clear()
+            best.push(move rc)
+            best_k = p.k
+        }
+        if !best.is_empty()
+            && best[0].registered().to_f64() >= 0.85 * std.num.min(n, max_views).to_f64()
+            && best[0].max_take_jump_ratio() <= 4.0
+        {
+            break
+        }
+    }
+    if best.is_empty() { return .None }
+    .Some((best[0].clone(), best_k))
+}

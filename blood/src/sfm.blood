@@ -1,0 +1,620 @@
+/// Incremental structure from motion: the reconstruction state, shared geometry and the entry
+/// point. Views and tracks are numbered in `u32` where the track graph stores them.
+namespace sight.sfm
+
+/// The `track` of a keypoint that belongs to none.
+pub const NONE: u32 = 4294967295u32
+
+/// One frame: its keypoints in pixels and undistorted, the track of each, and its pose.
+pub struct SfmView {
+    px: Vec<[f64; 2]>,
+    norm: Vec<[f64; 2]>,
+    track: Vec<u32>,
+    lens: u64,
+    reg: bool,
+    r: [f64; 9],
+    t: [f64; 3],
+    fail_count: u64,
+}
+
+/// One scene point: the `(frame, keypoint)` pairs that may see it, and which of them agree.
+pub struct SfmTrack {
+    obs: Vec<(u32, u32)>,
+    xyz: [f64; 3],
+    has: bool,
+    active: Vec<bool>,
+    tried_with: u32,
+    angle: f64,
+    pnp_weight: f64,
+}
+
+/// A reconstruction under way.
+pub struct Recon {
+    views: Vec<SfmView>,
+    take_id: Vec<u64>,
+    time_key: Vec<f64>,
+    has_time: Vec<bool>,
+    lenses: Vec<[f64; 7]>,
+    lens_aspects: Vec<f64>,
+    focal_priors: Vec<f64>,
+    lens_dims: Vec<(f64, f64)>,
+    lens_known: bool,
+    tracks: Vec<SfmTrack>,
+    order: Vec<u64>,
+    thr_px: f64,
+    min_angle: f64,
+    last_global: u64,
+    seed: u64,
+}
+
+/// Fresh views over `tracks`. Without intrinsics every lens starts at `focal`, or at 1.2 times
+/// its longest side.
+pub fn Recon.new(
+    packet: sight.auto_types.IngestedPacket,
+    features: [sight.auto_types.FeatureSet],
+    tracks: [SfmTrack],
+    focal: Option<f64>,
+    seed: u64,
+) -> Recon needs { sight.Par } {
+    let n = packet.frames.len()
+    let groups = lens_groups(packet)
+    let ng: u64 = 0
+    for i in 0..groups.len() { ng = std.num.max(ng, groups[i] + 1) }
+    let lenses: Vec<[f64; 7]> = Vec.filled(ng, [0.0; 7])
+    let dims: Vec<(f64, f64)> = Vec.filled(ng, (1.0, 1.0))
+    for fi in 0..n {
+        let f: view sight.auto_types.FrameEntry = packet.frames[fi]
+        let g = groups[fi]
+        dims[g] = (f.width.to_f64(), f.height.to_f64())
+        match packet.intrinsics {
+            .Some(k) => { lenses[g] = frame_lens(packet, k, fi) },
+            .None => {
+                let d = std.num.max(f.width, f.height).to_f64()
+                let start: f64 = match focal { .Some(x) => x, .None => 1.2 * d }
+                lenses[g] = [start, (f.width.to_f64() - 1.0) / 2.0, (f.height.to_f64() - 1.0) / 2.0, 0.0, 0.0, 0.0, 0.0]
+            },
+        }
+    }
+    let by_frame: Vec<Option<u64>> = Vec.filled(n, .None)
+    for i in 0..features.len() {
+        if features[i].frame_idx < n { by_frame[features[i].frame_idx] = .Some(i) }
+    }
+    let views: Vec<SfmView> = Vec.with_capacity(n)
+    for i in 0..n {
+        let px: Vec<[f64; 2]> = []
+        if by_frame[i] is .Some(fi) {
+            for k in features[fi].keypoints { px.push([k.x.to_f64(), k.y.to_f64()]) }
+        }
+        let m = px.len()
+        views.push(SfmView {
+            px: move px,
+            norm: [],
+            track: Vec.filled(m, NONE),
+            lens: groups[i],
+            reg: false,
+            r: IDENTITY,
+            t: [0.0; 3],
+            fail_count: 0,
+        })
+    }
+    for ti in 0..tracks.len() {
+        for o in tracks[ti].obs { views[o.0.to_u64()].track[o.1.to_u64()] = ti.to_u32() }
+    }
+    let take_keys: Vec<Option<str>> = []
+    let take_id: Vec<u64> = Vec.with_capacity(n)
+    let take_counts: Vec<u64> = []
+    let time_key: Vec<f64> = Vec.with_capacity(n)
+    let has_time: Vec<bool> = Vec.with_capacity(n)
+    for f in packet.frames {
+        let tid = take_keys.len()
+        for i in 0..take_keys.len() {
+            if take_keys[i] == f.take {
+                tid = i
+                break
+            }
+        }
+        if tid == take_keys.len() {
+            take_keys.push(f.take.clone())
+            take_counts.push(0)
+        }
+        let ord = take_counts[tid]
+        take_counts[tid] += 1
+        take_id.push(tid)
+        let stamp: f64 = match f.timestamp_s { .Some(s) => s, .None => ord.to_f64() }
+        time_key.push(stamp)
+        has_time.push(f.timestamp_s.is_some() || f.take.is_some())
+    }
+    let widest: u32 = 0
+    for f in packet.frames { widest = std.num.max(widest, std.num.max(f.width, f.height)) }
+    let d: f64 = if n == 0 { 1000.0 } else { widest.to_f64() }
+    let known = packet.intrinsics.is_some()
+    let thr_px = if known { std.f64.max(0.003 * d, 2.0) } else { std.f64.max(0.006 * d, 3.0) }
+    let focal_priors: Vec<f64> = Vec.with_capacity(ng)
+    for i in 0..ng { focal_priors.push(lenses[i][0]) }
+    let r = Recon {
+        views: move views,
+        take_id: move take_id,
+        time_key: move time_key,
+        has_time: move has_time,
+        focal_priors: move focal_priors,
+        lenses: move lenses,
+        lens_aspects: Vec.filled(ng, 1.0),
+        lens_dims: move dims,
+        lens_known: known,
+        tracks: tracks.to_vec(),
+        order: [],
+        thr_px,
+        min_angle: 1.5 * (std.f64.PI / 180.0),
+        last_global: 0,
+        seed,
+    }
+    r.update_norm()
+    r
+}
+
+priv fn undistorted(px: [[f64; 2]], l: [f64; 7], asp: f64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(px.len())
+    for i in 0..px.len() { out.push(sight.ba.undistort_aspect(l, asp, px[i])) }
+    out
+}
+
+/// Recompute every view's normalized keypoints under the current lenses.
+pub fn Recon.update_norm(mut rc: Recon) needs { sight.Par } {
+    let norms: Vec<Vec<[f64; 2]>> = sight.scheduler.map<Vec<[f64; 2]>>(rc.views.len(), |i| {
+        let lens = rc.views[i].lens
+        undistorted(rc.views[i].px, rc.lenses[lens], rc.lens_aspects[lens])
+    })
+    for i in 0..norms.len() { rc.views[i].norm = norms[i].clone() }
+}
+
+pub fn Recon.focal(rc: Recon, v: u64) -> f64 { rc.lenses[rc.views[v].lens][0] }
+
+pub fn Recon.center(rc: Recon, v: u64) -> [f64; 3] {
+    sight.auto_types.camera_center_from_w2c(rc.views[v].r, rc.views[v].t)
+}
+
+pub fn Recon.registered(rc: Recon) -> u64 { rc.order.len() }
+
+/// The pixel distance from keypoint `kp` of view `v` to the projection of `x`; infinite behind it.
+pub fn Recon.err_px(rc: Recon, v: u64, kp: u64, x: [f64; 3]) -> f64 {
+    let lens = rc.views[v].lens
+    match sight.ba.project_px_aspect(rc.views[v].r, rc.views[v].t, rc.lenses[lens], rc.lens_aspects[lens], x) {
+        .Some(q) => {
+            let p = rc.views[v].px[kp]
+            (q[0] - p[0]).hypot(q[1] - p[1])
+        },
+        .None => std.f64.INFINITY,
+    }
+}
+
+/// The widest angle at `x` between two of the views.
+pub fn Recon.max_angle(rc: Recon, x: [f64; 3], views: [u64]) -> f64 {
+    let centers: Vec<[f64; 3]> = Vec.with_capacity(views.len())
+    for i in 0..views.len() { centers.push(rc.center(views[i])) }
+    let best: f64 = 0.0
+    for a in 0..centers.len() {
+        for b in a + 1..centers.len() { best = std.f64.max(best, ray_angle(centers[a], centers[b], x)) }
+    }
+    best
+}
+
+/// The number of active observations within half the reprojection threshold.
+pub fn Recon.inlier_score(rc: Recon) -> f64 {
+    let s: f64 = 0.0
+    for ti in 0..rc.tracks.len() {
+        if !rc.tracks[ti].has { continue }
+        for k in 0..rc.tracks[ti].obs.len() {
+            if !rc.tracks[ti].active[k] { continue }
+            let o = rc.tracks[ti].obs[k]
+            let e = rc.err_px(o.0.to_u64(), o.1.to_u64(), rc.tracks[ti].xyz)
+            if e < 0.5 * rc.thr_px { s += 1.0 }
+        }
+    }
+    s
+}
+
+pub fn Recon.mean_error(rc: Recon) -> f64 {
+    let s: f64 = 0.0
+    let n: u64 = 0
+    for ti in 0..rc.tracks.len() {
+        if !rc.tracks[ti].has { continue }
+        for k in 0..rc.tracks[ti].obs.len() {
+            if !rc.tracks[ti].active[k] { continue }
+            let o = rc.tracks[ti].obs[k]
+            let e = rc.err_px(o.0.to_u64(), o.1.to_u64(), rc.tracks[ti].xyz)
+            if e.is_finite() {
+                s += e
+                n += 1
+            }
+        }
+    }
+    if n > 0 { s / n.to_f64() } else { std.f64.NAN }
+}
+
+/// Note the keypoint positions of frames whose cached samples are missing or stale.
+priv fn cache_keypoints(mut packet: sight.auto_types.IngestedPacket, features: [sight.auto_types.FeatureSet]) {
+    for i in 0..features.len() {
+        let idx = features[i].frame_idx
+        if idx >= packet.frames.len() { continue }
+        let fresh = true
+        if packet.cached_samples(idx) is .Some(s) {
+            if s.xy.len() == features[i].keypoints.len() {
+                fresh = false
+                for k in 0..s.xy.len() {
+                    if s.xy[k][0] != features[i].keypoints[k].x || s.xy[k][1] != features[i].keypoints[k].y {
+                        fresh = true
+                    }
+                }
+            }
+        }
+        if fresh {
+            let xy: Vec<[f32; 2]> = Vec.with_capacity(features[i].keypoints.len())
+            for k in features[i].keypoints { xy.push([k.x, k.y]) }
+            let rgb: Vec<[u8; 3]> = Vec.filled(xy.len(), [128, 128, 128])
+            packet.remember_samples(idx, sight.features.FrameSamples { xy: move xy, rgb: move rgb })
+        }
+    }
+}
+
+/// The focal length to start from when there are no intrinsics: each candidate is tried on a few
+/// views, and the one with the most well-fitted observations wins.
+priv fn choose_focal(
+    packet: sight.auto_types.IngestedPacket,
+    features: [sight.auto_types.FeatureSet],
+    matches: [sight.auto_types.MatchPair],
+    tracks: [SfmTrack],
+    d: f64,
+    mut notes: Vec<str>,
+) -> f64 needs { sight.Par } {
+    let sc = self_calibrate_focal(packet, matches)
+    let cands: Vec<f64> = []
+    if sc is .Some(f) { cands.push(f) }
+    // Evaluate the median tagged field of view against image evidence, and keep the geometric
+    // candidates in case the metadata is stale after cropping.
+    let tagged: Vec<f64> = []
+    for i in 0..packet.frames.len() {
+        let frame: view sight.auto_types.FrameEntry = packet.frames[i]
+        if packet.focal_hint(i) is .Some(hint) {
+            tagged.push(hint * d / std.num.max(std.num.max(frame.width, frame.height), 1).to_f64())
+        }
+    }
+    tagged.sort_by(|a, b| sight.linalg.total_order(a, b))
+    if !tagged.is_empty() {
+        let f = tagged[tagged.len() / 2]
+        notes.push("lens metadata: ${tagged.len()} frames, median focal seed ${sight.fmt.fixed(f, 1)} px")
+        if focal_is_new(cands, f) { cands.push(f) }
+    }
+    let scales: [f64; 4] = [0.6, 0.85, 1.2, 1.7]
+    for i in 0..4 {
+        let f = scales[i] * d
+        let far_from_sc = match sc { .Some(c) => (c / f - 1.0).abs() > 0.12, .None => true }
+        if far_from_sc && focal_is_new(cands, f) { cands.push(f) }
+    }
+    let probe = std.num.min(6, packet.frames.len())
+    let results: Vec<(f64, f64, u64, f64)> = sight.scheduler.map<(f64, f64, u64, f64)>(cands.len(), |i| {
+        probe_focal(packet, features, matches, tracks, cands[i], probe)
+    })
+    let max_score: f64 = 0.0
+    for i in 0..results.len() { max_score = std.f64.max(max_score, results[i].1) }
+    let found = false
+    let best_err: f64 = 0.0
+    let best_focal: f64 = 0.0
+    for i in 0..results.len() {
+        let x = results[i]
+        if !(x.1 >= 0.985 * max_score && x.1 > 0.0) { continue }
+        if !found || sight.linalg.total_order(x.3, best_err) == .Less {
+            found = true
+            best_err = x.3
+            best_focal = x.0
+        }
+    }
+    let seeds: Vec<str> = []
+    for i in 0..results.len() {
+        let x = results[i]
+        seeds.push("${sight.fmt.fixed(x.0, 0)}px score ${sight.fmt.fixed(x.1, 0)} views ${x.2}")
+    }
+    notes.push("focal seeds: ${std.text.join(seeds, ", ")}")
+    if sc is .Some(f) { notes.push("self-calibrated focal ${sight.fmt.fixed(f, 1)} px") }
+    if found { return best_focal }
+    match sc { .Some(f) => f, .None => 1.2 * d }
+}
+
+priv fn focal_is_new(cands: [f64], f: f64) -> bool {
+    for i in 0..cands.len() { if !((cands[i] / f - 1.0).abs() > 0.001) { return false } }
+    true
+}
+
+/// `(focal, inlier score, views registered, mean error)` of a short reconstruction at `f`.
+priv fn probe_focal(
+    packet: sight.auto_types.IngestedPacket,
+    features: [sight.auto_types.FeatureSet],
+    matches: [sight.auto_types.MatchPair],
+    tracks: [SfmTrack],
+    f: f64,
+    probe: u64,
+) -> (f64, f64, u64, f64) needs { sight.Par } {
+    let base = Recon.new(packet, features, tracks, .Some(f), 17)
+    let pairs = rank_init_pairs_masked(base, matches, [], 24)
+    match attempt(base, matches, pairs, probe, false, 2, []) {
+        .Some(started) => {
+            let rc = started.0.clone()
+            rc.polish(false)
+            let err = rc.mean_error()
+            let held: f64 = if err.is_finite() { err } else { 1e9 }
+            (f, rc.inlier_score(), rc.registered(), held)
+        },
+        .None => (f, 0.0, 0, 1e9),
+    }
+}
+
+priv fn reset_failures(mut rc: Recon) {
+    for i in 0..rc.views.len() { rc.views[i].fail_count = 0 }
+}
+
+priv fn reset_unregistered_failures(mut rc: Recon) {
+    for i in 0..rc.views.len() { if !rc.views[i].reg { rc.views[i].fail_count = 0 } }
+}
+
+struct Component { rc: Recon, init: u64 }
+
+/// Register the frames the first reconstruction left out as components of their own, then merge
+/// into the largest whatever can be bridged to it. Returns the result and its seed pair.
+priv fn join_components(
+    move first: Recon,
+    init_k: u64,
+    base: Recon,
+    features: [sight.auto_types.FeatureSet],
+    matches: [sight.auto_types.MatchPair],
+    packet: sight.auto_types.IngestedPacket,
+    known: bool,
+    mut notes: Vec<str>,
+) -> Component needs { sight.Par } {
+    let n = packet.frames.len()
+    let assigned: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n { assigned.push(first.views[i].reg) }
+    let components: Vec<Component> = [Component { rc: move first, init: init_k }]
+    for _ in 0..6 {
+        let rem_mask: Vec<bool> = Vec.with_capacity(n)
+        let left: u64 = 0
+        for i in 0..n {
+            rem_mask.push(!assigned[i])
+            if !assigned[i] { left += 1 }
+        }
+        if left < 2 { break }
+        let sub_base = base.clone()
+        let shared_calibrated = !known && components[0].rc.lenses.len() == sub_base.lenses.len()
+        if shared_calibrated {
+            sub_base.lenses = components[0].rc.lenses.clone()
+            sub_base.lens_aspects = components[0].rc.lens_aspects.clone()
+            for i in 0..sub_base.lenses.len() { sub_base.focal_priors[i] = sub_base.lenses[i][0] }
+            sub_base.update_norm()
+        }
+        let sub_lens_free = !known && !shared_calibrated
+        let sub_pairs = rank_init_pairs_masked(sub_base, matches, rem_mask, 40)
+        let .Some(started) = attempt(sub_base, matches, sub_pairs, n, sub_lens_free, 3, rem_mask) else { break }
+        let sub_rc = started.0.clone()
+        let sub_k = started.1
+        sub_rc.polish(sub_lens_free)
+        for _ in 0..2 {
+            let before = sub_rc.registered()
+            reset_failures(mut sub_rc)
+            sub_rc.grow_masked(n, sub_lens_free, 10, rem_mask)
+            if sub_rc.registered() == before { break }
+            sub_rc.polish(sub_lens_free)
+        }
+        if sub_rc.registered() < 2 { break }
+        for v in 0..sub_rc.views.len() { if sub_rc.views[v].reg { assigned[v] = true } }
+        components.push(Component { rc: move sub_rc, init: sub_k })
+    }
+    if components.len() <= 1 { return components[0].clone() }
+    let sizes: Vec<str> = []
+    for i in 0..components.len() { sizes.push("${components[i].rc.registered()}") }
+    notes.push("multi-component init produced ${components.len()} components with view counts [${std.text.join(sizes, ", ")}]")
+    components.sort_by(|a, b| {
+        std.Ordering.then_with(
+            std.Ordering.reverse(a.rc.registered().cmp(b.rc.registered())),
+            || sight.linalg.total_order(b.rc.inlier_score(), a.rc.inlier_score()),
+        )
+    })
+    let main_rc = components[0].rc.clone()
+    let main_k = components[0].init
+    let used: Vec<bool> = Vec.filled(components.len(), false)
+    used[0] = true
+    loop {
+        let found = false
+        let best_idx: u64 = 0
+        let best_bridge: u64 = 0
+        let best_scale: f64 = 0.0
+        let best: Vec<Recon> = []
+        for idx in 1..components.len() {
+            if used[idx] { continue }
+            if try_merge_component(main_rc, components[idx].rc, features, matches, !known, mut notes) is .Some(m) {
+                if !found || m.1 > best_bridge {
+                    found = true
+                    best_idx = idx
+                    best_bridge = m.1
+                    best_scale = m.2
+                    best.clear()
+                    best.push(m.0.clone())
+                }
+            }
+        }
+        if !found { break }
+        let added_views = best[0].registered().saturating_sub(main_rc.registered())
+        notes.push("merged component (+$added_views views, $best_bridge bridge tracks, scale ${sight.fmt.fixed(best_scale, 3)})")
+        main_rc = best[0].clone()
+        reset_unregistered_failures(mut main_rc)
+        used[best_idx] = true
+    }
+    reset_unregistered_failures(mut main_rc)
+    for _ in 0..2 {
+        let before = main_rc.registered()
+        main_rc.grow(n, !known, 8)
+        if main_rc.registered() == before { break }
+        main_rc.polish(!known)
+    }
+    let i = matches[main_k].i
+    let j = matches[main_k].j
+    notes.push("primary component initial pair ${packet.frames[i].id} / ${packet.frames[j].id}")
+    Component { rc: move main_rc, init: init_k }
+}
+
+/// Poses and sparse points from verified matches. The scale is arbitrary.
+pub fn reconstruct_sparse(
+    mut packet: sight.auto_types.IngestedPacket,
+    features: [sight.auto_types.FeatureSet],
+    matches: [sight.auto_types.MatchPair],
+) -> sight.auto_types.SparseModel needs { sight.Par } fails { sight.Error } {
+    let n = packet.frames.len()
+    if n < 2 { fail sight.geometry("sfm: $n frames; need at least two") }
+    cache_keypoints(mut packet, features)
+    let kp_counts: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..features.len() {
+        if features[i].frame_idx < n { kp_counts[features[i].frame_idx] = features[i].keypoints.len() }
+    }
+    let tracks = build_tracks(n, kp_counts, matches)
+    if tracks.is_empty() { fail sight.invalid("sfm: no feature tracks") }
+    let notes: Vec<str> = ["${tracks.len()} tracks from ${matches.len()} verified pairs"]
+    let known = packet.intrinsics.is_some()
+    let widest: u32 = 0
+    for f in packet.frames { widest = std.num.max(widest, std.num.max(f.width, f.height)) }
+    let d = widest.to_f64()
+    let focal: Option<f64> = .None
+    if !known { focal = .Some(choose_focal(packet, features, matches, tracks, d, mut notes)) }
+    let base = Recon.new(packet, features, tracks, focal, 17)
+    let pairs = rank_init_pairs_masked(base, matches, [], 60)
+    if pairs.is_empty() {
+        fail sight.invalid("sfm: no image pair has enough parallax and inliers to initialise")
+    }
+    let .Some(started) = attempt(base, matches, pairs, n, !known, 6, []) else {
+        fail sight.invalid("sfm: every initial pair failed to triangulate")
+    }
+    let rc = started.0.clone()
+    let init_k = started.1
+    rc.polish(!known)
+    for _ in 0..3 {
+        let before = rc.registered()
+        reset_failures(mut rc)
+        rc.grow(n, !known, 10)
+        if rc.registered() == before { break }
+        rc.polish(!known)
+    }
+    if rc.registered() < n {
+        let joined = join_components(rc.clone(), init_k, base, features, matches, packet, known, mut notes)
+        rc = joined.rc.clone()
+    }
+    if known && packet.has_masks {
+        let support: Vec<u64> = Vec.filled(n, 0)
+        for ti in 0..rc.tracks.len() {
+            if !rc.tracks[ti].has { continue }
+            for k in 0..rc.tracks[ti].obs.len() {
+                let o = rc.tracks[ti].obs[k]
+                if rc.tracks[ti].active[k] && rc.err_px(o.0.to_u64(), o.1.to_u64(), rc.tracks[ti].xyz) <= 1.5 {
+                    support[o.0.to_u64()] += 1
+                }
+            }
+        }
+        for i in 0..rc.order.len() {
+            if support[rc.order[i]] < 20 {
+                fail sight.invalid("sfm: insufficient well-projected tracks for masked camera poses")
+            }
+        }
+    }
+    for _ in 0..2 {
+        let (added, nearby) = rc.complete_tracks(features)
+        notes.push("guided completion attached $added observations from $nearby projected track-view pairs with unused keypoints within 3 px")
+        if added == 0 { break }
+        rc.run_ba_with_huber(true, [], !known, 40, 1.0)
+        rc.filter()
+    }
+    if rc.registered() < n {
+        reset_unregistered_failures(mut rc)
+        let before = rc.registered()
+        rc.grow(n, !known, 8)
+        if rc.registered() > before {
+            rc.polish(!known)
+            let _ = rc.complete_tracks(features)
+            rc.run_ba_with_huber(true, [], !known, 40, 1.0)
+            rc.filter()
+        }
+    }
+    let pair_i = matches[init_k].i
+    let pair_j = matches[init_k].j
+    notes.push("initial pair ${packet.frames[pair_i].id} / ${packet.frames[pair_j].id}")
+    notes.push("registered ${rc.registered()} of $n views")
+    sparse_model(packet, rc, move notes)
+}
+
+priv fn sparse_model(
+    packet: sight.auto_types.IngestedPacket, rc: Recon, move notes: Vec<str>,
+) -> sight.auto_types.SparseModel {
+    let poses: Vec<sight.auto_types.CameraPose> = []
+    for i in 0..packet.frames.len() {
+        let reg = rc.views[i].reg
+        let l = rc.lenses[rc.views[i].lens]
+        let asp = rc.lens_aspects[rc.views[i].lens]
+        poses.push(sight.auto_types.CameraPose {
+            frame_idx: i,
+            id: packet.frames[i].id.clone(),
+            r_w2c: if reg { rc.views[i].r } else { IDENTITY },
+            t_w2c: if reg { rc.views[i].t } else { [0.0; 3] },
+            focal: l[0],
+            focal_y: l[0] * asp,
+            cx: l[1],
+            cy: l[2],
+            k1: l[3],
+            k2: l[4],
+            p1: l[5],
+            p2: l[6],
+            cov_center: [0.0; 9],
+            registered: reg,
+        })
+    }
+    let colors: Vec<Vec<[u8; 3]>> = []
+    for i in 0..packet.frames.len() {
+        let rgb: Vec<[u8; 3]> = []
+        if packet.cached_samples(i) is .Some(s) { rgb = s.rgb.clone() }
+        colors.push(move rgb)
+    }
+    let out: Vec<sight.auto_types.Track3D> = []
+    let sum: f64 = 0.0
+    let cnt: u64 = 0
+    for ti in 0..rc.tracks.len() {
+        if !rc.tracks[ti].has { continue }
+        let obs: Vec<(u64, u64)> = []
+        let errs: Vec<f64> = []
+        for k in 0..rc.tracks[ti].obs.len() {
+            if !rc.tracks[ti].active[k] { continue }
+            let o = rc.tracks[ti].obs[k]
+            obs.push((o.0.to_u64(), o.1.to_u64()))
+            errs.push(rc.err_px(o.0.to_u64(), o.1.to_u64(), rc.tracks[ti].xyz))
+        }
+        if obs.len() < 2 { continue }
+        let (frame, kp) = obs[0]
+        let rgb: [u8; 3] = if kp < colors[frame].len() { colors[frame][kp] } else { [128, 128, 128] }
+        let total: f64 = -0.0
+        for k in 0..errs.len() { total += errs[k] }
+        sum += total
+        cnt += errs.len()
+        out.push(sight.auto_types.Track3D {
+            xyz: rc.tracks[ti].xyz,
+            rgb,
+            cov: [0.0; 9],
+            reproj_err_px: total / errs.len().to_f64(),
+            obs: move obs,
+        })
+    }
+    let l0 = rc.lenses[0]
+    let fy0 = l0[0] * rc.lens_aspects[0]
+    notes.push("sfm lens: focal ${sight.fmt.fixed(l0[0], 1)}/${sight.fmt.fixed(fy0, 1)} px, principal (${sight.fmt.fixed(l0[1], 1)}, ${sight.fmt.fixed(l0[2], 1)}), k1 ${sight.fmt.fixed(l0[3], 4)}, k2 ${sight.fmt.fixed(l0[4], 4)}")
+    let mean: f64 = if cnt > 0 { sum / cnt.to_f64() } else { rc.mean_error() }
+    let count = out.len()
+    sight.auto_types.SparseModel {
+        poses: move poses,
+        tracks: move out,
+        frame: .ArbitraryScale,
+        mean_reproj_px: mean,
+        inlier_tracks: count,
+        notes: move notes,
+    }
+}

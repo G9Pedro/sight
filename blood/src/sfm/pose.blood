@@ -1,0 +1,299 @@
+/// Polynomial roots, absolute orientation, three-point pose and robust pose refinement.
+namespace sight.sfm
+
+/// The pixel focal that scales normalized residuals, the Huber knee and the iteration cap.
+@derive(Copy)
+pub struct PoseRefinement { f: f64, huber_px: f64, iters: u64 }
+
+priv fn poly_mul(a: [f64], b: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(a.len() + b.len() - 1, 0.0)
+    for i in 0..a.len() { for j in 0..b.len() { out[i + j] += a[i] * b[j] } }
+    out
+}
+
+/// `a + kb b`.
+priv fn poly_add(a: [f64], b: [f64], kb: f64) -> Vec<f64> {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x: f64 = if i < a.len() { a[i] } else { 0.0 }
+        let y: f64 = if i < b.len() { b[i] } else { 0.0 }
+        out.push(x + kb * y)
+    }
+    out
+}
+
+priv fn poly_eval(c: [f64], x: f64) -> f64 {
+    let acc: f64 = 0.0
+    let i = c.len()
+    while i > 0 {
+        i -= 1
+        acc = acc * x + c[i]
+    }
+    acc
+}
+
+priv fn cmul(x: (f64, f64), y: (f64, f64)) -> (f64, f64) {
+    (x.0 * y.0 - x.1 * y.1, x.0 * y.1 + x.1 * y.0)
+}
+
+priv fn cdiv(x: (f64, f64), y: (f64, f64)) -> (f64, f64) {
+    let d = y.0 * y.0 + y.1 * y.1
+    ((x.0 * y.0 + x.1 * y.1) / d, (x.1 * y.0 - x.0 * y.1) / d)
+}
+
+/// The real roots of `c[0] + c[1] x + ..`: closed forms to degree two, else Durand-Kerner with a
+/// Newton polish.
+pub fn real_roots(c: [f64]) -> Vec<f64> {
+    let maxc: f64 = 0.0
+    for i in 0..c.len() { maxc = std.f64.max(maxc, c[i].abs()) }
+    if maxc <= 0.0 || !maxc.is_finite() { return [] }
+    let deg = c.len() - 1
+    while deg > 0 && c[deg].abs() <= 1e-13 * maxc { deg -= 1 }
+    if deg == 0 { return [] }
+    if deg == 1 { return [-c[0] / c[1]] }
+    if deg == 2 {
+        let (a, b, cc) = (c[2], c[1], c[0])
+        let disc = b * b - 4.0 * a * cc
+        if disc < 0.0 { return [] }
+        let s = disc.sqrt()
+        let sign: f64 = if b.is_nan() { b } else { std.f64.copysign(1.0, b) }
+        let q = -0.5 * (b + sign * s)
+        let out: Vec<f64> = []
+        if q != 0.0 { out.push(cc / q) }
+        if a != 0.0 { out.push(q / a) }
+        return out
+    }
+    let a: Vec<f64> = Vec.with_capacity(deg + 1)
+    for i in 0..deg + 1 { a.push(c[i] / c[deg]) }
+    let widest: f64 = 0.0
+    for i in 0..deg { widest = std.f64.max(widest, a[i].abs()) }
+    let rad = 1.0 + widest
+    let z: Vec<(f64, f64)> = Vec.with_capacity(deg)
+    for k in 0..deg {
+        let ang = 0.4 + 2.0 * std.f64.PI * k.to_f64() / deg.to_f64()
+        z.push((rad.sqrt() * ang.cos(), rad.sqrt() * ang.sin()))
+    }
+    for _ in 0..500 {
+        let change: f64 = 0.0
+        for k in 0..deg {
+            let p: (f64, f64) = (1.0, 0.0)
+            let i = deg
+            while i > 0 {
+                i -= 1
+                p = cmul(p, z[k])
+                p = (p.0 + a[i], p.1)
+            }
+            let q: (f64, f64) = (1.0, 0.0)
+            for j in 0..deg {
+                if j != k { q = cmul(q, (z[k].0 - z[j].0, z[k].1 - z[j].1)) }
+            }
+            if q.0 == 0.0 && q.1 == 0.0 { q = (1e-12, 0.0) }
+            let d = cdiv(p, q)
+            z[k] = (z[k].0 - d.0, z[k].1 - d.1)
+            change = std.f64.max(change, d.0.abs() + d.1.abs())
+        }
+        if change < 1e-15 { break }
+    }
+    let dc: Vec<f64> = Vec.with_capacity(deg)
+    for i in 1..deg + 1 { dc.push(i.to_f64() * c[i]) }
+    let low: Vec<f64> = Vec.with_capacity(deg + 1)
+    for i in 0..deg + 1 { low.push(c[i]) }
+    let out: Vec<f64> = []
+    for r in 0..z.len() {
+        if !(z[r].1.abs() < 1e-6 * (1.0 + z[r].0.abs())) { continue }
+        let x = z[r].0
+        for _ in 0..4 {
+            let d = poly_eval(dc, x)
+            if d.abs() < 1e-300 { break }
+            x -= poly_eval(low, x) / d
+        }
+        if x.is_finite() { out.push(x) }
+    }
+    out
+}
+
+/// The rigid motion that best carries `world` onto `cam`.
+pub fn kabsch(world: [[f64; 3]], cam: [[f64; 3]]) -> ([f64; 9], [f64; 3]) {
+    let n = std.num.max(world.len(), 1).to_f64()
+    let m = std.num.min(world.len(), cam.len())
+    let pw: [f64; 3] = [0.0; 3]
+    let pc: [f64; 3] = [0.0; 3]
+    for p in 0..m {
+        for k in 0..3 {
+            pw[k] += world[p][k] / n
+            pc[k] += cam[p][k] / n
+        }
+    }
+    let h: [f64; 9] = [0.0; 9]
+    for p in 0..m {
+        let da = sight.geom.sub(world[p], pw)
+        let db = sight.geom.sub(cam[p], pc)
+        for i in 0..3 { for j in 0..3 { h[3 * i + j] += da[i] * db[j] } }
+    }
+    let (u, _, v) = svd3(h)
+    let r = sight.geom.mul3(v, sight.geom.tr3(u))
+    let t = sight.geom.sub(pc, sight.geom.mv3(r, pw))
+    (r, t)
+}
+
+/// Every pose that sees the three `world` points along the three bearings.
+pub fn p3p(bear: [[f64; 3]; 3], world: [[f64; 3]; 3]) -> Vec<([f64; 9], [f64; 3])> {
+    let j: [[f64; 3]; 3] = [sight.geom.unit(bear[0]), sight.geom.unit(bear[1]), sight.geom.unit(bear[2])]
+    let a = sight.geom.norm(sight.geom.sub(world[1], world[2]))
+    let b = sight.geom.norm(sight.geom.sub(world[0], world[2]))
+    let c = sight.geom.norm(sight.geom.sub(world[0], world[1]))
+    if a < 1e-12 || b < 1e-12 || c < 1e-12 { return [] }
+    let ca = sight.geom.dot(j[1], j[2])
+    let cb = sight.geom.dot(j[0], j[2])
+    let cg = sight.geom.dot(j[0], j[1])
+    let b2 = b * b
+    let k = (a * a - c * c) / b2
+    let q = c * c / b2
+    let nn: [f64; 3] = [1.0 + k, -2.0 * k * cb, k - 1.0]
+    let dd: [f64; 2] = [2.0 * cg, -2.0 * ca]
+    let qq: [f64; 3] = [q, -2.0 * q * cb, q]
+    let d2 = poly_mul(dd, dd)
+    let n2 = poly_mul(nn, nn)
+    let nd = poly_mul(nn, dd)
+    let qd2 = poly_mul(qq, d2)
+    let first = poly_add(d2, n2, 1.0)
+    let second = poly_add(first, nd, -2.0 * cg)
+    let poly = poly_add(second, qd2, -1.0)
+    let out: Vec<([f64; 9], [f64; 3])> = []
+    let roots = real_roots(poly)
+    for root in 0..roots.len() {
+        let v = roots[root]
+        if v.is_nan() || v <= 0.0 { continue }
+        let den_u = 2.0 * (cg - v * ca)
+        if den_u.abs() < 1e-12 { continue }
+        let u = poly_eval(nn, v) / den_u
+        let den = 1.0 + v * v - 2.0 * v * cb
+        if den.is_nan() || den <= 0.0 || u.is_nan() || u <= 0.0 { continue }
+        let s1 = b / den.sqrt()
+        let pc: [[f64; 3]; 3] = [scale3(j[0], s1), scale3(j[1], u * s1), scale3(j[2], v * s1)]
+        let err = (sight.geom.norm(sight.geom.sub(pc[1], pc[2])) - a).abs()
+            + (sight.geom.norm(sight.geom.sub(pc[0], pc[2])) - b).abs()
+            + (sight.geom.norm(sight.geom.sub(pc[0], pc[1])) - c).abs()
+        if !(err < 1e-4 * (a + b + c)) { continue }
+        let pose = kabsch(world, pc)
+        let finite = true
+        for i in 0..9 { if !pose.0[i].is_finite() { finite = false } }
+        for i in 0..3 { if !pose.1[i].is_finite() { finite = false } }
+        if finite { out.push(pose) }
+    }
+    out
+}
+
+/// The distance from `obs` to the projection of `x`, in normalized units; `.None` behind the camera.
+pub fn reproj_norm(r: [f64; 9], t: [f64; 3], x: [f64; 3], obs: [f64; 2]) -> Option<f64> {
+    let c: [f64; 3] = [
+        r[0] * x[0] + r[1] * x[1] + r[2] * x[2] + t[0],
+        r[3] * x[0] + r[4] * x[1] + r[5] * x[2] + t[1],
+        r[6] * x[0] + r[7] * x[1] + r[8] * x[2] + t[2],
+    ]
+    if c[2].is_nan() || c[2] <= 1e-12 { return .None }
+    .Some((c[0] / c[2] - obs[0]).hypot(c[1] / c[2] - obs[1]))
+}
+
+priv fn pose_cost(
+    r: [f64; 9], t: [f64; 3], pts: [[f64; 3]], obs: [[f64; 2]], weights: [f64], f: f64, huber_px: f64,
+) -> f64 {
+    let total: f64 = -0.0
+    for i in 0..std.num.min(pts.len(), std.num.min(obs.len(), weights.len())) {
+        let pw = weights[i]
+        match reproj_norm(r, t, pts[i], obs[i]) {
+            .Some(d) => {
+                let e = d * f
+                total += pw * if e <= huber_px { e * e } else { 2.0 * huber_px * e - huber_px * huber_px }
+            },
+            .None => { total += pw * 1e3 * huber_px * huber_px },
+        }
+    }
+    total
+}
+
+/// Levenberg-Marquardt on one pose under a Huber loss, each point with its weight.
+pub fn refine_pose_with_weights(
+    mut r: [f64; 9], mut t: [f64; 3], pts: [[f64; 3]], obs: [[f64; 2]], weights: [f64],
+    how: PoseRefinement,
+) {
+    let f = how.f
+    let huber_px = how.huber_px
+    let cur = pose_cost(r, t, pts, obs, weights, f, huber_px)
+    let lambda: f64 = 1e-3
+    for _ in 0..how.iters {
+        let h: [[f64; 6]; 6] = [[0.0; 6]; 6]
+        let g: [f64; 6] = [0.0; 6]
+        for i in 0..std.num.min(pts.len(), std.num.min(obs.len(), weights.len())) {
+            let o = obs[i]
+            let rx = sight.geom.mv3(r, pts[i])
+            let c: [f64; 3] = [rx[0] + t[0], rx[1] + t[1], rx[2] + t[2]]
+            if c[2].is_nan() || c[2] <= 1e-12 { continue }
+            let z = c[2]
+            let res: [f64; 2] = [f * (c[0] / z - o[0]), f * (c[1] / z - o[1])]
+            let e = res[0].hypot(res[1])
+            let w = weights[i] * if e <= huber_px { 1.0 } else { huber_px / e }
+            let dn: [[f64; 3]; 2] = [[f / z, 0.0, -f * c[0] / (z * z)], [0.0, f / z, -f * c[1] / (z * z)]]
+            let j: [[f64; 6]; 2] = [[0.0; 6]; 2]
+            for row in 0..2 {
+                let gg = dn[row]
+                j[row][0] = gg[2] * rx[1] - gg[1] * rx[2]
+                j[row][1] = gg[0] * rx[2] - gg[2] * rx[0]
+                j[row][2] = gg[1] * rx[0] - gg[0] * rx[1]
+                j[row][3] = gg[0]
+                j[row][4] = gg[1]
+                j[row][5] = gg[2]
+            }
+            for a in 0..6 {
+                g[a] += w * (j[0][a] * res[0] + j[1][a] * res[1])
+                for b in 0..6 { h[a][b] += w * (j[0][a] * j[0][b] + j[1][a] * j[1][b]) }
+            }
+        }
+        let accepted = false
+        for _ in 0..6 {
+            let hd: Vec<Vec<f64>> = Vec.with_capacity(6)
+            for a in 0..6 {
+                let line: Vec<f64> = Vec.with_capacity(6)
+                for b in 0..6 { line.push(h[a][b]) }
+                line[a] += lambda * std.f64.max(h[a][a], 1e-9)
+                hd.push(move line)
+            }
+            let ng: [f64; 6] = [-g[0], -g[1], -g[2], -g[3], -g[4], -g[5]]
+            let .Some(d) = sight.linalg.solve_small(hd, ng) else {
+                lambda *= 10.0
+                continue
+            }
+            let nr = sight.geom.mul3(sight.geom.rodrigues([d[0], d[1], d[2]]), r)
+            let nt: [f64; 3] = [t[0] + d[3], t[1] + d[4], t[2] + d[5]]
+            let c = pose_cost(nr, nt, pts, obs, weights, f, huber_px)
+            if c < cur {
+                let rel = (cur - c) / std.f64.max(cur, 1e-300)
+                r = nr
+                t = nt
+                cur = c
+                lambda = std.f64.max(lambda * 0.3, 1e-9)
+                accepted = rel > 1e-10
+                break
+            }
+            lambda *= 10.0
+        }
+        if !accepted { break }
+    }
+}
+
+/// `refine_pose_with_weights` with every weight one.
+pub fn refine_pose(
+    mut r: [f64; 9], mut t: [f64; 3], pts: [[f64; 3]], obs: [[f64; 2]], f: f64, huber_px: f64, iters: u64,
+) {
+    let w: Vec<f64> = Vec.filled(pts.len(), 1.0)
+    refine_pose_with_weights(mut r, mut t, pts, obs, w, PoseRefinement { f, huber_px, iters })
+}
+
+/// `refine_pose_with_weights` with its settings spread out, as the callers of the Rust crate write it.
+pub fn refine_pose_weighted(
+    mut r: [f64; 9], mut t: [f64; 3], pts: [[f64; 3]], obs: [[f64; 2]], weights: [f64],
+    f: f64, huber_px: f64, iters: u64,
+) {
+    refine_pose_with_weights(mut r, mut t, pts, obs, weights, PoseRefinement { f, huber_px, iters })
+}

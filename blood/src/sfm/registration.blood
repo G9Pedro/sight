@@ -1,0 +1,412 @@
+/// Temporal pose seeds, motion consistency checks and camera registration.
+namespace sight.sfm
+
+priv const DEG: f64 = std.f64.PI / 180.0
+
+/// The registered views of take `tid` in time order.
+pub fn Recon.take_registered(rc: Recon, tid: u64) -> Vec<u64> {
+    let vs: Vec<u64> = []
+    for v in 0..rc.views.len() {
+        if rc.views[v].reg && rc.take_id[v] == tid { vs.push(v) }
+    }
+    vs.sort_by(|a, b| {
+        std.Ordering.then(sight.linalg.total_order(rc.time_key[a], rc.time_key[b]), a.cmp(b))
+    })
+    vs
+}
+
+/// The median speed and turn rate between consecutive views of a take, and how many steps.
+pub fn Recon.take_step_stats(rc: Recon, tid: u64) -> (f64, f64, u64) {
+    let vs = rc.take_registered(tid)
+    if vs.len() < 2 { return (0.0, 0.0, 0) }
+    let speeds: Vec<f64> = []
+    let ang_rates: Vec<f64> = []
+    for i in 1..vs.len() {
+        let a = vs[i - 1]
+        let b = vs[i]
+        let dt = std.f64.max((rc.time_key[b] - rc.time_key[a]).abs(), 1e-3)
+        let d = sight.geom.norm(sight.geom.sub(rc.center(b), rc.center(a)))
+        let turn = rot_angle_between(rc.views[a].r, rc.views[b].r)
+        speeds.push(d / dt)
+        ang_rates.push(turn / dt)
+    }
+    speeds.sort_by(|a, b| sight.linalg.total_order(a, b))
+    ang_rates.sort_by(|a, b| sight.linalg.total_order(a, b))
+    (speeds[speeds.len() / 2], ang_rates[ang_rates.len() / 2], speeds.len())
+}
+
+/// The registered views of the same take nearest before and after `v` in time.
+priv fn Recon.temporal_neighbors(rc: Recon, v: u64) -> (Option<u64>, Option<u64>) {
+    let tid = rc.take_id[v]
+    let tv = rc.time_key[v]
+    let prev: Option<(f64, u64)> = .None
+    let next: Option<(f64, u64)> = .None
+    for u in 0..rc.views.len() {
+        if !rc.views[u].reg || u == v || rc.take_id[u] != tid { continue }
+        let tu = rc.time_key[u]
+        if tu < tv || (tu == tv && u < v) {
+            let gap = (tv - tu).abs()
+            let closer = match prev { .Some(p) => gap < p.0, .None => true }
+            if closer { prev = .Some((gap, u)) }
+        } else {
+            let gap = (tu - tv).abs()
+            let closer = match next { .Some(p) => gap < p.0, .None => true }
+            if closer { next = .Some((gap, u)) }
+        }
+    }
+    let before: Option<u64> = match prev { .Some(p) => .Some(p.1), .None => .None }
+    let after: Option<u64> = match next { .Some(p) => .Some(p.1), .None => .None }
+    (before, after)
+}
+
+/// The translation that puts a camera of rotation `r` at centre `c`.
+priv fn translation_at(r: [f64; 9], c: [f64; 3]) -> [f64; 3] {
+    let v = sight.geom.mv3(r, c)
+    [-v[0], -v[1], -v[2]]
+}
+
+/// The centre `k` steps beyond `from`, away from `behind`.
+priv fn extrapolated(from: [f64; 3], behind: [f64; 3], k: f64) -> [f64; 3] {
+    [from[0] + k * (from[0] - behind[0]), from[1] + k * (from[1] - behind[1]), from[2] + k * (from[2] - behind[2])]
+}
+
+/// Extend the motion past the registered end `near`, using `far` as the other sample.
+priv fn Recon.pose_beyond(rc: Recon, v: u64, near: u64, far: u64) -> Option<([f64; 9], [f64; 3])> {
+    let dt0 = (rc.time_key[near] - rc.time_key[far]).abs()
+    let dt1 = (rc.time_key[v] - rc.time_key[near]).abs()
+    if !(dt0 > 1e-6 && dt1 <= 3.0 * dt0) { return .None }
+    let c = extrapolated(rc.center(near), rc.center(far), dt1 / dt0)
+    let r = rc.views[near].r
+    .Some((r, translation_at(r, c)))
+}
+
+/// A pose guess for `v` from the take's motion around its timestamp.
+priv fn Recon.neighbor_pose_seed(rc: Recon, v: u64) -> Option<([f64; 9], [f64; 3])> {
+    if !rc.has_time[v] { return .None }
+    let (prev, next) = rc.temporal_neighbors(v)
+    if prev is .Some(a) {
+        if next is .Some(b) {
+            let ta = rc.time_key[a]
+            let tb = rc.time_key[b]
+            let tv = rc.time_key[v]
+            let alpha: f64 = if (tb - ta).abs() > 1e-6 { std.f64.clamp((tv - ta) / (tb - ta), 0.0, 1.0) } else { 0.5 }
+            let ca = rc.center(a)
+            let cb = rc.center(b)
+            let c: [f64; 3] = [
+                ca[0] + alpha * (cb[0] - ca[0]),
+                ca[1] + alpha * (cb[1] - ca[1]),
+                ca[2] + alpha * (cb[2] - ca[2]),
+            ]
+            let r = if alpha <= 0.5 { rc.views[a].r } else { rc.views[b].r }
+            return .Some((r, translation_at(r, c)))
+        }
+        let vs = rc.take_registered(rc.take_id[v])
+        if vs.len() >= 2 {
+            if rc.pose_beyond(v, a, vs[vs.len() - 2]) is .Some(p) { return .Some(p) }
+        }
+        return .Some((rc.views[a].r, rc.views[a].t))
+    }
+    if next is .Some(b) {
+        let vs = rc.take_registered(rc.take_id[v])
+        if vs.len() >= 2 {
+            if rc.pose_beyond(v, b, vs[1]) is .Some(p) { return .Some(p) }
+        }
+        return .Some((rc.views[b].r, rc.views[b].t))
+    }
+    .None
+}
+
+/// Whether a pose for `v` moves no faster than its take plausibly can.
+priv fn Recon.pose_smooth_ok(rc: Recon, v: u64, r: [f64; 9], t: [f64; 3]) -> bool {
+    if !rc.has_time[v] { return true }
+    let (med_speed, med_ang, nsteps) = rc.take_step_stats(rc.take_id[v])
+    if nsteps < 3 || med_speed <= 1e-9 { return true }
+    let c = sight.auto_types.camera_center_from_w2c(r, t)
+    let (prev, next) = rc.temporal_neighbors(v)
+    let around: [Option<u64>; 2] = [prev, next]
+    for i in 0..2 {
+        let .Some(nb) = around[i] else { continue }
+        let dt = std.f64.max((rc.time_key[v] - rc.time_key[nb]).abs(), 1e-3)
+        let d = sight.geom.norm(sight.geom.sub(c, rc.center(nb)))
+        if d / dt > 4.0 * med_speed { return false }
+        let ang = rot_angle_between(r, rc.views[nb].r)
+        if ang > 75.0 * DEG && ang / dt > 6.0 * std.f64.max(med_ang, 10.0 * DEG) { return false }
+    }
+    true
+}
+
+/// The largest step over the median step, worst take.
+pub fn Recon.max_take_jump_ratio(rc: Recon) -> f64 {
+    let ntakes: u64 = 0
+    for i in 0..rc.take_id.len() { ntakes = std.num.max(ntakes, rc.take_id[i] + 1) }
+    let worst: f64 = 0.0
+    for tid in 0..ntakes {
+        let vs = rc.take_registered(tid)
+        if vs.len() < 3 || !rc.has_time[vs[0]] { continue }
+        let steps: Vec<f64> = []
+        for i in 1..vs.len() {
+            steps.push(sight.geom.norm(sight.geom.sub(rc.center(vs[i]), rc.center(vs[i - 1]))))
+        }
+        let s = steps.clone()
+        s.sort_by(|a, b| sight.linalg.total_order(a, b))
+        let med = s[s.len() / 2]
+        if med > 1e-12 {
+            let mx: f64 = 0.0
+            for i in 0..steps.len() { mx = std.f64.max(mx, steps[i]) }
+            worst = std.f64.max(worst, mx / med)
+        }
+    }
+    worst
+}
+
+/// The support of a pair as a reconstruction start: its score and the second camera's pose.
+pub fn Recon.evaluate_pair(rc: Recon, m: sight.auto_types.MatchPair) -> Option<(f64, [f64; 9], [f64; 3])> {
+    let i = m.i
+    let j = m.j
+    if rc.views[i].norm.is_empty() || rc.views[j].norm.is_empty() { return .None }
+    let count = m.correspondences.len()
+    let p1: Vec<[f64; 2]> = Vec.with_capacity(count)
+    let p2: Vec<[f64; 2]> = Vec.with_capacity(count)
+    for k in 0..count {
+        let c = m.correspondences[k]
+        p1.push(rc.views[i].norm[c[0].to_u64()])
+        p2.push(rc.views[j].norm[c[1].to_u64()])
+    }
+    let f = 0.5 * (rc.focal(i) + rc.focal(j))
+    let thr = rc.thr_px / f
+    let .Some(rs) = ransac_epipolar(p1, p2, thr, rc.seed ^ ((i << 32) | j), true, 2000) else { return .None }
+    let .Some(pose) = pose_from_essential(rs.model, p1, p2, rs.inliers) else { return .None }
+    let (r, t, _) = pose
+    let angles: Vec<f64> = []
+    let c2 = scale3(sight.geom.mv3(sight.geom.tr3(r), t), -1.0)
+    let origin: [f64; 3] = [0.0; 3]
+    for k in 0..p1.len() {
+        if !rs.inliers[k] { continue }
+        let (l1, l2, x) = midpoint_depths(r, t, p1[k], p2[k])
+        if l1 > 0.0 && l2 > 0.0 { angles.push(ray_angle(origin, c2, x)) }
+    }
+    let min_support: u64 = if rc.lens_known { 20 } else { 30 }
+    if angles.len() < min_support || angles.len() * 100 < rs.count * 60 { return .None }
+    let good: u64 = 0
+    for a in 0..angles.len() { if angles[a] >= rc.min_angle { good += 1 } }
+    if good < min_support { return .None }
+    angles.sort_by(|a, b| sight.linalg.partial_order(a, b))
+    let med = angles[angles.len() / 2]
+    let near_med = angles[angles.len() - good + good / 2]
+    let ok = med >= 0.75 * rc.min_angle
+        || (good >= std.num.max(min_support, 40) && near_med >= 1.5 * rc.min_angle)
+    if !ok { return .None }
+    let eff = std.f64.max(med, 0.75 * near_med)
+    let score = good.to_f64() * std.f64.min(eff / (4.0 * DEG), 1.0)
+    .Some((score, r, t))
+}
+
+/// Start the reconstruction from views `i` and `j` with the relative pose `(r, t)`.
+pub fn Recon.init_from(mut rc: Recon, i: u64, j: u64, r: [f64; 9], t: [f64; 3]) -> bool needs { sight.Par } {
+    let tn = sight.geom.unit(t)
+    rc.views[i].reg = true
+    rc.views[i].r = IDENTITY
+    rc.views[i].t = [0.0; 3]
+    rc.views[j].reg = true
+    rc.views[j].r = r
+    rc.views[j].t = tn
+    rc.order = [i, j]
+    let tids = rc.views[i].track.clone()
+    for k in 0..tids.len() {
+        if tids[k] != NONE {
+            let _ = rc.triangulate_track(tids[k].to_u64())
+        }
+    }
+    if rc.point_count() < 20 { return false }
+    rc.run_ba(true, [], false, 20)
+    let _ = rc.filter()
+    rc.point_count() >= 20
+}
+
+priv fn Recon.point_count(rc: Recon) -> u64 {
+    let n: u64 = 0
+    for t in 0..rc.tracks.len() { if rc.tracks[t].has { n += 1 } }
+    n
+}
+
+/// The 2D-3D matches of one view, and what each is worth.
+struct PnpData {
+    pts: Vec<[f64; 3]>,
+    obs: Vec<[f64; 2]>,
+    weights: Vec<f64>,
+    angles: Vec<f64>,
+}
+
+/// The MSAC score of a pose and how many matches it keeps.
+priv fn pose_support(d: PnpData, r: [f64; 9], t: [f64; 3], thr: f64) -> (f64, u64) {
+    let s: f64 = 0.0
+    let c: u64 = 0
+    for i in 0..d.pts.len() {
+        let w = d.weights[i]
+        let e: f64 = reproj_norm(r, t, d.pts[i], d.obs[i]) ?? std.f64.INFINITY
+        if e < thr {
+            s += w * e * e
+            c += 1
+        } else {
+            s += w * thr * thr
+        }
+    }
+    (s, c)
+}
+
+/// What a refined pose candidate must reach to be accepted.
+@derive(Copy)
+struct PoseGate { f: f64, thr: f64, thr_px: f64, min_angle: f64, min_inliers: u64, strong: u64 }
+
+/// Refine a candidate on its own inliers and return `(R, t, inliers, score)` if it holds up.
+priv fn refine_candidate(
+    d: PnpData, r0: [f64; 9], t0: [f64; 3], init_mult: f64, gate: PoseGate,
+) -> Option<([f64; 9], [f64; 3], u64, f64)> {
+    let r = r0
+    let t = t0
+    let n = d.pts.len()
+    for step in 0..2 {
+        let limit: f64 = if step == 0 { init_mult * gate.thr } else { gate.thr }
+        let ip: Vec<[f64; 3]> = []
+        let io: Vec<[f64; 2]> = []
+        let iw: Vec<f64> = []
+        for i in 0..n {
+            if (reproj_norm(r, t, d.pts[i], d.obs[i]) ?? std.f64.INFINITY) < limit {
+                ip.push(d.pts[i])
+                io.push(d.obs[i])
+                iw.push(d.weights[i])
+            }
+        }
+        if ip.len() < 6 { return .None }
+        let how = PoseRefinement { f: gate.f, huber_px: 0.5 * gate.thr_px, iters: 20 }
+        refine_pose_with_weights(mut r, mut t, ip, io, iw, how)
+    }
+    let (s, count) = pose_support(d, r, t, gate.thr)
+    if count < gate.min_inliers || count.to_f64() < 0.15 * n.to_f64() { return .None }
+    let strong_inl: u64 = 0
+    for i in 0..n {
+        if d.angles[i] >= 0.75 * gate.min_angle
+            && (reproj_norm(r, t, d.pts[i], d.obs[i]) ?? std.f64.INFINITY) < gate.thr
+        {
+            strong_inl += 1
+        }
+    }
+    if gate.strong >= std.num.min(gate.min_inliers, 8) && strong_inl < std.num.min(gate.strong / 3, 4) {
+        return .None
+    }
+    .Some((r, t, count, s))
+}
+
+/// The pose of view `v` from the scene points it sees: P3P RANSAC and the temporal guess, the
+/// better one refined. Returns `(R, t, inliers, score)`.
+pub fn Recon.resect_pose_only(rc: Recon, v: u64, min_inliers: u64) -> Option<([f64; 9], [f64; 3], u64, f64)> {
+    let d = PnpData { pts: [], obs: [], weights: [], angles: [] }
+    for k in 0..rc.views[v].track.len() {
+        let ti = rc.views[v].track[k]
+        if ti != NONE && rc.tracks[ti.to_u64()].has {
+            let at = ti.to_u64()
+            d.pts.push(rc.tracks[at].xyz)
+            d.obs.push(rc.views[v].norm[k])
+            d.weights.push(rc.tracks[at].pnp_weight)
+            d.angles.push(rc.tracks[at].angle)
+        }
+    }
+    let n = d.pts.len()
+    if n < std.num.max(min_inliers, 6) { return .None }
+    let f = rc.focal(v)
+    let thr = rc.thr_px / f
+    let bear: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for i in 0..n { bear.push(sight.geom.unit([d.obs[i][0], d.obs[i][1], 1.0])) }
+    let strong: Vec<u64> = []
+    for i in 0..n { if d.angles[i] >= rc.min_angle { strong.push(i) } }
+    let rng = sight.geom.Rng.new(rc.seed ^ v.wrapping_mul(7919) ^ (n << 20))
+    let found = false
+    let best_r: [f64; 9] = IDENTITY
+    let best_t: [f64; 3] = [0.0; 3]
+    let best_score: f64 = 0.0
+    let needed: u64 = 3000
+    let it: u64 = 0
+    let sample: Vec<u64> = Vec.with_capacity(3)
+    while it < std.num.clamp(needed, 50, 3000) {
+        it += 1
+        let use_strong = strong.len() >= std.num.max(min_inliers, 12) && it % 5 != 0
+        let pick: [u64; 3] = [0; 3]
+        if use_strong {
+            sample_distinct(mut rng, strong.len(), 3, mut sample)
+            pick = [strong[sample[0]], strong[sample[1]], strong[sample[2]]]
+        } else {
+            sample_distinct(mut rng, n, 3, mut sample)
+            pick = [sample[0], sample[1], sample[2]]
+        }
+        let b: [[f64; 3]; 3] = [bear[pick[0]], bear[pick[1]], bear[pick[2]]]
+        let w: [[f64; 3]; 3] = [d.pts[pick[0]], d.pts[pick[1]], d.pts[pick[2]]]
+        let poses = p3p(b, w)
+        for p in 0..poses.len() {
+            let (r, t) = poses[p]
+            let (s, c) = pose_support(d, r, t, thr)
+            if !found || s < best_score {
+                found = true
+                best_r = r
+                best_t = t
+                best_score = s
+                needed = ransac_iters(c.to_f64() / n.to_f64(), 3, 0.9999, 3000)
+            }
+        }
+    }
+    let gate = PoseGate {
+        f, thr, thr_px: rc.thr_px, min_angle: rc.min_angle, min_inliers, strong: strong.len(),
+    }
+    let p3p_cand: Option<([f64; 9], [f64; 3], u64, f64)> = .None
+    if found { p3p_cand = refine_candidate(d, best_r, best_t, 1.0, gate) }
+    let nb_cand: Option<([f64; 9], [f64; 3], u64, f64)> = .None
+    if rc.neighbor_pose_seed(v) is .Some(seed) { nb_cand = refine_candidate(d, seed.0, seed.1, 3.0, gate) }
+    let .Some(a) = p3p_cand else { return nb_cand }
+    let .Some(b) = nb_cand else { return .Some(a) }
+    let a_ok = rc.pose_smooth_ok(v, a.0, a.1)
+    let b_ok = rc.pose_smooth_ok(v, b.0, b.1)
+    if b_ok && (!a_ok || b.3 <= a.3 * 1.15) { .Some(b) } else { .Some(a) }
+}
+
+priv fn Recon.resect(mut rc: Recon, v: u64, min_inliers: u64) -> bool {
+    let .Some(pose) = rc.resect_pose_only(v, min_inliers) else { return false }
+    if !rc.pose_smooth_ok(v, pose.0, pose.1) { return false }
+    rc.views[v].r = pose.0
+    rc.views[v].t = pose.1
+    rc.views[v].reg = true
+    rc.order.push(v)
+    rc.add_view_points(v)
+    true
+}
+
+/// Register the unregistered view with the most support. `allowed` restricts the choice when it is
+/// not empty.
+pub fn Recon.register_next_masked(mut rc: Recon, min_inliers: u64, allowed: [bool]) -> Option<u64> {
+    let cands: Vec<(u64, u64, f64)> = []
+    for v in 0..rc.views.len() {
+        if rc.views[v].reg || rc.views[v].px.is_empty() || (!allowed.is_empty() && !allowed[v]) { continue }
+        let count: u64 = 0
+        let wsum: f64 = 0.0
+        for k in 0..rc.views[v].track.len() {
+            let t = rc.views[v].track[k]
+            if t != NONE && rc.tracks[t.to_u64()].has {
+                count += 1
+                wsum += rc.tracks[t.to_u64()].pnp_weight
+            }
+        }
+        let (p, nx) = rc.temporal_neighbors(v)
+        if p.is_some() || nx.is_some() { wsum *= 1.35 }
+        if count >= min_inliers && count >= rc.views[v].fail_count + 8 { cands.push((v, count, wsum)) }
+    }
+    cands.sort_by(|a, b| {
+        std.Ordering.then_with(
+            std.Ordering.then(sight.linalg.total_order(b.2, a.2), b.1.cmp(a.1)),
+            || a.0.cmp(b.0),
+        )
+    })
+    for i in 0..std.num.min(cands.len(), 6) {
+        let (v, c, _) = cands[i]
+        if rc.resect(v, min_inliers) { return .Some(v) }
+        rc.views[v].fail_count = c
+    }
+    .None
+}

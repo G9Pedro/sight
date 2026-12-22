@@ -1,0 +1,269 @@
+/// Local and global bundle adjustment, filtering and incremental growth.
+namespace sight.sfm
+
+priv const NO_SLOT: u64 = 18446744073709551615
+
+/// `v` and the `size` views that share the most points with it.
+priv fn Recon.covisible_window(rc: Recon, v: u64, size: u64) -> Vec<u64> {
+    let shared: Vec<u64> = Vec.filled(rc.views.len(), 0)
+    for k in 0..rc.views[v].track.len() {
+        let ti = rc.views[v].track[k]
+        if ti == NONE { continue }
+        let at = ti.to_u64()
+        if !rc.tracks[at].has { continue }
+        for j in 0..rc.tracks[at].obs.len() {
+            let other = rc.tracks[at].obs[j].0.to_u64()
+            if rc.tracks[at].active[j] && other != v { shared[other] += 1 }
+        }
+    }
+    let s: Vec<(u64, u64)> = []
+    for u in 0..shared.len() { if shared[u] > 0 { s.push((u, shared[u])) } }
+    s.sort_by(|a, b| std.Ordering.then(b.1.cmp(a.1), a.0.cmp(b.0)))
+    let w: Vec<u64> = [v]
+    for i in 0..std.num.min(s.len(), size) { w.push(s[i].0) }
+    w
+}
+
+/// Bundle adjust with the Huber knee at half the inlier threshold.
+pub fn Recon.run_ba(mut rc: Recon, global: bool, window: [u64], lens_free: bool, iters: u64) needs { sight.Par } {
+    rc.run_ba_with_huber(global, window, lens_free, iters, 0.5 * rc.thr_px)
+}
+
+/// Bundle adjust the registered views, or those of `window` with the rest held fixed; an empty
+/// `window` means every registered view.
+pub fn Recon.run_ba_with_huber(
+    mut rc: Recon, global: bool, window: [u64], lens_free: bool, iters: u64, huber_px: f64,
+) needs { sight.Par } {
+    let nv = rc.views.len()
+    let nl = rc.lenses.len()
+    let in_window: Vec<bool> = Vec.filled(nv, false)
+    if window.is_empty() {
+        for v in 0..nv { in_window[v] = rc.views[v].reg }
+    } else {
+        for i in 0..window.len() { in_window[window[i]] = true }
+    }
+    let prob = sight.ba.BaProblem {}
+    let cam_of: Vec<u64> = Vec.filled(nv, NO_SLOT)
+    let lens_of: Vec<u64> = Vec.filled(nl, NO_SLOT)
+    let point_track: Vec<u64> = []
+    let lens_counts: Vec<u64> = Vec.filled(nl, 0)
+    let active_pts: Vec<[f64; 3]> = []
+    let active_obs: u64 = 0
+    for t in 0..rc.tracks.len() {
+        if !rc.tracks[t].has { continue }
+        active_pts.push(rc.tracks[t].xyz)
+        for k in 0..rc.tracks[t].active.len() { if rc.tracks[t].active[k] { active_obs += 1 } }
+    }
+    let thickness = sight.ba.point_cloud_thickness(active_pts)
+    let lens_rots: Vec<Vec<[f64; 9]>> = Vec.with_capacity(nl)
+    for _ in 0..nl { lens_rots.push([]) }
+    let lens_rot_span: Vec<f64> = Vec.filled(nl, 0.0)
+    for v in 0..nv {
+        if !rc.views[v].reg { continue }
+        let l = rc.views[v].lens
+        lens_counts[l] += 1
+        if !lens_rots[l].is_empty() {
+            let a = rot_angle_between(lens_rots[l][0], rc.views[v].r)
+            if a > lens_rot_span[l] { lens_rot_span[l] = a }
+        }
+        lens_rots[l].push(rc.views[v].r)
+    }
+    for ti in 0..rc.tracks.len() {
+        if !rc.tracks[ti].has { continue }
+        let touches = global
+        for k in 0..rc.tracks[ti].obs.len() {
+            if rc.tracks[ti].active[k] && in_window[rc.tracks[ti].obs[k].0.to_u64()] { touches = true }
+        }
+        if !touches { continue }
+        let pi = prob.points.len()
+        let any: u64 = 0
+        for k in 0..rc.tracks[ti].obs.len() {
+            if !rc.tracks[ti].active[k] { continue }
+            let o = rc.tracks[ti].obs[k]
+            let v = o.0.to_u64()
+            if cam_of[v] == NO_SLOT {
+                let l = rc.views[v].lens
+                if lens_of[l] == NO_SLOT {
+                    lens_of[l] = prob.lenses.len()
+                    let (w, h) = rc.lens_dims[l]
+                    let span = lens_rot_span[l]
+                    if lens_free && !rc.lens_known {
+                        let roll = sight.ba.roll_span_rad(lens_rots[l])
+                        let lens = sight.ba.calibrate_lens(
+                            rc.lenses[l],
+                            w,
+                            h,
+                            sight.ba.CalibrationEvidence {
+                                registered: lens_counts[l],
+                                rot_span: span,
+                                roll_span: roll,
+                                thickness,
+                                n_obs: active_obs,
+                            },
+                        )
+                        if lens.aspect_free { lens.aspect = rc.lens_aspects[l] }
+                        if span < 12.0 * (std.f64.PI / 180.0) {
+                            let dim = std.f64.max(std.f64.max(w, h), 1.0)
+                            lens.prior[0] = dim
+                            lens.sigma[0] = 0.30 * dim
+                        } else {
+                            lens.prior[0] = rc.focal_priors[l]
+                            lens.sigma[0] = 0.35 * lens.prior[0]
+                        }
+                        prob.lenses.push(lens)
+                    } else {
+                        prob.lenses.push(sight.ba.BaLens.fixed_with_aspect(rc.lenses[l], rc.lens_aspects[l]))
+                    }
+                }
+                cam_of[v] = prob.cameras.len()
+                prob.cameras.push(sight.ba.BaCamera {
+                    r: rc.views[v].r,
+                    t: rc.views[v].t,
+                    lens: lens_of[l],
+                    fixed: !global && !in_window[v],
+                    fixed_t: [false; 3],
+                })
+            }
+            prob.obs.push(sight.ba.BaObs { cam: cam_of[v], point: pi, px: rc.views[v].px[o.1.to_u64()] })
+            any += 1
+        }
+        if any >= 2 {
+            prob.points.push(rc.tracks[ti].xyz)
+            point_track.push(ti)
+        } else {
+            prob.obs.truncate(prob.obs.len() - any)
+        }
+    }
+    if prob.points.is_empty() || prob.cameras.len() < 2 { return }
+    let anchor_view = rc.order[0]
+    let anchor: u64 = 0
+    if cam_of[anchor_view] != NO_SLOT && (global || prob.cameras[cam_of[anchor_view]].fixed) {
+        anchor = cam_of[anchor_view]
+    } else {
+        anchor = first_fixed_or_oldest(prob, cam_of, rc.order)
+    }
+    sight.ba.fix_gauge(mut prob, anchor)
+    let _ = sight.ba.solve(mut prob, sight.ba.BaOptions { max_iters: iters, huber_px, rel_tol: 1e-6 })
+    for v in 0..nv {
+        let c = cam_of[v]
+        if c != NO_SLOT {
+            rc.views[v].r = prob.cameras[c].r
+            rc.views[v].t = prob.cameras[c].t
+        }
+    }
+    let lens_changed = false
+    for l in 0..nl {
+        let pl = lens_of[l]
+        if pl == NO_SLOT { continue }
+        let changed = (prob.lenses[pl].aspect - rc.lens_aspects[l]).abs() > 1e-12
+        for k in 0..7 { if prob.lenses[pl].p[k] != rc.lenses[l][k] { changed = true } }
+        if changed {
+            rc.lenses[l] = prob.lenses[pl].p
+            rc.lens_aspects[l] = prob.lenses[pl].aspect
+            lens_changed = true
+        }
+    }
+    for pi in 0..point_track.len() { rc.tracks[point_track[pi]].xyz = prob.points[pi] }
+    if lens_changed { rc.update_norm() }
+}
+
+/// The first fixed camera, or else the one whose view registered earliest.
+priv fn first_fixed_or_oldest(prob: sight.ba.BaProblem, cam_of: [u64], order: [u64]) -> u64 {
+    for c in 0..prob.cameras.len() { if prob.cameras[c].fixed { return c } }
+    let best: u64 = 0
+    let best_at: u64 = NO_SLOT
+    for c in 0..prob.cameras.len() {
+        let at = NO_SLOT
+        for i in 0..order.len() {
+            if cam_of[order[i]] == c {
+                at = i
+                break
+            }
+        }
+        if c == 0 || at < best_at {
+            best = c
+            best_at = at
+        }
+    }
+    best
+}
+
+/// Drop observations past the threshold and points left without two well-spread rays.
+pub fn Recon.filter(mut rc: Recon) -> u64 {
+    let removed: u64 = 0
+    for ti in 0..rc.tracks.len() {
+        if !rc.tracks[ti].has { continue }
+        let x = rc.tracks[ti].xyz
+        let active_views: Vec<u64> = []
+        for k in 0..rc.tracks[ti].obs.len() {
+            if !rc.tracks[ti].active[k] { continue }
+            let v = rc.tracks[ti].obs[k].0.to_u64()
+            let kp = rc.tracks[ti].obs[k].1.to_u64()
+            if rc.err_px(v, kp, x) > rc.thr_px {
+                rc.tracks[ti].active[k] = false
+                removed += 1
+            } else {
+                active_views.push(v)
+            }
+        }
+        let ang: f64 = if active_views.len() >= 2 { rc.max_angle(x, active_views) } else { 0.0 }
+        if active_views.len() < 2 || ang < 0.5 * rc.min_angle {
+            rc.tracks[ti].has = false
+            rc.tracks[ti].tried_with = 0
+            rc.tracks[ti].angle = 0.0
+            rc.tracks[ti].pnp_weight = 0.01
+            for k in 0..rc.tracks[ti].active.len() { rc.tracks[ti].active[k] = false }
+        } else {
+            rc.weigh_track(ti, ang, active_views.len())
+        }
+    }
+    removed
+}
+
+/// Try again every unplaced track that has gained a registered view.
+pub fn Recon.retriangulate(mut rc: Recon) {
+    for ti in 0..rc.tracks.len() {
+        if rc.tracks[ti].has { continue }
+        let nreg: u32 = 0
+        for k in 0..rc.tracks[ti].obs.len() {
+            if rc.views[rc.tracks[ti].obs[k].0.to_u64()].reg { nreg += 1 }
+        }
+        if nreg >= 2 && nreg > rc.tracks[ti].tried_with {
+            let _ = rc.triangulate_track(ti)
+        }
+    }
+}
+
+pub fn Recon.grow(mut rc: Recon, max_views: u64, lens_free: bool, min_inliers: u64) needs { sight.Par } {
+    rc.grow_masked(max_views, lens_free, min_inliers, [])
+}
+
+/// Register views one at a time, adjusting globally while the model is young and then whenever it
+/// has grown by a third, locally in between.
+pub fn Recon.grow_masked(
+    mut rc: Recon, max_views: u64, lens_free: bool, min_inliers: u64, allowed: [bool],
+) needs { sight.Par } {
+    while rc.registered() < max_views {
+        let .Some(v) = rc.register_next_masked(min_inliers, allowed) else { break }
+        let nreg = rc.registered()
+        if nreg <= 8 || nreg.to_f64() >= 1.3 * rc.last_global.to_f64() {
+            rc.run_ba(true, [], lens_free && nreg >= 3, 15)
+            rc.last_global = nreg
+        } else {
+            let w = rc.covisible_window(v, 8)
+            rc.run_ba(false, w, false, 10)
+        }
+        let _ = rc.filter()
+        rc.retriangulate()
+    }
+}
+
+pub fn Recon.polish(mut rc: Recon, lens_free: bool) needs { sight.Par } {
+    for _ in 0..2 {
+        rc.run_ba(true, [], lens_free, 30)
+        let _ = rc.filter()
+        rc.retriangulate()
+    }
+    rc.run_ba(true, [], lens_free, 20)
+    let _ = rc.filter()
+}

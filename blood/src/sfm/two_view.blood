@@ -1,0 +1,54 @@
+/// Relative pose out of an essential matrix.
+namespace sight.sfm
+
+/// The depth of a correspondence along both rays and the midpoint between them, in the first
+/// camera's frame. Parallel rays give zero depths.
+pub fn midpoint_depths(r: [f64; 9], t: [f64; 3], a: [f64; 2], b: [f64; 2]) -> (f64, f64, [f64; 3]) {
+    let d1: [f64; 3] = [a[0], a[1], 1.0]
+    let rt = sight.geom.tr3(r)
+    let d2 = sight.geom.mv3(rt, [b[0], b[1], 1.0])
+    let c2 = scale3(sight.geom.mv3(rt, t), -1.0)
+    let a11 = sight.geom.dot(d1, d1)
+    let a12 = sight.geom.dot(d1, d2)
+    let a22 = sight.geom.dot(d2, d2)
+    let r1 = sight.geom.dot(d1, c2)
+    let r2 = sight.geom.dot(d2, c2)
+    let det = -a11 * a22 + a12 * a12
+    if det.abs() < 1e-15 { return (0.0, 0.0, [0.0; 3]) }
+    let l1 = (-r1 * a22 + a12 * r2) / det
+    let l2 = (a11 * r2 - a12 * r1) / det
+    let x1 = scale3(d1, l1)
+    let x2: [f64; 3] = [c2[0] + l2 * d2[0], c2[1] + l2 * d2[1], c2[2] + l2 * d2[2]]
+    (l1, l2, scale3([x1[0] + x2[0], x1[1] + x2[1], x1[2] + x2[2]], 0.5))
+}
+
+/// The four poses an essential matrix admits.
+pub fn decompose_essential(e: [f64; 9]) -> [([f64; 9], [f64; 3]); 4] {
+    let (u, _, v) = svd3(e)
+    let w: [f64; 9] = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let r1 = sight.geom.mul3(sight.geom.mul3(u, w), sight.geom.tr3(v))
+    let r2 = sight.geom.mul3(sight.geom.mul3(u, sight.geom.tr3(w)), sight.geom.tr3(v))
+    let t = col(u, 2)
+    let nt = scale3(t, -1.0)
+    [(r1, t), (r1, nt), (r2, t), (r2, nt)]
+}
+
+/// The decomposition that puts the most masked correspondences in front of both cameras, with
+/// that number. `.None` when none does.
+pub fn pose_from_essential(
+    e: [f64; 9], p1: [[f64; 2]], p2: [[f64; 2]], mask: [bool],
+) -> Option<([f64; 9], [f64; 3], u64)> {
+    let cands = decompose_essential(e)
+    let best: ([f64; 9], [f64; 3], u64) = (IDENTITY, [0.0; 3], 0)
+    for c in 0..4 {
+        let (r, t) = cands[c]
+        let good: u64 = 0
+        for i in 0..p1.len() {
+            if !mask[i] { continue }
+            let (l1, l2, _) = midpoint_depths(r, t, p1[i], p2[i])
+            if l1 > 0.0 && l2 > 0.0 { good += 1 }
+        }
+        if c == 0 || good > best.2 { best = (r, t, good) }
+    }
+    if best.2 > 0 { .Some(best) } else { .None }
+}

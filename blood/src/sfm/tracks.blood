@@ -1,0 +1,426 @@
+/// Build feature tracks, triangulate them and recover missing observations.
+namespace sight.sfm
+
+priv fn find_root(mut p: [u32], x: u32) -> u32 {
+    let x = x
+    while p[x.to_u64()] != x {
+        let gp = p[p[x.to_u64()].to_u64()]
+        p[x.to_u64()] = gp
+        x = gp
+    }
+    x
+}
+
+priv fn frame_bit(words: u64, f: u32) -> Vec<u64> {
+    let v: Vec<u64> = Vec.filled(words, 0)
+    v[f.to_u64() / 64] |= 1u64 << (f % 64).to_u64()
+    v
+}
+
+priv fn pair_order(a: (u32, u32), b: (u32, u32)) -> std.Ordering {
+    std.Ordering.then(a.0.cmp(b.0), a.1.cmp(b.1))
+}
+
+/// Union the matched keypoints into tracks that hold at most one keypoint per frame, taking the
+/// pairs with the most correspondences first.
+pub fn build_tracks(nframes: u64, kp_counts: [u64], matches: [sight.auto_types.MatchPair]) -> Vec<SfmTrack> {
+    let off: Vec<u64> = Vec.filled(nframes + 1, 0)
+    for i in 0..nframes { off[i + 1] = off[i] + kp_counts[i] }
+    let total = off[nframes]
+    let parent: Vec<u32> = Vec.with_capacity(total)
+    for i in 0..total { parent.push(i.to_u32()) }
+    let linked: Vec<bool> = Vec.filled(total, false)
+    let words = nframes / 64 + 1
+    // The set of frames a root already covers; empty until the root has been merged.
+    let sets: Vec<Vec<u64>> = Vec.with_capacity(total)
+    for _ in 0..total { sets.push([]) }
+    let frame_of: Vec<u32> = Vec.filled(total, 0)
+    for f in 0..nframes { for k in off[f]..off[f + 1] { frame_of[k] = f.to_u32() } }
+    let order = sight.linalg.indices(matches.len())
+    order.sort_by(|a, b| {
+        std.Ordering.then(matches[b].correspondences.len().cmp(matches[a].correspondences.len()), a.cmp(b))
+    })
+    for at in 0..order.len() {
+        let mi = order[at]
+        let i = matches[mi].i
+        let j = matches[mi].j
+        if i >= nframes || j >= nframes || i == j { continue }
+        for c in matches[mi].correspondences {
+            if c[0].to_u64() >= kp_counts[i] || c[1].to_u64() >= kp_counts[j] { continue }
+            let a = (off[i] + c[0].to_u64()).to_u32()
+            let b = (off[j] + c[1].to_u64()).to_u32()
+            let ra = find_root(mut parent, a)
+            let rb = find_root(mut parent, b)
+            if ra == rb { continue }
+            let root_a = ra.to_u64()
+            let root_b = rb.to_u64()
+            if sets[root_a].is_empty() { sets[root_a] = frame_bit(words, frame_of[root_a]) }
+            if sets[root_b].is_empty() { sets[root_b] = frame_bit(words, frame_of[root_b]) }
+            let clash = false
+            for w in 0..words { if sets[root_a][w] & sets[root_b][w] != 0 { clash = true } }
+            if clash { continue }
+            let lo = std.num.min(ra, rb).to_u64()
+            let hi = std.num.max(ra, rb).to_u64()
+            for w in 0..words {
+                let both = sets[root_a][w] | sets[root_b][w]
+                sets[lo][w] = both
+            }
+            parent[hi] = lo.to_u32()
+            linked[a.to_u64()] = true
+            linked[b.to_u64()] = true
+        }
+    }
+    let groups: Vec<Vec<(u32, u32)>> = Vec.with_capacity(total)
+    for _ in 0..total { groups.push([]) }
+    for node in 0..total {
+        if !linked[node] { continue }
+        let r = find_root(mut parent, node.to_u32()).to_u64()
+        let f = frame_of[node]
+        groups[r].push((f, (node - off[f.to_u64()]).to_u32()))
+    }
+    let tracks: Vec<SfmTrack> = []
+    for r in 0..total {
+        if groups[r].is_empty() { continue }
+        let sorted = groups[r].clone()
+        sorted.sort_by(|a, b| pair_order(a, b))
+        // Sorted by frame, so a frame seen twice sits next to itself.
+        let obs: Vec<(u32, u32)> = []
+        for k in 0..sorted.len() {
+            let f = sorted[k].0
+            let twice = (k > 0 && sorted[k - 1].0 == f) || (k + 1 < sorted.len() && sorted[k + 1].0 == f)
+            if !twice { obs.push(sorted[k]) }
+        }
+        if obs.len() >= 2 {
+            let active: Vec<bool> = Vec.filled(obs.len(), false)
+            tracks.push(SfmTrack {
+                obs: move obs,
+                xyz: [0.0; 3],
+                has: false,
+                active: move active,
+                tried_with: 0,
+                angle: 0.0,
+                pnp_weight: 0.01,
+            })
+        }
+    }
+    tracks
+}
+
+/// `(observation, view, keypoint)` of a registered sighting.
+priv fn triangulate_members(rc: Recon, sel: [(u64, u64, u64)]) -> Option<[f64; 3]> {
+    let obs: Vec<([f64; 9], [f64; 3], [f64; 2])> = Vec.with_capacity(sel.len())
+    for i in 0..sel.len() {
+        let (_, v, k) = sel[i]
+        obs.push((rc.views[v].r, rc.views[v].t, rc.views[v].norm[k]))
+    }
+    triangulate(obs)
+}
+
+priv fn members_within(rc: Recon, reg: [(u64, u64, u64)], x: [f64; 3]) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0..reg.len() {
+        let (_, v, k) = reg[i]
+        if rc.err_px(v, k, x) < rc.thr_px { out.push(reg[i]) }
+    }
+    out
+}
+
+/// Place track `ti` from its registered views, keeping the largest set that agrees.
+pub fn Recon.triangulate_track(mut rc: Recon, ti: u64) -> bool {
+    let reg: Vec<(u64, u64, u64)> = []
+    for k in 0..rc.tracks[ti].obs.len() {
+        let o = rc.tracks[ti].obs[k]
+        if rc.views[o.0.to_u64()].reg { reg.push((k, o.0.to_u64(), o.1.to_u64())) }
+    }
+    rc.tracks[ti].tried_with = reg.len().to_u32()
+    if reg.len() < 2 { return false }
+    let found = false
+    let x: [f64; 3] = [0.0; 3]
+    let inl: Vec<(u64, u64, u64)> = []
+    if triangulate_members(rc, reg) is .Some(all) {
+        let within = members_within(rc, reg, all)
+        if within.len() >= 2 {
+            found = true
+            x = all
+            inl = move within
+        }
+    }
+    if !found || inl.len() < reg.len() {
+        let tried: u64 = 0
+        for a in 0..reg.len() {
+            if tried > 40 { break }
+            for b in a + 1..reg.len() {
+                tried += 1
+                if tried > 40 { break }
+                let two: [(u64, u64, u64); 2] = [reg[a], reg[b]]
+                let .Some(y) = triangulate_members(rc, two) else { continue }
+                let within = members_within(rc, reg, y)
+                if within.len() >= 2 && (!found || within.len() > inl.len()) {
+                    found = true
+                    x = y
+                    inl = move within
+                }
+            }
+        }
+    }
+    if !found { return false }
+    if inl.len() < reg.len() {
+        if triangulate_members(rc, inl) is .Some(y) {
+            let again = members_within(rc, reg, y)
+            if again.len() >= inl.len() {
+                x = y
+                inl = move again
+            }
+        }
+    }
+    if inl.len() < 2 { return false }
+    let gn_obs: Vec<([f64; 9], [f64; 3], [f64; 7], f64, [f64; 2])> = Vec.with_capacity(inl.len())
+    for i in 0..inl.len() {
+        let (_, v, k) = inl[i]
+        let lens = rc.views[v].lens
+        gn_obs.push((rc.views[v].r, rc.views[v].t, rc.lenses[lens], rc.lens_aspects[lens], rc.views[v].px[k]))
+    }
+    if sight.ba.refine_point_3d(gn_obs, x, 5) is .Some(xr) {
+        let refined = members_within(rc, reg, xr)
+        if refined.len() >= inl.len() {
+            x = xr
+            inl = move refined
+        }
+    }
+    let vs: Vec<u64> = Vec.with_capacity(inl.len())
+    for i in 0..inl.len() { vs.push(inl[i].1) }
+    let ang = rc.max_angle(x, vs)
+    if ang < rc.min_angle { return false }
+    rc.tracks[ti].xyz = x
+    rc.tracks[ti].has = true
+    rc.weigh_track(ti, ang, vs.len())
+    for i in 0..rc.tracks[ti].active.len() { rc.tracks[ti].active[i] = false }
+    for i in 0..inl.len() { rc.tracks[ti].active[inl[i].0] = true }
+    true
+}
+
+/// Record a track's widest ray angle and what that and its view count are worth to a pose fit.
+pub fn Recon.weigh_track(mut rc: Recon, ti: u64, ang: f64, nobs: u64) {
+    let aw = std.f64.clamp(ang / (3.0 * (std.f64.PI / 180.0)), 0.10, 1.0)
+    let ow: f64 = if nobs >= 3 { 1.25 } else { 1.0 }
+    rc.tracks[ti].angle = ang
+    rc.tracks[ti].pnp_weight = aw * aw * ow
+}
+
+priv fn Recon.extend_track(mut rc: Recon, ti: u64, v: u64) {
+    let x = rc.tracks[ti].xyz
+    let k = rc.tracks[ti].obs.len()
+    for i in 0..rc.tracks[ti].obs.len() {
+        if rc.tracks[ti].obs[i].0.to_u64() == v {
+            k = i
+            break
+        }
+    }
+    if k == rc.tracks[ti].obs.len() { return }
+    let kp = rc.tracks[ti].obs[k].1.to_u64()
+    if rc.err_px(v, kp, x) < rc.thr_px {
+        rc.tracks[ti].active[k] = true
+        let cv = rc.center(v)
+        let best = rc.tracks[ti].angle
+        let nobs: u64 = 0
+        for idx in 0..rc.tracks[ti].obs.len() {
+            if rc.tracks[ti].active[idx] {
+                nobs += 1
+                let u = rc.tracks[ti].obs[idx].0.to_u64()
+                if u != v { best = std.f64.max(best, ray_angle(cv, rc.center(u), x)) }
+            }
+        }
+        rc.weigh_track(ti, best, nobs)
+    }
+}
+
+/// Extend or triangulate every track that view `v` sees.
+pub fn Recon.add_view_points(mut rc: Recon, v: u64) {
+    let tids = rc.views[v].track.clone()
+    for i in 0..tids.len() {
+        if tids[i] == NONE { continue }
+        let t = tids[i].to_u64()
+        if rc.tracks[t].has {
+            rc.extend_track(t, v)
+        } else {
+            let _ = rc.triangulate_track(t)
+        }
+    }
+}
+
+/// What one view proposes: `(track, view, keypoint)` and how many projections had a free keypoint
+/// within the radius.
+struct Proposal { assigned: Vec<(u64, u64, u64)>, within_radius: u64 }
+
+priv fn grid_cell(x: f64) -> i32 { (x / 4.0).floor().to_i32() }
+
+/// Match the tracks that view `f` does not yet see to its unused keypoints near their projections.
+priv fn propose_for_view(
+    rc: Recon,
+    features: [sight.auto_types.FeatureSet],
+    by_frame: [Option<u64>],
+    occupied: [bool],
+    f: u64,
+) -> Proposal {
+    let grid: std.Map<(i32, i32), Vec<u64>> = std.Map.new()
+    for k in 0..rc.views[f].px.len() {
+        if !occupied[k] {
+            let xy = rc.views[f].px[k]
+            grid.push_entry((grid_cell(xy[0]), grid_cell(xy[1])), k)
+        }
+    }
+    let scores: Vec<(f32, u64, u64)> = []
+    let within_radius: u64 = 0
+    let lens = rc.views[f].lens
+    for ti in 0..rc.tracks.len() {
+        if !rc.tracks[ti].has { continue }
+        let seen = false
+        for i in 0..rc.tracks[ti].obs.len() {
+            if rc.tracks[ti].active[i] && rc.tracks[ti].obs[i].0.to_u64() == f { seen = true }
+        }
+        if seen { continue }
+        let projected = sight.ba.project_px_aspect(
+            rc.views[f].r, rc.views[f].t, rc.lenses[lens], rc.lens_aspects[lens], rc.tracks[ti].xyz,
+        )
+        let .Some(q) = projected else { continue }
+        let (w, h) = rc.lens_dims[lens]
+        if !(q[0] >= -3.0 && q[0] < w + 3.0 && q[1] >= -3.0 && q[1] < h + 3.0) { continue }
+        let gx = grid_cell(q[0])
+        let gy = grid_cell(q[1])
+        let found = false
+        let best_score: f32 = 0.0
+        let best_kp: u64 = 0
+        let nearby = false
+        for dy in 0..3 {
+            for dx in 0..3 {
+                let key: (i32, i32) = (gx + dx.to_i32() - 1, gy + dy.to_i32() - 1)
+                let .Some(keys) = grid.get_view(key) else { continue }
+                for n in 0..keys.len() {
+                    let k = keys[n]
+                    let px = rc.views[f].px[k]
+                    let ex = px[0] - q[0]
+                    let ey = px[1] - q[1]
+                    let d2 = ex * ex + ey * ey
+                    if d2 > 9.0 { continue }
+                    nearby = true
+                    let fs = by_frame[f] ?? 0
+                    let cosine: f32 = 0.0
+                    let second: f32 = 0.0
+                    for i in 0..rc.tracks[ti].obs.len() {
+                        if !rc.tracks[ti].active[i] { continue }
+                        let o = rc.tracks[ti].obs[i]
+                        let other = by_frame[o.0.to_u64()] ?? 0
+                        let dot = sight.features.dot128(
+                            features[fs].keypoints[k].descriptor,
+                            features[other].keypoints[o.1.to_u64()].descriptor,
+                        )
+                        second = std.f32.max(second, std.f32.min(cosine, dot))
+                        cosine = std.f32.max(cosine, dot)
+                    }
+                    if cosine >= 0.88f32 || (d2 <= 2.25 && cosine >= 0.84f32 && second >= 0.82f32) {
+                        let score = cosine - 0.025f32 * (d2 / 9.0).to_f32()
+                        if !found || score > best_score {
+                            found = true
+                            best_score = score
+                            best_kp = k
+                        }
+                    }
+                }
+            }
+        }
+        if nearby { within_radius += 1 }
+        if found { scores.push((best_score, ti, best_kp)) }
+    }
+    scores.sort_by(|a, b| {
+        std.Ordering.then(sight.linalg.total_order(b.0.to_f64(), a.0.to_f64()), a.1.cmp(b.1))
+    })
+    let claimed: Vec<bool> = Vec.filled(rc.views[f].px.len(), false)
+    let assigned: Vec<(u64, u64, u64)> = []
+    for i in 0..scores.len() {
+        let (_, ti, k) = scores[i]
+        if !claimed[k] { assigned.push((ti, f, k)) }
+        claimed[k] = true
+    }
+    Proposal { assigned: move assigned, within_radius }
+}
+
+/// Attach unused keypoints that sit on a track's projection and look like it. Returns the number
+/// attached and the number of projections that had a free keypoint within the radius.
+pub fn Recon.complete_tracks(
+    mut rc: Recon, features: [sight.auto_types.FeatureSet],
+) -> (u64, u64) needs { sight.Par } {
+    let nv = rc.views.len()
+    let by_frame: Vec<Option<u64>> = Vec.filled(nv, .None)
+    for i in 0..features.len() {
+        if features[i].frame_idx < nv { by_frame[features[i].frame_idx] = .Some(i) }
+    }
+    let occupied: Vec<Vec<bool>> = Vec.with_capacity(nv)
+    for f in 0..nv {
+        let count: u64 = match by_frame[f] { .Some(i) => features[i].keypoints.len(), .None => 0 }
+        occupied.push(Vec.filled(count, false))
+    }
+    for t in 0..rc.tracks.len() {
+        if !rc.tracks[t].has { continue }
+        for k in 0..rc.tracks[t].obs.len() {
+            if rc.tracks[t].active[k] {
+                let o = rc.tracks[t].obs[k]
+                occupied[o.0.to_u64()][o.1.to_u64()] = true
+            }
+        }
+    }
+    let proposals: Vec<Proposal> = sight.scheduler.map<Proposal>(rc.order.len(), |i| {
+        let f = rc.order[i]
+        propose_for_view(rc, features, by_frame, occupied[f], f)
+    })
+    let within_radius: u64 = 0
+    let additions: Vec<Vec<(u32, u32)>> = Vec.with_capacity(rc.tracks.len())
+    for _ in 0..rc.tracks.len() { additions.push([]) }
+    for p in 0..proposals.len() {
+        within_radius += proposals[p].within_radius
+        for a in 0..proposals[p].assigned.len() {
+            let (ti, f, k) = proposals[p].assigned[a]
+            additions[ti].push((f.to_u32(), k.to_u32()))
+        }
+    }
+    let added: u64 = 0
+    for ti in 0..additions.len() {
+        if additions[ti].is_empty() { continue }
+        added += rc.attach(ti, additions[ti])
+    }
+    (added, within_radius)
+}
+
+/// Retriangulate track `ti` with the new sightings and keep them if every one still fits.
+priv fn Recon.attach(mut rc: Recon, ti: u64, new: [(u32, u32)]) -> u64 {
+    let all: Vec<(u32, u32)> = []
+    for k in 0..rc.tracks[ti].obs.len() {
+        if rc.tracks[ti].active[k] { all.push(rc.tracks[ti].obs[k]) }
+    }
+    let nold = all.len()
+    for i in 0..new.len() { all.push(new[i]) }
+    let rays: Vec<([f64; 9], [f64; 3], [f64; 2])> = Vec.with_capacity(all.len())
+    for i in 0..all.len() {
+        let v = all[i].0.to_u64()
+        rays.push((rc.views[v].r, rc.views[v].t, rc.views[v].norm[all[i].1.to_u64()]))
+    }
+    let .Some(first) = triangulate(rays) else { return 0 }
+    let x = first
+    let gn_obs: Vec<([f64; 9], [f64; 3], [f64; 7], f64, [f64; 2])> = Vec.with_capacity(all.len())
+    for i in 0..all.len() {
+        let v = all[i].0.to_u64()
+        let lens = rc.views[v].lens
+        gn_obs.push((
+            rc.views[v].r, rc.views[v].t, rc.lenses[lens], rc.lens_aspects[lens],
+            rc.views[v].px[all[i].1.to_u64()],
+        ))
+    }
+    if sight.ba.refine_point_3d(gn_obs, x, 5) is .Some(xr) { x = xr }
+    for i in 0..all.len() {
+        let limit: f64 = if i < nold { std.f64.max(rc.thr_px, 3.0) } else { 3.0 }
+        if rc.err_px(all[i].0.to_u64(), all[i].1.to_u64(), x) > limit { return 0 }
+    }
+    rc.tracks[ti].xyz = x
+    rc.tracks[ti].active = Vec.filled(all.len(), true)
+    rc.tracks[ti].obs = move all
+    new.len()
+}
