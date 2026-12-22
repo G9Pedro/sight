@@ -1,0 +1,85 @@
+/// `tests/load.rs`: scene files as they arrive from other tools, and an applied edge pair.
+namespace sight.cli
+
+priv const LOAD_BUNDLE: str = r##"{"views":{"a":{"size":[640,480]},"b":{"size":[640,480]}},"points":{"p0":{"a":[100,100],"b":[120,110]},"p1":{"a":[300,200],"b":[320,190]}},"bars":[{"a":"p0","b":"p1","length":1.0}]}"##
+
+priv fn load_fixture(name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tmp") catch { _ => () }
+    let path = "/tmp/sight-load-$name.json"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    std.sys.Fs.write(path, bytes.into_vec())?
+    path
+}
+
+test "a plain bundle keeps its views" {
+    provide { std.sys.MemFs } {
+        let sc = load(load_fixture("plain", LOAD_BUNDLE)?)?
+        assert sc.views.len() == 2
+        assert sc.points.len() == 2
+    }
+}
+
+test "a wrapped bundle matches the plain one" {
+    provide { std.sys.MemFs } {
+        let plain = load(load_fixture("p2", LOAD_BUNDLE)?)?
+        let wrapped = load(load_fixture("w", "{\"bundle\":$LOAD_BUNDLE}")?)?
+        assert plain.views.len() == wrapped.views.len()
+        assert plain.points.len() == wrapped.points.len()
+    }
+}
+
+test "a points file with repeated names keeps every point" {
+    provide { std.sys.MemFs } {
+        let text = r##"{"points":{"size":[640,480],"points":[{"name":"corner","image":[100,100],"lngLat":[-97.62,30.22]},{"name":"corner","image":[300,200],"lngLat":[-97.619,30.221]}]}}"##
+        let sc = load(load_fixture("pf", text)?)?
+        assert sc.points.len() == 2
+        assert sc.control.len() == 2
+    }
+}
+
+priv fn load_pick(sc: sight.scene.Scene, point: str, view_name: str) -> sight.json.Value {
+    let .Some(views) = sc.points.get_view(point) else { return .Null }
+    match views.get_view(view_name) {
+        .Some(v) => v.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn load_number(v: sight.json.Value, key: str) -> f64 {
+    match v.get(key) {
+        .Some(x) => x.as_f64() ?? std.f64.NAN,
+        .None => std.f64.NAN,
+    }
+}
+
+test "applying an edge pair preserves tangential picks and other views" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        std.sys.Fs.make_dir_all("/tmp") catch { _ => () }
+        let img = sight.image.Img.new(160, 200, [35, 35, 35])
+        for y in 0i64..200 {
+            for x in 60i64..84 { img.set(x, y, [220, 220, 220]) }
+        }
+        let frame = "/tmp/sight-fit.png"
+        sight.image.save_png(img, frame)?
+        let text = "{\"views\":{\"a\":{\"frame\":\"$frame\"},\"b\":{\"size\":[160,200]}},\"points\":{\"left\":{\"a\":[60,99],\"b\":[30,50],\"sigmaPx\":2.0,\"snap\":true},\"right\":{\"a\":[83,100],\"b\":[41,50]}}}"
+        let scene = load_fixture("edge", text)?
+        let args = parse(["edge-pair", scene.clone(), "a", "left", "right", "--along", "120", "--apply", "--no-solve"])
+        let ctx = Ctx { priors: sight.priors.Priors.builtin()?, no_solve: true, pretty: false, full: false }
+        let report = edge_pair(args, ctx)?
+        assert (load_number(report, "separationPx") - 24.0).abs() < 0.05
+
+        let sc = load(scene)?
+        let .Some(left) = sc.point_pixel("left", "a") else { assert false; return }
+        assert (left[0] - 59.5).abs() < 0.05 && (left[1] - 99.0).abs() < 0.05
+        let .Some(right) = sc.point_pixel("right", "a") else { assert false; return }
+        assert (right[1] - 100.0).abs() < 0.05
+        let .Some(other) = sc.point_pixel("left", "b") else { assert false; return }
+        assert other[0] == 30.0 && other[1] == 50.0
+        assert (load_pick(sc, "left", "sigmaPx").as_f64() ?? 0.0) == 2.0
+        assert load_pick(sc, "left", "snap").as_bool() ?? false
+        assert load_number(load_pick(sc, "left", "a"), "sigmaNormalPx") < 0.1
+        let (_, warnings) = sight.snap.auto(sc, scene)
+        assert warnings is .None
+    }
+}

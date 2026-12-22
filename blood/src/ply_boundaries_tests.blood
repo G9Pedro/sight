@@ -1,0 +1,94 @@
+/// `tests/ply_boundaries.rs`: the limits every PLY reader keeps. Face indices, the CAD reader's
+/// declared vertices and the byte-exact refusals are also pinned in `mesh_io_tests.blood`.
+namespace sight.ply
+
+priv const PATH: str = "/tmp/sight-ply-boundaries.ply"
+priv const MAX: str = "18446744073709551615"
+
+priv fn head(format: str, count: str, extra: str) -> str {
+    "ply\nformat $format 1.0\ncomment end_header in a comment is data\n${extra}element vertex $count\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+}
+
+priv fn raw(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+priv fn save(bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tmp") catch { _ => () }
+    std.sys.Fs.write(PATH, bytes.to_vec())?
+}
+
+/// The words a reader refused with, empty when it accepted.
+priv fn parsed(bytes: [u8]) -> str {
+    try {
+        let _ = sight.mesh_io.parse_ply(bytes)?
+        ""
+    } catch { e => e.message() }
+}
+
+priv fn layout_refusal() -> str needs { std.sys.Fs } {
+    try {
+        let _ = sight.tiles.read_ply_layout(PATH)?
+        ""
+    } catch { e => e.message() }
+}
+
+priv fn cad_refusal() -> str needs { std.sys.Fs } {
+    try {
+        let _ = sight.cad.read_ply(PATH)?
+        ""
+    } catch { e => e.message() }
+}
+
+test "every PLY reader refuses overflowing record sizes" {
+    provide { std.sys.MemFs } {
+        let cases: [str; 2] = [
+            head("binary_little_endian", MAX, ""),
+            head("binary_little_endian", "1", "element padding $MAX\nproperty double w\n"),
+        ]
+        for i in 0..2u64 {
+            let bytes = raw(cases[i])
+            assert parsed(bytes[..]).contains("overflow")
+            save(bytes[..])?
+            assert layout_refusal().contains("overflow")
+            assert cad_refusal() != ""
+        }
+    }
+}
+
+test "the real header terminator and polygon attributes survive" {
+    let text = std.text.replace(
+        head("ascii", "4", ""), "element face",
+        "property float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face",
+    )
+    for point in ["0 0", "1 0", "1 1", "0 1"] { text.push("$point 0 0 0 1 7 11 19\n") }
+    text.push("4 0 1 2 3\n")
+    let cloud = sight.mesh_io.parse_ply(raw(text)[..])?
+    assert cloud.faces.len() == 2
+    assert cloud.faces[0][0] == 0 && cloud.faces[0][1] == 1 && cloud.faces[0][2] == 2
+    assert cloud.faces[1][0] == 0 && cloud.faces[1][1] == 2 && cloud.faces[1][2] == 3
+    let normal = cloud.points[2].normal
+    assert normal[0] == 0.0 && normal[1] == 0.0 && normal[2] == 1.0
+    let rgb = cloud.points[2].rgb
+    assert rgb[0] == 7 && rgb[1] == 11 && rgb[2] == 19
+    let broken = std.text.replace(text, "1 1 0", "NaN 1 0")
+    assert parsed(raw(broken)[..]) != ""
+}
+
+test "CAD uses declared vertices only and bounds ASCII counts" {
+    provide { std.sys.MemFs } {
+        let text = head("ascii", "1", "")
+        text.push("0 1 2\n")
+        let bytes = raw(text)
+        save(bytes[..])?
+        let points = sight.cad.read_ply(PATH)?
+        assert points.len() == 1
+        assert points[0].xyz[0] == 0.0 && points[0].xyz[1] == 1.0 && points[0].xyz[2] == 2.0
+        assert points[0].rgb[0] == 160 && points[0].rgb[1] == 160 && points[0].rgb[2] == 160
+        assert parsed(bytes[..]).contains("truncated")
+        let huge = raw(head("ascii", MAX, ""))
+        save(huge[..])?
+        assert cad_refusal() != ""
+    }
+}
