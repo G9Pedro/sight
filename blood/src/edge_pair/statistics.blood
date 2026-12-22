@@ -1,0 +1,195 @@
+/// Robust summaries, transect association and the reweighting shared by both line fitters.
+namespace sight.edge_pair
+
+pub fn quad_cov2(g: [f64; 2], cov: [f64; 3]) -> f64 {
+    g[0] * g[0] * cov[0] + 2.0 * g[0] * g[1] * cov[1] + g[1] * g[1] * cov[2]
+}
+
+/// The median, sorting `xs` in place; zero when empty.
+pub fn median(mut xs: Vec<f64>) -> f64 {
+    let n = xs.len()
+    if n == 0 { return 0.0 }
+    xs.sort_by { a, b => sight.linalg.total_order(a, b) }
+    if n % 2 == 1 { xs[n / 2] } else { 0.5 * (xs[n / 2 - 1] + xs[n / 2]) }
+}
+
+/// Variance inflation from the overlap of neighbouring derivative kernels `du` pixels apart.
+pub fn kernel_vif(du: f64) -> f64 {
+    if du.is_nan() || du <= 1e-6 { return 12.0 }
+    let denom = 4.0 * GAUSS_SIGMA * GAUSS_SIGMA
+    let s: f64 = 0.0
+    for k in 1..17u64 {
+        let d = k.to_f64() * du
+        let r = (-d * d / denom).exp()
+        if r < 1e-5 { break }
+        s += r
+    }
+    std.f64.clamp(1.0 + 2.0 * s, 1.0, 16.0)
+}
+
+/// Variance inflation from the lag-one correlation of residuals on adjacent transects.
+pub fn empirical_vif(residuals: [(u64, f64)]) -> f64 {
+    if residuals.len() < 12 { return 1.0 }
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    let pairs: u64 = 0
+    for i in 0..residuals.len() - 1 {
+        let (a, b) = (residuals[i], residuals[i + 1])
+        if b.0 == a.0 + 1 {
+            num += a.1 * b.1
+            den += 0.5 * (a.1 * a.1 + b.1 * b.1)
+            pairs += 1
+        }
+    }
+    if pairs < 10 || den.is_nan() || den <= 1e-12 { return 1.0 }
+    let r1 = std.f64.clamp(num / den, 0.0, 0.85)
+    std.f64.clamp((1.0 + r1) / (1.0 - r1), 1.0, 16.0)
+}
+
+/// For each transect, the best peak of one sign within `gate` of the line `n . (p - o) = d`.
+pub fn associate_per_transect(
+    peaks: [Peak],
+    sign: i64,
+    n: [f64; 2],
+    o: [f64; 2],
+    d: f64,
+    gate: f64,
+    n_samples: u64,
+) -> Vec<Peak> {
+    let best: Vec<Option<(f64, Peak)>> = Vec.filled(n_samples, .None)
+    for pk in peaks {
+        if pk.sign != sign { continue }
+        let r = (line_offset(pk, o, n) - d).abs()
+        if r > gate { continue }
+        let q = r / 0.6
+        let score = pk.contrast * std.f64.max(pk.align, 0.2) / (1.0 + q * q)
+        let better = match best[pk.transect] { .Some(b) => score > b.0, .None => true }
+        if better { best[pk.transect] = .Some((score, pk)) }
+    }
+    let out: Vec<Peak> = []
+    for entry in best { if entry is .Some(found) { out.push(found.1) } }
+    out
+}
+
+pub fn line_offset(p: Peak, o: [f64; 2], n: [f64; 2]) -> f64 {
+    (p.p[0] - o[0]) * n[0] + (p.p[1] - o[1]) * n[1]
+}
+
+/// The score of the line at `d`: each transect counts its strongest peak, tapered by distance.
+pub fn line_support(cands: [Peak], o: [f64; 2], n: [f64; 2], d: f64, n_samples: u64) -> f64 {
+    let per_transect: Vec<f64> = Vec.filled(n_samples, 0.0)
+    for p in cands {
+        let r = (line_offset(p, o, n) - d).abs()
+        if r < 1.25 {
+            let q = r / 1.25
+            let w = p.contrast * (1.0 - q * q)
+            if w > per_transect[p.transect] { per_transect[p.transect] = w }
+        }
+    }
+    let total: f64 = -0.0
+    for w in per_transect { total += w }
+    total
+}
+
+/// The robust scale of one reweighting round; Huber weights first, then Tukey.
+@derive(Copy)
+pub struct Loss { huber: f64, tukey: f64, redescend: bool }
+
+pub fn Loss.from_residuals(mut abs_residuals: Vec<f64>, round: u64) -> Loss {
+    let mad = std.f64.clamp(1.4826 * median(mut abs_residuals), 0.04, 1.2)
+    Loss { huber: std.f64.max(1.345 * mad, 0.2), tukey: std.f64.max(4.685 * mad, 0.45), redescend: round >= 5 }
+}
+
+priv fn Loss.weight(l: Loss, r: f64) -> f64 {
+    if l.redescend {
+        let u = r / l.tukey
+        if u < 1.0 {
+            let s = 1.0 - u * u
+            s * s
+        } else {
+            0.0
+        }
+    } else if r > 2.5 {
+        0.0
+    } else if r <= l.huber {
+        1.0
+    } else {
+        l.huber / r
+    }
+}
+
+/// Residual weight times a clipped contrast weight for each selected peak.
+pub fn Loss.weights(l: Loss, sel: [Peak], o: [f64; 2], n: [f64; 2], d: f64, median_contrast: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(sel.len())
+    for p in sel {
+        let r = (line_offset(p, o, n) - d).abs()
+        let cw = std.f64.clamp(p.contrast / median_contrast, 0.35, 1.8)
+        out.push(l.weight(r) * cw)
+    }
+    out
+}
+
+pub fn contrasts(sel: [Peak]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(sel.len())
+    for p in sel { out.push(p.contrast) }
+    out
+}
+
+pub fn total(w: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for v in w { s += v }
+    s
+}
+
+pub fn count_supported(w: [f64]) -> u64 {
+    let n: u64 = 0
+    for v in w { if v > 1e-6 { n += 1 } }
+    n
+}
+
+/// The weighted mean of the peaks relative to `o`.
+pub fn centroid(sel: [Peak], w: [f64], o: [f64; 2], sum_w: f64) -> [f64; 2] {
+    let mu: [f64; 2] = [0.0, 0.0]
+    for i in 0..sel.len() {
+        mu[0] += w[i] * (sel[i].p[0] - o[0])
+        mu[1] += w[i] * (sel[i].p[1] - o[1])
+    }
+    [mu[0] / sum_w, mu[1] / sum_w]
+}
+
+/// Adds the weighted scatter `[xx, xy, yy]` about `mu` into `c`.
+pub fn add_scatter(mut c: [f64; 3], sel: [Peak], w: [f64], o: [f64; 2], mu: [f64; 2]) {
+    for i in 0..sel.len() {
+        if w[i] > 0.0 {
+            let dx = (sel[i].p[0] - o[0]) - mu[0]
+            let dy = (sel[i].p[1] - o[1]) - mu[1]
+            c[0] += w[i] * dx * dx
+            c[1] += w[i] * dx * dy
+            c[2] += w[i] * dy * dy
+        }
+    }
+}
+
+/// The unit normal of the principal direction of `c`, on the same side as `previous`.
+pub fn principal_normal(c: [f64; 3], previous: [f64; 2]) -> [f64; 2] {
+    let phi = 0.5 * (2.0 * c[1]).atan2(c[0] - c[2])
+    let n: [f64; 2] = [-phi.sin(), phi.cos()]
+    if n[0] * previous[0] + n[1] * previous[1] < 0.0 { [-n[0], -n[1]] } else { n }
+}
+
+/// The unit direction of the line through two peaks as a normal near `seed`, or `.None` when the
+/// peaks are too close or the line turns too far.
+pub fn sampled_normal(a: Peak, b: Peak, seed: [f64; 2], min_length: f64) -> Option<[f64; 2]> {
+    let dx = b.p[0] - a.p[0]
+    let dy = b.p[1] - a.p[1]
+    let l = dx.hypot(dy)
+    if l < min_length { return .None }
+    let n: [f64; 2] = [-dy / l, dx / l]
+    if n[0] * seed[0] + n[1] * seed[1] < 0.0 { n = [-n[0], -n[1]] }
+    if n[0] * seed[0] + n[1] * seed[1] < 0.75 { return .None }
+    .Some(n)
+}
+
+pub fn random_index(mut rng: sight.geom.Rng, len: u64) -> u64 {
+    std.num.min((rng.next_f64() * len.to_f64()).to_u64(), len - 1)
+}

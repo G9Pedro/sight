@@ -1,0 +1,546 @@
+/// Every constant below was printed by `oracle/edge_pair.rs` against the Rust release.
+namespace sight.edge_pair
+
+const LOW_HASH_VALUE: u64 = 3707592819023049000
+const LOW_SPARSE: str = "{\"separationPx\":19.075717606200733,\"sigmaPx\":0.09995938463350966,\"angleRad\":1.5708837538589335,\"normal\":[0.9999999961782542,8.742706392543572e-5],\"edgeA\":[[22.80710549129261,7.999196539629321],[22.71758017818076,1031.9991886480082]],\"edgeB\":[[41.88282302459079,8.000864273611903],[41.79329771147894,1032.0008563819908]],\"midpoint\":[32.30020160138578,520.0000264608101],\"contrastA\":10.614367501275172,\"contrastB\":10.341007258194283,\"inliersA\":253,\"inliersB\":250,\"rmsPx\":0.5773767778916332,\"polarity\":\"opposite\"}"
+const LOW_FULL: str = "{\"separationPx\":19.10046805328477,\"sigmaPx\":0.10186029509113585,\"angleRad\":1.5708296488772633,\"normal\":[0.9999999994448194,3.332208236039944e-5],\"edgeA\":[[22.784341786165555,7.999691182240294],[22.75021997384242,1031.9996901960221]],\"edgeB\":[[41.884809828846116,8.000327649609888],[41.85068801652298,1032.000326663392]],\"midpoint\":[32.31751490134427,520.000008922816],\"contrastA\":10.542584455233511,\"contrastB\":10.342280783498694,\"inliersA\":1001,\"inliersB\":997,\"rmsPx\":0.5595442719722842,\"polarity\":\"opposite\"}"
+const NOISE_HASH_VALUE: u64 = 5383670611207874164
+const NOISE_FIT: str = "error: could not fit coherent parallel edge pair"
+const SINGLE_FIT: str = "error: could not fit coherent parallel edge pair"
+const BAR_SAME: str = "error: could not fit coherent parallel edge pair"
+const BAR_AUTO: str = "{\"separationPx\":19.990643692705326,\"sigmaPx\":0.029126953271170153,\"angleRad\":1.5706051251724553,\"normal\":[0.9999999817209698,-0.00019120162127630723],\"edgeA\":[[109.50359273623226,40.00200681263065],[109.53418499507865,200.00200097050538]],\"edgeB\":[[129.494236063528,39.99818456914624],[129.5248283223744,199.99817872702098]],\"midpoint\":[119.51421052930333,120.00009276982581],\"contrastA\":74.71478814317382,\"contrastB\":74.30870065800526,\"inliersA\":160,\"inliersB\":160,\"rmsPx\":0.08724239989643125,\"polarity\":\"opposite\"}"
+const SINGLE_LIMBS: str = "error: insufficient shared support for cylinder limbs"
+const LIMBS_SEARCH: str = "error: search_px must be a finite value > 0.5"
+const LIMBS_SHORT: str = "error: cylinder limb corridor must be at least 8 px tall"
+const LIMBS_OUTSIDE: str = "error: insufficient in-bounds transects along cylinder limbs"
+const LIMBS_FLAT: str = "error: could not fit left and right cylinder limb edges"
+const BAR_LIMBS: str = "{\"leftEdge\":[[129.50549588553378,40.0],[129.5138594446018,200.0]],\"rightEdge\":[[109.49255121915543,40.0],[109.5452601996778,200.0]],\"topWidthPx\":20.012944666378345,\"midWidthPx\":19.990771955651184,\"botWidthPx\":19.968599244923993,\"sigmaPx\":0.029169422097005474,\"taperPxPerPx\":-0.00027715888408970103,\"taperSigma\":0.000584786086731485,\"axisLengthPx\":160.0,\"midpoint\":[119.51429168724219,120.0],\"contrastLeft\":74.30259754998917,\"contrastRight\":74.71414270028792,\"inliersLeft\":160,\"inliersRight\":160,\"rmsPx\":0.08748958955098318,\"polarity\":\"opposite\",\"parallelFit\":{\"separationPx\":19.990643613408825,\"sigmaPx\":0.029126841756159625,\"angleRad\":1.5706051222547266,\"normal\":[-0.9999999817204119,0.00019120453900497918],\"edgeA\":[[129.4942359494325,39.9980888699782],[129.52482867623044,199.9980888591869]],\"edgeB\":[[109.5035927014444,40.00191117177471],[109.53418542824235,200.0019111609834]],\"midpoint\":[119.51421068883742,120.00000001548081],\"contrastA\":74.30899045856698,\"contrastB\":74.71473859460329,\"inliersA\":160,\"inliersB\":160,\"rmsPx\":0.0872423041325951,\"polarity\":\"opposite\"},\"covLeft\":[0.0004303885954518121,-1.8049521606355306e-7,1.7340497761808495e-7],\"covRight\":[0.0004206904885558026,8.27115674858252e-8,1.6856975208099745e-7],\"muLeft\":[129.5097334330038,121.06687472265344],\"muRight\":[109.51879727188317,119.67083397974028],\"nLeft\":[-0.9999999986338063,5.2272244103661394e-5],\"nRight\":[-0.9999999457375702,0.00032943111038901746]}"
+const SHORT: str = "error: edge-pair corridor must be at least 4 px long"
+const CLOSE: str = "error: seed edge separation must be at least 1.5 px"
+const SEARCH_SMALL: str = "error: search_px must be a finite value > 0.5"
+const SEARCH_NAN: str = "error: search_px must be a finite value > 0.5"
+const OUTSIDE: str = "error: insufficient in-bounds transects along edge-pair corridor"
+const OVERSIZE_RADIUS: str = "error: insufficient in-bounds transects along edge-pair corridor"
+const OVERSIZE_SAMPLES: str = "error: insufficient in-bounds transects along edge-pair corridor"
+const PARSE_A: str = "opposite"
+const PARSE_B: str = "same"
+const PARSE_C: str = "auto"
+const PARSE_D: str = "error: unknown edge polarity \" x Y \": use opposite, same, or auto"
+const UNRELATED: str = "error: could not fit coherent parallel edge pair"
+const RAIL_HASH_VALUE: u64 = 10702028083503642823
+const RAIL_FIT: str = "{\"separationPx\":14.843288945065597,\"sigmaPx\":0.017931773209775046,\"angleRad\":-2.7279216523632472,\"normal\":[-0.401973386211551,0.915651351103475],\"edgeA\":[[274.9879379798817,172.25580004509828],[92.05573949175614,91.94807682186726]],\"edgeB\":[[269.02133086011713,185.84707762246686],[86.08913237199164,105.53935439923585]],\"midpoint\":[180.53853517593666,138.89757722216706],\"contrastA\":71.2383894959781,\"contrastB\":71.48574909002465,\"inliersA\":200,\"inliersB\":200,\"rmsPx\":0.03535255963745791,\"polarity\":\"same\"}"
+const RAIL_AUTO: str = "{\"separationPx\":14.842807239918747,\"sigmaPx\":0.021758583696549032,\"angleRad\":0.4135954294573617,\"normal\":[-0.40190418767120467,0.9156817263287224],\"edgeA\":[[96.48547556038096,93.90126173860553],[270.46500336589196,170.26305730969221]],\"edgeB\":[[90.52008917386114,107.49254909561878],[264.49961697937215,183.8543446667055]],\"midpoint\":[180.49254626987656,138.8778032026555],\"contrastA\":71.03184941250495,\"contrastB\":71.48540017155686,\"inliersA\":180,\"inliersB\":180,\"rmsPx\":0.0345519015276005,\"polarity\":\"same\"}"
+const BRIGHT_HASH_VALUE: u64 = 4576634017234925797
+const BRIGHT_FIT: str = "{\"separationPx\":18.606807282707194,\"sigmaPx\":0.016108529286738154,\"angleRad\":2.4958843358474487,\"normal\":[0.6017643041947028,0.7986737269981186],\"edgeA\":[[236.2801226714752,98.4079621431747],[92.5188521019095,206.72553667964735]],\"edgeB\":[[247.47703510923841,113.26873026319019],[103.71576453967272,221.58630479966283]],\"midpoint\":[169.99794360557394,159.99713347141875],\"contrastA\":77.60431130827655,\"contrastB\":77.9483776842524,\"inliersA\":180,\"inliersB\":180,\"rmsPx\":0.03333404920281143,\"polarity\":\"opposite\"}"
+const TELE_HASH_VALUE: u64 = 4520255225840182748
+const TELE_FIT: str = "{\"separationPx\":22.00363776669827,\"sigmaPx\":0.01314164080679408,\"angleRad\":1.5707942190315485,\"normal\":[0.9999999999977787,-2.1077633481400543e-6],\"edgeA\":[[108.99807756710176,96.08160172297148],[108.99834701691294,223.91844423369287]],\"edgeB\":[[131.00171533375115,96.08155534451028],[131.00198478356234,223.91839785523166]],\"midpoint\":[120.00003117533205,159.99999978910157],\"contrastA\":58.59809169416428,\"contrastB\":64.885328752238,\"inliersA\":128,\"inliersB\":128,\"rmsPx\":0.019955152118439387,\"polarity\":\"opposite\"}"
+const TELE_SOL: str = "{\"diameterM\":8.98481497861726,\"diameterSigmaM\":0.008425110781518037,\"rangeM\":4900.0,\"rangeSigmaM\":0.0,\"halfAngleRad\":0.0009168179834002957,\"separationPx\":22.00363776669827,\"separationSigmaPx\":0.020632940070988686,\"tiltDeg\":0.0,\"tiltSigmaDeg\":0.0,\"rmsPx\":0.019955152118439387}"
+const TELE_MID: str = "{\"diameterM\":8.984814978617258,\"diameterSigmaM\":0.008425110781562505,\"rangeM\":4900.0,\"rangeSigmaM\":0.0,\"halfAngleRad\":0.0009168179834002955,\"separationPx\":22.00363776669827,\"separationSigmaPx\":0.020632940070988686,\"tiltDeg\":0.0,\"tiltSigmaDeg\":0.0,\"rmsPx\":0.019955152118439387}"
+const TELE_CAM: str = "{\"diameterM\":8.984814978597303,\"diameterSigmaM\":0.008425110781551382,\"rangeM\":4900.0,\"rangeSigmaM\":0.0,\"halfAngleRad\":0.0009168179833982592,\"separationPx\":22.00363776669827,\"separationSigmaPx\":0.020632940070988686,\"tiltDeg\":0.0,\"tiltSigmaDeg\":0.0,\"rmsPx\":0.019955152118439387}"
+const ERR_F: str = "error: f_px must be finite and > 1.0"
+const ERR_RANGE: str = "error: range_m must be positive and finite"
+const ERR_DIAM: str = "error: diameter_m must be positive and finite"
+const ERR_AXIS: str = "error: camera center coincides with cylinder axis"
+const ERR_PAIR: str = "error: degenerate parallel edge-pair geometry"
+const ERR_RAYS: str = "error: cylinder limb rays are nearly vertical or degenerate"
+const TANK_HASH_VALUE: u64 = 17689735820648010556
+const TANK_OBS: str = "{\"leftEdge\":[[228.96674972064187,117.2008153073424],[228.96909847713903,362.7251536683299]],\"rightEdge\":[[411.0222631993919,117.27496500085299],[411.0224462241523,362.79930247975597]],\"topWidthPx\":182.05552857902552,\"midWidthPx\":182.05444571306734,\"botWidthPx\":182.05336284710913,\"sigmaPx\":0.01196874516184402,\"taperPxPerPx\":-8.820844886175936e-6,\"taperSigma\":7.18276503284575e-5,\"axisLengthPx\":245.52431703977436,\"midpoint\":[319.9951394053313,240.0000591140703],\"contrastLeft\":57.66880349833159,\"contrastRight\":63.64965041367103,\"inliersLeft\":246,\"inliersRight\":246,\"rmsPx\":0.01772817923423663,\"polarity\":\"opposite\",\"parallelFit\":{\"separationPx\":182.05443147701473,\"sigmaPx\":0.008925741188824408,\"angleRad\":1.5707910695665657,\"normal\":[0.9999999999861807,-5.2572283309275e-6],\"edgeA\":[[228.9672838620844,117.23836870499139],[228.96857463958963,362.76270662480556]],\"edgeB\":[[411.02171533658327,117.23741160327644],[411.0230061140885,362.76174952309066]],\"midpoint\":[319.99514498808645,240.00005911404102],\"contrastA\":57.68385340055601,\"contrastB\":63.66898764879986,\"inliersA\":246,\"inliersB\":246,\"rmsPx\":0.01772474077986111,\"polarity\":\"opposite\"},\"covLeft\":[7.192127211375768e-5,3.5228015310524496e-11,2.6384140534182666e-9],\"covRight\":[7.132957511724622e-5,2.2750567915283534e-10,2.5207955419352914e-9],\"muLeft\":[228.96792389459125,239.94162832816255],\"muRight\":[411.022354597594,239.88396592645],\"nLeft\":[0.999999999954243,-9.566287858224476e-6],\"nRight\":[0.9999999999997221,-7.454444733213561e-7]}"
+const TANK_SOL: str = "{\"diameterM\":8.999739293759115,\"diameterSigmaM\":0.0005861115882415054,\"rangeM\":30.0,\"rangeSigmaM\":0.0,\"halfAngleRad\":0.15056387795104792,\"separationPx\":182.05444571306734,\"separationSigmaPx\":0.012122164572757181,\"tiltDeg\":-0.0016656461376768764,\"tiltSigmaDeg\":0.013563264067025665,\"rmsPx\":0.01772817923423663}"
+const OFF_HASH_VALUE: u64 = 2495501896280941316
+const OFF_OBS: str = "{\"leftEdge\":[[340.2841977167892,115.02120407060374],[340.29628314274316,364.97879592939626]],\"rightEdge\":[[528.8284899834259,115.02120407060374],[528.8216125404551,364.97879592939626]],\"topWidthPx\":188.54429226663672,\"midWidthPx\":188.53481083217434,\"botWidthPx\":188.52532939771197,\"sigmaPx\":0.012052684896819458,\"taperPxPerPx\":-7.586434476236372e-5,\"taperSigma\":7.324682487340138e-5,\"axisLengthPx\":249.9575918587925,\"midpoint\":[434.55764584585336,240.0],\"contrastLeft\":62.7376951758431,\"contrastRight\":66.87962751859374,\"inliersLeft\":250,\"inliersRight\":250,\"rmsPx\":0.017612224634575412,\"polarity\":\"opposite\",\"parallelFit\":{\"separationPx\":188.5348054132074,\"sigmaPx\":0.009289466163228823,\"angleRad\":1.5707859864132923,\"normal\":[0.9999999999465382,-1.0340381604178245e-5],\"edgeA\":[[340.2889539459609,115.02217883138827],[340.29153860284566,364.9797706903807]],\"edgeB\":[[528.8237593490888,115.02022930955464],[528.8263440059736,364.977821168547]],\"midpoint\":[434.55764897596725,239.99999999996763],\"contrastA\":62.73785870728656,\"contrastB\":66.87923917285255,\"inliersA\":250,\"inliersB\":250,\"rmsPx\":0.01781995982640009,\"polarity\":\"opposite\"},\"covLeft\":[7.304648802434929e-5,-1.957264321364894e-10,2.7618411462721203e-9],\"covRight\":[7.222073493577594e-5,-7.343475307592908e-11,2.603256190908264e-9],\"muLeft\":[340.29024595772864,240.11433243571668],\"muRight\":[528.8250500153006,240.04530857450374],\"nLeft\":[0.9999999988311433,-4.8349905478070454e-5],\"nRight\":[0.9999999996214778,2.7514439217810835e-5]}"
+const OFF_SOL: str = "{\"diameterM\":8.999658667638588,\"diameterSigmaM\":0.0005712840487567669,\"rangeM\":30.0,\"rangeSigmaM\":0.0,\"halfAngleRad\":0.15056251880603577,\"separationPx\":188.53481083217434,\"separationSigmaPx\":0.01219481498443327,\"tiltDeg\":-0.013833116525775192,\"tiltSigmaDeg\":0.013355836849210429,\"rmsPx\":0.017612224634575412}"
+const OFF_CAM: str = "{\"diameterM\":8.999658398318237,\"diameterSigmaM\":0.0005702165473143277,\"rangeM\":30.0,\"rangeSigmaM\":0.0,\"halfAngleRad\":0.1505625142660012,\"separationPx\":188.53481083217434,\"separationSigmaPx\":0.01219481498443327,\"tiltDeg\":0.0,\"tiltSigmaDeg\":0.0,\"rmsPx\":0.017612224634575412}"
+const TILT_HASH_VALUE: u64 = 18016808962314726620
+const TILT_OBS: str = "{\"leftEdge\":[[242.07260370769797,85.20874530965433],[225.54445100282894,557.7636480348025]],\"rightEdge\":[[397.91646905040983,85.14278632821693],[414.44454029630856,557.6836984169215]],\"topWidthPx\":155.8438793008713,\"midWidthPx\":172.37199275659594,\"botWidthPx\":188.90010621232054,\"sigmaPx\":0.012840819641132484,\"taperPxPerPx\":0.06995318221750382,\"taperSigma\":3.546704605790333e-5,\"axisLengthPx\":472.5478650659276,\"midpoint\":[319.99451601431133,321.4497195223988],\"contrastLeft\":61.55637025656874,\"contrastRight\":67.59055549484728,\"inliersLeft\":256,\"inliersRight\":256,\"rmsPx\":0.026575743493179343,\"polarity\":\"opposite\",\"parallelFit\":{\"separationPx\":172.37199275659594,\"sigmaPx\":0.012840819641132484,\"angleRad\":1.570373089233675,\"normal\":[0.9999999104349847,-0.0004232375485858678],\"edgeA\":[[242.07260370769797,85.20874530965433],[225.54445100282894,557.7636480348025]],\"edgeB\":[[397.91646905040983,85.14278632821693],[414.44454029630856,557.6836984169215]],\"midpoint\":[319.99451601431133,321.4497195223988],\"contrastA\":61.55637025656874,\"contrastB\":67.59055549484728,\"inliersA\":256,\"inliersB\":256,\"rmsPx\":0.026575743493179343,\"polarity\":\"opposite\"},\"covLeft\":[7.236898854288031e-5,-4.683430409617117e-11,7.359826429602622e-10],\"covRight\":[6.832704579881113e-5,-4.364567996828332e-11,5.188432952199e-10],\"muLeft\":[233.8044931106437,321.60153939127764],\"muRight\":[406.18798130817066,321.6270008795708],\"nLeft\":[0.9993888949821124,0.034954779164405446],\"nRight\":[0.9993888648469463,-0.03495564074555181]}"
+const TILT_SOL: str = "{\"diameterM\":9.0,\"diameterSigmaM\":0.02,\"rangeM\":40.00383132056779,\"rangeSigmaM\":0.08895302178739097,\"halfAngleRad\":0.1127278230947894,\"separationPx\":172.37199275659594,\"separationSigmaPx\":0.013000367223334789,\"tiltDeg\":17.996521153493656,\"tiltSigmaDeg\":0.008619732302935147,\"rmsPx\":0.026575743493179343}"
+const ERR_LIMBS: str = "error: degenerate cylinder limb geometry"
+const DEC_OK: str = "{\"separationPx\":1.0,\"sigmaPx\":2.0,\"angleRad\":0.0,\"normal\":[0.0,1.0],\"edgeA\":[[0.0,0.0],[1.0,0.0]],\"edgeB\":[[0.0,1.0],[1.0,1.0]],\"midpoint\":[0.0,0.0],\"contrastA\":1.0,\"contrastB\":1.0,\"inliersA\":3,\"inliersB\":4,\"rmsPx\":0.0,\"polarity\":\"same\"}"
+const DEC_EXTRA: str = "{\"separationPx\":1.0,\"sigmaPx\":2.0,\"angleRad\":0.0,\"normal\":[0.0,1.0],\"edgeA\":[[0.0,0.0],[1.0,0.0]],\"edgeB\":[[0.0,1.0],[1.0,1.0]],\"midpoint\":[0.0,0.0],\"contrastA\":1.0,\"contrastB\":1.0,\"inliersA\":3,\"inliersB\":4,\"rmsPx\":0.0,\"polarity\":\"same\"}"
+const DEC_MISSING: str = "error: missing field `sigmaPx`"
+const DEC_TYPE: str = "error: sigmaPx: expected number"
+const DEC_COUNT: str = "error: inliersA: expected usize"
+const DEC_LEN: str = "error: normal: expected array of length 2"
+const DEC_POL: str = "error: polarity: invalid EdgePolarity"
+
+/// The pixel hash the oracle prints, so both sides measure the same picture.
+priv fn hash(img: sight.image.Img) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in img.px { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+/// Numbers within 1e-7 of the Rust ones (the fits go through exp, hypot and atan2); all else equal.
+priv fn close(got: sight.json.Value, want: sight.json.Value) -> bool {
+    match want {
+        .Float(w) => {
+            let .Some(g) = got.as_f64() else { return false }
+            (g - w).abs() <= 1e-7 * std.f64.max(w.abs(), 1.0)
+        }
+        .Array(items) => {
+            let .Some(others) = got.as_array() else { return false }
+            if others.len() != items.len() { return false }
+            for i in 0..items.len() { if !close(others[i], items[i]) { return false } }
+            true
+        }
+        .Object(map) => {
+            let .Some(other) = got.as_object() else { return false }
+            if other.len() != map.len() { return false }
+            for i in 0..map.len() {
+                if other.key_at(i) != map.key_at(i) || !close(other.value_at(i), map.value_at(i)) { return false }
+            }
+            true
+        }
+        _ => got.compact_or_empty() == want.compact_or_empty(),
+    }
+}
+
+priv fn sight.json.Value.compact_or_empty(v: sight.json.Value) -> str { try { v.compact()? } catch { _ => "" } }
+
+priv fn same<T: sight.json.Encode>(got: T, want: str) -> bool {
+    try { close(sight.json.Encode.encode(got), sight.json.parse(want)?) } catch { _ => false }
+}
+
+priv fn message(e: sight.Error) -> str { "error: ${e.message()}" }
+
+priv fn pair_is(img: sight.image.Img, p0: [f64; 2], p1: [f64; 2], along: f64, search: f64, polarity: EdgePolarity, want: str) -> bool {
+    try { same(edge_pair_from_bar(img, p0, p1, along, search, polarity)?, want) } catch { e => message(e) == want }
+}
+
+priv fn query_is(img: sight.image.Img, query: EdgePairQuery, want: str) -> bool {
+    try { same(fit_edge_pair(img, query)?, want) } catch { e => message(e) == want }
+}
+
+priv fn limbs_are(img: sight.image.Img, c: [[f64; 2]; 4], search: f64, want: str) -> bool {
+    try { same(measure_cylinder_limbs(img, c[0], c[1], c[2], c[3], search)?, want) } catch { e => message(e) == want }
+}
+
+priv fn put(mut img: sight.image.Img, x: u64, y: u64, v: u8) { img.set(x.to_i64(), y.to_i64(), [v, v, v]) }
+
+priv fn shade(v: f64) -> u8 { std.f64.clamp(v.round(), 0.0, 255.0).to_u8() }
+
+/// A rail pair (`rails`) or a solid bar, rotated, with 8x8 supersampling.
+priv fn render_rotated(
+    w: u64,
+    h: u64,
+    center: [f64; 2],
+    angle_deg: f64,
+    width: f64,
+    rail_width: Option<f64>,
+    length: f64,
+    noise: f64,
+    seed: u64,
+) -> sight.image.Img {
+    let rng = sight.geom.Rng.new(seed)
+    let ang = angle_deg * (3.14159265358979323846 / 180.0)
+    let t: [f64; 2] = [ang.cos(), ang.sin()]
+    let n: [f64; 2] = [-t[1], t[0]]
+    let half = 0.5 * width
+    let half_len = 0.5 * length
+    let ss = 8u64
+    let img = sight.image.Img.new(w, h, [0, 0, 0])
+    for y in 0..h {
+        for x in 0..w {
+            let hits: u64 = 0
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let px = x.to_f64() - 0.5 + (sx.to_f64() + 0.5) / ss.to_f64()
+                    let py = y.to_f64() - 0.5 + (sy.to_f64() + 0.5) / ss.to_f64()
+                    let dx = px - center[0]
+                    let dy = py - center[1]
+                    let u = dx * t[0] + dy * t[1]
+                    let v = dx * n[0] + dy * n[1]
+                    let across = match rail_width {
+                        .Some(rw) => (v + half).abs() <= 0.5 * rw || (v - half).abs() <= 0.5 * rw,
+                        .None => v.abs() <= half,
+                    }
+                    if u.abs() <= half_len && across { hits += 1 }
+                }
+            }
+            let frac = hits.to_f64() / (ss * ss).to_f64()
+            let (base, gain): (f64, f64) = if rail_width is .Some(_) { (52.0, 165.0) } else { (42.0, 175.0) }
+            put(mut img, x, y, shade(base + gain * frac + noise * rng.gauss()))
+        }
+    }
+    img
+}
+
+@derive(Copy)
+struct Tank { cam: sight.geom.Camera, axis: [f64; 2], radius: f64, z_max: f64 }
+
+priv fn surface(tank: Tank, eye: [f64; 3], px: f64, py: f64) -> (bool, f64) {
+    let ox = eye[0] - tank.axis[0]
+    let oy = eye[1] - tank.axis[1]
+    let c_term = ox * ox + oy * oy - tank.radius * tank.radius
+    let d = tank.cam.ray([px, py])
+    let a = d[0] * d[0] + d[1] * d[1]
+    let b = 2.0 * (ox * d[0] + oy * d[1])
+    let disc = b * b - 4.0 * a * c_term
+    if disc >= 0.0 && a > 1e-12 {
+        let t = (-b - disc.sqrt()) / (2.0 * a)
+        if t > 0.0 {
+            let z = eye[2] + t * d[2]
+            if z >= 0.0 && z <= tank.z_max {
+                let nx = (eye[0] + t * d[0] - tank.axis[0]) / tank.radius
+                let ny = (eye[1] + t * d[1] - tank.axis[1]) / tank.radius
+                let lit = std.f64.clamp(nx * 0.35 - ny * 0.936, 0.0, 1.0)
+                return (true, 188.0 + 24.0 * lit)
+            }
+        }
+    }
+    (false, 48.0)
+}
+
+priv fn render_cylinder(w: u64, h: u64, tank: Tank, noise: f64, seed: u64) -> sight.image.Img {
+    let rng = sight.geom.Rng.new(seed)
+    let eye = tank.cam.center()
+    let img = sight.image.Img.new(w, h, [0, 0, 0])
+    let corners: [f64; 2] = [-0.55, 0.55]
+    for y in 0..h {
+        for x in 0..w {
+            let hits: u64 = 0
+            for cy in corners {
+                for cx in corners { if surface(tank, eye, x.to_f64() + cx, y.to_f64() + cy).0 { hits += 1 } }
+            }
+            let mean: f64 = if hits == 0 {
+                48.0
+            } else if hits == 4 {
+                surface(tank, eye, x.to_f64(), y.to_f64()).1
+            } else {
+                let acc: f64 = 0.0
+                for sy in 0..4u64 {
+                    let py = y.to_f64() - 0.5 + (sy.to_f64() + 0.5) / 4.0
+                    for sx in 0..128u64 {
+                        let px = x.to_f64() - 0.5 + (sx.to_f64() + 0.5) / 128.0
+                        acc += surface(tank, eye, px, py).1
+                    }
+                }
+                acc / 512.0
+            }
+            put(mut img, x, y, shade(mean + noise * rng.gauss()))
+        }
+    }
+    img
+}
+
+/// The image points of the two limbs at height `z`, left first.
+priv fn limb_points(tank: Tank, z: f64) -> ([f64; 2], [f64; 2]) {
+    let eye = tank.cam.center()
+    let dx = tank.axis[0] - eye[0]
+    let dy = tank.axis[1] - eye[1]
+    let dist = dx.hypot(dy)
+    let er: [f64; 2] = [dx / dist, dy / dist]
+    let eh: [f64; 2] = [er[1], -er[0]]
+    let r = tank.radius
+    let sin_th = r / dist
+    let cos_th = (1.0 - sin_th * sin_th).sqrt()
+    let pl: [f64; 3] = [
+        tank.axis[0] - r * sin_th * er[0] - r * cos_th * eh[0],
+        tank.axis[1] - r * sin_th * er[1] - r * cos_th * eh[1],
+        z,
+    ]
+    let pr: [f64; 3] = [
+        tank.axis[0] - r * sin_th * er[0] + r * cos_th * eh[0],
+        tank.axis[1] - r * sin_th * er[1] + r * cos_th * eh[1],
+        z,
+    ]
+    let ql = tank.cam.project(pl).0
+    let qr = tank.cam.project(pr).0
+    if ql[0] <= qr[0] { (ql, qr) } else { (qr, ql) }
+}
+
+/// The corners at two heights, each nudged sideways by the given pixels.
+priv fn corners(tank: Tank, top: f64, bottom: f64, nudge: [f64; 4]) -> [[f64; 2]; 4] {
+    let (tl, tr) = limb_points(tank, top)
+    let (bl, br) = limb_points(tank, bottom)
+    [[tl[0] + nudge[0], tl[1]], [tr[0] + nudge[1], tr[1]], [bl[0] + nudge[2], bl[1]], [br[0] + nudge[3], br[1]]]
+}
+
+priv fn known_range(range_m: f64) -> CylinderConstraint { .KnownRange { range_m, range_sigma_m: 0.0 } }
+
+priv fn low_contrast(seed: u64) -> (sight.image.Img, f64) {
+    let rng = sight.geom.Rng.new(seed)
+    let width = rng.range(18.0, 22.0)
+    let center = rng.range(31.5, 32.5)
+    let img = sight.image.Img.new(64, 1040, [0, 0, 0])
+    for y in 0..1040u64 {
+        for x in 0..64u64 {
+            let coverage = std.f64.clamp(0.5 + width * 0.5 - (x.to_f64() - center).abs(), 0.0, 1.0)
+            put(mut img, x, y, shade(80.0 + coverage * 20.0 + 16.0 * rng.gauss()))
+        }
+    }
+    (img, width)
+}
+
+priv fn sparse_query() -> EdgePairQuery {
+    EdgePairQuery.from_bar([22.0, 520.0], [42.0, 520.0], 1024.0, 5.0, 256, .Opposite)
+}
+
+test "long low contrast pairs use the full image resolution" {
+    let (first, _) = low_contrast(701)
+    assert hash(first) == LOW_HASH_VALUE
+    assert query_is(first, sparse_query(), LOW_SPARSE)
+    assert pair_is(first, [22.0, 520.0], [42.0, 520.0], 1024.0, 5.0, .Opposite, LOW_FULL)
+    let reference: f64 = 0.0
+    let full: f64 = 0.0
+    let z2: f64 = 0.0
+    let trials = 32u64
+    for seed in 0..trials {
+        let (img, width) = low_contrast(701 + seed)
+        let sparse = fit_edge_pair(img, sparse_query())?
+        let native = edge_pair_from_bar(img, [22.0, 520.0], [42.0, 520.0], 1024.0, 5.0, .Opposite)?
+        let (a, b) = (sparse.separation_px - width, native.separation_px - width)
+        let z = (native.separation_px - width) / native.sigma_px
+        reference += a * a
+        full += b * b
+        z2 += z * z
+    }
+    let reference_rms = (reference / trials.to_f64()).sqrt()
+    let full_rms = (full / trials.to_f64()).sqrt()
+    let rms_z = (z2 / trials.to_f64()).sqrt()
+    assert full_rms < reference_rms && full_rms < 0.10
+    assert rms_z >= 0.6 && rms_z < 1.4
+}
+
+priv struct Noisy { noise: sight.image.Img, single: sight.image.Img, bar: sight.image.Img }
+
+priv fn noisy(seed: u64) -> Noisy {
+    let rng = sight.geom.Rng.new(seed)
+    let noise = sight.image.Img.new(240, 240, [0, 0, 0])
+    let single = sight.image.Img.new(240, 240, [0, 0, 0])
+    let bar = sight.image.Img.new(240, 240, [0, 0, 0])
+    for y in 0..240u64 {
+        for x in 0..240u64 {
+            let e = 16.0 * rng.gauss()
+            put(mut noise, x, y, shade(128.0 + e))
+            put(mut single, x, y, shade((if x >= 110 { 200.0 } else { 50.0 }) + e))
+            put(mut bar, x, y, shade((if x >= 110 && x < 130 { 200.0 } else { 50.0 }) + e))
+        }
+    }
+    Noisy { noise: move noise, single: move single, bar: move bar }
+}
+
+priv fn refused(img: sight.image.Img, polarity: EdgePolarity) -> bool {
+    try {
+        let _ = edge_pair_from_bar(img, [110.0, 120.0], [130.0, 120.0], 160.0, 5.0, polarity)?
+        false
+    } catch { _ => true }
+}
+
+priv fn limbs_refused(img: sight.image.Img) -> bool {
+    try {
+        let _ = measure_cylinder_limbs(img, BOX[0], BOX[1], BOX[2], BOX[3], 5.0)?
+        false
+    } catch { _ => true }
+}
+
+const BOX: [[f64; 2]; 4] = [[110.0, 40.0], [130.0, 40.0], [110.0, 200.0], [130.0, 200.0]]
+
+test "require two supported signed edges even in noise" {
+    for seed in 1..6u64 {
+        let n = noisy(seed)
+        assert refused(n.noise, .Auto)
+        assert refused(n.single, .Auto)
+        assert refused(n.bar, .Same)
+        let valid = edge_pair_from_bar(n.bar, [110.0, 120.0], [130.0, 120.0], 160.0, 5.0, .Auto)?
+        assert (valid.separation_px - 20.0).abs() <= 3.0 * valid.sigma_px
+        assert limbs_refused(n.single)
+    }
+}
+
+test "noisy pictures answer as rust does" {
+    let n = noisy(1)
+    assert hash(n.noise) == NOISE_HASH_VALUE
+    let a: [f64; 2] = [110.0, 120.0]
+    let b: [f64; 2] = [130.0, 120.0]
+    assert pair_is(n.noise, a, b, 160.0, 5.0, .Auto, NOISE_FIT)
+    assert pair_is(n.single, a, b, 160.0, 5.0, .Auto, SINGLE_FIT)
+    assert pair_is(n.bar, a, b, 160.0, 5.0, .Same, BAR_SAME)
+    assert pair_is(n.bar, a, b, 160.0, 5.0, .Auto, BAR_AUTO)
+    assert limbs_are(n.single, BOX, 5.0, SINGLE_LIMBS)
+    assert limbs_are(n.bar, BOX, 0.5, LIMBS_SEARCH)
+    assert limbs_are(n.bar, [[110.0, 40.0], [130.0, 40.0], [110.0, 45.0], [130.0, 45.0]], 5.0, LIMBS_SHORT)
+    assert limbs_are(n.bar, [[1.0, 1.0], [3.0, 1.0], [1.0, 20.0], [3.0, 20.0]], 5.0, LIMBS_OUTSIDE)
+    assert limbs_are(sight.image.Img.new(240, 240, [9, 9, 9]), BOX, 5.0, LIMBS_FLAT)
+    assert limbs_are(n.bar, [[130.0, 40.0], [110.0, 40.0], [130.0, 200.0], [110.0, 200.0]], 5.0, BAR_LIMBS)
+    assert pair_is(n.bar, a, b, 3.0, 5.0, .Auto, SHORT)
+    assert pair_is(n.bar, a, [111.0, 120.0], 100.0, 5.0, .Auto, CLOSE)
+    assert pair_is(n.bar, a, b, 100.0, 0.5, .Auto, SEARCH_SMALL)
+    assert pair_is(n.bar, a, b, 100.0, f64.NAN, .Auto, SEARCH_NAN)
+    assert pair_is(n.bar, [1.0, 1.0], [5.0, 1.0], 100.0, 2.0, .Auto, OUTSIDE)
+    let huge = EdgePairQuery.from_bar([20.0, 32.0], [40.0, 32.0], 32.0, f64.MAX, 64, .Auto)
+    assert query_is(n.bar, huge, OVERSIZE_RADIUS)
+    let many = EdgePairQuery.from_bar([20.0, 32.0], [40.0, 32.0], 32.0, 3.0, u64.MAX, .Auto)
+    assert query_is(n.bar, many, OVERSIZE_SAMPLES)
+}
+
+priv fn parsed(text: str) -> str { try { EdgePolarity.parse(text)?.as_str().clone() } catch { e => message(e) } }
+
+test "polarity names" {
+    assert parsed(" Cylinder ") == PARSE_A
+    assert parsed("STRIPE") == PARSE_B
+    assert parsed("Auto") == PARSE_C
+    assert parsed(" x Y ") == PARSE_D
+}
+
+test "unrelated edges without shared support do not measure a width" {
+    let img = sight.image.Img.new(240, 240, [50, 50, 50])
+    for y in 0..240u64 {
+        for x in 0..240u64 {
+            if (y < 110 && x >= 110) || (y > 130 && x < 130) { put(mut img, x, y, 200) }
+        }
+    }
+    assert pair_is(img, [110.0, 120.0], [130.0, 120.0], 160.0, 5.0, .Auto, UNRELATED)
+}
+
+priv fn radians(deg: f64) -> f64 { deg * (3.14159265358979323846 / 180.0) }
+
+test "rotated twin rails match rust" {
+    let true_sep = 14.84
+    let center: [f64; 2] = [180.0, 140.0]
+    let img = render_rotated(360, 280, center, 23.7, true_sep, .Some(2.4), 220.0, 6.0, 42)
+    assert hash(img) == RAIL_HASH_VALUE
+    let ang = radians(23.7)
+    let t: [f64; 2] = [ang.cos(), ang.sin()]
+    let n: [f64; 2] = [-t[1], t[0]]
+    let p0: [f64; 2] = [
+        center[0] - (0.5 * true_sep + 1.35) * n[0] + 0.4 * t[0],
+        center[1] - (0.5 * true_sep + 1.35) * n[1] + 0.4 * t[1],
+    ]
+    let p1: [f64; 2] = [
+        center[0] + (0.5 * true_sep - 1.15) * n[0] - 0.3 * t[0],
+        center[1] + (0.5 * true_sep - 1.15) * n[1] - 0.3 * t[1],
+    ]
+    assert pair_is(img, p0, p1, 200.0, 4.5, .Same, RAIL_FIT)
+    let q = EdgePairQuery.from_centerline(
+        [center[0] - 95.0 * t[0], center[1] - 95.0 * t[1]],
+        [center[0] + 95.0 * t[0], center[1] + 95.0 * t[1]],
+        0.5 * true_sep,
+        4.5,
+        180,
+        .Auto,
+    )
+    assert query_is(img, q, RAIL_AUTO)
+}
+
+test "opposite polarity bright bar matches rust" {
+    let true_w = 18.6
+    let center: [f64; 2] = [170.0, 160.0]
+    let img = render_rotated(340, 320, center, -37.0, true_w, .None, 210.0, 5.0, 108)
+    assert hash(img) == BRIGHT_HASH_VALUE
+    let ang = radians(-37.0)
+    let n: [f64; 2] = [-ang.sin(), ang.cos()]
+    let p0: [f64; 2] = [center[0] - (0.5 * true_w - 1.4) * n[0], center[1] - (0.5 * true_w - 1.4) * n[1]]
+    let p1: [f64; 2] = [center[0] + (0.5 * true_w + 1.2) * n[0], center[1] + (0.5 * true_w + 1.2) * n[1]]
+    assert pair_is(img, p0, p1, 180.0, 5.0, .Auto, BRIGHT_FIT)
+}
+
+priv fn solved(r: Result<CylinderLimbFit, sight.Error>, want: str) -> bool {
+    match r {
+        .Ok(fit) => same(fit, want),
+        .Err(e) => message(e) == want,
+    }
+}
+
+priv fn pair_solution(fit: EdgePairFit, f: f64, pp: Option<[f64; 2]>, c: CylinderConstraint, want: str) -> bool {
+    try { same(solve_vertical_cylinder_from_edge_pair(fit, f, pp, c)?, want) } catch { e => message(e) == want }
+}
+
+priv fn camera_solution(fit: EdgePairFit, cam: sight.geom.Camera, axis: [f64; 3], want: str) -> bool {
+    try { same(solve_vertical_cylinder_from_camera(fit, cam, axis)?, want) } catch { e => message(e) == want }
+}
+
+priv fn limb_solution(obs: CylinderLimbObservation, f: f64, pp: Option<[f64; 2]>, c: CylinderConstraint, want: str) -> bool {
+    try { same(solve_vertical_cylinder_limbs(obs, f, pp, c)?, want) } catch { e => message(e) == want }
+}
+
+test "telephoto cylinder matches rust" {
+    let range = 4900.0
+    let cam = sight.geom.Camera.look_at([0.0, 0.0, 35.0], [0.0, range, 35.0], 12000.0, 120.0, 160.0)
+    let tank = Tank { cam, axis: [0.0, range], radius: 4.5, z_max: 70.0 }
+    let img = render_cylinder(240, 320, tank, 4.0, 701)
+    assert hash(img) == TELE_HASH_VALUE
+    let (tl, tr) = limb_points(tank, 64.0)
+    let (bl, br) = limb_points(tank, 6.0)
+    let ml: [f64; 2] = [0.5 * (tl[0] + bl[0]) - 1.3, 0.5 * (tl[1] + bl[1])]
+    let mr: [f64; 2] = [0.5 * (tr[0] + br[0]) + 1.1, 0.5 * (tr[1] + br[1])]
+    let along = (bl[1] - tl[1]).abs() * 0.9
+    let ep = edge_pair_from_bar(img, ml, mr, along, 4.5, .Opposite)?
+    assert same(ep, TELE_FIT)
+    let known = known_range(range)
+    let pp: Option<[f64; 2]> = .Some([120.0, 160.0])
+    assert pair_solution(ep, 12000.0, pp, known, TELE_SOL)
+    assert pair_solution(ep, 12000.0, .None, known, TELE_MID)
+    assert camera_solution(ep, cam, [0.0, range, 35.0], TELE_CAM)
+    assert pair_solution(ep, 1.0, .None, known, ERR_F)
+    assert pair_solution(ep, 12000.0, .None, known_range(0.0), ERR_RANGE)
+    assert pair_solution(ep, 12000.0, .None, .KnownDiameter { diameter_m: -1.0, diameter_sigma_m: 0.0 }, ERR_DIAM)
+    assert camera_solution(ep, cam, [0.0, 0.0, 3.0], ERR_AXIS)
+    let flat = ep
+    flat.edge_b = flat.edge_a
+    assert pair_solution(flat, 12000.0, .None, known, ERR_PAIR)
+    assert camera_solution(flat, cam, [0.0, range, 35.0], ERR_RAYS)
+}
+
+test "wide angle tank matches rust" {
+    let range = 30.0
+    let cam = sight.geom.Camera.look_at([0.0, 0.0, 7.5], [0.0, range, 7.5], 600.0, 320.0, 240.0)
+    let tank = Tank { cam, axis: [0.0, range], radius: 4.5, z_max: 15.0 }
+    let img = render_cylinder(640, 480, tank, 4.0, 808)
+    assert hash(img) == TANK_HASH_VALUE
+    let c = corners(tank, 13.5, 1.5, [-1.4, 1.2, 1.1, -1.5])
+    let obs = measure_cylinder_limbs(img, c[0], c[1], c[2], c[3], 5.0)?
+    assert same(obs, TANK_OBS)
+    let known = known_range(range)
+    let pp: Option<[f64; 2]> = .Some([320.0, 240.0])
+    assert limb_solution(obs, 600.0, pp, known, TANK_SOL)
+    let axis: [f64; 2] = [5.5, (range * range - 5.5 * 5.5).sqrt()]
+    let off = Tank { cam, axis, radius: 4.5, z_max: 15.0 }
+    let img2 = render_cylinder(640, 480, off, 3.0, 809)
+    assert hash(img2) == OFF_HASH_VALUE
+    let d = corners(off, 13.5, 1.5, [0.0, 0.0, 0.0, 0.0])
+    let obs2 = measure_cylinder_limbs(img2, d[0], d[1], d[2], d[3], 4.5)?
+    assert same(obs2, OFF_OBS)
+    assert limb_solution(obs2, 600.0, pp, known, OFF_SOL)
+    let from_cam = solve_vertical_cylinder_limbs_from_camera(obs2, cam, [axis[0], axis[1], 7.5])?
+    assert same(from_cam, OFF_CAM)
+}
+
+test "tilted camera taper matches rust" {
+    let range = 40.0
+    let look_z = 2.0 + range * radians(18.0).tan()
+    let cam = sight.geom.Camera.look_at([0.0, 0.0, 2.0], [0.0, range, look_z], 800.0, 320.0, 320.0)
+    let tank = Tank { cam, axis: [0.0, range], radius: 4.5, z_max: 34.0 }
+    let img = render_cylinder(640, 640, tank, 4.0, 912)
+    assert hash(img) == TILT_HASH_VALUE
+    let c = corners(tank, 29.0, 3.0, [1.2, -1.3, -1.1, 1.4])
+    let obs = measure_cylinder_limbs(img, c[0], c[1], c[2], c[3], 5.0)?
+    assert same(obs, TILT_OBS)
+    let known = CylinderConstraint.KnownDiameter { diameter_m: 9.0, diameter_sigma_m: 0.02 }
+    let pp: Option<[f64; 2]> = .Some([320.0, 320.0])
+    assert limb_solution(obs, 800.0, pp, known, TILT_SOL)
+    let restored: CylinderLimbObservation = sight.json.from_str(sight.json.to_string(obs)?)?
+    assert limb_solution(restored, 800.0, pp, known, TILT_SOL)
+    let bad = obs
+    bad.right_edge = bad.left_edge
+    assert limb_solution(bad, 800.0, .None, known, ERR_LIMBS)
+}
+
+priv fn decoded(from: str, to: str) -> str {
+    let text = if from.is_empty() { GOOD.clone() } else { std.text.replace(GOOD, from, to) }
+    try {
+        let fit: EdgePairFit = sight.json.from_str(text)?
+        sight.json.to_string(fit)?
+    } catch { e => message(e) }
+}
+
+const GOOD: str = "{\"separationPx\":1,\"sigmaPx\":2,\"angleRad\":0,\"normal\":[0,1],\"edgeA\":[[0,0],[1,0]],\"edgeB\":[[0,1],[1,1]],\"midpoint\":[0,0],\"contrastA\":1,\"contrastB\":1,\"inliersA\":3,\"inliersB\":4,\"rmsPx\":0,\"polarity\":\"same\"}"
+
+test "edge pair fits decode as in rust" {
+    assert decoded("", "") == DEC_OK
+    assert decoded("{\"separationPx\"", "{\"zz\":1,\"separationPx\"") == DEC_EXTRA
+    assert decoded("\"sigmaPx\":2,", "") == DEC_MISSING
+    assert decoded("\"sigmaPx\":2", "\"sigmaPx\":\"2\"") == DEC_TYPE
+    assert decoded("\"inliersA\":3", "\"inliersA\":-3") == DEC_COUNT
+    assert decoded("\"normal\":[0,1]", "\"normal\":[0]") == DEC_LEN
+    assert decoded("\"same\"", "\"both\"") == DEC_POL
+}

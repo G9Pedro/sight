@@ -1,0 +1,255 @@
+/// Parallel, constant-width fit in the oriented corridor.
+namespace sight.edge_pair
+
+/// The scanned peaks of both seed segments and the signs being tried.
+pub struct Sides {
+    peaks_a: Vec<Peak>,
+    peaks_b: Vec<Peak>,
+    signs: [i64; 2],
+    samples: u64,
+    /// Transects that stayed in the image on both sides.
+    valid: u64,
+}
+
+@derive(Copy)
+priv struct Proposal { normal: [f64; 2], offsets: [f64; 2], score: f64 }
+
+priv fn of_sign(peaks: [Peak], sign: i64) -> Vec<Peak> {
+    let out: Vec<Peak> = []
+    for p in peaks { if p.sign == sign { out.push(p) } }
+    out
+}
+
+/// The best offset of one line with normal `n`, seeded by the median and four candidates.
+priv fn best_offset(cands: [Peak], o: [f64; 2], n: [f64; 2], samples: u64) -> (f64, f64) {
+    let offsets: Vec<f64> = []
+    for p in cands { offsets.push(line_offset(p, o, n)) }
+    let first = median(mut offsets)
+    let tries: Vec<f64> = []
+    tries.push(first)
+    let len = cands.len()
+    if len >= 4 {
+        let steps: [u64; 4] = [0, len / 4, len / 2, (3 * len) / 4]
+        for step in steps { tries.push(line_offset(cands[step], o, n)) }
+    }
+    let at = first
+    let best: f64 = 0.0
+    for d in tries {
+        let s = line_support(cands, o, n, d, samples)
+        if s > best {
+            best = s
+            at = d
+        }
+    }
+    (at, best)
+}
+
+priv fn propose(ca: [Peak], cb: [Peak], o: [f64; 2], n: [f64; 2], samples: u64, mut best: Option<Proposal>) {
+    let (da, score_a) = best_offset(ca, o, n, samples)
+    let (db, score_b) = best_offset(cb, o, n, samples)
+    if db <= da + 1.0 { return }
+    let score = (score_a * score_b).sqrt()
+    let better = match best { .Some(b) => score > b.score, .None => true }
+    if better { best = .Some(Proposal { normal: n, offsets: [da, db], score }) }
+}
+
+/// The seed direction and 48 sampled ones.
+priv fn search(ca: [Peak], cb: [Peak], signs: [i64; 2], c: Corridor, samples: u64) -> Option<Proposal> {
+    let negative: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let sa: u64 = if signs[0] > 0 { 1 } else { negative }
+    let sb: u64 = if signs[1] > 0 { 1 } else { negative }
+    let rng = sight.geom.Rng.new(0xE09E_9A18 ^ sa.wrapping_mul(31) ^ sb.wrapping_mul(131))
+    let best: Option<Proposal> = .None
+    propose(ca, cb, c.origin, c.normal, samples, mut best)
+    for iter in 0..48u64 {
+        let src: [Peak] = if iter % 2 == 0 { ca } else { cb }
+        let i = random_index(mut rng, src.len())
+        let j = random_index(mut rng, src.len())
+        if sampled_normal(src[i], src[j], c.normal, c.length * 0.2) is .Some(n) {
+            propose(ca, cb, c.origin, n, samples, mut best)
+        }
+    }
+    best
+}
+
+/// Both lines after reweighting: the shared normal, their offsets and the last weights.
+priv struct Refined { n: [f64; 2], da: f64, db: f64, a: Vec<Peak>, b: Vec<Peak>, wa: Vec<f64>, wb: Vec<f64> }
+
+priv fn refine(side: Sides, o: [f64; 2], start: Proposal, min_inliers: u64) -> Option<Refined> {
+    let n = start.normal
+    let da = start.offsets[0]
+    let db = start.offsets[1]
+    let (sa, sb) = (side.signs[0], side.signs[1])
+    let a = associate_per_transect(side.peaks_a, sa, n, o, da, 2.2, side.samples)
+    let b = associate_per_transect(side.peaks_b, sb, n, o, db, 2.2, side.samples)
+    if a.len() < min_inliers || b.len() < min_inliers { return .None }
+    let ca = contrasts(a)
+    let cb = contrasts(b)
+    let med_a = std.f64.max(median(mut ca), 1.0)
+    let med_b = std.f64.max(median(mut cb), 1.0)
+    let wa: Vec<f64> = []
+    let wb: Vec<f64> = []
+    for round in 0..14u64 {
+        if round == 4 {
+            a = associate_per_transect(side.peaks_a, sa, n, o, da, 1.8, side.samples)
+            b = associate_per_transect(side.peaks_b, sb, n, o, db, 1.8, side.samples)
+            if a.len() < min_inliers || b.len() < min_inliers { return .None }
+        }
+        let residuals: Vec<f64> = Vec.with_capacity(a.len() + b.len())
+        for p in a { residuals.push((line_offset(p, o, n) - da).abs()) }
+        for p in b { residuals.push((line_offset(p, o, n) - db).abs()) }
+        let loss = Loss.from_residuals(mut residuals, round)
+        wa = loss.weights(a, o, n, da, med_a)
+        wb = loss.weights(b, o, n, db, med_b)
+        let sum_a = total(wa)
+        let sum_b = total(wb)
+        if !(sum_a > 1e-9 && sum_b > 1e-9) { return .None }
+        let mua = centroid(a, wa, o, sum_a)
+        let mub = centroid(b, wb, o, sum_b)
+        let c: [f64; 3] = [0.0; 3]
+        add_scatter(mut c, a, wa, o, mua)
+        add_scatter(mut c, b, wb, o, mub)
+        n = principal_normal(c, n)
+        da = n[0] * mua[0] + n[1] * mua[1]
+        db = n[0] * mub[0] + n[1] * mub[1]
+    }
+    .Some(Refined { n, da, db, a: move a, b: move b, wa: move wa, wb: move wb })
+}
+
+/// The normal matrix of `(angle, offset a, offset b)` and the residuals behind it.
+priv struct Moments {
+    h: [[f64; 3]; 3]
+    m: [[f64; 3]; 3]
+    rss: f64
+    sum_w: f64
+}
+
+priv fn Moments.add(
+    mut s: Moments,
+    sel: [Peak],
+    w: [f64],
+    o: [f64; 2],
+    t: [f64; 2],
+    n: [f64; 2],
+    d: f64,
+    second: bool,
+    mut residuals: Vec<(u64, f64)>,
+    mut cons: Vec<f64>,
+) {
+    for i in 0..sel.len() {
+        let weight = w[i]
+        if weight <= 1e-6 { continue }
+        let p = sel[i]
+        let dx = p.p[0] - o[0]
+        let dy = p.p[1] - o[1]
+        let u = dx * t[0] + dy * t[1]
+        let r = dx * n[0] + dy * n[1] - d
+        s.rss += weight * r * r
+        s.sum_w += weight
+        residuals.push((p.transect, r))
+        cons.push(p.contrast)
+        let j: [f64; 3] = if second { [u, 0.0, -1.0] } else { [u, -1.0, 0.0] }
+        for a in 0..3u64 {
+            for b in 0..3u64 {
+                s.h[a][b] += weight * j[a] * j[b]
+                s.m[a][b] += weight * weight * j[a] * j[b]
+            }
+        }
+    }
+}
+
+/// The variance of the separation under the sandwich estimator, before the residual scale.
+priv fn separation_variance(s: Moments) -> Option<f64> {
+    let h: Vec<Vec<f64>> = []
+    for a in 0..3u64 {
+        let row: Vec<f64> = []
+        for b in 0..3u64 { row.push(if a == b { s.h[a][b] + 1e-12 } else { s.h[a][b] }) }
+        h.push(move row)
+    }
+    let g: [f64; 3] = [0.0, -1.0, 1.0]
+    let .Some(v) = sight.linalg.solve_small(h, g) else { return .None }
+    let mv: [f64; 3] = [0.0; 3]
+    for a in 0..3u64 { for b in 0..3u64 { mv[a] += s.m[a][b] * v[b] } }
+    .Some(v[0] * mv[0] + v[1] * mv[1] + v[2] * mv[2])
+}
+
+priv fn line_ends(o: [f64; 2], t: [f64; 2], n: [f64; 2], u0: f64, u1: f64, d: f64) -> [[f64; 2]; 2] {
+    [
+        [o[0] + u0 * t[0] + d * n[0], o[1] + u0 * t[1] + d * n[1]],
+        [o[0] + u1 * t[0] + d * n[0], o[1] + u1 * t[1] + d * n[1]],
+    ]
+}
+
+/// Fits two parallel lines for one choice of signs; the second value ranks the choices.
+pub fn fit_parallel(side: Sides, corridor: Corridor, search_px: f64) -> Option<(EdgePairFit, f64)> {
+    let o = corridor.origin
+    let ca = of_sign(side.peaks_a, side.signs[0])
+    let cb = of_sign(side.peaks_b, side.signs[1])
+    let min_inliers = std.num.max(side.valid / 4, 6)
+    if ca.len() < min_inliers || cb.len() < min_inliers { return .None }
+    let .Some(start) = search(ca, cb, side.signs, corridor, side.samples) else { return .None }
+    let .Some(r) = refine(side, o, start, min_inliers) else { return .None }
+    let (n, da, db) = (r.n, r.da, r.db)
+    if db <= da + 1.0 { return .None }
+    let inliers_a = count_supported(r.wa)
+    let inliers_b = count_supported(r.wb)
+    if inliers_a < min_inliers || inliers_b < min_inliers { return .None }
+    let t: [f64; 2] = [-n[1], n[0]]
+    if t[0] * corridor.tangent[0] + t[1] * corridor.tangent[1] < 0.0 { t = [-t[0], -t[1]] }
+
+    let zero: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let s = Moments { h: zero, m: zero, rss: 0.0, sum_w: 0.0 }
+    let res_a: Vec<(u64, f64)> = []
+    let res_b: Vec<(u64, f64)> = []
+    let con_a: Vec<f64> = []
+    let con_b: Vec<f64> = []
+    s.add(r.a, r.wa, o, t, n, da, false, mut res_a, mut con_a)
+    s.add(r.b, r.wb, o, t, n, db, true, mut res_b, mut con_b)
+
+    let n_tot = (inliers_a + inliers_b).to_f64()
+    let weight = std.f64.max(s.sum_w, 1e-12)
+    let rms_px = (s.rss / weight).sqrt()
+    let sigma_r2 = (s.rss / weight) * (n_tot / std.f64.max(n_tot - 3.0, 1.0))
+    let .Some(spread) = separation_variance(s) else { return .None }
+    let var_indep = spread * sigma_r2
+    let du = corridor.length / side.samples.to_f64()
+    let vif = std.f64.max(kernel_vif(du), std.f64.max(empirical_vif(res_a), empirical_vif(res_b)))
+    let sigma_px = (std.f64.max(var_indep, 0.0) * vif + SIGMA_FLOOR_PX * SIGMA_FLOOR_PX).sqrt()
+
+    let c0 = corridor.centerline[0]
+    let c1 = corridor.centerline[1]
+    let u0 = (c0[0] - o[0]) * t[0] + (c0[1] - o[1]) * t[1]
+    let u1 = (c1[0] - o[0]) * t[0] + (c1[1] - o[1]) * t[1]
+    let um = 0.5 * (u0 + u1)
+    let dm = 0.5 * (da + db)
+    let midpoint: [f64; 2] = [o[0] + um * t[0] + dm * n[0], o[1] + um * t[1] + dm * n[1]]
+    let contrast_a = median(mut con_a)
+    let contrast_b = median(mut con_b)
+    let sep = (db - da).abs()
+    let seed_da = corridor.offsets[0]
+    let seed_db = corridor.offsets[1]
+    let scale = std.f64.max(search_px, 1.0)
+    let ea = (da - seed_da).abs() / scale
+    let eb = (db - seed_db).abs() / scale
+    let es = (sep - (seed_db - seed_da).abs()).abs() / scale
+    let cover = std.num.min(inliers_a, inliers_b).to_f64() / std.num.max(side.valid, 1).to_f64()
+    let prox = 1.0 / (1.0 + ea * ea + eb * eb + 0.5 * (es * es))
+    let tight = rms_px / 0.35
+    let quality = (contrast_a * contrast_b).sqrt() * cover / (1.0 + tight * tight) * prox
+    let fit = EdgePairFit {
+        separation_px: sep,
+        sigma_px,
+        angle_rad: t[1].atan2(t[0]),
+        normal: n,
+        edge_a: line_ends(o, t, n, u0, u1, da),
+        edge_b: line_ends(o, t, n, u0, u1, db),
+        midpoint,
+        contrast_a,
+        contrast_b,
+        inliers_a,
+        inliers_b,
+        rms_px,
+        polarity: if side.signs[0] * side.signs[1] < 0 { .Opposite } else { .Same },
+    }
+    .Some((fit, quality))
+}

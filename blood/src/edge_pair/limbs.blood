@@ -1,0 +1,353 @@
+/// Fits an independent image line to each limb so perspective taper is visible.
+namespace sight.edge_pair
+
+@derive(Copy)
+priv struct LimbSegment { p0: [f64; 2], p1: [f64; 2], n0: [f64; 2], corridor_len: f64 }
+
+@derive(Copy)
+priv struct LineProposal { normal: [f64; 2], offset: f64, score: f64 }
+
+@derive(Copy)
+priv struct SingleLineFit {
+    n: [f64; 2],
+    t: [f64; 2],
+    mu: [f64; 2],
+    d: f64,
+    rms_px: f64,
+    contrast: f64,
+    inliers: u64,
+    cov: [f64; 3],
+}
+
+@derive(Copy)
+priv struct LimbPair { left: SingleLineFit, right: SingleLineFit, score: f64, signs: [i64; 2] }
+
+priv fn try_normal(cands: [Peak], o: [f64; 2], n: [f64; 2], samples: u64, mut best: Option<LineProposal>) {
+    let offsets: Vec<f64> = []
+    for p in cands { offsets.push(line_offset(p, o, n)) }
+    let tries: Vec<f64> = []
+    tries.push(median(mut offsets))
+    let len = cands.len()
+    let steps: [u64; 3] = [0, len / 3, (2 * len) / 3]
+    for step in steps { tries.push(line_offset(cands[step], o, n)) }
+    for d in tries {
+        let score = line_support(cands, o, n, d, samples)
+        let better = match best { .Some(b) => score > b.score, .None => true }
+        if better { best = .Some(LineProposal { normal: n, offset: d, score }) }
+    }
+}
+
+/// The seed direction and 40 sampled ones.
+priv fn search_line(cands: [Peak], sign: i64, o: [f64; 2], seg: LimbSegment, samples: u64) -> Option<LineProposal> {
+    let s: u64 = if sign > 0 { 1 } else { 0xFFFF_FFFF_FFFF_FFFF }
+    let rng = sight.geom.Rng.new(0x51A6_1E17 ^ s.wrapping_mul(73))
+    let best: Option<LineProposal> = .None
+    try_normal(cands, o, seg.n0, samples, mut best)
+    for _ in 0..40 {
+        let i = random_index(mut rng, cands.len())
+        let j = random_index(mut rng, cands.len())
+        if sampled_normal(cands[i], cands[j], seg.n0, seg.corridor_len * 0.2) is .Some(n) {
+            try_normal(cands, o, n, samples, mut best)
+        }
+    }
+    best
+}
+
+/// Iteratively reweighted total least squares on the peaks of one sign.
+priv fn fit_single_edge(peaks: [Peak], sign: i64, seg: LimbSegment, samples: u64, valid: u64) -> Option<SingleLineFit> {
+    let cands: Vec<Peak> = []
+    for p in peaks { if p.sign == sign { cands.push(p) } }
+    let min_inliers = std.num.max(valid / 4, 6)
+    if cands.len() < min_inliers { return .None }
+    let o: [f64; 2] = [0.5 * (seg.p0[0] + seg.p1[0]), 0.5 * (seg.p0[1] + seg.p1[1])]
+    let ax = seg.p1[0] - seg.p0[0]
+    let ay = seg.p1[1] - seg.p0[1]
+    let al = std.f64.max(ax.hypot(ay), 1e-9)
+    let t0: [f64; 2] = [ax / al, ay / al]
+    let .Some(start) = search_line(cands, sign, o, seg, samples) else { return .None }
+    let n = start.normal
+    let d = start.offset
+    let sel = associate_per_transect(peaks, sign, n, o, d, 2.2, samples)
+    if sel.len() < min_inliers { return .None }
+    let cv = contrasts(sel)
+    let med = std.f64.max(median(mut cv), 1.0)
+    let wt: Vec<f64> = []
+    let mu_rel: [f64; 2] = [0.0, 0.0]
+    for round in 0..14u64 {
+        if round == 4 {
+            sel = associate_per_transect(peaks, sign, n, o, d, 1.8, samples)
+            if sel.len() < min_inliers { return .None }
+        }
+        let residuals: Vec<f64> = Vec.with_capacity(sel.len())
+        for p in sel { residuals.push((line_offset(p, o, n) - d).abs()) }
+        wt = Loss.from_residuals(mut residuals, round).weights(sel, o, n, d, med)
+        let sw = total(wt)
+        if sw.is_nan() || sw <= 1e-9 { return .None }
+        mu_rel = centroid(sel, wt, o, sw)
+        let c: [f64; 3] = [0.0; 3]
+        add_scatter(mut c, sel, wt, o, mu_rel)
+        n = principal_normal(c, n)
+        d = n[0] * mu_rel[0] + n[1] * mu_rel[1]
+    }
+
+    let inliers = count_supported(wt)
+    if inliers < min_inliers { return .None }
+    let mu: [f64; 2] = [o[0] + mu_rel[0], o[1] + mu_rel[1]]
+    let t: [f64; 2] = [-n[1], n[0]]
+    if t[0] * t0[0] + t[1] * t0[1] < 0.0 { t = [-t[0], -t[1]] }
+    line_statistics(sel, wt, n, t, mu, inliers, seg.corridor_len, samples)
+}
+
+/// The residual scatter of a fitted line and the covariance of its offset and angle.
+priv fn line_statistics(
+    sel: [Peak],
+    wt: [f64],
+    n: [f64; 2],
+    t: [f64; 2],
+    mu: [f64; 2],
+    inliers: u64,
+    corridor_len: f64,
+    samples: u64,
+) -> Option<SingleLineFit> {
+    let h00: f64 = 0.0
+    let h11: f64 = 0.0
+    let m00: f64 = 0.0
+    let m01: f64 = 0.0
+    let m11: f64 = 0.0
+    let rss: f64 = 0.0
+    let residuals: Vec<(u64, f64)> = []
+    let cons: Vec<f64> = []
+    for i in 0..sel.len() {
+        let w = wt[i]
+        if w <= 1e-6 { continue }
+        let p = sel[i]
+        let dx = p.p[0] - mu[0]
+        let dy = p.p[1] - mu[1]
+        let u = dx * t[0] + dy * t[1]
+        let r = dx * n[0] + dy * n[1]
+        rss += w * r * r
+        h00 += w
+        h11 += w * u * u
+        m00 += w * w
+        m01 += -w * w * u
+        m11 += w * w * u * u
+        residuals.push((p.transect, r))
+        cons.push(p.contrast)
+    }
+    if !(h00 > 1e-9 && h11 > 1e-6) { return .None }
+    let rms_px = (rss / h00).sqrt()
+    let sigma_r2 = (rss / h00) * (inliers.to_f64() / std.f64.max(inliers.to_f64() - 2.0, 1.0))
+    let du = corridor_len / samples.to_f64()
+    let vif = std.f64.max(kernel_vif(du), empirical_vif(residuals))
+    let scale = sigma_r2 * vif
+    let var_d = (m00 / (h00 * h00)) * scale + SIGMA_FLOOR_PX * SIGMA_FLOOR_PX
+    let cov_da = (m01 / (h00 * h11)) * scale
+    let ang_floor = SIGMA_FLOOR_PX / std.f64.max(corridor_len, 1.0)
+    let var_a = (m11 / (h11 * h11)) * scale + ang_floor * ang_floor
+    .Some(SingleLineFit {
+        n,
+        t,
+        mu,
+        d: n[0] * mu[0] + n[1] * mu[1],
+        rms_px,
+        contrast: median(mut cons),
+        inliers,
+        cov: [var_d, cov_da, var_a],
+    })
+}
+
+/// Where the line `n . p = d` crosses the row through `origin` along `dir`.
+priv fn cross_row(line: SingleLineFit, origin: [f64; 2], dir: [f64; 2]) -> Option<[f64; 2]> {
+    let denom = line.n[0] * dir[0] + line.n[1] * dir[1]
+    if denom.abs() < 1e-6 { return .None }
+    let s = (line.d - (line.n[0] * origin[0] + line.n[1] * origin[1])) / denom
+    .Some([origin[0] + s * dir[0], origin[1] + s * dir[1]])
+}
+
+priv fn limb_normal(p0: [f64; 2], p1: [f64; 2], right: [f64; 2]) -> [f64; 2] {
+    let dx = p1[0] - p0[0]
+    let dy = p1[1] - p0[1]
+    let l = std.f64.max(dx.hypot(dy), 1e-9)
+    let n: [f64; 2] = [-dy / l, dx / l]
+    if n[0] * right[0] + n[1] * right[1] < 0.0 { [-n[0], -n[1]] } else { n }
+}
+
+/// The frame of the two picked limbs: the middle row and the axis it is measured across.
+@derive(Copy)
+priv struct Frame { top: [f64; 2], mid: [f64; 2], bottom: [f64; 2], right: [f64; 2], axis_len: f64 }
+
+priv fn best_pair(left: [Peak], right: [Peak], segs: [LimbSegment; 2], frame: Frame, samples: u64, valid: u64) -> Option<LimbPair> {
+    let best: Option<LimbPair> = .None
+    for signs in sign_pairs(.Auto) {
+        let .Some(fl) = fit_single_edge(left, signs[0], segs[0], samples, valid) else { continue }
+        let .Some(fr) = fit_single_edge(right, signs[1], segs[1], samples, valid) else { continue }
+        let .Some(ml) = cross_row(fl, frame.mid, frame.right) else { continue }
+        let .Some(mr) = cross_row(fr, frame.mid, frame.right) else { continue }
+        let width = (mr[0] - ml[0]) * frame.right[0] + (mr[1] - ml[1]) * frame.right[1]
+        if width < 2.0 { continue }
+        let rms = (0.5 * (fl.rms_px * fl.rms_px + fr.rms_px * fr.rms_px)).sqrt()
+        let cover = std.num.min(fl.inliers, fr.inliers).to_f64() / std.num.max(valid, 1).to_f64()
+        let bonus: f64 = if signs[0] * signs[1] < 0 { 1.05 } else { 1.0 }
+        let tight = rms / 0.35
+        let score = (fl.contrast * fr.contrast).sqrt() * cover / (1.0 + tight * tight) * bonus
+        let better = match best { .Some(b) => score > b.score, .None => true }
+        if better { best = .Some(LimbPair { left: fl, right: fr, score, signs }) }
+    }
+    best
+}
+
+/// Rescans around both fitted lines; keeps the first fit unless both sides succeed again.
+priv fn refit_pair(img: sight.image.Img, pair: LimbPair, frame: Frame, search: f64, samples: u64) -> Option<LimbPair> {
+    let (fl, fr) = (pair.left, pair.right)
+    let .Some(tl) = cross_row(fl, frame.top, frame.right) else { return .None }
+    let .Some(bl) = cross_row(fl, frame.bottom, frame.right) else { return .None }
+    let .Some(tr) = cross_row(fr, frame.top, frame.right) else { return .None }
+    let .Some(br) = cross_row(fr, frame.bottom, frame.right) else { return .None }
+    let (left, valid_l) = scan_edge_peaks(img, tl, bl, fl.n, search, samples)
+    let (right, valid_r) = scan_edge_peaks(img, tr, br, fr.n, search, samples)
+    let valid = std.num.min(valid_l, valid_r)
+    if valid < 8 { return .None }
+    let len = frame.axis_len
+    let seg_l = LimbSegment { p0: tl, p1: bl, n0: fl.n, corridor_len: len }
+    let seg_r = LimbSegment { p0: tr, p1: br, n0: fr.n, corridor_len: len }
+    let .Some(left_fit) = fit_single_edge(left, pair.signs[0], seg_l, samples, valid) else { return .None }
+    let .Some(right_fit) = fit_single_edge(right, pair.signs[1], seg_r, samples, valid) else { return .None }
+    .Some(LimbPair { left: left_fit, right: right_fit, score: pair.score, signs: pair.signs })
+}
+
+priv fn crossing(line: SingleLineFit, row: [f64; 2], frame: Frame, what: str) -> [f64; 2] fails { sight.Error } {
+    match cross_row(line, row, frame.right) {
+        .Some(p) => p,
+        .None => fail sight.invalid(what),
+    }
+}
+
+/// Measures the two limbs of a roughly vertical cylinder seeded by its four corners.
+pub fn measure_cylinder_limbs(
+    img: sight.image.Img,
+    top_left: [f64; 2],
+    top_right: [f64; 2],
+    bot_left: [f64; 2],
+    bot_right: [f64; 2],
+    search_px: f64,
+) -> CylinderLimbObservation fails { sight.Error } {
+    if !(search_px > 0.5 && search_px.is_finite()) { fail sight.invalid("search_px must be a finite value > 0.5") }
+    let top: [f64; 2] = [0.5 * (top_left[0] + top_right[0]), 0.5 * (top_left[1] + top_right[1])]
+    let bottom: [f64; 2] = [0.5 * (bot_left[0] + bot_right[0]), 0.5 * (bot_left[1] + bot_right[1])]
+    let ax = bottom[0] - top[0]
+    let ay = bottom[1] - top[1]
+    let axis_len = ax.hypot(ay)
+    if axis_len.is_nan() || axis_len < 8.0 { fail sight.invalid("cylinder limb corridor must be at least 8 px tall") }
+    let down: [f64; 2] = [ax / axis_len, ay / axis_len]
+    let right: [f64; 2] = [-down[1], down[0]]
+    let seed: [f64; 2] = [
+        0.5 * (top_right[0] + bot_right[0]) - 0.5 * (top_left[0] + bot_left[0]),
+        0.5 * (top_right[1] + bot_right[1]) - 0.5 * (top_left[1] + bot_left[1]),
+    ]
+    if seed[0] * right[0] + seed[1] * right[1] < 0.0 { right = [-right[0], -right[1]] }
+    let samples = std.num.clamp(axis_len.round().to_u64(), 64, 256)
+    let mid: [f64; 2] = [0.5 * (top[0] + bottom[0]), 0.5 * (top[1] + bottom[1])]
+    let frame = Frame { top, mid, bottom, right, axis_len }
+
+    let nl = limb_normal(top_left, bot_left, right)
+    let nr = limb_normal(top_right, bot_right, right)
+    let (peaks_l, valid_l) = scan_edge_peaks(img, top_left, bot_left, nl, search_px, samples)
+    let (peaks_r, valid_r) = scan_edge_peaks(img, top_right, bot_right, nr, search_px, samples)
+    let valid = std.num.min(valid_l, valid_r)
+    if valid < 8 { fail sight.invalid("insufficient in-bounds transects along cylinder limbs") }
+    let segs: [LimbSegment; 2] = [
+        LimbSegment { p0: top_left, p1: bot_left, n0: nl, corridor_len: axis_len },
+        LimbSegment { p0: top_right, p1: bot_right, n0: nr, corridor_len: axis_len },
+    ]
+    let .Some(pair) = best_pair(peaks_l, peaks_r, segs, frame, samples, valid) else {
+        fail sight.invalid("could not fit left and right cylinder limb edges")
+    }
+    let search = std.f64.min(std.f64.clamp(search_px * 0.5, 2.0, 4.0), search_px)
+    if refit_pair(img, pair, frame, search, samples) is .Some(better) { pair = better }
+    observe(img, pair, frame, down, search, samples)?
+}
+
+/// Turns the two fitted lines into widths, their uncertainty and a matching parallel fit.
+priv fn observe(
+    img: sight.image.Img,
+    pair: LimbPair,
+    frame: Frame,
+    down: [f64; 2],
+    search: f64,
+    samples: u64,
+) -> CylinderLimbObservation fails { sight.Error } {
+    let (fl, fr) = (pair.left, pair.right)
+    let right = frame.right
+    let tl = crossing(fl, frame.top, frame, "left limb degenerate at top")?
+    let bl = crossing(fl, frame.bottom, frame, "left limb degenerate at bottom")?
+    let tr = crossing(fr, frame.top, frame, "right limb degenerate at top")?
+    let br = crossing(fr, frame.bottom, frame, "right limb degenerate at bottom")?
+    let ml = crossing(fl, frame.mid, frame, "left limb degenerate at mid")?
+    let mr = crossing(fr, frame.mid, frame, "right limb degenerate at mid")?
+
+    let top_width = (tr[0] - tl[0]) * right[0] + (tr[1] - tl[1]) * right[1]
+    let mid_width = (mr[0] - ml[0]) * right[0] + (mr[1] - ml[1]) * right[1]
+    let bot_width = (br[0] - bl[0]) * right[0] + (br[1] - bl[1]) * right[1]
+    if !(top_width > 1.0 && mid_width > 1.0 && bot_width > 1.0) { fail sight.invalid("fitted cylinder limbs crossed or collapsed") }
+    let .Some(floor) = edge_support_sigma(img, [tl, bl], [tr, br], right, pair.signs) else {
+        fail sight.invalid("insufficient shared support for cylinder limbs")
+    }
+    let midpoint: [f64; 2] = [0.5 * (ml[0] + mr[0]), 0.5 * (ml[1] + mr[1])]
+    let sec_l = std.f64.max((fl.n[0] * right[0] + fl.n[1] * right[1]).abs(), 0.2)
+    let sec_r = std.f64.max((fr.n[0] * right[0] + fr.n[1] * right[1]).abs(), 0.2)
+    let u_ml = (ml[0] - fl.mu[0]) * fl.t[0] + (ml[1] - fl.mu[1]) * fl.t[1]
+    let u_mr = (mr[0] - fr.mu[0]) * fr.t[0] + (mr[1] - fr.mu[1]) * fr.t[1]
+    let var_l = quad_cov2([1.0, -u_ml], fl.cov) / (sec_l * sec_l)
+    let var_r = quad_cov2([1.0, -u_mr], fr.cov) / (sec_r * sec_r)
+    let sigma_px = std.f64.max((std.f64.max(var_l, 0.0) + std.f64.max(var_r, 0.0)).sqrt(), floor)
+    let (l2, r2) = (sec_l * sec_l, sec_r * sec_r)
+    let taper_sigma = std.f64.max((fl.cov[2] / (l2 * l2)) + (fr.cov[2] / (r2 * r2)), 0.0).sqrt()
+
+    let polarity: EdgePolarity = if pair.signs[0] * pair.signs[1] < 0 { .Opposite } else { .Same }
+    let query = EdgePairQuery.from_segments(tl, bl, tr, br, search, samples, polarity)
+    let fallback = EdgePairFit {
+        separation_px: mid_width,
+        sigma_px,
+        angle_rad: down[1].atan2(down[0]),
+        normal: right,
+        edge_a: [tl, bl],
+        edge_b: [tr, br],
+        midpoint,
+        contrast_a: fl.contrast,
+        contrast_b: fr.contrast,
+        inliers_a: fl.inliers,
+        inliers_b: fr.inliers,
+        rms_px: (0.5 * (fl.rms_px * fl.rms_px + fr.rms_px * fr.rms_px)).sqrt(),
+        polarity,
+    }
+    let parallel_fit = try { fit_edge_pair(img, query)? } catch { _ => fallback }
+    let rms_px = ((fl.inliers.to_f64() * fl.rms_px * fl.rms_px + fr.inliers.to_f64() * fr.rms_px * fr.rms_px)
+        / std.num.max(fl.inliers + fr.inliers, 1).to_f64())
+        .sqrt()
+
+    CylinderLimbObservation {
+        left_edge: [tl, bl],
+        right_edge: [tr, br],
+        top_width_px: top_width,
+        mid_width_px: mid_width,
+        bot_width_px: bot_width,
+        sigma_px,
+        taper_px_per_px: (bot_width - top_width) / frame.axis_len,
+        taper_sigma,
+        axis_length_px: frame.axis_len,
+        midpoint,
+        contrast_left: fl.contrast,
+        contrast_right: fr.contrast,
+        inliers_left: fl.inliers,
+        inliers_right: fr.inliers,
+        rms_px,
+        polarity,
+        parallel_fit,
+        cov_left: fl.cov,
+        cov_right: fr.cov,
+        mu_left: fl.mu,
+        mu_right: fr.mu,
+        n_left: fl.n,
+        n_right: fr.n,
+    }
+}

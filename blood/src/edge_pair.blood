@@ -1,0 +1,312 @@
+/// Subpixel parallel-edge and tapered cylinder measurements.
+namespace sight.edge_pair
+
+pub const GAUSS_SIGMA: f64 = 0.85
+pub const GAUSS_RAD: i64 = 3
+pub const SIGMA_FLOOR_PX: f64 = 0.008
+
+/// Whether the two edges brighten in opposite directions along the normal.
+@derive(Copy, Eq, sight.json.Encode, sight.json.Decode)
+pub enum EdgePolarity { Opposite, Same, Auto }
+
+pub fn EdgePolarity.parse(s: str) -> EdgePolarity fails { sight.Error } {
+    let text = std.text.ascii_lower_str(s.trim())
+    if text == "opposite" || text == "opp" || text == "bar" || text == "cylinder" { return .Opposite }
+    if text == "same" || text == "rail" || text == "stripe" { return .Same }
+    if text == "auto" { return .Auto }
+    fail sight.invalid("unknown edge polarity \"$s\": use opposite, same, or auto")
+}
+
+pub fn EdgePolarity.as_str(p: EdgePolarity) -> str {
+    match p {
+        .Opposite => "opposite",
+        .Same => "same",
+        .Auto => "auto",
+    }
+}
+
+/// Seed segments for the two edges. `samples` of zero picks a count from the corridor length.
+@derive(Copy)
+pub struct EdgePairQuery {
+    a0: [f64; 2],
+    a1: [f64; 2],
+    b0: [f64; 2],
+    b1: [f64; 2],
+    search_px: f64,
+    samples: u64,
+    polarity: EdgePolarity,
+}
+
+pub fn EdgePairQuery.from_segments(
+    a0: [f64; 2],
+    a1: [f64; 2],
+    b0: [f64; 2],
+    b1: [f64; 2],
+    search_px: f64,
+    samples: u64,
+    polarity: EdgePolarity,
+) -> EdgePairQuery {
+    EdgePairQuery { a0, a1, b0, b1, search_px, samples, polarity }
+}
+
+pub fn EdgePairQuery.from_centerline(
+    c0: [f64; 2],
+    c1: [f64; 2],
+    half_width_px: f64,
+    search_px: f64,
+    samples: u64,
+    polarity: EdgePolarity,
+) -> EdgePairQuery {
+    let dx = c1[0] - c0[0]
+    let dy = c1[1] - c0[1]
+    let len = std.f64.max(dx.hypot(dy), 1e-9)
+    let nx = -dy / len
+    let ny = dx / len
+    let hw = half_width_px.abs()
+    EdgePairQuery {
+        a0: [c0[0] - hw * nx, c0[1] - hw * ny],
+        a1: [c1[0] - hw * nx, c1[1] - hw * ny],
+        b0: [c0[0] + hw * nx, c0[1] + hw * ny],
+        b1: [c1[0] + hw * nx, c1[1] + hw * ny],
+        search_px,
+        samples,
+        polarity,
+    }
+}
+
+/// Segments of length `along_px` across the axis at each of two opposing picks.
+pub fn EdgePairQuery.from_bar(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    along_px: f64,
+    search_px: f64,
+    samples: u64,
+    polarity: EdgePolarity,
+) -> EdgePairQuery {
+    let dx = p1[0] - p0[0]
+    let dy = p1[1] - p0[1]
+    let len = std.f64.max(dx.hypot(dy), 1e-9)
+    let nx = dx / len
+    let ny = dy / len
+    let tx = -ny
+    let ty = nx
+    let half = 0.5 * along_px.abs()
+    EdgePairQuery {
+        a0: [p0[0] - half * tx, p0[1] - half * ty],
+        a1: [p0[0] + half * tx, p0[1] + half * ty],
+        b0: [p1[0] - half * tx, p1[1] - half * ty],
+        b1: [p1[0] + half * tx, p1[1] + half * ty],
+        search_px,
+        samples,
+        polarity,
+    }
+}
+
+@derive(Copy, sight.json.Encode, sight.json.Decode)
+pub struct EdgePairFit {
+    @sight.json.Encode(key: "separationPx") separation_px: f64,
+    @sight.json.Encode(key: "sigmaPx") sigma_px: f64,
+    @sight.json.Encode(key: "angleRad") angle_rad: f64,
+    normal: [f64; 2],
+    @sight.json.Encode(key: "edgeA") edge_a: [[f64; 2]; 2],
+    @sight.json.Encode(key: "edgeB") edge_b: [[f64; 2]; 2],
+    midpoint: [f64; 2],
+    @sight.json.Encode(key: "contrastA") contrast_a: f64,
+    @sight.json.Encode(key: "contrastB") contrast_b: f64,
+    @sight.json.Encode(key: "inliersA") inliers_a: u64,
+    @sight.json.Encode(key: "inliersB") inliers_b: u64,
+    @sight.json.Encode(key: "rmsPx") rms_px: f64,
+    polarity: EdgePolarity,
+}
+
+/// Two independently fitted limb lines of a tapered cylinder, with their covariances.
+@derive(Copy, sight.json.Encode, sight.json.Decode)
+pub struct CylinderLimbObservation {
+    @sight.json.Encode(key: "leftEdge") left_edge: [[f64; 2]; 2],
+    @sight.json.Encode(key: "rightEdge") right_edge: [[f64; 2]; 2],
+    @sight.json.Encode(key: "topWidthPx") top_width_px: f64,
+    @sight.json.Encode(key: "midWidthPx") mid_width_px: f64,
+    @sight.json.Encode(key: "botWidthPx") bot_width_px: f64,
+    @sight.json.Encode(key: "sigmaPx") sigma_px: f64,
+    @sight.json.Encode(key: "taperPxPerPx") taper_px_per_px: f64,
+    @sight.json.Encode(key: "taperSigma") taper_sigma: f64,
+    @sight.json.Encode(key: "axisLengthPx") axis_length_px: f64,
+    midpoint: [f64; 2],
+    @sight.json.Encode(key: "contrastLeft") contrast_left: f64,
+    @sight.json.Encode(key: "contrastRight") contrast_right: f64,
+    @sight.json.Encode(key: "inliersLeft") inliers_left: u64,
+    @sight.json.Encode(key: "inliersRight") inliers_right: u64,
+    @sight.json.Encode(key: "rmsPx") rms_px: f64,
+    polarity: EdgePolarity,
+    @sight.json.Encode(key: "parallelFit") parallel_fit: EdgePairFit,
+    @sight.json.Encode(key: "covLeft") cov_left: [f64; 3],
+    @sight.json.Encode(key: "covRight") cov_right: [f64; 3],
+    @sight.json.Encode(key: "muLeft") mu_left: [f64; 2],
+    @sight.json.Encode(key: "muRight") mu_right: [f64; 2],
+    @sight.json.Encode(key: "nLeft") n_left: [f64; 2],
+    @sight.json.Encode(key: "nRight") n_right: [f64; 2],
+}
+
+/// The one metric quantity that fixes a cylinder's scale.
+@derive(Copy)
+pub enum CylinderConstraint {
+    KnownRange { range_m: f64, range_sigma_m: f64 },
+    KnownDiameter { diameter_m: f64, diameter_sigma_m: f64 },
+}
+
+@derive(Copy, sight.json.Encode, sight.json.Decode)
+pub struct CylinderLimbFit {
+    @sight.json.Encode(key: "diameterM") diameter_m: f64,
+    @sight.json.Encode(key: "diameterSigmaM") diameter_sigma_m: f64,
+    @sight.json.Encode(key: "rangeM") range_m: f64,
+    @sight.json.Encode(key: "rangeSigmaM") range_sigma_m: f64,
+    @sight.json.Encode(key: "halfAngleRad") half_angle_rad: f64,
+    @sight.json.Encode(key: "separationPx") separation_px: f64,
+    @sight.json.Encode(key: "separationSigmaPx") separation_sigma_px: f64,
+    @sight.json.Encode(key: "tiltDeg") tilt_deg: f64,
+    @sight.json.Encode(key: "tiltSigmaDeg") tilt_sigma_deg: f64,
+    @sight.json.Encode(key: "rmsPx") rms_px: f64,
+}
+
+/// One gradient extremum on a transect; `offset` is signed along the normal used to refine it.
+@derive(Copy)
+pub struct Peak {
+    transect: u64,
+    p: [f64; 2],
+    offset: f64,
+    contrast: f64,
+    align: f64,
+    sign: i64,
+}
+
+/// Where the pair is expected: offsets are signed along the same normal as peak sampling.
+@derive(Copy)
+pub struct Corridor {
+    centerline: [[f64; 2]; 2],
+    origin: [f64; 2],
+    tangent: [f64; 2],
+    normal: [f64; 2],
+    length: f64,
+    offsets: [f64; 2],
+}
+
+priv struct Oriented { a: [[f64; 2]; 2], b: [[f64; 2]; 2], corridor: Corridor }
+
+@derive(Copy)
+priv struct Candidate { fit: EdgePairFit, score: f64, signs: [i64; 2] }
+
+priv fn midpoint_of(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])] }
+
+priv fn orient_query(q: EdgePairQuery) -> Oriented fails { sight.Error } {
+    if !(q.search_px > 0.5 && q.search_px.is_finite()) { fail sight.invalid("search_px must be a finite value > 0.5") }
+    let a0 = q.a0
+    let a1 = q.a1
+    let b0 = q.b0
+    let b1 = q.b1
+    if (a1[0] - a0[0]) * (b1[0] - b0[0]) + (a1[1] - a0[1]) * (b1[1] - b0[1]) < 0.0 {
+        b0 = q.b1
+        b1 = q.b0
+    }
+    let c0 = midpoint_of(a0, b0)
+    let c1 = midpoint_of(a1, b1)
+    let dv: [f64; 2] = [c1[0] - c0[0], c1[1] - c0[1]]
+    let len = dv[0].hypot(dv[1])
+    if len.is_nan() || len < 4.0 { fail sight.invalid("edge-pair corridor must be at least 4 px long") }
+    let t: [f64; 2] = [dv[0] / len, dv[1] / len]
+    let o = midpoint_of(c0, c1)
+    let a_mid = midpoint_of(a0, a1)
+    let b_mid = midpoint_of(b0, b1)
+    let n: [f64; 2] = [-t[1], t[0]]
+    if (b_mid[0] - a_mid[0]) * n[0] + (b_mid[1] - a_mid[1]) * n[1] < 0.0 { n = [-n[0], -n[1]] }
+    let seed_a = (a_mid[0] - o[0]) * n[0] + (a_mid[1] - o[1]) * n[1]
+    let seed_b = (b_mid[0] - o[0]) * n[0] + (b_mid[1] - o[1]) * n[1]
+    if seed_b - seed_a < 1.5 { fail sight.invalid("seed edge separation must be at least 1.5 px") }
+    Oriented {
+        a: [a0, a1],
+        b: [b0, b1],
+        corridor: Corridor { centerline: [c0, c1], origin: o, tangent: t, normal: n, length: len, offsets: [seed_a, seed_b] },
+    }
+}
+
+/// The gradient signs of the two edges to try under a polarity, in order of preference.
+pub fn sign_pairs(p: EdgePolarity) -> Vec<[i64; 2]> {
+    let out: Vec<[i64; 2]> = []
+    if p != .Same {
+        out.push([1, -1])
+        out.push([-1, 1])
+    }
+    if p != .Opposite {
+        out.push([1, 1])
+        out.push([-1, -1])
+    }
+    out
+}
+
+/// The second pass: rescan around the first fit and fit again in its own frame.
+priv fn refit(img: sight.image.Img, first: EdgePairFit, signs: [i64; 2], search_px: f64, samples: u64) -> Option<EdgePairFit> {
+    let search = std.f64.min(std.f64.clamp(search_px * 0.5, 2.0, 4.0), search_px)
+    let (peaks_a, valid_a) = scan_edge_peaks(img, first.edge_a[0], first.edge_a[1], first.normal, search, samples)
+    let (peaks_b, valid_b) = scan_edge_peaks(img, first.edge_b[0], first.edge_b[1], first.normal, search, samples)
+    let valid = std.num.min(valid_a, valid_b)
+    if valid < 8 { return .None }
+    let c0 = midpoint_of(first.edge_a[0], first.edge_b[0])
+    let c1 = midpoint_of(first.edge_a[1], first.edge_b[1])
+    let half = 0.5 * first.separation_px
+    let corridor = Corridor {
+        centerline: [c0, c1],
+        origin: first.midpoint,
+        tangent: [first.angle_rad.cos(), first.angle_rad.sin()],
+        normal: first.normal,
+        length: std.f64.max((c1[0] - c0[0]).hypot(c1[1] - c0[1]), 1.0),
+        offsets: [-half, half],
+    }
+    let side = Sides { peaks_a: peaks_a.clone(), peaks_b: peaks_b.clone(), signs, samples, valid }
+    let .Some(found) = fit_parallel(side, corridor, search) else { return .None }
+    let fit = found.0
+    let .Some(floor) = edge_support_sigma(img, fit.edge_a, fit.edge_b, fit.normal, signs) else { return .None }
+    fit.sigma_px = std.f64.max(fit.sigma_px, floor)
+    .Some(fit)
+}
+
+pub fn fit_edge_pair(img: sight.image.Img, query: EdgePairQuery) -> EdgePairFit fails { sight.Error } {
+    let q = orient_query(query)?
+    let n = q.corridor.normal
+    let samples = if query.samples == 0 {
+        let span = std.f64.min(q.corridor.length, img.w.to_f64().hypot(img.h.to_f64()))
+        std.num.clamp(span.round().to_u64(), 64, 2048)
+    } else {
+        std.num.max(query.samples, 8)
+    }
+    let (peaks_a, valid_a) = scan_edge_peaks(img, q.a[0], q.a[1], n, query.search_px, samples)
+    let (peaks_b, valid_b) = scan_edge_peaks(img, q.b[0], q.b[1], n, query.search_px, samples)
+    let valid = std.num.min(valid_a, valid_b)
+    if valid < 8 { fail sight.invalid("insufficient in-bounds transects along edge-pair corridor") }
+    let best: Option<Candidate> = .None
+    for signs in sign_pairs(query.polarity) {
+        let side = Sides { peaks_a: peaks_a.clone(), peaks_b: peaks_b.clone(), signs, samples, valid }
+        let .Some(found) = fit_parallel(side, q.corridor, query.search_px) else { continue }
+        let fit = found.0
+        let score = found.1
+        let better = match best { .Some(b) => score > b.score, .None => true }
+        if !better { continue }
+        let .Some(floor) = edge_support_sigma(img, fit.edge_a, fit.edge_b, fit.normal, signs) else { continue }
+        fit.sigma_px = std.f64.max(fit.sigma_px, floor)
+        best = .Some(Candidate { fit, score, signs })
+    }
+    let .Some(found) = best else { fail sight.invalid("could not fit coherent parallel edge pair") }
+    match refit(img, found.fit, found.signs, query.search_px, samples) {
+        .Some(fit) => fit,
+        .None => found.fit,
+    }
+}
+
+pub fn edge_pair_from_bar(
+    img: sight.image.Img,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    along_px: f64,
+    search_px: f64,
+    polarity: EdgePolarity,
+) -> EdgePairFit fails { sight.Error } {
+    fit_edge_pair(img, EdgePairQuery.from_bar(p0, p1, along_px, search_px, 0, polarity))?
+}

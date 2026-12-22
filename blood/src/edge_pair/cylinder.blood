@@ -1,0 +1,279 @@
+/// Recovers cylinder dimensions and propagates limb uncertainty.
+namespace sight.edge_pair
+
+@derive(Copy)
+priv struct Evidence {
+    sin_th: f64,
+    sigma_sin_th: f64,
+    sep_px: f64,
+    sep_sigma_px: f64,
+    tilt_deg: f64,
+    tilt_sigma_deg: f64,
+    rms_px: f64,
+}
+
+/// The image line `ax + by + c = 0` through a segment, positive on the side of `inside`.
+priv fn line_from_segment(seg: [[f64; 2]; 2], inside: [f64; 2]) -> Option<[f64; 3]> {
+    let dx = seg[1][0] - seg[0][0]
+    let dy = seg[1][1] - seg[0][1]
+    let l = dx.hypot(dy)
+    if l.is_nan() || l <= 1e-9 { return .None }
+    let a = -dy / l
+    let b = dx / l
+    let c = -(a * seg[0][0] + b * seg[0][1])
+    if a * inside[0] + b * inside[1] + c < 0.0 { .Some([-a, -b, -c]) } else { .Some([a, b, c]) }
+}
+
+priv fn plane_normal(line: [f64; 3], f: f64, pp: [f64; 2]) -> [f64; 3] {
+    sight.geom.unit([f * line[0], f * line[1], line[0] * pp[0] + line[1] * pp[1] + line[2]])
+}
+
+/// The sine of the angular half-width and the axis tilt implied by two limb lines.
+priv fn limbs_sin_and_tilt(left: [[f64; 2]; 2], right: [[f64; 2]; 2], f_px: f64, pp: [f64; 2]) -> Option<(f64, f64)> {
+    let top: [f64; 2] = [0.5 * (left[0][0] + right[0][0]), 0.5 * (left[0][1] + right[0][1])]
+    let bottom: [f64; 2] = [0.5 * (left[1][0] + right[1][0]), 0.5 * (left[1][1] + right[1][1])]
+    let mid: [f64; 2] = [0.5 * (top[0] + bottom[0]), 0.5 * (top[1] + bottom[1])]
+    let .Some(line_l) = line_from_segment(left, mid) else { return .None }
+    let .Some(line_r) = line_from_segment(right, mid) else { return .None }
+    let nl = plane_normal(line_l, f_px, pp)
+    let nr = plane_normal(line_r, f_px, pp)
+    let sum: [f64; 3] = [nl[0] + nr[0], nl[1] + nr[1], nl[2] + nr[2]]
+    let diff = sight.geom.sub(nl, nr)
+    let half_angle = sight.geom.norm(sum).atan2(sight.geom.norm(diff))
+    let sin_th = half_angle.sin()
+    if !(sin_th > 1e-12 && sin_th < 1.0 - 1e-9) { return .None }
+    let axis = sight.geom.unit(sight.geom.cross(nl, nr))
+    let ray_top = sight.geom.unit([(top[0] - pp[0]) / f_px, (top[1] - pp[1]) / f_px, 1.0])
+    let ray_bottom = sight.geom.unit([(bottom[0] - pp[0]) / f_px, (bottom[1] - pp[1]) / f_px, 1.0])
+    let observed = sight.geom.cross(ray_bottom, ray_top)
+    if sight.geom.dot(observed, sight.geom.cross(ray_bottom, axis)) < 0.0 { axis = [-axis[0], -axis[1], -axis[2]] }
+    .Some((sin_th, std.f64.clamp(axis[2], -1.0, 1.0).asin() * sight.geom.RAD))
+}
+
+/// The segment moved `dd` along its normal and turned by `da` about `mu`.
+priv fn perturb_segment(seg: [[f64; 2]; 2], mu: [f64; 2], n: [f64; 2], dd: f64, da: f64) -> [[f64; 2]; 2] {
+    let dx = seg[1][0] - seg[0][0]
+    let dy = seg[1][1] - seg[0][1]
+    let l = std.f64.max(dx.hypot(dy), 1e-9)
+    let t: [f64; 2] = [dx / l, dy / l]
+    let (s, c) = da.sin_cos()
+    let t2: [f64; 2] = [c * t[0] - s * n[0], c * t[1] - s * n[1]]
+    let mu2: [f64; 2] = [mu[0] + dd * n[0], mu[1] + dd * n[1]]
+    let u0 = (seg[0][0] - mu[0]) * t[0] + (seg[0][1] - mu[1]) * t[1]
+    let u1 = (seg[1][0] - mu[0]) * t[0] + (seg[1][1] - mu[1]) * t[1]
+    [[mu2[0] + u0 * t2[0], mu2[1] + u0 * t2[1]], [mu2[0] + u1 * t2[0], mu2[1] + u1 * t2[1]]]
+}
+
+priv fn finish(e: Evidence, constraint: CylinderConstraint) -> CylinderLimbFit fails { sight.Error } {
+    if !(e.sin_th > 1e-12 && e.sin_th < 1.0 - 1e-9) { fail sight.invalid("cylinder angular half-width out of valid range") }
+    let limb_sys_px = std.f64.min(0.35 / std.f64.max(e.sep_px, 4.0), 0.035)
+    let sep_sigma = e.sep_sigma_px.hypot(limb_sys_px)
+    let sigma_sin = e.sigma_sin_th.hypot(e.sin_th * limb_sys_px / std.f64.max(e.sep_px, 1.0))
+    let fit = CylinderLimbFit {
+        diameter_m: 0.0,
+        diameter_sigma_m: 0.0,
+        range_m: 0.0,
+        range_sigma_m: 0.0,
+        half_angle_rad: e.sin_th.asin(),
+        separation_px: e.sep_px,
+        separation_sigma_px: sep_sigma,
+        tilt_deg: e.tilt_deg,
+        tilt_sigma_deg: e.tilt_sigma_deg,
+        rms_px: e.rms_px,
+    }
+    match constraint {
+        .KnownRange { range_m, range_sigma_m } => {
+            if !(range_m > 0.0 && range_m.is_finite()) { fail sight.invalid("range_m must be positive and finite") }
+            fit.range_m = range_m
+            fit.range_sigma_m = std.f64.max(range_sigma_m, 0.0)
+            fit.diameter_m = 2.0 * range_m * e.sin_th
+            let from_angle = 2.0 * range_m * sigma_sin
+            fit.diameter_sigma_m = from_angle.hypot(2.0 * e.sin_th * fit.range_sigma_m)
+        }
+        .KnownDiameter { diameter_m, diameter_sigma_m } => {
+            if !(diameter_m > 0.0 && diameter_m.is_finite()) { fail sight.invalid("diameter_m must be positive and finite") }
+            fit.diameter_m = diameter_m
+            fit.diameter_sigma_m = std.f64.max(diameter_sigma_m, 0.0)
+            fit.range_m = 0.5 * diameter_m / e.sin_th
+            let from_angle = 0.5 * diameter_m * sigma_sin / (e.sin_th * e.sin_th)
+            fit.range_sigma_m = from_angle.hypot(0.5 * fit.diameter_sigma_m / e.sin_th)
+        }
+    }
+    fit
+}
+
+priv fn check_focal(f_px: f64) fails { sight.Error } {
+    if !(f_px > 1.0 && f_px.is_finite()) { fail sight.invalid("f_px must be finite and > 1.0") }
+}
+
+/// Central differences of (sine, tilt) by the offset and angle of one limb.
+priv fn limb_gradient(obs: CylinderLimbObservation, left: bool, f_px: f64, pp: [f64; 2], base: (f64, f64)) -> ([f64; 2], [f64; 2]) {
+    let eps: [f64; 2] = [1e-4, 1e-6]
+    let seg = if left { obs.left_edge } else { obs.right_edge }
+    let mu = if left { obs.mu_left } else { obs.mu_right }
+    let n = if left { obs.n_left } else { obs.n_right }
+    let sin_grad: [f64; 2] = [0.0; 2]
+    let tilt_grad: [f64; 2] = [0.0; 2]
+    for axis in 0..2u64 {
+        let ends: [(f64, f64); 2] = [(0.0, 0.0), (0.0, 0.0)]
+        for side in 0..2u64 {
+            let step = if side == 0 { eps[axis] } else { -eps[axis] }
+            let dd = if axis == 0 { step } else { 0.0 }
+            let da = if axis == 1 { step } else { 0.0 }
+            let moved = perturb_segment(seg, mu, n, dd, da)
+            let l = if left { moved } else { obs.left_edge }
+            let r = if left { obs.right_edge } else { moved }
+            ends[side] = match limbs_sin_and_tilt(l, r, f_px, pp) { .Some(found) => found, .None => base }
+        }
+        sin_grad[axis] = (ends[0].0 - ends[1].0) / (2.0 * eps[axis])
+        tilt_grad[axis] = (ends[0].1 - ends[1].1) / (2.0 * eps[axis])
+    }
+    (sin_grad, tilt_grad)
+}
+
+/// Sizes a cylinder from two fitted limbs; the principal point defaults to the limb midpoint.
+pub fn solve_vertical_cylinder_limbs(
+    obs: CylinderLimbObservation,
+    f_px: f64,
+    principal: Option<[f64; 2]>,
+    constraint: CylinderConstraint,
+) -> CylinderLimbFit fails { sight.Error } {
+    check_focal(f_px)?
+    let pp: [f64; 2] = match principal { .Some(p) => p, .None => obs.midpoint }
+    let .Some(base) = limbs_sin_and_tilt(obs.left_edge, obs.right_edge, f_px, pp) else {
+        fail sight.invalid("degenerate cylinder limb geometry")
+    }
+    let (sin_l, tilt_l) = limb_gradient(obs, true, f_px, pp, base)
+    let (sin_r, tilt_r) = limb_gradient(obs, false, f_px, pp, base)
+    let var_sin = std.f64.max(quad_cov2(sin_l, obs.cov_left) + quad_cov2(sin_r, obs.cov_right), 0.0)
+    let var_tilt = std.f64.max(quad_cov2(tilt_l, obs.cov_left) + quad_cov2(tilt_r, obs.cov_right), 0.0)
+    let evidence = Evidence {
+        sin_th: base.0,
+        sigma_sin_th: var_sin.sqrt(),
+        sep_px: obs.mid_width_px,
+        sep_sigma_px: obs.sigma_px,
+        tilt_deg: base.1,
+        tilt_sigma_deg: var_tilt.sqrt(),
+        rms_px: obs.rms_px,
+    }
+    finish(evidence, constraint)?
+}
+
+priv fn shift_segment(seg: [[f64; 2]; 2], n: [f64; 2], s: f64) -> [[f64; 2]; 2] {
+    [[seg[0][0] + s * n[0], seg[0][1] + s * n[1]], [seg[1][0] + s * n[0], seg[1][1] + s * n[1]]]
+}
+
+/// The sine with both edges of the pair moved `s` further apart.
+priv fn spread_sin(fit: EdgePairFit, s: f64, f_px: f64, pp: [f64; 2], fallback: f64) -> f64 {
+    let a = shift_segment(fit.edge_a, fit.normal, -s)
+    let b = shift_segment(fit.edge_b, fit.normal, s)
+    match limbs_sin_and_tilt(a, b, f_px, pp) { .Some(found) => found.0, .None => fallback }
+}
+
+/// Sizes a cylinder from a parallel pair; only the separation carries uncertainty.
+pub fn solve_vertical_cylinder_from_edge_pair(
+    fit: EdgePairFit,
+    f_px: f64,
+    principal: Option<[f64; 2]>,
+    constraint: CylinderConstraint,
+) -> CylinderLimbFit fails { sight.Error } {
+    check_focal(f_px)?
+    let pp: [f64; 2] = match principal { .Some(p) => p, .None => fit.midpoint }
+    let .Some(base) = limbs_sin_and_tilt(fit.edge_a, fit.edge_b, f_px, pp) else {
+        fail sight.invalid("degenerate parallel edge-pair geometry")
+    }
+    let eps = 1e-4
+    let wider = spread_sin(fit, 0.5 * eps, f_px, pp, base.0)
+    let narrower = spread_sin(fit, -0.5 * eps, f_px, pp, base.0)
+    let slope = (wider - narrower) / (2.0 * eps)
+    let evidence = Evidence {
+        sin_th: base.0,
+        sigma_sin_th: slope.abs() * fit.sigma_px,
+        sep_px: fit.separation_px,
+        sep_sigma_px: fit.sigma_px,
+        tilt_deg: base.1,
+        tilt_sigma_deg: 0.0,
+        rms_px: fit.rms_px,
+    }
+    finish(evidence, constraint)?
+}
+
+priv fn horizontal_sin(cam: sight.geom.Camera, pa: [f64; 2], pb: [f64; 2]) -> Option<f64> {
+    let ra = cam.ray(pa)
+    let rb = cam.ray(pb)
+    let na = ra[0].hypot(ra[1])
+    let nb = rb[0].hypot(rb[1])
+    if !(na > 1e-6 && nb > 1e-6) { return .None }
+    let ha: [f64; 2] = [ra[0] / na, ra[1] / na]
+    let hb: [f64; 2] = [rb[0] / nb, rb[1] / nb]
+    let diff = (ha[0] - hb[0]).hypot(ha[1] - hb[1])
+    let sum = (ha[0] + hb[0]).hypot(ha[1] + hb[1])
+    let sin_th = diff.atan2(sum).sin()
+    if sin_th > 1e-12 && sin_th < 1.0 - 1e-9 { .Some(sin_th) } else { .None }
+}
+
+priv fn spread_horizontal_sin(cam: sight.geom.Camera, a: [f64; 2], b: [f64; 2], n: [f64; 2], s: f64, fallback: f64) -> f64 {
+    let moved_a: [f64; 2] = [a[0] - s * n[0], a[1] - s * n[1]]
+    let moved_b: [f64; 2] = [b[0] + s * n[0], b[1] + s * n[1]]
+    match horizontal_sin(cam, moved_a, moved_b) { .Some(v) => v, .None => fallback }
+}
+
+/// The range to a vertical axis through `axis_point` and the two limb rays at `a` and `b`,
+/// whose separation is differentiated along `n`.
+priv fn from_camera(
+    cam: sight.geom.Camera,
+    axis_point: [f64; 3],
+    a: [f64; 2],
+    b: [f64; 2],
+    n: [f64; 2],
+    width_px: f64,
+    sigma_px: f64,
+    rms_px: f64,
+) -> CylinderLimbFit fails { sight.Error } {
+    let d = sight.geom.sub(axis_point, cam.center())
+    let range_m = d[0].hypot(d[1])
+    if range_m.is_nan() || range_m <= 1e-6 { fail sight.invalid("camera center coincides with cylinder axis") }
+    let .Some(sin_th) = horizontal_sin(cam, a, b) else {
+        fail sight.invalid("cylinder limb rays are nearly vertical or degenerate")
+    }
+    let eps = 1e-4
+    let wider = spread_horizontal_sin(cam, a, b, n, 0.5 * eps, sin_th)
+    let narrower = spread_horizontal_sin(cam, a, b, n, -0.5 * eps, sin_th)
+    let slope = (wider - narrower) / (2.0 * eps)
+    let up = sight.geom.mv3(cam.r, [0.0, 0.0, 1.0])
+    let evidence = Evidence {
+        sin_th,
+        sigma_sin_th: slope.abs() * sigma_px,
+        sep_px: width_px,
+        sep_sigma_px: sigma_px,
+        tilt_deg: std.f64.clamp(up[2], -1.0, 1.0).asin() * sight.geom.RAD,
+        tilt_sigma_deg: 0.0,
+        rms_px,
+    }
+    finish(evidence, .KnownRange { range_m, range_sigma_m: 0.0 })?
+}
+
+priv fn middle(seg: [[f64; 2]; 2]) -> [f64; 2] { [0.5 * (seg[0][0] + seg[1][0]), 0.5 * (seg[0][1] + seg[1][1])] }
+
+pub fn solve_vertical_cylinder_from_camera(
+    fit: EdgePairFit,
+    cam: sight.geom.Camera,
+    axis_point: [f64; 3],
+) -> CylinderLimbFit fails { sight.Error } {
+    let a = middle(fit.edge_a)
+    let b = middle(fit.edge_b)
+    from_camera(cam, axis_point, a, b, fit.normal, fit.separation_px, fit.sigma_px, fit.rms_px)?
+}
+
+pub fn solve_vertical_cylinder_limbs_from_camera(
+    obs: CylinderLimbObservation,
+    cam: sight.geom.Camera,
+    axis_point: [f64; 3],
+) -> CylinderLimbFit fails { sight.Error } {
+    let l = middle(obs.left_edge)
+    let r = middle(obs.right_edge)
+    let sep: [f64; 2] = [r[0] - l[0], r[1] - l[1]]
+    let len = std.f64.max(sep[0].hypot(sep[1]), 1e-9)
+    let n: [f64; 2] = [sep[0] / len, sep[1] / len]
+    from_camera(cam, axis_point, l, r, n, obs.mid_width_px, obs.sigma_px, obs.rms_px)?
+}

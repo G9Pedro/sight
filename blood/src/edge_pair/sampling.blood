@@ -1,0 +1,283 @@
+/// Image-space gradient peaks, subpixel refinement and support checks.
+namespace sight.edge_pair
+
+priv fn luma_at(img: sight.image.Img, x: u64, y: u64) -> f64 {
+    let i = (y * img.w + x) * 3
+    0.299 * img.px[i].to_f64() + 0.587 * img.px[i + 1].to_f64() + 0.114 * img.px[i + 2].to_f64()
+}
+
+priv fn in_bounds(img: sight.image.Img, x: f64, y: f64) -> bool {
+    let m = GAUSS_RAD.to_f64() + 0.5
+    x >= m && y >= m && x <= img.w.to_f64() - 1.0 - m && y <= img.h.to_f64() - 1.0 - m
+}
+
+/// Gaussian-derivative gradient of the luminance at a subpixel position.
+priv fn gauss_grad(img: sight.image.Img, x: f64, y: f64) -> Option<[f64; 2]> {
+    if !in_bounds(img, x, y) { return .None }
+    let ix0 = x.round().to_i64()
+    let iy0 = y.round().to_i64()
+    let inv2s2 = 0.5 / (GAUSS_SIGMA * GAUSS_SIGMA)
+    let invs2 = 1.0 / (GAUSS_SIGMA * GAUSS_SIGMA)
+    let wx: [f64; 7] = [0.0; 7]
+    let dx: [f64; 7] = [0.0; 7]
+    let wy: [f64; 7] = [0.0; 7]
+    let dy: [f64; 7] = [0.0; 7]
+    let swx: f64 = 0.0
+    let swy: f64 = 0.0
+    let swdx: f64 = 0.0
+    let swdy: f64 = 0.0
+    for k in 0..7u64 {
+        let off = k.to_i64() - GAUSS_RAD
+        let ddx = (ix0 + off).to_f64() - x
+        let ddy = (iy0 + off).to_f64() - y
+        let gx = (-ddx * ddx * inv2s2).exp()
+        let gy = (-ddy * ddy * inv2s2).exp()
+        dx[k] = ddx
+        dy[k] = ddy
+        wx[k] = gx
+        wy[k] = gy
+        swx += gx
+        swy += gy
+        swdx += gx * ddx
+        swdy += gy * ddy
+    }
+    let sum_w = swx * swy
+    let sum_wi: f64 = 0.0
+    let sum_wxi: f64 = 0.0
+    let sum_wyi: f64 = 0.0
+    let left = (ix0 - GAUSS_RAD).to_u64()
+    let top = (iy0 - GAUSS_RAD).to_u64()
+    for ry in 0..7u64 {
+        let row_i: f64 = 0.0
+        let row_xi: f64 = 0.0
+        for rx in 0..7u64 {
+            let wv = wx[rx] * luma_at(img, left + rx, top + ry)
+            row_i += wv
+            row_xi += wv * dx[rx]
+        }
+        sum_wi += wy[ry] * row_i
+        sum_wxi += wy[ry] * row_xi
+        sum_wyi += wy[ry] * dy[ry] * row_i
+    }
+    let i_mean = sum_wi / sum_w
+    let gx = (sum_wxi / sum_w - swdx / swx * i_mean) * invs2
+    let gy = (sum_wyi / sum_w - swdy / swy * i_mean) * invs2
+    .Some([gx, gy])
+}
+
+/// The gradient along `n` and how well it lines up with `n`.
+priv fn dir_grad(img: sight.image.Img, x: f64, y: f64, n: [f64; 2]) -> Option<(f64, f64)> {
+    let .Some(g) = gauss_grad(img, x, y) else { return .None }
+    let gn = g[0] * n[0] + g[1] * n[1]
+    let mag = g[0].hypot(g[1])
+    let align = if mag > 1e-9 { std.f64.clamp(gn.abs() / mag, 0.0, 1.0) } else { 0.0 }
+    .Some((gn, align))
+}
+
+priv fn sample_tangent_gray(img: sight.image.Img, x: f64, y: f64, t: [f64; 2]) -> Option<f64> {
+    if !in_bounds(img, x, y) { return .None }
+    let g0 = img.gray(x, y)
+    let gm = img.gray(x - t[0], y - t[1])
+    let gp = img.gray(x + t[0], y + t[1])
+    .Some(0.25 * gm + 0.5 * g0 + 0.25 * gp)
+}
+
+/// Sharpens a peak at `s0` from the first moment of the intensity steps around it.
+priv fn refine_moment_peak(
+    img: sight.image.Img,
+    base: [f64; 2],
+    n: [f64; 2],
+    t: [f64; 2],
+    s0: f64,
+    sign: i64,
+) -> Option<f64> {
+    let f: [f64; 6] = [0.0; 6]
+    let offs: [f64; 6] = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5]
+    for k in 0..6u64 {
+        let s = s0 + offs[k]
+        let .Some(v) = sample_tangent_gray(img, base[0] + s * n[0], base[1] + s * n[1], t) else { return .None }
+        f[k] = v
+    }
+    let sf = sign.to_f64()
+    let dm2 = std.f64.max(sf * (f[1] - f[0]), 0.0)
+    let dm1 = std.f64.max(sf * (f[2] - f[1]), 0.0)
+    let d0 = std.f64.max(sf * (f[3] - f[2]), 0.0)
+    let dp1 = std.f64.max(sf * (f[4] - f[3]), 0.0)
+    let dp2 = std.f64.max(sf * (f[5] - f[4]), 0.0)
+    let sum3 = dm1 + d0 + dp1
+    if !(sum3 > 3.0 && d0 >= 0.25 * sum3) { return .None }
+    let delta = if dm2 > 0.2 * d0 && dp2 > 0.2 * d0 {
+        let sum5 = sum3 + dm2 + dp2
+        (-2.0 * dm2 - dm1 + dp1 + 2.0 * dp2) / sum5
+    } else {
+        (dp1 - dm1) / sum3
+    }
+    if delta.is_finite() && delta.abs() <= 0.75 { .Some(s0 + delta) } else { .None }
+}
+
+priv fn rank(pk: Peak, search_px: f64) -> f64 {
+    let r = pk.offset / (0.8 * search_px)
+    pk.contrast * std.f64.max(pk.align, 0.2) / (1.0 + r * r)
+}
+
+/// Keeps the three strongest peaks, preferring well aligned ones near the seed line.
+priv fn keep_best(mut found: Vec<Peak>, search_px: f64, mut out: Vec<Peak>) {
+    found.sort_by { a, b => sight.linalg.total_order(rank(b, search_px), rank(a, search_px)) }
+    for i in 0..std.num.min(found.len(), 3) { out.push(found[i]) }
+}
+
+/// The gradient extremum at sample `s0`, refined first by a parabola and then by moments.
+priv fn refine_peak(
+    img: sight.image.Img,
+    base: [f64; 2],
+    n: [f64; 2],
+    s0: f64,
+    g0: f64,
+    align: f64,
+    sign: i64,
+) -> (f64, f64, f64) {
+    let hf = 0.25
+    let s_star = s0
+    let c_star = g0.abs()
+    let al_star = align
+    let below = dir_grad(img, base[0] + (s0 - hf) * n[0], base[1] + (s0 - hf) * n[1], n)
+    let at = dir_grad(img, base[0] + s0 * n[0], base[1] + s0 * n[1], n)
+    let above = dir_grad(img, base[0] + (s0 + hf) * n[0], base[1] + (s0 + hf) * n[1], n)
+    match (below, at, above) {
+        (.Some(m), .Some(c), .Some(p)) => {
+            let (gm, gc, gp) = (m.0, c.0, p.0)
+            let sf = sign.to_f64()
+            let d2 = gm - 2.0 * gc + gp
+            if sf * gc > 1.5 && sf * d2 < -1e-9 {
+                let off = std.f64.clamp(0.5 * (gm - gp) / d2, -0.5, 0.5)
+                s_star = s0 + off * hf
+                c_star = (gc - 0.25 * (gm - gp) * off).abs()
+                al_star = c.1
+            }
+        }
+        _ => {}
+    }
+    let t: [f64; 2] = [-n[1], n[0]]
+    if refine_moment_peak(img, base, n, t, s_star, sign) is .Some(s) { s_star = s }
+    (s_star, c_star, al_star)
+}
+
+/// Peaks on `n_samples` transects across the segment, and how many transects stayed in the image.
+pub fn scan_edge_peaks(
+    img: sight.image.Img,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    n: [f64; 2],
+    search_px: f64,
+    n_samples: u64,
+) -> (Vec<Peak>, u64) {
+    let peaks: Vec<Peak> = []
+    let largest = std.num.max(std.num.max(img.w, img.h), 256)
+    if search_px > img.w.to_f64().hypot(img.h.to_f64()) || n_samples > largest.saturating_mul(4) {
+        return (move peaks, 0)
+    }
+    let ds = 0.5
+    let nh = std.f64.max(((search_px + 1.0) / ds).ceil(), 4.0).to_i64()
+    let m = (2 * nh + 1).to_u64()
+    let vals: Vec<f64> = Vec.filled(m, 0.0)
+    let aligns: Vec<f64> = Vec.filled(m, 0.0)
+    let valid: u64 = 0
+    for k in 0..n_samples {
+        let frac = (k.to_f64() + 0.5) / n_samples.to_f64()
+        let base: [f64; 2] = [p0[0] + frac * (p1[0] - p0[0]), p0[1] + frac * (p1[1] - p0[1])]
+        let ok = true
+        for j in 0..m {
+            let s = (j.to_i64() - nh).to_f64() * ds
+            let .Some(g) = dir_grad(img, base[0] + s * n[0], base[1] + s * n[1], n) else {
+                ok = false
+                break
+            }
+            vals[j] = g.0
+            aligns[j] = g.1
+        }
+        if !ok { continue }
+        valid += 1
+        let rising: Vec<Peak> = []
+        let falling: Vec<Peak> = []
+        for i in 1..m - 1 {
+            let g0 = vals[i]
+            let is_pos = g0 > 1.5 && g0 >= vals[i - 1] && g0 > vals[i + 1]
+            let is_neg = g0 < -1.5 && g0 <= vals[i - 1] && g0 < vals[i + 1]
+            if !is_pos && !is_neg { continue }
+            let sign: i64 = if is_pos { 1 } else { -1 }
+            let den = vals[i - 1] - 2.0 * g0 + vals[i + 1]
+            let off = if den.abs() > 1e-12 {
+                std.f64.clamp(0.5 * (vals[i - 1] - vals[i + 1]) / den, -0.5, 0.5)
+            } else {
+                0.0
+            }
+            let s0 = ((i.to_i64() - nh).to_f64() + off) * ds
+            let (s, contrast, align) = refine_peak(img, base, n, s0, g0, aligns[i], sign)
+            if s.abs() <= search_px {
+                let p: [f64; 2] = [base[0] + s * n[0], base[1] + s * n[1]]
+                let pk = Peak { transect: k, p, offset: s, contrast, align, sign }
+                if sign > 0 { rising.push(pk) } else { falling.push(pk) }
+            }
+        }
+        keep_best(mut rising, search_px, mut peaks)
+        keep_best(mut falling, search_px, mut peaks)
+    }
+    (move peaks, valid)
+}
+
+/// The position uncertainty that shared transects support, or `.None` when the two edges are not
+/// both present along most of the pair.
+pub fn edge_support_sigma(
+    img: sight.image.Img,
+    a: [[f64; 2]; 2],
+    b: [[f64; 2]; 2],
+    n: [f64; 2],
+    signs: [i64; 2],
+) -> Option<f64> {
+    let len = (a[1][0] - a[0][0]).hypot(a[1][1] - a[0][1])
+    let samples = std.num.clamp((len / 3.0).ceil().to_u64(), 4, 512)
+    let count: u64 = 0
+    let both: u64 = 0
+    let sum: [f64; 2] = [0.0; 2]
+    let sq: [f64; 2] = [0.0; 2]
+    let mean: [f64; 2] = [0.0; 2]
+    let scatter: [f64; 2] = [0.0; 2]
+    let edges: [[[f64; 2]; 2]; 2] = [a, b]
+    for i in 0..samples {
+        let u = (i.to_f64() + 0.5) / samples.to_f64()
+        let g: [f64; 2] = [0.0; 2]
+        let intensity: [f64; 2] = [0.0; 2]
+        let seen = true
+        for j in 0..2u64 {
+            let edge = edges[j]
+            let x = edge[0][0] + u * (edge[1][0] - edge[0][0])
+            let y = edge[0][1] + u * (edge[1][1] - edge[0][1])
+            let .Some(found) = dir_grad(img, x, y, n) else {
+                seen = false
+                break
+            }
+            g[j] = found.0 * signs[j].to_f64()
+            intensity[j] = img.gray(x, y)
+        }
+        if !seen { continue }
+        count += 1
+        if g[0] > 1.5 && g[1] > 1.5 { both += 1 }
+        for j in 0..2u64 {
+            sum[j] += g[j]
+            sq[j] += g[j] * g[j]
+            let delta = intensity[j] - mean[j]
+            mean[j] += delta / count.to_f64()
+            scatter[j] += delta * (intensity[j] - mean[j])
+        }
+    }
+    if count < 4 || both * 8 < count { return .None }
+    let total = count.to_f64()
+    let variance: f64 = 0.0
+    for j in 0..2u64 {
+        let residual = std.f64.max(sq[j] - sum[j] * sum[j] / total, 0.0)
+        if sum[j] <= 4.0 * residual.sqrt() { return .None }
+        let slope = sum[j] / total
+        variance += scatter[j] / ((total - 1.0) * slope * slope * total)
+    }
+    .Some(variance.sqrt())
+}
