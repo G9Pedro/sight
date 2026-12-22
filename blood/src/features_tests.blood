@@ -1,0 +1,152 @@
+namespace sight.features
+
+// Replays `oracle/features.rs`; every expected number is what the Rust release printed.
+
+struct Fnv { h: u64 }
+priv fn Fnv.new() -> Fnv { Fnv { h: 14695981039346656037 } }
+priv fn Fnv.word(mut f: Fnv, v: u64) { f.h = (f.h ^ v).wrapping_mul(1099511628211) }
+priv fn Fnv.float(mut f: Fnv, x: f32) { f.word(x.to_bits().to_u64()) }
+priv fn Fnv.double(mut f: Fnv, x: f64) { f.word(x.to_bits()) }
+
+priv fn hash(v: [f32]) -> u64 {
+    let h = Fnv.new()
+    for x in v { h.float(x) }
+    h.h
+}
+
+priv fn scene(w: u64, h: u64, shapes: u64, seed: u64) -> Gray {
+    let rng = sight.geom.Rng.new(seed)
+    let v: Vec<f32> = Vec.filled(w * h, 0.5f32)
+    for i in 0..shapes {
+        let cx = (rng.next_f64() * w.to_f64()).to_i64()
+        let cy = (rng.next_f64() * h.to_f64()).to_i64()
+        let r = 2 + (rng.next_f64() * 14.0).to_i64()
+        let val = rng.next_f64().to_f32()
+        for y in std.num.max(cy - r, 0)..std.num.min(cy + r + 1, h.to_i64()) {
+            for x in std.num.max(cx - r, 0)..std.num.min(cx + r + 1, w.to_i64()) {
+                if i % 2 == 0 && (x - cx) * (x - cx) + (y - cy) * (y - cy) > r * r { continue }
+                let p = y.to_u64() * w + x.to_u64()
+                v[p] = v[p] * 0.25 + val * 0.75
+            }
+        }
+    }
+    for p in 0..v.len() { v[p] = v[p] * 0.96 + rng.next_f64().to_f32() * 0.04 }
+    Gray { w, h, v }
+}
+
+priv fn disc_mask(w: u64, h: u64) -> sight.auto_types.MaskImage {
+    let foreground: Vec<u8> = Vec.filled(w * h, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x.to_i64() - (w / 2).to_i64()
+            let dy = y.to_i64() - (h / 2).to_i64()
+            let r = (h * 2 / 5).to_i64()
+            if dx * dx + dy * dy < r * r { foreground[y * w + x] = 255 }
+        }
+    }
+    sight.auto_types.MaskImage { width: w.to_u32(), height: h.to_u32(), foreground }
+}
+
+/// What the oracle prints for one detection: the count, a digest of positions with response, then
+/// sums of the angles, scales and weighted descriptor entries.
+struct Seen { n: u64, points: u64, angles: f64, scales: f64, weighted: f64 }
+
+/// Positions are Rust's to the bit; angles, scales and descriptors come from `atan2`, `pow`, `exp`,
+/// `cos` and `sin`, which may round the last digit differently.
+priv fn check(kps: [sight.auto_types.Keypoint], want: Seen) needs { std.test.Asserts } {
+    let p = Fnv.new()
+    let angles: f64 = 0.0
+    let scales: f64 = 0.0
+    let weighted: f64 = 0.0
+    for n in 0..kps.len() {
+        p.float(kps[n].x)
+        p.float(kps[n].y)
+        p.float(kps[n].response)
+        angles += kps[n].angle.to_f64()
+        scales += kps[n].scale.to_f64()
+        let one: f64 = 0.0
+        for i in 0..128u64 { one += kps[n].descriptor[i].to_f64() * ((n + 3 * i) % 7).to_f64() }
+        weighted += one
+    }
+    assert(kps.len() == want.n)
+    assert(p.h == want.points)
+    assert((angles - want.angles).abs() < 1e-3)
+    assert((scales - want.scales).abs() < 1e-6 * want.scales)
+    assert((weighted - want.weighted).abs() < 1e-6 * want.weighted)
+}
+
+priv fn flat_descriptors(kps: [sight.auto_types.Keypoint]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(kps.len() * 128)
+    for i in 0..kps.len() { for x in kps[i].descriptor { out.push(x) } }
+    out
+}
+
+test "gray images are filtered and sampled bit for bit like Rust" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let g = scene(203, 157, 260, 11)
+        assert(hash(g.v) == 5856210120452032699)
+        assert(hash(blur(g, 0.8).v) == 591247606754932675)
+        assert(hash(blur(g, 1.6).v) == 8691431957364746389)
+        assert(hash(blur(g, 3.1).v) == 2120062127004015476)
+        assert(hash(downsample(g).v) == 10001569063451257416)
+        assert(hash(upsample_bicubic(g).v) == 11065508944931352524)
+        assert(hash(clahe(g, 8, 2.0).v) == 16558084861685572633)
+        assert(hash(masked_clahe(g, 4, 2.0, .Some(disc_mask(203, 157))).v) == 4009038639040538961)
+        assert(mask_roi_bounds(disc_mask(203, 157), 203, 157, 12) == .Some((28, 5, 175, 152)))
+        let rng = sight.geom.Rng.new(5)
+        let h = Fnv.new()
+        for _ in 0..500 {
+            let x = rng.range(-3.0, 206.0)
+            let y = rng.range(-3.0, 160.0)
+            h.float(g.sample_bilinear(x.to_f32(), y.to_f32()))
+            h.double(g.sample_bicubic(x, y))
+            let (a, b, c) = g.sample_bicubic_with_grad(x, y)
+            h.double(a)
+            h.double(b)
+            h.double(c)
+        }
+        assert(h.h == 15763051342842744253)
+        assert(laplacian_sharpness(g).to_bits() == 1026776239)
+        assert(hash(deblur_and_compress_specular(g).v) == 13715848797787453555)
+    }
+}
+
+test "the tilted views of the wide-baseline rescue match Rust" {
+    let g = scene(203, 157, 260, 11)
+    let wanted: [(f32, u64, u64)] = [
+        (0.0, 17911145847388343135, 10940723162116878653),
+        (60.0, 5307816798942072647, 9958826440480462136),
+        (120.0, 923016968235525664, 10249262433182859069),
+    ]
+    for (phi, pixels, inverse) in wanted {
+        let t = affine_tilt_gray(g, 1.75, phi)
+        assert((t.gray.w, t.gray.h) == (116u64, 157u64))
+        assert(hash(t.gray.v) == pixels)
+        assert(hash([t.tilt, t.cos, t.sin, t.wcx, t.wcy, t.cx]) == inverse)
+    }
+}
+
+test "detection, description and ratio matching give Rust's keypoints" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let g = scene(320, 240, 420, 3)
+        let all = detect(g, .None, 4000)
+        check(all, Seen { n: 716, points: 9205339208305780758, angles: 154.6843752861023, scales: 2027.3630648851395, weighted: 18173.396821341095 })
+        check(detect(g, .None, 150), Seen { n: 150, points: 2172657440286444994, angles: 2.411885142326355, scales: 364.8910046219826, weighted: 3769.644332535392 })
+        check(detect(g, .Some(disc_mask(320, 240)), 900), Seen { n: 332, points: 16248669598149430123, angles: 68.66024112701416, scales: 974.5315039157867, weighted: 8464.864330495206 })
+        let v: Vec<f32> = Vec.filled(320 * 240, 0.0f32)
+        for y in 0..240u64 {
+            for x in 0..320u64 {
+                v[y * 320 + x] = g.sample_bilinear(x.to_f32() * 0.93 + 9.25, y.to_f32() * 0.93 + 4.5)
+            }
+        }
+        let warped = detect(Gray { w: 320, h: 240, v }, .None, 4000)
+        check(warped, Seen { n: 1116, points: 692910238376849440, angles: 47.81588971614838, scales: 2391.9985397458076, weighted: 27123.47070784295 })
+        let found = mutual_ratio_matches(flat_descriptors(all), flat_descriptors(warped), 0.82)
+        let h = Fnv.new()
+        for c in found {
+            h.word(c[0].to_u64())
+            h.word(c[1].to_u64())
+        }
+        assert((found.len(), h.h) == (454u64, 18238230420371070413u64))
+    }
+}

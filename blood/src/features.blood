@@ -9,3 +9,445 @@ pub struct FrameSamples {
 
 /// The smallest difference-of-Gaussian response an unmasked keypoint may have.
 pub const CONTRAST: f32 = 0.008
+
+/// Keypoints a frame may keep, fewer as the set grows.
+priv fn cap_for(n: u64) -> u64 {
+    if n <= 40 { 4000 } else if n <= 100 { 3000 } else { 2000 }
+}
+
+/// What reading one frame gives. `decoded` holds pixels work worth keeping in the packet's cache.
+struct Extracted {
+    keypoints: Vec<sight.auto_types.Keypoint>,
+    rgb: Vec<[u8; 3]>,
+    decoded: Option<(Gray, Option<sight.image.FocalHint>)>,
+}
+
+priv fn samples_of(kps: [sight.auto_types.Keypoint], move rgb: Vec<[u8; 3]>) -> FrameSamples {
+    let xy: Vec<[f32; 2]> = Vec.with_capacity(kps.len())
+    for i in 0..kps.len() { xy.push([kps[i].x, kps[i].y]) }
+    FrameSamples { xy, rgb: move rgb }
+}
+
+/// The positions and colors of a frame's keypoints, extracted once per packet.
+pub fn frame_samples(
+    mut packet: sight.auto_types.IngestedPacket, idx: u64,
+) -> FrameSamples needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    if idx >= packet.frames.len() { fail sight.invalid("features: no frame $idx") }
+    if packet.cached_samples(idx) is .Some(s) { return s }
+    let found = extract_frame(packet, idx, cap_for(packet.frames.len()))?
+    let samples = keep(mut packet, idx, move found)
+    packet.remember_samples(idx, samples.clone())
+    samples
+}
+
+/// Stores the decoded luminance of an extraction and returns its samples.
+priv fn keep(mut packet: sight.auto_types.IngestedPacket, idx: u64, move found: Extracted) -> FrameSamples {
+    let e = move found
+    if std.mem.take(mut e.decoded) is .Some(d) {
+        let (gray, focal) = move d
+        packet.remember_gray(idx, move gray, focal)
+    }
+    samples_of(e.keypoints, std.mem.take(mut e.rgb))
+}
+
+/// The variance of the Laplacian over a 64 by 64 sampling: small for a blurred frame.
+priv fn laplacian_sharpness(g: Gray) -> f32 {
+    if g.w < 4 || g.h < 4 { return 1.0 }
+    let sx = std.num.max(g.w / 64, 1)
+    let sy = std.num.max(g.h / 64, 1)
+    let sum: f64 = 0.0
+    let sum2: f64 = 0.0
+    let cnt: f64 = 0.0
+    let y: u64 = 1
+    while y + 1 < g.h {
+        let x: u64 = 1
+        while x + 1 < g.w {
+            let i = y * g.w + x
+            let lap = (-4.0 * g.v[i] + g.v[i - 1] + g.v[i + 1] + g.v[i - g.w] + g.v[i + g.w]).to_f64()
+            sum += lap
+            sum2 += lap * lap
+            cnt += 1.0
+            x += sx
+        }
+        y += sy
+    }
+    if cnt < 1.0 { return 1.0 }
+    let mean = sum / cnt
+    std.f64.max(sum2 / cnt - mean * mean, 0.0).to_f32()
+}
+
+/// Compresses highlights above 0.82 so glossy reflections keep their gradients, then sharpens
+/// against a radius 2 box blur.
+priv fn deblur_and_compress_specular(g: Gray) -> Gray {
+    let base: Vec<f32> = Vec.with_capacity(g.v.len())
+    for v in g.v {
+        base.push(if v > 0.82 { 0.82 + 0.18 * ((v - 0.82) / 0.18).sqrt() * 0.65 } else { v })
+    }
+    let w = g.w
+    let h = g.h
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let s: f32 = 0.0
+            for d in 0..5 { s += base[row + std.num.min((x + d).saturating_sub(2), w - 1)] }
+            tmp[row + x] = s / 5.0
+        }
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        for x in 0..w {
+            let s: f32 = 0.0
+            for d in 0..5 { s += tmp[std.num.min((y + d).saturating_sub(2), h - 1) * w + x] }
+            let soft = s / 5.0
+            let orig = base[y * w + x]
+            out[y * w + x] = std.f32.clamp(orig + 1.35 * (orig - soft), 0.0, 1.0)
+        }
+    }
+    Gray { w, h, v: out }
+}
+
+/// A view turned by `phi` and compressed horizontally by `tilt` (ASIFT), with what maps a point
+/// of it back.
+struct Tilted { gray: Gray, tilt: f32, cos: f32, sin: f32, wcx: f32, wcy: f32, cx: f32 }
+
+priv fn affine_tilt_gray(g: Gray, tilt: f32, phi_deg: f32) -> Tilted {
+    let phi = phi_deg * (std.f32.PI / 180.0)
+    let sp = phi.to_f64().sin().to_f32()
+    let cp = phi.to_f64().cos().to_f32()
+    let cx = 0.5 * (g.w.to_f32() - 1.0)
+    let cy = 0.5 * (g.h.to_f32() - 1.0)
+    let ww = std.num.max((g.w.to_f32() / tilt).round().to_u64(), 64)
+    let wh = std.num.max(g.h, 64)
+    let wcx = 0.5 * (ww.to_f32() - 1.0)
+    let wcy = 0.5 * (wh.to_f32() - 1.0)
+    let v: Vec<f32> = Vec.filled(ww * wh, 0.0f32)
+    for y in 0..wh {
+        let dy = y.to_f32() - wcy
+        for x in 0..ww {
+            let dx = (x.to_f32() - wcx) * tilt
+            let ox = cp * dx + sp * dy + cx
+            let oy = -sp * dx + cp * dy + cy
+            if ox >= 0.0 && oy >= 0.0 && ox <= (g.w - 1).to_f32() && oy <= (g.h - 1).to_f32() {
+                v[y * ww + x] = g.sample_bilinear(ox, oy)
+            }
+        }
+    }
+    Tilted { gray: Gray { w: ww, h: wh, v }, tilt, cos: cp, sin: sp, wcx, wcy, cx }
+}
+
+/// Adds the features of the deblurred picture where they are new, up to `cap`.
+priv fn supplement(
+    mut kps: Vec<sight.auto_types.Keypoint>, gray: Gray, mask: Option<sight.auto_types.MaskImage>, cap: u64,
+) needs { sight.Par } {
+    let enhanced = deblur_and_compress_specular(gray)
+    let extra = detect(enhanced, mask, cap / 2)
+    for ek in extra {
+        if kps.len() >= cap { break }
+        let near = false
+        for k in kps {
+            if (k.x - ek.x).hypot(k.y - ek.y) < 2.2 {
+                near = true
+                break
+            }
+        }
+        if !near { kps.push(ek.clone()) }
+    }
+}
+
+priv fn extract_from(
+    img: sight.image.Img, gray: Gray, mask: Option<sight.auto_types.MaskImage>, cap: u64,
+) -> (Vec<sight.auto_types.Keypoint>, Vec<[u8; 3]>) needs { sight.Par } {
+    let kps = detect(gray, mask, cap)
+    // Blurred, glossy or sparse frames get features of a deblurred, tone-compressed copy too.
+    let sharp = laplacian_sharpness(gray)
+    let bright: u64 = 0
+    let at: u64 = 0
+    while at < gray.v.len() {
+        if gray.v[at] > 0.90 { bright += 1 }
+        at += 8
+    }
+    let specular_frac = bright.to_f32() / std.num.max(gray.v.len() / 8, 1).to_f32()
+    if sharp < 0.0012 || specular_frac > 0.08 || kps.len() < std.num.max(cap / 6, 240) {
+        supplement(mut kps, gray, mask, cap)
+    }
+    let rgb: Vec<[u8; 3]> = Vec.with_capacity(kps.len())
+    for k in kps { rgb.push(img.sample(k.x.to_f64(), k.y.to_f64())) }
+    (kps, rgb)
+}
+
+priv fn mask_of(packet: sight.auto_types.IngestedPacket, idx: u64) -> Option<sight.auto_types.MaskImage> {
+    if idx >= packet.masks.len() { return .None }
+    packet.masks[idx].clone()
+}
+
+priv fn extract_frame(
+    packet: sight.auto_types.IngestedPacket, idx: u64, cap: u64,
+) -> Extracted needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let mask = mask_of(packet, idx)
+    if packet.source_image(idx) is .Some(img) {
+        let .Some(gray) = packet.frame_gray(idx) else { fail sight.invalid("missing cached luma") }
+        let (keypoints, rgb) = extract_from(img, gray, mask, cap)
+        return Extracted { keypoints, rgb, decoded: .None }
+    }
+    let (img, v, focal) = sight.image.feature_input(packet.frames[idx].path)?
+    let gray = Gray { w: img.w, h: img.h, v: move v }
+    let (keypoints, rgb) = extract_from(img, gray, mask, cap)
+    Extracted { keypoints, rgb, decoded: .Some((move gray, focal)) }
+}
+
+/// Which connected component of the match graph each view is in, and its number of pairs.
+priv fn component_ids(n: u64, matches: [sight.auto_types.MatchPair]) -> (Vec<u64>, Vec<u64>) {
+    let parent = sight.linalg.indices(n)
+    let deg: Vec<u64> = Vec.filled(n, 0u64)
+    for m in 0..matches.len() {
+        let i = matches[m].i
+        let j = matches[m].j
+        if i >= n || j >= n { continue }
+        deg[i] += 1
+        deg[j] += 1
+        let a = root(mut parent, i)
+        let b = root(mut parent, j)
+        if a != b { parent[b] = a }
+    }
+    let comp: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { comp.push(root(mut parent, i)) }
+    (comp, deg)
+}
+
+priv fn root(mut parent: Vec<u64>, start: u64) -> u64 {
+    let x = start
+    while parent[x] != x {
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    }
+    x
+}
+
+priv fn descriptors(
+    feats: Vec<sight.auto_types.FeatureSet>, limit: u64,
+) -> Vec<Vec<f32>> needs { sight.Par } {
+    sight.scheduler.map_dynamic(feats.len(), 1, |i| flat(feats[i].keypoints, limit))
+}
+
+/// Whether frames `i` and `j` are of different takes, and the two names in order.
+priv fn takes_key(packet: sight.auto_types.IngestedPacket, i: u64, j: u64) -> Option<str> {
+    let a = take_name(packet, i)
+    let b = take_name(packet, j)
+    if a == b { return .None }
+    .Some(if a <= b { "$a\u{0}$b" } else { "$b\u{0}$a" })
+}
+
+/// The take of a frame, ordered so that a frame without one comes first.
+priv fn take_name(packet: sight.auto_types.IngestedPacket, i: u64) -> str {
+    if i < packet.frames.len() && packet.frames[i].take is .Some(t) { return "1$t" }
+    ""
+}
+
+priv fn verify_all(
+    packet: sight.auto_types.IngestedPacket,
+    feats: Vec<sight.auto_types.FeatureSet>,
+    descs: Vec<Vec<f32>>,
+    pairs: Vec<(u64, u64)>,
+) -> Vec<sight.auto_types.MatchPair> needs { sight.Par } {
+    let found: Vec<Option<sight.auto_types.MatchPair>> = sight.scheduler.map_dynamic(pairs.len(), 1, |k| {
+        let (i, j) = pairs[k]
+        verify_pair_strict(packet, feats, descs, i, j)
+    })
+    present(move found)
+}
+
+priv fn present(move found: Vec<Option<sight.auto_types.MatchPair>>) -> Vec<sight.auto_types.MatchPair> {
+    let out: Vec<sight.auto_types.MatchPair> = []
+    for m in found { if m is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+/// The pairs worth a looser second look: across components, thin views, or takes barely linked.
+priv fn fallback_pairs(
+    packet: sight.auto_types.IngestedPacket,
+    n: u64,
+    pairs: Vec<(u64, u64)>,
+    matches: [sight.auto_types.MatchPair],
+) -> Vec<(u64, u64)> {
+    let verified: Map<u64, bool> = Map.new()
+    let take_edges: Map<str, u64> = Map.new()
+    for m in 0..matches.len() {
+        let i = matches[m].i
+        let j = matches[m].j
+        verified.insert(i * n + j, true)
+        if takes_key(packet, i, j) is .Some(key) {
+            let count = take_edges.lookup(key) ?? 0
+            take_edges.insert(key.clone(), count + 1)
+        }
+    }
+    let (comp, deg) = component_ids(n, matches)
+    let out: Vec<(u64, u64)> = []
+    for k in 0..pairs.len() {
+        let (i, j) = pairs[k]
+        if verified.contains(i * n + j) { continue }
+        if comp[i] != comp[j] || deg[i] < 3 || deg[j] < 3 {
+            out.push((i, j))
+        } else if takes_key(packet, i, j) is .Some(key) && (take_edges.lookup(key) ?? 0) < 3 {
+            out.push((i, j))
+        }
+    }
+    out
+}
+
+/// Matches and geometrically verifies the pairs of `feats`, ordered by `(i, j)`.
+pub fn match_features(
+    packet: sight.auto_types.IngestedPacket, feats: Vec<sight.auto_types.FeatureSet>,
+) -> Vec<sight.auto_types.MatchPair> needs { sight.Par } {
+    let n = feats.len()
+    if n > packet.frames.len() {
+        let none: Vec<sight.auto_types.MatchPair> = []
+        return none
+    }
+    let descs = descriptors(feats, std.u64.MAX)
+    let previews: Vec<Vec<f32>> = []
+    if n > 40 { previews = descriptors(feats, 500) }
+    let pairs = select_pairs(packet, n, previews)
+    let out = verify_all(packet, feats, descs, pairs)
+    if !packet.has_masks && n >= 2 {
+        let again = fallback_pairs(packet, n, pairs, out)
+        let extra: Vec<Option<sight.auto_types.MatchPair>> = sight.scheduler.map_dynamic(again.len(), 1, |k| {
+            let (i, j) = again[k]
+            verify_pair_fallback(packet, feats, descs, i, j)
+        })
+        for m in present(move extra) { out.push(m.clone()) }
+    }
+    out.sort_by(|a, b| pair_order((a.i, a.j), (b.i, b.j)))
+    out
+}
+
+/// The features of one view and of its three tilted copies, mapped back into it.
+priv fn tilted_features(gray: Gray) -> Vec<sight.auto_types.Keypoint> needs { sight.Par } {
+    let cy = 0.5 * (gray.h.to_f32() - 1.0)
+    let extra: Vec<sight.auto_types.Keypoint> = []
+    let angles: [f32; 3] = [0.0, 60.0, 120.0]
+    for a in 0..3 {
+        let view_of = affine_tilt_gray(gray, 1.75, angles[a])
+        let found = detect(view_of.gray, .None, 900)
+        for kp in found {
+            let dx = (kp.x - view_of.wcx) * view_of.tilt
+            let dy = kp.y - view_of.wcy
+            let ox = view_of.cos * dx + view_of.sin * dy + view_of.cx
+            let oy = -view_of.sin * dx + view_of.cos * dy + cy
+            if ox >= 1.0 && oy >= 1.0 && ox <= (gray.w - 2).to_f32() && oy <= (gray.h - 2).to_f32() {
+                let moved = kp.clone()
+                moved.x = ox
+                moved.y = oy
+                extra.push(move moved)
+            }
+        }
+    }
+    extra
+}
+
+/// The number of different components among `comp`.
+priv fn component_count(comp: [u64]) -> u64 {
+    let n: u64 = 0
+    for i in 0..comp.len() { if comp[i] == i { n += 1 } }
+    n
+}
+
+/// Adds affine-tilted features to views that are disconnected or weakly connected, and verifies
+/// the pairs they may now join.
+priv fn asift_wide_baseline_rescue(
+    mut packet: sight.auto_types.IngestedPacket,
+    mut feats: Vec<sight.auto_types.FeatureSet>,
+    mut matches: Vec<sight.auto_types.MatchPair>,
+) needs { std.sys.Fs, sight.Par } {
+    let n = feats.len()
+    if n < 2 || n > 48 || packet.has_masks { return }
+    let (comp, deg) = component_ids(n, matches)
+    let split = component_count(comp) > 1
+    let has_weak = false
+    for i in 0..n { if deg[i] == 0 { has_weak = true } }
+    if !split && !has_weak && !matches.is_empty() { return }
+    let need: Vec<u64> = []
+    for i in 0..n { if deg[i] < 2 || split { need.push(i) } }
+    for k in 0..need.len() {
+        let vi = need[k]
+        let .Some(gray) = packet.frame_gray(vi) else { continue }
+        let extra = tilted_features(gray)
+        if extra.is_empty() { continue }
+        for kp in extra { feats[vi].keypoints.push(kp.clone()) }
+        if packet.frame_rgb(vi) is .Some(img) {
+            let rgb: Vec<[u8; 3]> = []
+            for i in 0..feats[vi].keypoints.len() {
+                let kp = feats[vi].keypoints[i].clone()
+                rgb.push(img.sample(kp.x.to_f64(), kp.y.to_f64()))
+            }
+            packet.remember_samples(vi, samples_of(feats[vi].keypoints, move rgb))
+        }
+    }
+    if n > packet.frames.len() { return }
+    let existing: Map<u64, bool> = Map.new()
+    for m in 0..matches.len() { existing.insert(matches[m].i * n + matches[m].j, true) }
+    let descs = descriptors(feats, std.u64.MAX)
+    let candidates: Vec<(u64, u64)> = []
+    for i in 0..n {
+        for j in i + 1..n {
+            if existing.contains(i * n + j) { continue }
+            if comp[i] != comp[j] || deg[i] == 0 || deg[j] == 0 { candidates.push((i, j)) }
+        }
+    }
+    let rescued: Vec<Option<sight.auto_types.MatchPair>> = sight.scheduler.map_dynamic(candidates.len(), 1, |k| {
+        let (i, j) = candidates[k]
+        match verify_pair_strict(packet, feats, descs, i, j) {
+            .Some(p) => .Some(move p),
+            .None => verify_pair_fallback(packet, feats, descs, i, j),
+        }
+    })
+    for m in present(move rescued) { matches.push(m.clone()) }
+    matches.sort_by(|a, b| pair_order((a.i, a.j), (b.i, b.j)))
+}
+
+/// One frame's extraction, or why it could not be read.
+enum Extraction {
+    Read { found: Extracted }
+    Failed { text: str }
+}
+
+/// Features of every frame and the verified matches between them.
+pub fn extract_and_match(
+    mut packet: sight.auto_types.IngestedPacket,
+) -> (Vec<sight.auto_types.FeatureSet>, Vec<sight.auto_types.MatchPair>)
+    needs { std.sys.Fs, sight.Par } fails { sight.Error }
+{
+    let n = packet.frames.len()
+    if n == 0 { fail sight.invalid("features: no frames") }
+    let cap = cap_for(n)
+    let extracted: Vec<Extraction> = sight.scheduler.map_dynamic(n, 1, |i| {
+        try {
+            Extraction.Read { found: extract_frame(packet, i, cap)? }
+        } catch { e => Extraction.Failed { text: e.message() } }
+    })
+    let feats: Vec<sight.auto_types.FeatureSet> = Vec.with_capacity(n)
+    let failures: Vec<str> = []
+    let i: u64 = 0
+    for one in move extracted {
+        match one {
+            .Read { found } => {
+                let keypoints = found.keypoints.clone()
+                let samples = keep(mut packet, i, found.clone())
+                packet.remember_samples(i, move samples)
+                feats.push(sight.auto_types.FeatureSet { frame_idx: i, keypoints: move keypoints })
+            },
+            .Failed { text } => {
+                failures.push("${packet.frames[i].id}: $text")
+                feats.push(sight.auto_types.FeatureSet { frame_idx: i })
+            },
+        }
+        i += 1
+    }
+    if failures.len() == n {
+        fail sight.invalid("features: no frame could be read (${std.text.join(failures, "; ")})")
+    }
+    let matches = match_features(packet, feats)
+    asift_wide_baseline_rescue(mut packet, mut feats, mut matches)
+    if matches.is_empty() { fail sight.invalid("features: no image pair passed geometric verification") }
+    (feats, matches)
+}

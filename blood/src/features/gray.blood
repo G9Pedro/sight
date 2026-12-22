@@ -376,3 +376,10 @@ pub fn mask_roi_bounds(mask: sight.auto_types.MaskImage, gw: u64, gh: u64, pad: 
     let y1 = std.num.min(iy1 + p, gh)
     if x1 > x0 + 16 && y1 > y0 + 16 { .Some((x0, y0, x1, y1)) } else { .None }
 }
+
+/// A picture file as pixels and luminance.
+pub fn load_gray(path: str) -> (sight.image.Img, Gray) needs { std.sys.Fs } fails { sight.Error } {
+    let (img, v) = sight.image.load_with_luma(path)?
+    let g = Gray { w: img.w, h: img.h, v: move v }
+    (img, g)
+}

@@ -134,3 +134,26 @@ pub fn sight.auto_types.IngestedPacket.remember_samples(mut p: sight.auto_types.
     let path = p.frames[idx].path.clone()
     p.feature_cache.put_samples(idx, path, move samples)
 }
+
+/// The pixels of frame `idx`, decoded from its file when the packet holds none.
+pub fn sight.auto_types.IngestedPacket.frame_rgb(
+    p: sight.auto_types.IngestedPacket, idx: u64,
+) -> Option<sight.image.Img> needs { std.sys.Fs } {
+    if p.source_image(idx) is .Some(img) { return .Some(img.clone()) }
+    if idx >= p.frames.len() { return .None }
+    try { .Some(sight.image.load(p.frames[idx].path)?) } catch { _ => .None }
+}
+
+/// The luminance of frame `idx`: what the packet holds, else decoded now. A shared read does not
+/// fill the cache; `remember_gray` does.
+pub fn sight.auto_types.IngestedPacket.frame_gray(
+    p: sight.auto_types.IngestedPacket, idx: u64,
+) -> Option<Gray> needs { std.sys.Fs } {
+    if idx >= p.frames.len() { return .None }
+    if p.feature_cache.gray(idx, p.frames[idx].path) is .Some(g) { return .Some(g.clone()) }
+    if p.source_image(idx) is .Some(img) { return .Some(video_gray(img)) }
+    try {
+        let (_, g) = load_gray(p.frames[idx].path)?
+        .Some(g)
+    } catch { _ => .None }
+}
