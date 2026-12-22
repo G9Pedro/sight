@@ -1,0 +1,406 @@
+// Floor-plan JSON and GeoJSON ingestion.
+namespace sight.geomap
+
+priv fn looks_like_wgs84(coords: [[f64; 2]]) -> bool {
+    if coords.is_empty() { return false }
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for p in coords {
+        min_x = std.f64.min(min_x, p[0])
+        max_x = std.f64.max(max_x, p[0])
+        min_y = std.f64.min(min_y, p[1])
+        max_y = std.f64.max(max_y, p[1])
+    }
+    // Plausible (lon, lat): in range, under a quarter degree across, and not near the origin.
+    let in_range = min_x >= -180.0 && max_x <= 180.0 && min_y >= -90.0 && max_y <= 90.0
+    let small_span = (max_x - min_x) < 0.25 && (max_y - min_y) < 0.25 && (max_x - min_x).hypot(max_y - min_y) > 1e-6
+    let non_origin = min_x.abs() > 1.0 || min_y.abs() > 1.0
+    in_range && small_span && non_origin
+}
+
+/// `v[k]`, null when `v` is not an object or lacks it.
+priv fn at(v: sight.json.Value, k: str) -> sight.json.Value {
+    match v.get(k) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn num(v: sight.json.Value, k: str) -> Option<f64> {
+    match v.get(k) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn text(v: sight.json.Value, k: str) -> Option<str> {
+    match v.get(k) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn items(v: sight.json.Value) -> Option<Vec<sight.json.Value>> {
+    match v.as_array() {
+        .Some(a) => .Some(a.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn list(v: sight.json.Value, k: str) -> Option<Vec<sight.json.Value>> { items(at(v, k)) }
+
+priv fn first(v: sight.json.Value) -> sight.json.Value {
+    match v.at(0) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+/// `[x, y]` from the first two members of an array.
+priv fn point2(v: sight.json.Value) -> Option<[f64; 2]> {
+    let .Some(x) = v.at(0) else { return .None }
+    let .Some(y) = v.at(1) else { return .None }
+    let .Some(px) = x.as_f64() else { return .None }
+    let .Some(py) = y.as_f64() else { return .None }
+    .Some([px, py])
+}
+
+/// The points of a coordinate array, without the closing repeat of the first.
+priv fn parse_ring_coords(arr: [sight.json.Value]) -> Vec<[f64; 2]> {
+    let pts: Vec<[f64; 2]> = []
+    for p in arr {
+        if point2(p) is .Some(xy) { pts.push(xy) }
+    }
+    if pts.len() >= 2 {
+        let a = pts[0]
+        let b = pts[pts.len() - 1]
+        if (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 { let _ = (try pts.pop()).ok() }
+    }
+    pts
+}
+
+/// A number, or a text of one. `meters` strips a trailing unit first.
+priv fn loose_number(v: sight.json.Value, meters: bool) -> Option<f64> {
+    if v.as_f64() is .Some(x) { return .Some(x) }
+    let .Some(s) = v.as_str() else { return .None }
+    let t: str = s.to_owned()
+    if meters {
+        while t.ends_with("m") { t = t[0..t.len() - 1].clone() }
+        t = sight.cli.trim_space(t)
+    }
+    (try std.num.parse_f64(t)).ok()
+}
+
+priv fn parse_height_prop(props: sight.json.Value, default_h: f64) -> f64 {
+    let height = match props.get("height") {
+        .Some(v) => v.to_owned(),
+        .None => at(props, "heightM"),
+    }
+    if loose_number(height, true) is .Some(h) && h.is_finite() && h > 0.05 { return h }
+    let levels = match props.get("building:levels") {
+        .Some(v) => v.to_owned(),
+        .None => at(props, "levels"),
+    }
+    if loose_number(levels, false) is .Some(lv) && lv.is_finite() && lv > 0.0 { return lv * 3.2 }
+    default_h
+}
+
+priv fn read_document(path: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, std.sys.IoError { kind, path: "" }),
+        std.Malformed { .. } => fail sight.Error.Io { path: .Some(path.clone()), text: "stream did not contain valid UTF-8" },
+    }
+    try {
+        sight.json.parse(sight.priors.strip_bom(raw))?
+    } catch {
+        e => fail sight.invalid("$path: ${e.message()}"),
+    }
+}
+
+/// A GeoJSON map or a floor-plan JSON as a `GeoModelPlan`.
+pub fn load_plan_or_geojson(path: str) -> GeoModelPlan needs { std.sys.Fs } fails { sight.Error } {
+    let v = read_document(path)?
+    let name: str = match text(v, "name") {
+        .Some(n) => n.clone(),
+        .None => file_stem(path) ?? "plan",
+    }
+    if v.get("walls").is_some() || v.get("rooms").is_some() || v.get("footprints").is_some() {
+        native_plan(v, name)
+    } else {
+        geojson_plan(path, v, name)?
+    }
+}
+
+priv fn native_footprint(r: sight.json.Value, idx: u64, def_h: f64) -> Option<Footprint> {
+    let poly = match list(r, "polygon") {
+        .Some(a) => parse_ring_coords(a),
+        .None => [],
+    }
+    if poly.len() < 3 { return .None }
+    let h: f64 = match num(r, "heightM") {
+        .Some(x) => x,
+        .None => num(r, "height") ?? def_h,
+    }
+    let kind: str = text(r, "kind") ?? "room"
+    let color: [u8; 3] = if kind == "building" { [198, 206, 218] } else { [112, 168, 214] }
+    .Some(Footprint {
+        id: text(r, "id") ?? "fp-${idx + 1}",
+        name: text(r, "name") ?? "Space ${idx + 1}",
+        kind: move kind,
+        polygon: ensure_ccw(move poly),
+        base_z: num(r, "baseZ") ?? 0.0,
+        height_m: h,
+        sigma_m: num(r, "sigmaM"),
+        color,
+    })
+}
+
+priv fn opening(o: sight.json.Value) -> Option<Opening> {
+    let .Some(offset_m) = num(o, "offsetM") else { return .None }
+    let .Some(width_m) = num(o, "widthM") else { return .None }
+    .Some(Opening {
+        kind: text(o, "kind") ?? "door",
+        offset_m,
+        width_m,
+        sill_m: num(o, "sillM") ?? 0.0,
+        height_m: num(o, "heightM") ?? 2.1,
+    })
+}
+
+priv fn native_wall(w: sight.json.Value, idx: u64, def_h: f64, def_t: f64) -> Option<WallSeg> {
+    let .Some(a) = point2(at(w, "a")) else { return .None }
+    let .Some(b) = point2(at(w, "b")) else { return .None }
+    let openings: Vec<Opening> = []
+    if list(w, "openings") is .Some(oa) {
+        for o in oa {
+            if opening(o) is .Some(op) { openings.push(op.clone()) }
+        }
+    }
+    .Some(WallSeg {
+        id: text(w, "id") ?? "wall-${idx + 1}",
+        a,
+        b,
+        thickness_m: num(w, "thicknessM") ?? def_t,
+        base_z: num(w, "baseZ") ?? 0.0,
+        height_m: num(w, "heightM") ?? def_h,
+        openings: move openings,
+    })
+}
+
+priv fn native_column(c: sight.json.Value, idx: u64, def_h: f64) -> Option<ColumnSpec> {
+    let .Some(center) = point2(at(c, "center")) else { return .None }
+    .Some(ColumnSpec {
+        id: text(c, "id") ?? "col-${idx + 1}",
+        center,
+        radius_m: num(c, "radiusM") ?? 0.25,
+        base_z: num(c, "baseZ") ?? 0.0,
+        height_m: num(c, "heightM") ?? def_h,
+        color: [224, 180, 92],
+    })
+}
+
+/// The native floor-plan form: `walls`, `rooms` or `footprints`, `columns`.
+priv fn native_plan(v: sight.json.Value, name: str) -> GeoModelPlan {
+    let footprints: Vec<Footprint> = []
+    let walls: Vec<WallSeg> = []
+    let columns: Vec<ColumnSpec> = []
+    let def_h: f64 = num(v, "defaultHeightM") ?? 3.0
+    let def_t: f64 = num(v, "defaultWallThicknessM") ?? 0.20
+    let spaces: Option<Vec<sight.json.Value>> = match list(v, "footprints") {
+        .Some(a) => .Some(a.clone()),
+        .None => list(v, "rooms"),
+    }
+    if spaces is .Some(arr) {
+        for idx in 0..arr.len() {
+            if native_footprint(arr[idx], idx, def_h) is .Some(f) { footprints.push(f.clone()) }
+        }
+    }
+    if list(v, "walls") is .Some(arr) {
+        for idx in 0..arr.len() {
+            if native_wall(arr[idx], idx, def_h, def_t) is .Some(w) { walls.push(w.clone()) }
+        }
+    }
+    if list(v, "columns") is .Some(arr) {
+        for idx in 0..arr.len() {
+            if native_column(arr[idx], idx, def_h) is .Some(c) { columns.push(c.clone()) }
+        }
+    }
+    let origin: Option<GeoOrigin> = match v.get("origin") {
+        .Some(o) => decode_origin(o.to_owned()),
+        .None => .None,
+    }
+    GeoModelPlan {
+        name: name.clone(),
+        units: text(v, "units") ?? "m",
+        origin,
+        footprints: move footprints,
+        walls: move walls,
+        columns: move columns,
+    }
+}
+
+priv fn decode_origin(v: sight.json.Value) -> Option<GeoOrigin> {
+    if v.is_null() { return .None }
+    let decoded: Option<GeoOrigin> = (try decode_origin_strict(v)).ok()
+    decoded
+}
+
+priv fn decode_origin_strict(v: sight.json.Value) -> GeoOrigin fails { sight.Error } {
+    sight.json.Decode.decode(v)?
+}
+
+priv struct Ring {
+    id: str,
+    name: str,
+    kind: str,
+    pts: Vec<[f64; 2]>,
+    base_z: f64,
+    height: f64,
+}
+
+priv struct Line {
+    id: str,
+    pts: Vec<[f64; 2]>,
+    thickness: f64,
+    height: f64,
+}
+
+priv struct Raw {
+    rings: Vec<Ring>,
+    lines: Vec<Line>,
+    coords: Vec<[f64; 2]>,
+}
+
+priv fn Raw.add_ring(mut raw: Raw, outer: sight.json.Value, id: str, name: str, kind: str, base_z: f64, height: f64) {
+    let .Some(arr) = items(outer) else { return }
+    let ring = parse_ring_coords(arr)
+    if ring.len() < 3 { return }
+    for p in ring { raw.coords.push(p) }
+    raw.rings.push(Ring { id: id.clone(), name: name.clone(), kind: kind.clone(), pts: move ring, base_z, height })
+}
+
+priv fn Raw.add_feature(mut raw: Raw, feat: sight.json.Value, fi: u64) {
+    let props = at(feat, "properties")
+    let geom = at(feat, "geometry")
+    let gtype: str = text(geom, "type") ?? ""
+    let id: str = match text(props, "id") {
+        .Some(s) => s.clone(),
+        .None => text(feat, "id") ?? "feat-${fi + 1}",
+    }
+    let fname: str = text(props, "name") ?? id.clone()
+    let kind: str = match text(props, "kind") {
+        .Some(k) => k.clone(),
+        .None => "building",
+    }
+    let h = parse_height_prop(props, 6.0)
+    let bz: f64 = match num(props, "min_height") {
+        .Some(x) => x,
+        .None => num(props, "baseZ") ?? 0.0,
+    }
+    if gtype == "Polygon" {
+        raw.add_ring(first(at(geom, "coordinates")), id, fname, kind, bz, h)
+    } else if gtype == "MultiPolygon" {
+        if list(geom, "coordinates") is .Some(polys) {
+            for pi in 0..polys.len() {
+                raw.add_ring(first(polys[pi]), "$id-$pi", fname, kind, bz, h)
+            }
+        }
+    } else if gtype == "LineString" {
+        if list(geom, "coordinates") is .Some(arr) {
+            let pts = parse_ring_coords(arr)
+            if pts.len() >= 2 {
+                for p in pts { raw.coords.push(p) }
+                raw.lines.push(Line { id: id.clone(), pts: move pts, thickness: num(props, "thickness") ?? 0.25, height: h })
+            }
+        }
+    }
+}
+
+priv fn features_of(path: str, v: sight.json.Value) -> Vec<sight.json.Value> fails { sight.Error } {
+    let kind: str = text(v, "type") ?? ""
+    if kind == "FeatureCollection" {
+        return list(v, "features") ?? []
+    }
+    if kind == "Feature" { return [v.clone()] }
+    if kind == "Polygon" || kind == "MultiPolygon" || kind == "LineString" {
+        let m = sight.json.Map.new()
+        m.put("type", "Feature")
+        m.set("properties", .Object(sight.json.Map.new()))
+        m.set("geometry", v.clone())
+        return [.Object(move m)]
+    }
+    fail sight.invalid("$path: not a recognized GeoJSON or Floor Plan JSON")
+}
+
+priv fn project(origin: Option<GeoOrigin>, pts: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
+    for p in pts {
+        match origin {
+            .Some(o) => out.push(o.to_enu(p[0], p[1])),
+            .None => out.push(p),
+        }
+    }
+    out
+}
+
+priv fn palette(i: u64) -> [u8; 3] {
+    let colors: [[u8; 3]; 5] = [[194, 208, 224], [176, 198, 222], [218, 186, 146], [154, 206, 182], [188, 174, 220]]
+    colors[i % 5]
+}
+
+/// The origin of coordinates that look like longitude and latitude: their mean.
+priv fn origin_of(coords: [[f64; 2]]) -> Option<GeoOrigin> {
+    if !looks_like_wgs84(coords) { return .None }
+    let n = coords.len().to_f64()
+    let lon: f64 = -0.0
+    let lat: f64 = -0.0
+    for c in coords {
+        lon += c[0]
+        lat += c[1]
+    }
+    .Some(GeoOrigin { lat_deg: lat / n, lon_deg: lon / n, alt_m: 0.0 })
+}
+
+priv fn geojson_plan(path: str, v: sight.json.Value, name: str) -> GeoModelPlan fails { sight.Error } {
+    let features = features_of(path, v)?
+    let raw = Raw { rings: [], lines: [], coords: [] }
+    for fi in 0..features.len() { raw.add_feature(features[fi], fi) }
+    let origin = origin_of(raw.coords)
+
+    let footprints: Vec<Footprint> = []
+    for i in 0..raw.rings.len() {
+        footprints.push(Footprint {
+            id: raw.rings[i].id.clone(),
+            name: raw.rings[i].name.clone(),
+            kind: raw.rings[i].kind.clone(),
+            polygon: ensure_ccw(project(origin, raw.rings[i].pts)),
+            base_z: raw.rings[i].base_z,
+            height_m: raw.rings[i].height,
+            sigma_m: .None,
+            color: palette(i),
+        })
+    }
+    let walls: Vec<WallSeg> = []
+    for line in raw.lines {
+        let p2 = project(origin, line.pts)
+        for si in 0..p2.len() - 1 {
+            walls.push(WallSeg {
+                id: "${line.id}-s${si + 1}",
+                a: p2[si],
+                b: p2[si + 1],
+                thickness_m: line.thickness,
+                base_z: 0.0,
+                height_m: line.height,
+                openings: [],
+            })
+        }
+    }
+    GeoModelPlan { name: name.clone(), units: "m", origin, footprints: move footprints, walls: move walls, columns: [] }
+}

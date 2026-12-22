@@ -1,0 +1,186 @@
+// Ear-clipped caps and extruded walls (with openings) and columns.
+namespace sight.geomap
+
+priv fn push_tri(mut mesh: sight.mesh.Mesh, a: [f64; 3], b: [f64; 3], c: [f64; 3], color: [u8; 3]) {
+    let e1 = sight.geom.sub(b, a)
+    let e2 = sight.geom.sub(c, a)
+    let n = sight.geom.cross(e1, e2)
+    let nl = sight.geom.norm(n)
+    if nl < 1e-12 { return }
+    let nu: [f32; 3] = [(n[0] / nl).to_f32(), (n[1] / nl).to_f32(), (n[2] / nl).to_f32()]
+    let base = mesh.positions.len().to_u32()
+    let corners: [[f64; 3]; 3] = [a, b, c]
+    for k in 0..3u64 {
+        let p = corners[k]
+        mesh.positions.push([p[0].to_f32(), p[1].to_f32(), p[2].to_f32()])
+        mesh.normals.push(nu)
+        mesh.colors.push(color)
+    }
+    mesh.triangles.push([base, base + 1, base + 2])
+}
+
+priv fn push_quad(mut mesh: sight.mesh.Mesh, a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], color: [u8; 3]) {
+    push_tri(mut mesh, a, b, c, color)
+    push_tri(mut mesh, a, c, d, color)
+}
+
+priv fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+priv fn in_tri(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let c1 = cross2(a, b, p)
+    let c2 = cross2(b, c, p)
+    let c3 = cross2(c, a, p)
+    c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
+}
+
+/// Whether any other remaining vertex lies in the candidate ear.
+priv fn occupied(poly: [[f64; 2]], idx: [u64], i0: u64, i1: u64, i2: u64) -> bool {
+    for k in idx {
+        if k != i0 && k != i1 && k != i2 && in_tri(poly[k], poly[i0], poly[i1], poly[i2]) { return true }
+    }
+    false
+}
+
+/// Triangle indices covering a counter-clockwise ring.
+pub fn ear_clip_triangulate(poly: [[f64; 2]]) -> Vec<[u64; 3]> {
+    let n = poly.len()
+    if n < 3 { return [] }
+    if n == 3 { return [[0, 1, 2]] }
+    let idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { idx.push(i) }
+    let tris: Vec<[u64; 3]> = Vec.with_capacity(n - 2)
+    let guard: u64 = 0
+    while idx.len() > 3 && guard < n * n + 8 {
+        guard += 1
+        let m = idx.len()
+        let clipped = false
+        for i in 0..m {
+            let i0 = idx[(i + m - 1) % m]
+            let i1 = idx[i]
+            let i2 = idx[(i + 1) % m]
+            if cross2(poly[i0], poly[i1], poly[i2]) <= 1e-10 { continue }
+            if !occupied(poly, idx, i0, i1, i2) {
+                tris.push([i0, i1, i2])
+                let _ = (try idx.remove(i)).ok()
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            // A fan, for slightly self-touching polygons.
+            for i in 1..idx.len() - 1 { tris.push([idx[0], idx[i], idx[i + 1]]) }
+            return tris
+        }
+    }
+    if idx.len() == 3 { tris.push([idx[0], idx[1], idx[2]]) }
+    tris
+}
+
+priv fn roof_color(c: [u8; 3]) -> [u8; 3] {
+    [
+        (c[0].to_u16() * 85 / 100).to_u8(),
+        (c[1].to_u16() * 85 / 100).to_u8(),
+        (c[2].to_u16() * 92 / 100).to_u8(),
+    ]
+}
+
+/// Walls and caps of a ring extruded from `base_z` up by `height_m`.
+priv fn extrude_ring(mut mesh: sight.mesh.Mesh, ring: [[f64; 2]], base_z: f64, height_m: f64, color: [u8; 3]) {
+    let poly = ensure_ccw(std.slice.to_vec(ring))
+    if poly.len() < 3 || height_m <= 1e-4 { return }
+    let z0 = base_z
+    let z1 = base_z + height_m
+    let roof = roof_color(color)
+    // Side walls, outward normals for a counter-clockwise ring.
+    for i in 0..poly.len() {
+        let p0 = poly[i]
+        let p1 = poly[(i + 1) % poly.len()]
+        push_quad(mut mesh, [p0[0], p0[1], z0], [p1[0], p1[1], z0], [p1[0], p1[1], z1], [p0[0], p0[1], z1], color)
+    }
+    for t in ear_clip_triangulate(poly) {
+        let a = poly[t[0]]
+        let b = poly[t[1]]
+        let c = poly[t[2]]
+        push_tri(mut mesh, [a[0], a[1], z1], [b[0], b[1], z1], [c[0], c[1], z1], roof)
+        push_tri(mut mesh, [a[0], a[1], z0], [c[0], c[1], z0], [b[0], b[1], z0], [90, 96, 108])
+    }
+}
+
+priv fn push_wall_box(mut mesh: sight.mesh.Mesh, a: [f64; 2], b: [f64; 2], half_t: f64, z0: f64, z1: f64, col: [u8; 3]) {
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let len = dx.hypot(dy)
+    if len < 1e-4 || z1 <= z0 + 1e-4 { return }
+    let nx = -dy / len * half_t
+    let ny = dx / len * half_t
+    let poly: Vec<[f64; 2]> = [[a[0] - nx, a[1] - ny], [b[0] - nx, b[1] - ny], [b[0] + nx, b[1] + ny], [a[0] + nx, a[1] + ny]]
+    extrude_ring(mut mesh, poly, z0, z1 - z0, col)
+}
+
+/// The point `s` meters along the wall.
+priv fn point_at(w: WallSeg, len: f64, s: f64) -> [f64; 2] {
+    let t = std.f64.clamp(s / len, 0.0, 1.0)
+    [w.a[0] + (w.b[0] - w.a[0]) * t, w.a[1] + (w.b[1] - w.a[1]) * t]
+}
+
+priv fn extrude_wall(mut mesh: sight.mesh.Mesh, w: WallSeg) {
+    let dx = w.b[0] - w.a[0]
+    let dy = w.b[1] - w.a[1]
+    let len = dx.hypot(dy)
+    if len < 1e-4 { return }
+    let half_t = 0.5 * std.f64.max(w.thickness_m, 0.04)
+    let col: [u8; 3] = [212, 218, 228]
+    let top = w.base_z + w.height_m
+    if w.openings.is_empty() {
+        push_wall_box(mut mesh, w.a, w.b, half_t, w.base_z, top, col)
+        return
+    }
+    let order: Vec<u64> = []
+    for i in 0..w.openings.len() { order.push(i) }
+    order.sort_by(|a, b| sight.linalg.total_order(w.openings[a].offset_m, w.openings[b].offset_m))
+    let cursor: f64 = 0.0
+    for i in order {
+        let offset = w.openings[i].offset_m
+        let width = w.openings[i].width_m
+        let sill = w.openings[i].sill_m
+        let s0 = std.f64.clamp(offset, cursor, len)
+        let s1 = std.f64.clamp(offset + width, s0, len)
+        if s0 > cursor + 1e-3 {
+            push_wall_box(mut mesh, point_at(w, len, cursor), point_at(w, len, s0), half_t, w.base_z, top, col)
+        }
+        // The sill below a window.
+        if sill > 1e-3 {
+            push_wall_box(mut mesh, point_at(w, len, s0), point_at(w, len, s1), half_t, w.base_z, w.base_z + sill, col)
+        }
+        // The lintel above the opening.
+        let top_op = w.base_z + sill + w.openings[i].height_m
+        if top_op < top - 1e-3 {
+            push_wall_box(mut mesh, point_at(w, len, s0), point_at(w, len, s1), half_t, top_op, top, col)
+        }
+        cursor = s1
+    }
+    if cursor < len - 1e-3 {
+        push_wall_box(mut mesh, point_at(w, len, cursor), w.b, half_t, w.base_z, top, col)
+    }
+}
+
+priv fn extrude_column(mut mesh: sight.mesh.Mesh, c: ColumnSpec) {
+    let segs: u64 = 24
+    let poly: Vec<[f64; 2]> = Vec.with_capacity(segs)
+    for i in 0..segs {
+        let a = 2.0 * std.f64.PI * i.to_f64() / segs.to_f64()
+        poly.push([c.center[0] + c.radius_m * a.cos(), c.center[1] + c.radius_m * a.sin()])
+    }
+    extrude_ring(mut mesh, poly, c.base_z, c.height_m, c.color)
+}
+
+/// The watertight mesh of every footprint, wall and column.
+pub fn build_3d_mesh(plan: GeoModelPlan) -> sight.mesh.Mesh {
+    let mesh = sight.mesh.Mesh.new()
+    for fp in plan.footprints { extrude_ring(mut mesh, fp.polygon, fp.base_z, fp.height_m, fp.color) }
+    for w in plan.walls { extrude_wall(mut mesh, w) }
+    for c in plan.columns { extrude_column(mut mesh, c) }
+    mesh
+}

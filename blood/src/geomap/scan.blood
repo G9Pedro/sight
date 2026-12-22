@@ -1,0 +1,368 @@
+// Plan geometry inferred from the CAD primitives or the cloud of a reconstruction.
+namespace sight.geomap
+
+/// The cloud of a run directory or a PLY file, and the directory that holds its reports.
+pub struct ScanSource {
+    pub ply_path: str,
+    pub run_dir: Option<str>,
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() {
+        .Some(s) => .Some(s.kind),
+        .None => .None,
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match kind_of(path) {
+        .Some(k) => k == std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+priv fn read_report(dir: Option<str>, name: str) -> Option<sight.json.Value> needs { std.sys.Fs } {
+    let .Some(d) = dir else { return .None }
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(d, name))
+    let .Some(t) = read else { return .None }
+    (try sight.json.parse(t)).ok()
+}
+
+/// Rust's `render::resolve_cloud_and_dir`.
+priv fn scan_source(input: str) -> ScanSource needs { std.sys.Fs } fails { sight.Error } {
+    let dir = is_dir(input)
+    let run_dir: Option<str> = .None
+    if dir {
+        run_dir = .Some(input.clone())
+    } else if is_file(input) {
+        if std.path.parent_view_in(std.path.host_flavor(), input) is .Some(p) {
+            let parent: str = if p == "" { "" } else { p.to_owned() }
+            if is_file(std.path.join(parent, "result.json")) || is_file(std.path.join(parent, "cad.json")) {
+                run_dir = .Some(move parent)
+            }
+        }
+    } else {
+        fail sight.invalid("$input: no such file or directory")
+    }
+    if !dir { return ScanSource { ply_path: input.clone(), run_dir: move run_dir } }
+
+    let names: Vec<str> = []
+    if read_report(run_dir, "result.json") is .Some(r) {
+        if r.pointer("/geometry/path") is .Some(p) && p.as_str() is .Some(s) { names.push(s.to_owned()) }
+    }
+    names.push("dense.ply")
+    names.push("sparse.ply")
+    names.push("cad-segments.ply")
+    for name in names {
+        let candidate = std.path.join(input, name)
+        if is_file(candidate) { return ScanSource { ply_path: move candidate, run_dir: move run_dir } }
+    }
+    fail sight.invalid("$input: no PLY cloud found in directory")
+}
+
+/// Maps the reconstruction frame to the plan: east, north and height, with the frame's +Y up.
+@derive(Copy)
+priv struct Upright {
+    rot: [f64; 9],
+    trans: [f64; 3],
+}
+
+priv fn Upright.plan(u: Upright, p: [f64; 3]) -> [f64; 3] {
+    let q = sight.geom.mv3(u.rot, p)
+    [q[0] + u.trans[0], -(q[2] + u.trans[2]), q[1] + u.trans[1]]
+}
+
+priv fn Upright.direction(u: Upright, p: [f64; 3]) -> [f64; 3] {
+    let v = sight.geom.mv3(u.rot, p)
+    sight.geom.unit([v[0], -v[2], v[1]])
+}
+
+priv fn upright_of(result: Option<sight.json.Value>) -> Upright {
+    let u = Upright { rot: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0], trans: [0.0, 0.0, 0.0] }
+    let .Some(r) = result else { return u }
+    if r.pointer("/scene/toUpright/rotation") is .Some(rv) && rv.as_array() is .Some(a) && a.len() == 9 {
+        let m: [f64; 9] = [0.0; 9]
+        let all = true
+        for i in 0..9u64 {
+            match a[i].as_f64() {
+                .Some(x) => m[i] = x,
+                .None => all = false,
+            }
+        }
+        if all { u.rot = m }
+    }
+    if r.pointer("/scene/toUpright/translation") is .Some(tv) && vec3(tv) is .Some(t) { u.trans = t }
+    u
+}
+
+/// The first three members of an array, when all are numbers.
+priv fn vec3(v: sight.json.Value) -> Option<[f64; 3]> {
+    let .Some(a) = v.at(0) else { return .None }
+    let .Some(b) = v.at(1) else { return .None }
+    let .Some(c) = v.at(2) else { return .None }
+    let .Some(x) = a.as_f64() else { return .None }
+    let .Some(y) = b.as_f64() else { return .None }
+    let .Some(z) = c.as_f64() else { return .None }
+    .Some([x, y, z])
+}
+
+/// Three members of an array, each zero when it is not a number.
+priv fn loose3(a: [sight.json.Value]) -> [f64; 3] { [a[0].as_f64() ?? 0.0, a[1].as_f64() ?? 0.0, a[2].as_f64() ?? 0.0] }
+
+priv struct Parts {
+    footprints: Vec<Footprint>,
+    walls: Vec<WallSeg>,
+    columns: Vec<ColumnSpec>,
+}
+
+priv fn box_vector(data: sight.json.Value, id: str) -> [f64; 3] fails { sight.Error } {
+    try {
+        decode_vec3(data)?
+    } catch {
+        e => fail sight.invalid("invalid box $id vector: ${e.message()}"),
+    }
+}
+
+priv fn decode_vec3(data: sight.json.Value) -> [f64; 3] fails { sight.Error } { sight.json.Decode.decode(data)? }
+
+priv fn decode_axes(data: sight.json.Value) -> [[f64; 3]; 3] fails { sight.Error } { sight.json.Decode.decode(data)? }
+
+priv fn box_axes(data: sight.json.Value, id: str) -> [[f64; 3]; 3] fails { sight.Error } {
+    try {
+        decode_axes(data)?
+    } catch {
+        e => fail sight.invalid("invalid box $id axes: ${e.message()}"),
+    }
+}
+
+priv fn add_box(mut parts: Parts, pr: sight.json.Value, id: str, up: Upright, ground_z: f64) fails { sight.Error } {
+    let c = up.plan(box_vector(at(pr, "center"), id)?)
+    let sz = box_vector(at(pr, "size"), id)?
+    for k in 0..3u64 {
+        if sz[k] <= 0.0 { fail sight.invalid("invalid box $id: nonpositive size") }
+    }
+    let basis = box_axes(at(pr, "axes"), id)?
+    for k in 0..3u64 {
+        if sight.geom.norm(basis[k]) < 1e-12 { fail sight.invalid("invalid box $id: zero direction") }
+    }
+    let axes: [[f64; 3]; 3] = [up.direction(basis[0]), up.direction(basis[1]), up.direction(basis[2])]
+    // The vertical axis has the largest |z|; the last wins a tie.
+    let v_idx: u64 = 0
+    for k in 1..3u64 {
+        if sight.linalg.total_order(axes[k][2].abs(), axes[v_idx][2].abs()) != std.Ordering.Less { v_idx = k }
+    }
+    let h0: u64 = if v_idx == 0 { 1 } else { 0 }
+    let h1: u64 = if v_idx == 2 { 1 } else { 2 }
+    let h = sz[v_idx]
+    let bz = std.f64.max(c[2] - 0.5 * h - ground_z, 0.0)
+    let u: [f64; 2] = [axes[h0][0], axes[h0][1]]
+    let v: [f64; 2] = [axes[h1][0], axes[h1][1]]
+    let hu = 0.5 * sz[h0]
+    let hv = 0.5 * sz[h1]
+    let ring: Vec<[f64; 2]> = [
+        [c[0] - u[0] * hu - v[0] * hv, c[1] - u[1] * hu - v[1] * hv],
+        [c[0] + u[0] * hu - v[0] * hv, c[1] + u[1] * hu - v[1] * hv],
+        [c[0] + u[0] * hu + v[0] * hv, c[1] + u[1] * hu + v[1] * hv],
+        [c[0] - u[0] * hu + v[0] * hv, c[1] - u[1] * hu + v[1] * hv],
+    ]
+    let sigma: Option<f64> = match pr.pointer("/sigma/size/0") {
+        .Some(s) => s.as_f64(),
+        .None => .None,
+    }
+    parts.footprints.push(Footprint {
+        id: id.clone(),
+        name: id.clone(),
+        kind: "building",
+        polygon: ensure_ccw(move ring),
+        base_z: bz,
+        height_m: h,
+        sigma_m: sigma,
+        color: [186, 204, 224],
+    })
+}
+
+priv fn add_cylinder(mut parts: Parts, pr: sight.json.Value, id: str, up: Upright, ground_z: f64) fails { sight.Error } {
+    let .Some(base) = list(pr, "base") else { return }
+    let .Some(top) = list(pr, "top") else { return }
+    if base.len() < 3 || top.len() < 3 { fail sight.invalid("invalid cylinder $id: base and top need three numbers") }
+    let b = up.plan(loose3(base))
+    let t = up.plan(loose3(top))
+    let r: f64 = num(pr, "radius") ?? 0.5
+    let bz = std.f64.max(std.f64.min(b[2], t[2]) - ground_z, 0.0)
+    let h = std.f64.max((t[2] - b[2]).abs(), num(pr, "height") ?? 1.0)
+    parts.columns.push(ColumnSpec {
+        id: id.clone(),
+        center: [0.5 * (b[0] + t[0]), 0.5 * (b[1] + t[1])],
+        radius_m: r,
+        base_z: bz,
+        height_m: h,
+        color: [232, 188, 96],
+    })
+}
+
+/// A vertical plane becomes a wall along its tangent; an elevated horizontal one, a structure.
+priv fn add_plane(mut parts: Parts, pr: sight.json.Value, id: str, up: Upright, ground_z: f64) fails { sight.Error } {
+    if text(pr, "partOf").is_some() { return }
+    let .Some(normal) = list(pr, "normal") else { return }
+    if normal.len() < 3 { fail sight.invalid("invalid plane $id: normal needs three numbers") }
+    let n = up.direction(loose3(normal))
+    let outer: Option<Vec<sight.json.Value>> = match pr.pointer("/outline3d/outer") {
+        .Some(o) => items(o.clone()),
+        .None => .None,
+    }
+    let .Some(ring) = outer else { return }
+    let pts: Vec<[f64; 3]> = []
+    for q in ring {
+        if vec3(q) is .Some(p) { pts.push(up.plan(p)) }
+    }
+    if pts.len() < 3 { return }
+    let zmin = std.f64.INFINITY
+    let zmax = -std.f64.INFINITY
+    for p in pts {
+        zmin = std.f64.min(zmin, p[2])
+        zmax = std.f64.max(zmax, p[2])
+    }
+    let h = zmax - zmin
+    if n[2].abs() < 0.35 && h > 0.35 {
+        let tang = sight.geom.unit([-n[1], n[0], 0.0])
+        let t_lo = std.f64.INFINITY
+        let t_hi = -std.f64.INFINITY
+        let p_lo: [f64; 2] = [0.0, 0.0]
+        let p_hi: [f64; 2] = [0.0, 0.0]
+        for p in pts {
+            let s = p[0] * tang[0] + p[1] * tang[1]
+            if s < t_lo {
+                t_lo = s
+                p_lo = [p[0], p[1]]
+            }
+            if s > t_hi {
+                t_hi = s
+                p_hi = [p[0], p[1]]
+            }
+        }
+        if (p_hi[0] - p_lo[0]).hypot(p_hi[1] - p_lo[1]) > 0.25 {
+            parts.walls.push(WallSeg {
+                id: id.clone(),
+                a: p_lo,
+                b: p_hi,
+                thickness_m: 0.24,
+                base_z: std.f64.max(zmin - ground_z, 0.0),
+                height_m: h,
+                openings: [],
+            })
+        }
+    } else if n[2].abs() > 0.85 && zmax - ground_z > 0.6 {
+        let poly: Vec<[f64; 2]> = []
+        for p in pts { poly.push([p[0], p[1]]) }
+        let (area, _) = poly_area_perim(poly)
+        if area > 0.5 && area < 20000.0 {
+            let sigma: Option<f64> = match pr.pointer("/sigma/offset") {
+                .Some(s) => s.as_f64(),
+                .None => .None,
+            }
+            parts.footprints.push(Footprint {
+                id: id.clone(),
+                name: id.clone(),
+                kind: "structure",
+                polygon: ensure_ccw(move poly),
+                base_z: 0.0,
+                height_m: zmax - ground_z,
+                sigma_m: sigma,
+                color: [164, 196, 224],
+            })
+        }
+    }
+}
+
+priv fn add_primitive(mut parts: Parts, pr: sight.json.Value, up: Upright, ground_z: f64) fails { sight.Error } {
+    let id: str = text(pr, "id") ?? "prim"
+    let kind: str = text(pr, "type") ?? ""
+    if kind == "box" {
+        add_box(mut parts, pr, id, up, ground_z)?
+    } else if kind == "cylinder" {
+        add_cylinder(mut parts, pr, id, up, ground_z)?
+    } else if kind == "plane" {
+        add_plane(mut parts, pr, id, up, ground_z)?
+    }
+}
+
+/// One block around everything more than a meter above the ground.
+priv fn add_massing(mut parts: Parts, pts: [[f64; 3]], ground_z: f64) {
+    let count: u64 = 0
+    let xmin = std.f64.INFINITY
+    let xmax = -std.f64.INFINITY
+    let ymin = std.f64.INFINITY
+    let ymax = -std.f64.INFINITY
+    let zmax = -std.f64.INFINITY
+    for p in pts {
+        if !(p[2] > ground_z + 1.0) { continue }
+        count += 1
+        xmin = std.f64.min(xmin, p[0])
+        xmax = std.f64.max(xmax, p[0])
+        ymin = std.f64.min(ymin, p[1])
+        ymax = std.f64.max(ymax, p[1])
+        zmax = std.f64.max(zmax, p[2])
+    }
+    if count < 20 { return }
+    parts.footprints.push(Footprint {
+        id: "massing-1",
+        name: "Primary Structure",
+        kind: "structure",
+        polygon: [[xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax]],
+        base_z: 0.0,
+        height_m: std.f64.max(zmax - ground_z, 1.0),
+        sigma_m: .None,
+        color: [180, 200, 220],
+    })
+}
+
+/// The finite points of the cloud, in plan coordinates.
+priv fn plan_cloud(ply_path: str, up: Upright) -> Vec<[f64; 3]> needs { std.sys.Fs } fails { sight.Error } {
+    let cloud = sight.mesh_io.read_ply(ply_path)?
+    let pts: Vec<[f64; 3]> = []
+    for p in cloud.points {
+        if p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite() {
+            pts.push(up.plan([p.xyz[0].to_f64(), p.xyz[1].to_f64(), p.xyz[2].to_f64()]))
+        }
+    }
+    if pts.is_empty() { fail sight.invalid("$ply_path: no finite points") }
+    pts
+}
+
+/// The second percentile of the heights.
+priv fn ground_height(pts: [[f64; 3]]) -> f64 {
+    let zs: Vec<f64> = Vec.with_capacity(pts.len())
+    for p in pts { zs.push(p[2]) }
+    let idx = ((zs.len() - 1).to_f64() * 0.02).to_u64()
+    zs.sort_unstable_by(|a, b| sight.linalg.total_order(a, b))
+    zs[idx]
+}
+
+/// An architectural `GeoModelPlan` from a `sight auto` run, a `cad.json` or a cloud.
+pub fn plan_from_scan(input: str) -> GeoModelPlan needs { std.sys.Fs } fails { sight.Error } {
+    let source = scan_source(input)?
+    let result = read_report(source.run_dir, "result.json")
+    let cad = read_report(source.run_dir, "cad.json")
+
+    let up = upright_of(result)
+    let pts = plan_cloud(source.ply_path, up)?
+    let ground_z = ground_height(pts)
+    let parts = Parts { footprints: [], walls: [], columns: [] }
+
+    if cad is .Some(cj) && list(cj, "primitives") is .Some(prims) {
+        for pr in prims { add_primitive(mut parts, pr, up, ground_z)? }
+    }
+    // With no box, roof or wall to go on, mass what stands above the ground.
+    if parts.footprints.is_empty() && parts.walls.is_empty() { add_massing(mut parts, pts, ground_z) }
+
+    let units: str = "m"
+    if result is .Some(r) && text(r, "frame") is .Some(f) && f != "local" && f != "reference" { units = "u" }
+    GeoModelPlan {
+        name: file_name(input) ?? "scan",
+        units: move units,
+        origin: .None,
+        footprints: std.slice.to_vec(parts.footprints),
+        walls: std.slice.to_vec(parts.walls),
+        columns: std.slice.to_vec(parts.columns),
+    }
+}

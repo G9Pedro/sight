@@ -1,0 +1,530 @@
+/// Geometry mapping, floor-plan and GeoJSON ingestion, blueprint drafting and 3D model export
+/// (`sight map`, `sight model`).
+namespace sight.geomap
+
+pub const WGS84_A: f64 = 6378137.0
+pub const WGS84_E2: f64 = 0.006694379990141316
+
+/// The geographic point the local east/north plane touches.
+@derive(Copy, sight.json.Encode, sight.json.Decode)
+pub struct GeoOrigin {
+    @sight.json.Encode(key: "latDeg")
+    pub lat_deg: f64,
+    @sight.json.Encode(key: "lonDeg")
+    pub lon_deg: f64,
+    @sight.json.Encode(key: "altM")
+    pub alt_m: f64,
+}
+
+priv fn to_rad(x: f64) -> f64 { x * (std.f64.PI / 180.0) }
+priv fn to_deg(x: f64) -> f64 { x * (180.0 / std.f64.PI) }
+
+/// WGS84 (lon, lat) to east/north meters on the tangent plane.
+pub fn GeoOrigin.to_enu(o: GeoOrigin, lon_deg: f64, lat_deg: f64) -> [f64; 2] {
+    let lat0 = to_rad(o.lat_deg)
+    let sin_l = lat0.sin()
+    let cos_l = lat0.cos()
+    let denom = (1.0 - WGS84_E2 * sin_l * sin_l).sqrt()
+    let n_rad = WGS84_A / denom
+    let m_rad = WGS84_A * (1.0 - WGS84_E2) / (denom * denom * denom)
+    let d_lat = to_rad(lat_deg - o.lat_deg)
+    let d_lon = to_rad(lon_deg - o.lon_deg)
+    [d_lon * n_rad * cos_l, d_lat * m_rad]
+}
+
+/// East/north meters back to WGS84 `[lon_deg, lat_deg]`.
+pub fn GeoOrigin.to_lon_lat(o: GeoOrigin, east_m: f64, north_m: f64) -> [f64; 2] {
+    let lat0 = to_rad(o.lat_deg)
+    let sin_l = lat0.sin()
+    let cos_l = std.f64.max(lat0.cos(), 1e-9)
+    let denom = (1.0 - WGS84_E2 * sin_l * sin_l).sqrt()
+    let n_rad = WGS84_A / denom
+    let m_rad = WGS84_A * (1.0 - WGS84_E2) / (denom * denom * denom)
+    let lat = o.lat_deg + to_deg(north_m / m_rad)
+    let lon = o.lon_deg + to_deg(east_m / (n_rad * cos_l))
+    [lon, lat]
+}
+
+@derive(sight.json.Encode, sight.json.Decode)
+pub struct WallSeg {
+    pub id: str,
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    @sight.json.Encode(key: "thicknessM")
+    pub thickness_m: f64,
+    @sight.json.Encode(key: "baseZ")
+    pub base_z: f64,
+    @sight.json.Encode(key: "heightM")
+    pub height_m: f64,
+    @sight.json.Encode(optional: true)
+    pub openings: Vec<Opening>,
+}
+
+@derive(sight.json.Encode, sight.json.Decode)
+pub struct Opening {
+    /// "door" or "window".
+    pub kind: str,
+    @sight.json.Encode(key: "offsetM")
+    pub offset_m: f64,
+    @sight.json.Encode(key: "widthM")
+    pub width_m: f64,
+    @sight.json.Encode(key: "sillM")
+    pub sill_m: f64,
+    @sight.json.Encode(key: "heightM")
+    pub height_m: f64,
+}
+
+@derive(sight.json.Encode, sight.json.Decode)
+pub struct Footprint {
+    pub id: str,
+    pub name: str,
+    /// "building", "room", "courtyard", "parcel" or "structure".
+    pub kind: str,
+    pub polygon: Vec<[f64; 2]>,
+    @sight.json.Encode(key: "baseZ")
+    pub base_z: f64,
+    @sight.json.Encode(key: "heightM")
+    pub height_m: f64,
+    @sight.json.Encode(key: "sigmaM", optional: true, omit: true)
+    pub sigma_m: Option<f64>,
+    pub color: [u8; 3],
+}
+
+@derive(sight.json.Encode, sight.json.Decode)
+pub struct ColumnSpec {
+    pub id: str,
+    pub center: [f64; 2],
+    @sight.json.Encode(key: "radiusM")
+    pub radius_m: f64,
+    @sight.json.Encode(key: "baseZ")
+    pub base_z: f64,
+    @sight.json.Encode(key: "heightM")
+    pub height_m: f64,
+    pub color: [u8; 3],
+}
+
+/// The plan every input becomes and every output is written from.
+@derive(sight.json.Encode, sight.json.Decode)
+pub struct GeoModelPlan {
+    pub name: str,
+    pub units: str,
+    @sight.json.Encode(optional: true, omit: true)
+    pub origin: Option<GeoOrigin>,
+    pub footprints: Vec<Footprint>,
+    pub walls: Vec<WallSeg>,
+    pub columns: Vec<ColumnSpec>,
+}
+
+pub fn r4(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 }
+
+/// Area and perimeter of a closed ring.
+pub fn poly_area_perim(poly: [[f64; 2]]) -> (f64, f64) {
+    if poly.len() < 3 { return (0.0, 0.0) }
+    let a: f64 = 0.0
+    let p: f64 = 0.0
+    for i in 0..poly.len() {
+        let q0 = poly[i]
+        let q1 = poly[(i + 1) % poly.len()]
+        a += q0[0] * q1[1] - q1[0] * q0[1]
+        p += (q1[0] - q0[0]).hypot(q1[1] - q0[1])
+    }
+    (0.5 * a.abs(), p)
+}
+
+/// The ring, wound counter-clockwise.
+pub fn ensure_ccw(move poly: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if poly.len() < 3 { return poly }
+    let s: f64 = 0.0
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let b = poly[(i + 1) % poly.len()]
+        s += a[0] * b[1] - b[0] * a[1]
+    }
+    if s >= 0.0 || s.is_nan() { return poly }
+    let out: Vec<[f64; 2]> = Vec.with_capacity(poly.len())
+    let i = poly.len()
+    while i > 0 {
+        i -= 1
+        out.push(poly[i])
+    }
+    out
+}
+
+priv fn total_area(plan: GeoModelPlan) -> f64 {
+    let s: f64 = -0.0
+    for f in plan.footprints {
+        let (area, _) = poly_area_perim(f.polygon)
+        s += area
+    }
+    s
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() {
+        .Some(s) => s.kind == std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> sight.Error {
+    sight.Error.Io { path: .Some(path.clone()), text: sight.codec.os_text(e) }
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { e => fail io_error(path, e) }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail io_error(path, e) }
+}
+
+priv fn file_name(path: str) -> Option<str> {
+    if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(n) { return .Some(n.to_owned()) }
+    .None
+}
+
+/// The final component without its last extension.
+priv fn file_stem(path: str) -> Option<str> {
+    let .Some(name) = file_name(path) else { return .None }
+    let dot: u64 = 0
+    for (at, c) in name.char_indices() {
+        if c == 46 { dot = at }
+    }
+    if dot == 0 { return .Some(move name) }
+    .Some(name[0..dot].clone())
+}
+
+priv fn load_any_plan(input: str) -> GeoModelPlan needs { std.sys.Fs } fails { sight.Error } {
+    let flavor = std.path.host_flavor()
+    let ply = match std.path.extension_view_in(flavor, input) {
+        .Some(e) => std.text.lower(e.to_owned()) == "ply",
+        .None => false,
+    }
+    if is_dir(input) || ply { plan_from_scan(input)? } else { load_plan_or_geojson(input)? }
+}
+
+priv fn flag(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
+    match flags.get_view(key.clone()) {
+        .Some(v) => v.to_owned(),
+        .None => .None,
+    }
+}
+
+priv fn seconds_since(t0: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - t0).to_f64() / 1e9
+}
+
+priv fn counts(plan: GeoModelPlan) -> sight.json.Map {
+    let m = sight.json.Map.new()
+    m.put("footprints", plan.footprints.len())
+    m.put("walls", plan.walls.len())
+    m.put("columns", plan.columns.len())
+    m
+}
+
+priv fn input_path(pos: [str], at: u64, flags: std.OrderedMap<str, Option<str>>) -> Option<str> {
+    if at < pos.len() { return .Some(pos[at].clone()) }
+    flag(flags, "input")
+}
+
+priv fn out_or(flags: std.OrderedMap<str, Option<str>>, input: str, name: str) -> str needs { std.sys.Fs } {
+    if flag(flags, "out") is .Some(out) { return out.clone() }
+    if is_dir(input) { std.path.join(input, name) } else { name.clone() }
+}
+
+/// `sight map <draw|align|inspect>`. `pos` includes the command word.
+pub fn run_map(pos: [str], flags: std.OrderedMap<str, Option<str>>) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let command: str = if pos.len() > 1 { pos[1].clone() } else { "draw" }
+    let .Some(input) = input_path(pos, 2, flags) else {
+        fail sight.invalid("sight map: give <draw|align|inspect> <scan-dir | plan.json | map.geojson> [--out <dir>]")
+    }
+    if command == "draw" || command == "plan" || command == "blueprint" {
+        map_draw(input, flags)?
+    } else if command == "align" {
+        map_align(input, flags)?
+    } else if command == "inspect" {
+        map_inspect(input)?
+    } else {
+        fail sight.invalid("sight map: unknown subcommand \"$command\" (use draw, align, or inspect)")
+    }
+}
+
+priv fn map_draw(input: str, flags: std.OrderedMap<str, Option<str>>) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let t0 = std.sys.Clock.now()
+    let out_dir = out_or(flags, input, "blueprints")
+    make_dirs(out_dir)?
+    let plan = load_any_plan(input)?
+    let (fp_svg, el_svg) = write_blueprint_svgs(out_dir, plan)?
+    let dxf = std.path.join(out_dir, "floorplan.dxf")
+    let geo = std.path.join(out_dir, "floorplan.geojson")
+    let plan_json = std.path.join(out_dir, "plan.json")
+    write_plan_dxf(dxf, plan)?
+    write_plan_geojson(geo, plan)?
+    write_text(plan_json, sight.json.to_string_pretty(plan)?)?
+    let outputs = sight.json.Map.new()
+    outputs.put("floorplanSvg", fp_svg)
+    outputs.put("elevationsSvg", el_svg)
+    outputs.put("dxf", dxf)
+    outputs.put("geojson", geo)
+    outputs.put("planJson", plan_json)
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("command", "map draw")
+    m.put("name", plan.name)
+    m.put("units", plan.units)
+    m.put("georeferenced", plan.origin.is_some())
+    m.put("origin", plan.origin)
+    m.put("counts", counts(plan))
+    m.put("totalFootprintArea", r4(total_area(plan)))
+    m.put("outputs", outputs)
+    m.put("seconds", r4(seconds_since(t0)))
+    .Object(move m)
+}
+
+priv fn map_inspect(input: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let plan = load_any_plan(input)?
+    let list: Vec<sight.json.Value> = []
+    for f in plan.footprints {
+        let (a, p) = poly_area_perim(f.polygon)
+        let m = sight.json.Map.new()
+        m.put("id", f.id)
+        m.put("name", f.name)
+        m.put("kind", f.kind)
+        m.put("heightM", r4(f.height_m))
+        m.put("areaM2", r4(a))
+        m.put("perimeterM", r4(p))
+        list.push(.Object(move m))
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("name", plan.name)
+    m.put("units", plan.units)
+    m.put("origin", plan.origin)
+    m.put("counts", counts(plan))
+    m.put("totalFootprintArea", r4(total_area(plan)))
+    m.set("footprints", .Array(move list))
+    .Object(move m)
+}
+
+priv fn plan_points(plan: GeoModelPlan) -> Vec<[f64; 2]> {
+    let pts: Vec<[f64; 2]> = []
+    for f in plan.footprints {
+        for p in f.polygon { pts.push(p) }
+    }
+    pts
+}
+
+/// Centroid and RMS radius of every footprint vertex.
+priv fn centroid_span(plan: GeoModelPlan) -> ([f64; 2], f64) {
+    let pts = plan_points(plan)
+    if pts.is_empty() { return ([0.0, 0.0], 1.0) }
+    let n = pts.len().to_f64()
+    let sx: f64 = -0.0
+    let sy: f64 = -0.0
+    for q in pts {
+        sx += q[0]
+        sy += q[1]
+    }
+    let c: [f64; 2] = [sx / n, sy / n]
+    let s: f64 = -0.0
+    for q in pts {
+        let dx = q[0] - c[0]
+        let dy = q[1] - c[1]
+        s += dx * dx + dy * dy
+    }
+    (c, std.f64.max((s / n).sqrt(), 1e-6))
+}
+
+/// A yaw about one centroid, a scale, and a move onto the other centroid.
+@derive(Copy)
+priv struct Sim2 {
+    from: [f64; 2],
+    to: [f64; 2],
+    scale: f64,
+    cos: f64,
+    sin: f64,
+}
+
+priv fn Sim2.apply(t: Sim2, p: [f64; 2]) -> [f64; 2] {
+    let dx = (p[0] - t.from[0]) * t.scale
+    let dy = (p[1] - t.from[1]) * t.scale
+    [t.cos * dx - t.sin * dy + t.to[0], t.sin * dx + t.cos * dy + t.to[1]]
+}
+
+priv fn mean_nearest(t: Sim2, scan_pts: [[f64; 2]], map_pts: [[f64; 2]]) -> f64 {
+    let sum: f64 = -0.0
+    for p in scan_pts {
+        let q = t.apply(p)
+        let near = std.f64.INFINITY
+        for m in map_pts { near = std.f64.min(near, (q[0] - m[0]).hypot(q[1] - m[1])) }
+        sum += near
+    }
+    sum / scan_pts.len().to_f64()
+}
+
+priv fn move_plan(mut plan: GeoModelPlan, t: Sim2) {
+    for i in 0..plan.footprints.len() {
+        for j in 0..plan.footprints[i].polygon.len() {
+            plan.footprints[i].polygon[j] = t.apply(plan.footprints[i].polygon[j])
+        }
+        plan.footprints[i].height_m *= t.scale
+        plan.footprints[i].base_z *= t.scale
+    }
+    for i in 0..plan.walls.len() {
+        plan.walls[i].a = t.apply(plan.walls[i].a)
+        plan.walls[i].b = t.apply(plan.walls[i].b)
+        plan.walls[i].height_m *= t.scale
+        plan.walls[i].base_z *= t.scale
+    }
+}
+
+priv fn map_align(input: str, flags: std.OrderedMap<str, Option<str>>) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let t0 = std.sys.Clock.now()
+    let map_flag = if flags.contains("footprints") { flag(flags, "footprints") } else { flag(flags, "map") }
+    let .Some(map_path) = map_flag else {
+        fail sight.invalid("sight map align <scan-dir> --footprints <map.geojson> [--out <dir>]")
+    }
+    let out_dir: str = match flag(flags, "out") {
+        .Some(o) => o.clone(),
+        .None => std.path.join(input, "georef"),
+    }
+    make_dirs(out_dir)?
+
+    let scan_plan = plan_from_scan(input)?
+    let map_plan = load_plan_or_geojson(map_path)?
+    // Sim(2) from the scan footprints to the map footprints.
+    let (sc_c, sc_r) = centroid_span(scan_plan)
+    let (mp_c, mp_r) = centroid_span(map_plan)
+    let scale = mp_r / sc_r
+
+    // Yaw in 1 degree steps, minimising the mean vertex-to-map distance.
+    let map_pts = plan_points(map_plan)
+    let scan_pts = plan_points(scan_plan)
+    let best_ang: f64 = 0.0
+    let best_err = std.f64.INFINITY
+    if !map_pts.is_empty() && !scan_pts.is_empty() {
+        for deg in 0..360u64 {
+            let a = to_rad(deg.to_f64())
+            let (sa, ca) = std.f64.sin_cos(a)
+            let err = mean_nearest(Sim2 { from: sc_c, to: mp_c, scale, cos: ca, sin: sa }, scan_pts, map_pts)
+            if err < best_err {
+                best_err = err
+                best_ang = a
+            }
+        }
+    }
+    let (sa, ca) = std.f64.sin_cos(best_ang)
+    move_plan(mut scan_plan, Sim2 { from: sc_c, to: mp_c, scale, cos: ca, sin: sa })
+    scan_plan.origin = map_plan.origin
+    scan_plan.units = "m"
+
+    let geo = std.path.join(out_dir, "mapped.geojson")
+    let dxf = std.path.join(out_dir, "mapped.dxf")
+    let (fp_svg, el_svg) = write_blueprint_svgs(out_dir, scan_plan)?
+    write_plan_geojson(geo, scan_plan)?
+    write_plan_dxf(dxf, scan_plan)?
+
+    let outputs = sight.json.Map.new()
+    outputs.put("geojson", geo)
+    outputs.put("dxf", dxf)
+    outputs.put("floorplanSvg", fp_svg)
+    outputs.put("elevationsSvg", el_svg)
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("command", "map align")
+    m.put("scaleFactor", r4(scale))
+    m.put("yawDeg", r4(to_deg(best_ang)))
+    let err: Option<f64> = if best_err.is_finite() { .Some(r4(best_err)) } else { .None }
+    m.put("meanAlignmentErrorM", err)
+    m.put("origin", scan_plan.origin)
+    m.put("outputs", outputs)
+    m.put("seconds", r4(seconds_since(t0)))
+    .Object(move m)
+}
+
+priv fn model_formats(flags: std.OrderedMap<str, Option<str>>) -> Vec<str> {
+    let .Some(list) = flag(flags, "formats") else { return ["glb", "obj", "stl", "usda", "dxf", "geojson"] }
+    let out: Vec<str> = []
+    for piece in std.text.split(list, ",") {
+        let f = std.text.lower(sight.cli.trim_space(piece))
+        if f != "" { out.push(move f) }
+    }
+    out
+}
+
+priv fn import_guide() -> sight.json.Map {
+    let m = sight.json.Map.new()
+    m.put("blender", "File -> Import -> glTF 2.0 (model.glb) or Universal Scene Description (model.usda)")
+    m.put("unrealEngine", "Drag model.glb or model.usda directly into Content Browser (1 unit = 1 meter, Z-up)")
+    m.put("unity", "Drop model.obj + model.mtl (or model.glb via glTFast) into Assets/")
+    m.put("appleVisionPro", "Open model.usda in Reality Composer Pro / Xcode (metersPerUnit=1)")
+    m.put("cadAndBim", "Import model.dxf into AutoCAD/Revit/Rhino/SketchUp, or model.stl for 3D printing")
+    m.put("gisAndMaps", "Load model.geojson into QGIS, Mapbox, Cesium, Leaflet, or ArcGIS")
+    m.put("threeJs", "new GLTFLoader().load('model.glb', gltf => scene.add(gltf.scene))")
+    m
+}
+
+priv fn export_format(fmt: str, out_dir: str, plan: GeoModelPlan, mesh: sight.mesh.Mesh, mut exports: sight.json.Map) needs { std.sys.Fs } fails { sight.Error } {
+    if fmt == "glb" {
+        let p = std.path.join(out_dir, "model.glb")
+        sight.mesh_io.write_glb(p, mesh)?
+        exports.put("glb", p)
+    } else if fmt == "obj" {
+        let p = std.path.join(out_dir, "model.obj")
+        let mtl = write_obj_mtl(p, mesh, plan.name)?
+        exports.put("obj", p)
+        exports.put("mtl", mtl)
+    } else if fmt == "stl" {
+        let p = std.path.join(out_dir, "model.stl")
+        sight.mesh_io.write_stl(p, mesh)?
+        exports.put("stl", p)
+    } else if fmt == "usda" || fmt == "usd" {
+        let p = std.path.join(out_dir, "model.usda")
+        write_usda(p, mesh, plan.name)?
+        exports.put("usda", p)
+    } else if fmt == "dxf" {
+        let p = std.path.join(out_dir, "model.dxf")
+        write_plan_dxf(p, plan)?
+        exports.put("dxf", p)
+    } else if fmt == "geojson" {
+        let p = std.path.join(out_dir, "model.geojson")
+        write_plan_geojson(p, plan)?
+        exports.put("geojson", p)
+    } else {
+        fail sight.invalid("unsupported format \"$fmt\": use glb, obj, stl, usda, dxf, geojson")
+    }
+}
+
+/// `sight model <source> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson]`
+pub fn run_model(pos: [str], flags: std.OrderedMap<str, Option<str>>) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let t0 = std.sys.Clock.now()
+    let .Some(input) = input_path(pos, 1, flags) else {
+        fail sight.invalid("sight model: give <plan.json | map.geojson | scan-dir> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson]")
+    }
+    let out_dir = out_or(flags, input, "model-export")
+    make_dirs(out_dir)?
+
+    let formats = model_formats(flags)
+    let plan = load_any_plan(input)?
+    let mesh = build_3d_mesh(plan)
+    if mesh.triangles.is_empty() { fail sight.invalid("sight model: source produced 0 triangles") }
+
+    let exports = sight.json.Map.new()
+    for fmt in formats { export_format(fmt, out_dir, plan, mesh, mut exports)? }
+    let (fp_svg, el_svg) = write_blueprint_svgs(out_dir, plan)?
+    exports.put("floorplanSvg", fp_svg)
+    exports.put("elevationsSvg", el_svg)
+
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("name", plan.name)
+    m.put("units", plan.units)
+    m.put("origin", plan.origin)
+    m.put("vertices", mesh.positions.len())
+    m.put("triangles", mesh.triangles.len())
+    m.put("counts", counts(plan))
+    m.put("exports", exports)
+    m.put("importGuide", import_guide())
+    m.put("seconds", r4(seconds_since(t0)))
+    .Object(move m)
+}

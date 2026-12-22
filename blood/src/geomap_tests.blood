@@ -1,0 +1,261 @@
+/// Digests and results asserted here were printed by `oracle/geomap.rs` against the Rust release.
+namespace sight.geomap
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn flags(pairs: [(str, str)]) -> std.OrderedMap<str, Option<str>> {
+    let m: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    for p in pairs { m.insert(p.0.clone(), .Some(p.1.clone())) }
+    m
+}
+
+priv fn summary(v: sight.json.Value) -> str fails { sight.Error } {
+    let .Some(o) = v.as_object() else { return "" }
+    let m = o.to_owned()
+    let _ = m.remove("seconds")
+    let _ = m.remove("outputs")
+    let _ = m.remove("exports")
+    let _ = m.remove("importGuide")
+    let kept: sight.json.Value = .Object(move m)
+    kept.compact()?
+}
+
+priv fn digests(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(std.path.join("/g", dir)) catch { _ => return }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for n in names {
+        let b = std.sys.Fs.read(std.path.join(std.path.join("/g", dir), n)) catch { _ => continue }
+        out.push("$dir $n ${b.len()} ${fnv(b)}")
+    }
+}
+
+priv fn model_lines(name: str, src: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let dir = "$name-model"
+    let r = run_model(["model", src.clone()], flags([("out", std.path.join("/g", dir))]))?
+    out.push("$name model ${summary(r)?}")
+    digests(dir, mut out)
+}
+
+priv fn draw_lines(name: str, src: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let dir = "$name-draw"
+    let r = run_map(["map", "draw", src.clone()], flags([("out", std.path.join("/g", dir))]))?
+    out.push("$name draw ${summary(r)?}")
+    digests(dir, mut out)
+    let i = run_map(["map", "inspect", src.clone()], flags([]))?
+    out.push("$name inspect ${summary(i)?}")
+}
+
+priv fn align_lines(name: str, footprints: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let dir = "$name-align"
+    let r = run_map(["map", "align", "/g/run"], flags([("footprints", footprints.clone()), ("out", std.path.join("/g", dir))]))?
+    out.push("$name align ${summary(r)?}")
+    digests(dir, mut out)
+}
+
+priv fn map_error(pos: [str], f: std.OrderedMap<str, Option<str>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = run_map(pos, f)?
+        "no error"
+    } catch {
+        e => "error ${e.message()}",
+    }
+}
+
+priv fn model_error(pos: [str], f: std.OrderedMap<str, Option<str>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = run_model(pos, f)?
+        "no error"
+    } catch {
+        e => "error ${e.message()}",
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { sight.Error } { write_text(path, text)? }
+
+priv fn fixtures() needs { std.sys.Fs } fails { sight.Error } {
+    make_dirs("/g/run")?
+    make_dirs("/g/mass")?
+    put("/g/campus.geojson", CAMPUS)?
+    put("/g/flat.json", FLAT)?
+    put("/g/local.geojson", LOCAL)?
+    put("/g/run/result.json", RESULT)?
+    put("/g/run/cad.json", CAD)?
+    put("/g/run/dense.ply", CLOUD)?
+    put("/g/mass/dense.ply", CLOUD)?
+    put("/g/bad.json", r#"{"type":"Nope"}"#)?
+    put("/g/broken.json", "{")?
+    put("/g/empty.json", r#"{"walls":[]}"#)?
+}
+
+/// The lines that differ, empty when the run matches.
+priv fn differences(actual: [str], expected: str) -> str {
+    let want = std.text.split(std.text.trim(expected), "\n")
+    let out: str = ""
+    for i in 0..std.num.max(want.len(), actual.len()) {
+        let a: str = if i < actual.len() { actual[i].clone() } else { "" }
+        let w: str = if i < want.len() { want[i].clone() } else { "" }
+        if a != w { out.push("want $w\ngot  $a\n") }
+    }
+    out
+}
+
+test "map draw, map inspect and model write the bytes the Rust release writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        fixtures()?
+        let out: Vec<str> = []
+        let cases: [(str, str); 5] = [("campus", "/g/campus.geojson"), ("flat", "/g/flat.json"), ("local", "/g/local.geojson"), ("run", "/g/run"), ("mass", "/g/mass/dense.ply")]
+        for i in 0..5u64 {
+            draw_lines(cases[i].0, cases[i].1, mut out)?
+            model_lines(cases[i].0, cases[i].1, mut out)?
+        }
+        align_lines("near", "/g/campus.geojson", mut out)?
+        align_lines("far", "/g/local.geojson", mut out)?
+        assert differences(out, DRAWN) == ""
+    }
+}
+
+test "map and model refuse what the Rust release refuses, in its words" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        fixtures()?
+        let out: Vec<str> = [
+            map_error(["map"], flags([])),
+            map_error(["map", "draw", "/g/gone.json"], flags([])),
+            map_error(["map", "inspect", "/g/bad.json"], flags([])),
+            map_error(["map", "inspect", "/g/broken.json"], flags([])),
+            map_error(["map", "align", "/g/run"], flags([])),
+            map_error(["map", "paint", "/g/flat.json"], flags([])),
+            model_error(["model"], flags([])),
+            model_error(["model", "/g/empty.json"], flags([("out", "/g/e")])),
+            model_error(["model", "/g/flat.json"], flags([("out", "/g/e"), ("formats", " OBJ, ,ply")])),
+        ]
+        assert differences(out, REFUSED) == ""
+    }
+}
+
+test "the WGS84 round trip is sub-millimeter" {
+    let origin = GeoOrigin { lat_deg: 37.7749, lon_deg: -122.4194, alt_m: 10.0 }
+    let enu = origin.to_enu(-122.4184, 37.7759)
+    assert enu[0] > 80.0 && enu[0] < 95.0
+    assert enu[1] > 105.0 && enu[1] < 115.0
+    assert (enu[0] - 88.1002553059529).abs() < 1e-9
+    assert (enu[1] - 110.99222136583496).abs() < 1e-9
+    let back = origin.to_lon_lat(enu[0], enu[1])
+    assert (back[0] - (-122.4184)).abs() < 1e-8
+    assert (back[1] - 37.7759).abs() < 1e-8
+}
+
+const DRAWN: str = r##"
+campus draw {"ok":true,"command":"map draw","name":"campus","units":"m","georeferenced":true,"origin":{"latDeg":37.774930999999995,"lonDeg":-122.419163,"altM":0.0},"counts":{"footprints":4,"walls":2,"columns":0},"totalFootprintArea":1941.0201}
+campus-draw elevations.svg 1785 12602973942047338276
+campus-draw floorplan.dxf 2564 14575929152168128258
+campus-draw floorplan.geojson 4333 15262569682562376637
+campus-draw floorplan.svg 7598 11276568304434242419
+campus-draw plan.json 2967 13306565301019647832
+campus inspect {"ok":true,"name":"campus","units":"m","origin":{"latDeg":37.774930999999995,"lonDeg":-122.419163,"altM":0.0},"counts":{"footprints":4,"walls":2,"columns":0},"totalFootprintArea":1941.0201,"footprints":[{"id":"feat-1","name":"Tower A","kind":"building","heightM":18.5,"areaM2":117.3413,"perimeterM":43.3425},{"id":"annex-0","name":"annex","kind":"building","heightM":12.5,"areaM2":53.7814,"perimeterM":33.159},{"id":"annex-1","name":"annex","kind":"building","heightM":12.5,"areaM2":9.7784,"perimeterM":15.0989},{"id":"lot","name":"lot","kind":"parcel","heightM":12.8,"areaM2":1760.119,"perimeterM":172.3156}]}
+campus model {"ok":true,"name":"campus","units":"m","origin":{"latDeg":37.774930999999995,"lonDeg":-122.419163,"altM":0.0},"vertices":228,"triangles":76,"counts":{"footprints":4,"walls":2,"columns":0}}
+campus-model elevations.svg 1785 12602973942047338276
+campus-model floorplan.svg 7598 11276568304434242419
+campus-model model.dxf 2564 14575929152168128258
+campus-model model.geojson 4333 15262569682562376637
+campus-model model.glb 9348 10561971462209658872
+campus-model model.mtl 113 10934523908240927897
+campus-model model.obj 20354 7693237644530594838
+campus-model model.stl 3884 6851497887896123692
+campus-model model.usda 14752 2508093726784520376
+flat draw {"ok":true,"command":"map draw","name":"Flat","units":"m","georeferenced":true,"origin":{"latDeg":48.8584,"lonDeg":2.2945,"altM":33.0},"counts":{"footprints":2,"walls":4,"columns":2},"totalFootprintArea":39.0}
+flat-draw elevations.svg 1220 11186463752978115900
+flat-draw floorplan.dxf 1842 13261663949338323351
+flat-draw floorplan.geojson 3823 11125849677748991057
+flat-draw floorplan.svg 6433 7367511208802250579
+flat-draw plan.json 2736 8469460765575074264
+flat inspect {"ok":true,"name":"Flat","units":"m","origin":{"latDeg":48.8584,"lonDeg":2.2945,"altM":33.0},"counts":{"footprints":2,"walls":4,"columns":2},"totalFootprintArea":39.0,"footprints":[{"id":"fp-1","name":"Hall ß","kind":"room","heightM":2.75,"areaM2":33.0,"perimeterM":28.0},{"id":"fp-2","name":"Space 2","kind":"building","heightM":4.25,"areaM2":6.0,"perimeterM":10.0}]}
+flat model {"ok":true,"name":"Flat","units":"m","origin":{"latDeg":48.8584,"lonDeg":2.2945,"altM":33.0},"vertices":972,"triangles":324,"counts":{"footprints":2,"walls":4,"columns":2}}
+flat-model elevations.svg 1220 11186463752978115900
+flat-model floorplan.svg 6433 7367511208802250579
+flat-model model.dxf 1842 13261663949338323351
+flat-model model.geojson 3823 11125849677748991057
+flat-model model.glb 36128 9804635559656386757
+flat-model model.mtl 113 10934523908240927897
+flat-model model.obj 84978 10147186496342891620
+flat-model model.stl 16284 2012387873333422515
+flat-model model.usda 59684 10989081071409434032
+local draw {"ok":true,"command":"map draw","name":"local","units":"m","georeferenced":false,"origin":null,"counts":{"footprints":1,"walls":0,"columns":0},"totalFootprintArea":57.0}
+local-draw elevations.svg 940 6937158995803601972
+local-draw floorplan.dxf 835 5160836936487579932
+local-draw floorplan.geojson 1037 15724640353126636941
+local-draw floorplan.svg 4213 15710476218613348327
+local-draw plan.json 610 1966691679557774491
+local inspect {"ok":true,"name":"local","units":"m","origin":null,"counts":{"footprints":1,"walls":0,"columns":0},"totalFootprintArea":57.0,"footprints":[{"id":"feat-1","name":"feat-1","kind":"building","heightM":6.0,"areaM2":57.0,"perimeterM":35.0}]}
+local model {"ok":true,"name":"local","units":"m","origin":null,"vertices":60,"triangles":20,"counts":{"footprints":1,"walls":0,"columns":0}}
+local-model elevations.svg 940 6937158995803601972
+local-model floorplan.svg 4213 15710476218613348327
+local-model model.dxf 835 5160836936487579932
+local-model model.geojson 1037 15724640353126636941
+local-model model.glb 3232 392828603464937636
+local-model model.mtl 113 10934523908240927897
+local-model model.obj 5193 5091222393049171530
+local-model model.stl 1084 15940594698215625960
+local-model model.usda 3972 8732856430417793108
+run draw {"ok":true,"command":"map draw","name":"run","units":"m","georeferenced":false,"origin":null,"counts":{"footprints":2,"walls":1,"columns":1},"totalFootprintArea":12.0}
+run-draw elevations.svg 1209 2556584334873428194
+run-draw floorplan.dxf 1288 3160304457279111178
+run-draw floorplan.geojson 2026 13684032022833951741
+run-draw floorplan.svg 5259 6248650736982998547
+run-draw plan.json 1398 10611565125125880348
+run inspect {"ok":true,"name":"run","units":"m","origin":null,"counts":{"footprints":2,"walls":1,"columns":1},"totalFootprintArea":12.0,"footprints":[{"id":"b1","name":"b1","kind":"building","heightM":3.0,"areaM2":3.0,"perimeterM":7.0},{"id":"r1","name":"r1","kind":"structure","heightM":2.8,"areaM2":9.0,"perimeterM":12.0}]}
+run model {"ok":true,"name":"run","units":"m","origin":null,"vertices":384,"triangles":128,"counts":{"footprints":2,"walls":1,"columns":1}}
+run-model elevations.svg 1209 2556584334873428194
+run-model floorplan.svg 5259 6248650736982998547
+run-model model.dxf 1288 3160304457279111178
+run-model model.geojson 2026 13684032022833951741
+run-model model.glb 14924 10720911573475590222
+run-model model.mtl 113 10934523908240927897
+run-model model.obj 33438 1080840847158115105
+run-model model.stl 6484 246213615073530956
+run-model model.usda 23670 16896670656955428628
+mass draw {"ok":true,"command":"map draw","name":"dense.ply","units":"m","georeferenced":false,"origin":null,"counts":{"footprints":1,"walls":0,"columns":0},"totalFootprintArea":6.75}
+mass-draw elevations.svg 953 8485309775625092536
+mass-draw floorplan.dxf 609 17112518014005274706
+mass-draw floorplan.geojson 922 8239821241984530763
+mass-draw floorplan.svg 3927 15790016747642933520
+mass-draw plan.json 527 16649438046179506168
+mass inspect {"ok":true,"name":"dense.ply","units":"m","origin":null,"counts":{"footprints":1,"walls":0,"columns":0},"totalFootprintArea":6.75,"footprints":[{"id":"massing-1","name":"Primary Structure","kind":"structure","heightM":2.5,"areaM2":6.75,"perimeterM":12.0}]}
+mass model {"ok":true,"name":"dense.ply","units":"m","origin":null,"vertices":36,"triangles":12,"counts":{"footprints":1,"walls":0,"columns":0}}
+mass-model elevations.svg 953 8485309775625092536
+mass-model floorplan.svg 3927 15790016747642933520
+mass-model model.dxf 609 17112518014005274706
+mass-model model.geojson 922 8239821241984530763
+mass-model model.glb 2368 1697164881211981543
+mass-model model.mtl 113 10934523908240927897
+mass-model model.obj 3128 6596566021474675876
+mass-model model.stl 684 4574432895754785024
+mass-model model.usda 2518 8955792432094762246
+near align {"ok":true,"command":"map align","scaleFactor":5.8713,"yawDeg":354.0,"meanAlignmentErrorM":3.7577,"origin":{"latDeg":37.774930999999995,"lonDeg":-122.419163,"altM":0.0}}
+near-align elevations.svg 1213 16648449405902965767
+near-align floorplan.svg 5295 2819722531524891652
+near-align mapped.dxf 1331 4839440108668952800
+near-align mapped.geojson 2482 7015399458194362653
+far align {"ok":true,"command":"map align","scaleFactor":1.5737,"yawDeg":29.0,"meanAlignmentErrorM":1.8865,"origin":null}
+far-align elevations.svg 1212 17537853326596523141
+far-align floorplan.svg 5265 14189329672104876679
+far-align mapped.dxf 1297 7459580322059088532
+far-align mapped.geojson 2108 1143151195188307683
+"##
+
+const REFUSED: str = r##"
+error sight map: give <draw|align|inspect> <scan-dir | plan.json | map.geojson> [--out <dir>]
+error /g/gone.json: No such file or directory (os error 2)
+error /g/bad.json: not a recognized GeoJSON or Floor Plan JSON
+error /g/broken.json: expected string at byte 1
+error sight map align <scan-dir> --footprints <map.geojson> [--out <dir>]
+error sight map: unknown subcommand "paint" (use draw, align, or inspect)
+error sight model: give <plan.json | map.geojson | scan-dir> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson]
+error sight model: source produced 0 triangles
+error unsupported format "ply": use glb, obj, stl, usda, dxf, geojson
+"##
