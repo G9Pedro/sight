@@ -8,7 +8,7 @@ pub fn check(ok: bool, msg: str) fails { sight.Error } {
 
 /// The `n` bytes at `p`, as a big-endian number.
 priv fn field(s: [u8], p: u64, n: u64) -> u64 fails { sight.Error } {
-    check(p <= s.len() && s.len() - p >= n, "truncated movie field")?
+    if p > s.len() || s.len() - p < n { fail sight.invalid("truncated movie field") }
     let v: u64 = 0
     for i in p..p + n { v = (v << 8) | s[i].to_u64() }
     v
