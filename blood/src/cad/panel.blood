@@ -1,0 +1,116 @@
+/// Stabilize a noisy, near-rectangular outer boundary in the plane's PCA frame.
+/// Each scanline gets one vote per side, independent of contour tessellation.
+namespace sight.cad.outline
+
+priv fn side(mut samples: Vec<f64>, cell: f64) -> Option<f64> {
+    // Select the innermost median: an edge can reach this far only
+    // when a strict majority of scanlines support that extent.
+    let mid = (samples.len() - 1) / 2
+    samples.sort_unstable_by(|a, b| sight.linalg.total_order(a, b))
+    let bound = samples[mid]
+    // A median by itself would fit a box around arbitrary profiles. Require a
+    // majority of parallel cross-sections to agree within two raster cells.
+    let supported: u64 = 0
+    for x in samples { if (x - bound).abs() <= 2.0 * cell { supported += 1 } }
+    if supported > samples.len() / 2 { .Some(bound) } else { .None }
+}
+
+priv fn interval(ring: [[f64; 2]], axis: u64, cell: f64) -> Option<[f64; 2]> {
+    let transverse = 1 - axis
+    let lo: f64 = std.f64.INFINITY
+    let hi: f64 = -std.f64.INFINITY
+    for p in ring {
+        lo = std.f64.min(lo, p[transverse])
+        hi = std.f64.max(hi, p[transverse])
+    }
+    let cuts = ((hi - lo) / cell).round().to_u64()
+    if cuts < 16 || ring.len() == 0 { return .None }
+    let cuts = std.num.min(cuts, 512u64)
+    let lower: Vec<f64> = Vec.with_capacity(cuts)
+    let upper: Vec<f64> = Vec.with_capacity(cuts)
+    for i in 1..cuts {
+        let at = lo + (hi - lo) * (i.to_f64() / cuts.to_f64())
+        let first: f64 = std.f64.INFINITY
+        let last: f64 = -std.f64.INFINITY
+        let a = ring[ring.len() - 1]
+        for b in ring {
+            if (a[transverse] > at) != (b[transverse] > at) {
+                let t = (at - a[transverse]) / (b[transverse] - a[transverse])
+                let hit = a[axis] + t * (b[axis] - a[axis])
+                first = std.f64.min(first, hit)
+                last = std.f64.max(last, hit)
+            }
+            a = b
+        }
+        if first >= last { return .None }
+        // Both medians use the outward sign so even sample counts resolve
+        // symmetrically on opposite sides.
+        lower.push(-first)
+        upper.push(last)
+    }
+    let near = side(mut lower, cell)?
+    let far = side(mut upper, cell)?
+    .Some([-near, far])
+}
+
+// A recessed right-angle corner is evidence of an intentional notch.
+// Preserve even a shallow one instead of accepting the area test alone.
+priv fn has_reentrant_corner(ring: [[f64; 2]]) -> bool {
+    let a = ring[ring.len() - 2]
+    let b = ring[ring.len() - 1]
+    for c in ring {
+        let u: [f64; 2] = [b[0] - a[0], b[1] - a[1]]
+        let v: [f64; 2] = [c[0] - b[0], c[1] - b[1]]
+        let cross = u[0] * v[1] - u[1] * v[0]
+        let dot = u[0] * v[0] + u[1] * v[1]
+        if cross < 0.0 && dot <= -cross * std.f64.tan(15.0 * (std.f64.PI / 180.0)) { return true }
+        a = b
+        b = c
+    }
+    false
+}
+
+priv fn margin(p: [f64; 2], left: f64, right: f64, bottom: f64, top: f64) -> f64 {
+    std.f64.min(std.f64.min(std.f64.min(p[0] - left, right - p[0]), p[1] - bottom), top - p[1])
+}
+
+priv fn candidate(outline: Outline) -> Option<[[f64; 2]; 4]> {
+    let cell = outline.cell
+    let n = outline.outer.len()
+    if n < 16 || n > 1024 || has_reentrant_corner(outline.outer) { return .None }
+    let across = interval(outline.outer, 0, cell)?
+    let upward = interval(outline.outer, 1, cell)?
+    let left = across[0]
+    let right = across[1]
+    let bottom = upward[0]
+    let top = upward[1]
+    let rect: [[f64; 2]; 4] = [[left, bottom], [right, bottom], [right, top], [left, top]]
+    let area = (right - left) * (top - bottom)
+    // Preserve deep notches, missing corners and tabs. Trimming an outward
+    // excursion has more latitude than filling absent interior support.
+    if (area - signed_area(outline.outer)).abs() > 0.05 * area { return .None }
+    for p in outline.outer {
+        let m = margin(p, left, right, bottom, top)
+        if m < -4.5 * cell || m > 2.5 * cell { return .None }
+    }
+    for p in rect {
+        if distance_to_loop(outline.outer, p) > 3.0 * cell { return .None }
+    }
+    for k in 0..outline.holes.len() {
+        for p in outline.holes[k] {
+            if margin(p, left, right, bottom, top) <= cell { return .None }
+        }
+    }
+    .Some(rect)
+}
+
+/// Replaces a rough rectangular outer loop with the rectangle most of its scanlines support.
+pub fn stabilize(mut outline: Outline) {
+    let .Some(rect) = candidate(outline) else { return }
+    let outer: Vec<[f64; 2]> = []
+    for p in rect { outer.push(p) }
+    outline.outer = move outer
+    let inner: f64 = -0.0
+    for k in 0..outline.holes.len() { inner += signed_area(outline.holes[k]) }
+    outline.area = signed_area(outline.outer) + inner
+}

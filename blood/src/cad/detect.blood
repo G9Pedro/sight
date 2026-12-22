@@ -1,0 +1,533 @@
+/// Sequential RANSAC over the voxel cloud: planes, cylinders and spheres, each refined by least
+/// squares and refused unless the points really do lie on it.
+namespace sight.cad
+
+pub const KINDS: [str; 3] = ["plane", "cylinder", "sphere"]
+
+const MAX_RADIUS_SIGMA: f64 = 0.02
+const MAX_AXIS_SIGMA_DEG: f64 = 1.5
+const FACET_RATIO: f64 = 0.6
+const MAX_NORMAL_SPREAD_DEG: f64 = 18.0
+
+@derive(Copy)
+pub struct Params {
+    pub tol: f64
+    pub min_inliers: u64
+    pub cos_strict: f64
+    pub cos_loose: f64
+    pub seed: u64
+}
+
+/// An accepted surface and the voxels it explains.
+pub struct Found {
+    pub fit: Fit
+    pub idx: Vec<u64>
+    pub correlation: f64
+    pub inflation: f64
+    pub contrast: f64
+    pub coverage: f64
+    pub span: (f64, f64)
+    pub normal_spread: f64
+}
+
+pub struct Rejected {
+    pub kind: str
+    pub reason: str
+    pub inliers: u64
+    pub rms: f64
+}
+
+/// Why a patch is not the surface it was fitted with.
+struct Refusal { reason: str, inliers: u64, rms: f64 }
+
+@inline
+priv fn coarse(c: [i32; 3]) -> [i32; 3] { [c[0] >> 1, c[1] >> 1, c[2] >> 1] }
+
+priv fn root(mut parent: [u64], x: u64) -> u64 {
+    let at = x
+    while parent[at] != at {
+        parent[at] = parent[parent[at]]
+        at = parent[at]
+    }
+    at
+}
+
+/// The voxels of the largest group whose coarse cells touch.
+pub fn largest_component(w: Work, idx: [u64]) -> Vec<u64> {
+    if idx.len() == 0 { return [] }
+    let cells: std.Map<u64, u64> = std.Map.new()
+    let coords: Vec<[i32; 3]> = []
+    let of_point: Vec<u64> = Vec.with_capacity(idx.len())
+    for i in idx {
+        let c = coarse(w.ijk[i])
+        let key = morton(c)
+        let id: u64 = coords.len()
+        if cells.get_view(key) is .Some(seen) {
+            id = seen.to_owned()
+        } else {
+            cells.insert(key, id)
+            coords.push(c)
+        }
+        of_point.push(id)
+    }
+    let parent: Vec<u64> = []
+    for i in 0..coords.len() { parent.push(i) }
+    for id in 0..coords.len() {
+        let c = coords[id]
+        for dx in -1i32..2i32 {
+            for dy in -1i32..2i32 {
+                for dz in -1i32..2i32 {
+                    // Each pair of cells is joined from one side only.
+                    let ahead = dx > 0 || (dx == 0 && (dy > 0 || (dy == 0 && dz > 0)))
+                    if !ahead { continue }
+                    let q: [i32; 3] = [c[0] + dx, c[1] + dy, c[2] + dz]
+                    if !in_grid(q) { continue }
+                    if cells.get_view(morton(q)) is .Some(other) {
+                        let a = root(mut parent, id)
+                        let b = root(mut parent, other.to_owned())
+                        if a != b { parent[a] = b }
+                    }
+                }
+            }
+        }
+    }
+    let size: Vec<u64> = Vec.filled(coords.len(), 0u64)
+    let roots: Vec<u64> = Vec.with_capacity(of_point.len())
+    for id in of_point { roots.push(root(mut parent, id)) }
+    for r in roots { size[r] += 1 }
+    let best: u64 = 0
+    for i in 0..size.len() { if size[i] >= size[best] { best = i } }
+    let out: Vec<u64> = []
+    for k in 0..idx.len() { if roots[k] == best { out.push(idx[k]) } }
+    out
+}
+
+pub fn positions(w: Work, idx: [u64]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(idx.len())
+    for i in idx { out.push(w.p[i]) }
+    out
+}
+
+/// How much correlated residuals widen the standard errors.
+priv fn inflation_of(rho: f64, n: u64) -> f64 {
+    if rho.is_nan() || rho <= 0.0 { return 1.0 }
+    let rho = std.f64.min(rho, 0.985)
+    let sum: f64 = 0.0
+    for i in -60i64..61i64 {
+        for j in -60i64..61i64 { sum += std.f64.pow(rho, (i * i + j * j).to_f64().sqrt()) }
+    }
+    std.f64.min(sum, std.f64.max(n.to_f64() / 8.0, 1.0)).sqrt()
+}
+
+priv fn lag_correlation(w: Work, idx: [u64], shape: Shape) -> f64 {
+    let res: std.Map<u64, f64> = std.Map.with_capacity(idx.len())
+    let total: f64 = 0.0
+    for i in idx {
+        let r = shape.at(w.p[i]).0
+        total += r * r
+        res.insert(w.key[i], r)
+    }
+    let cross: f64 = 0.0
+    let pairs: u64 = 0
+    let steps: [[i32; 3]; 3] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    for i in idx {
+        let c = w.ijk[i]
+        let r: f64 = 0.0
+        if res.get_view(w.key[i]) is .Some(own) { r = own.to_owned() }
+        for d in steps {
+            let q: [i32; 3] = [c[0] + d[0], c[1] + d[1], c[2] + d[2]]
+            if !in_grid(q) { continue }
+            if res.get_view(morton(q)) is .Some(other) {
+                cross += r * other.to_owned()
+                pairs += 1
+            }
+        }
+    }
+    if pairs < 20 || total.is_nan() || total <= 0.0 { return 0.0 }
+    std.f64.clamp((cross / pairs.to_f64()) / (total / idx.len().to_f64()), -1.0, 1.0)
+}
+
+/// Of the points around the patch within three tolerances of the surface, the share within one.
+priv fn contrast_of(w: Work, idx: [u64], shape: Shape, tol: f64) -> f64 needs { sight.Par } {
+    let near: std.Map<u64, bool> = std.Map.new()
+    for i in idx {
+        let c = coarse(w.ijk[i])
+        for dx in -1i32..2i32 {
+            for dy in -1i32..2i32 {
+                for dz in -1i32..2i32 {
+                    let q: [i32; 3] = [c[0] + dx, c[1] + dy, c[2] + dz]
+                    if in_grid(q) { near.insert(morton(q), true) }
+                }
+            }
+        }
+    }
+    // 0 is outside the three tolerances, 1 inside them, 2 inside one.
+    let classes = sight.scheduler.map<u8>(w.len(), |i| {
+        if near.get_view(morton(coarse(w.ijk[i]))).is_none() { return 0u8 }
+        let d = shape.at(w.p[i]).0.abs()
+        if d <= tol { 2u8 } else if d <= 3.0 * tol { 1u8 } else { 0u8 }
+    })
+    let inner: u64 = 0
+    let wide: u64 = 0
+    for class in classes {
+        if class > 0 { wide += 1 }
+        if class == 2 { inner += 1 }
+    }
+    if wide == 0 { 0.0 } else { inner.to_f64() / wide.to_f64() }
+}
+
+/// The RMS a quadric leaves over a planar patch.
+priv fn quadric_rms(w: Work, idx: [u64], fit: Fit) -> Option<f64> {
+    let n: [f64; 3] = [0.0; 3]
+    match fit.shape {
+        .Plane { n: normal, .. } => n = normal,
+        _ => return .None,
+    }
+    let scale = std.f64.max(fit.spread[0], 1e-300)
+    let ata: Vec<Vec<f64>> = []
+    for _ in 0..6u64 { ata.push(Vec.filled(6, 0.0f64)) }
+    let atb: Vec<f64> = Vec.filled(6, 0.0f64)
+    let rows: Vec<([f64; 6], f64)> = Vec.with_capacity(idx.len())
+    for i in idx {
+        let d = sight.geom.sub(w.p[i], fit.center)
+        let u = sight.geom.dot(d, fit.axes[0]) / scale
+        let v = sight.geom.dot(d, fit.axes[1]) / scale
+        let row: [f64; 6] = [1.0, u, v, u * u, u * v, v * v]
+        rows.push((row, sight.geom.dot(d, n)))
+    }
+    for row in rows {
+        for a in 0..6u64 {
+            atb[a] += row.0[a] * row.1
+            for b in 0..6u64 { ata[a][b] += row.0[a] * row.0[b] }
+        }
+    }
+    let x = sight.linalg.solve_small(ata, atb)?
+    let sse: f64 = -0.0
+    for row in rows {
+        let fitted: f64 = -0.0
+        for a in 0..6u64 { fitted += row.0[a] * x[a] }
+        sse += (row.1 - fitted) * (row.1 - fitted)
+    }
+    .Some((sse / rows.len().to_f64()).sqrt())
+}
+
+priv fn refuse(reason: str, inliers: u64, rms: f64) -> Refusal { Refusal { reason: reason.clone(), inliers: inliers, rms: rms } }
+
+priv fn validate(w: Work, par: Params, fit: Fit, move idx: Vec<u64>) -> Found needs { sight.Par } fails { Refusal } {
+    let count = idx.len()
+    let rms = fit.rms
+    if count < par.min_inliers {
+        fail refuse("$count inliers after refinement, fewer than the minimum ${par.min_inliers}", count, rms)
+    }
+    let limit: f64 = if fit.shape.kind() == 0 { 0.5 } else { 0.42 }
+    if rms > limit * par.tol {
+        fail refuse("RMS residual ${sight.fmt.fixed(rms, 4)} is over ${sight.fmt.display(limit)} of the tolerance ${sight.fmt.fixed(par.tol, 4)}: the points fill the tolerance band instead of lying on a surface", count, rms)
+    }
+    let squares: f64 = -0.0
+    for i in idx {
+        let angle = std.f64.acos(std.f64.min(sight.geom.dot(fit.shape.at(w.p[i]).1, w.n[i]).abs(), 1.0))
+        squares += angle * angle
+    }
+    let normal_spread = (squares / count.to_f64()).sqrt() * sight.geom.RAD
+    if normal_spread > MAX_NORMAL_SPREAD_DEG {
+        fail refuse("local normals scatter ${sight.fmt.fixed(normal_spread, 0)} deg about the fitted surface (limit ${sight.fmt.display(MAX_NORMAL_SPREAD_DEG)}): rough or lumpy, not this surface", count, rms)
+    }
+    let correlation = lag_correlation(w, idx, fit.shape)
+    let inflation = inflation_of(correlation, count)
+    let coverage: f64 = 0.0
+    let span: (f64, f64) = (0.0, 0.0)
+    match fit.shape {
+        .Plane { .. } => {
+            if fit.spread[1] < 1.5 * w.cell {
+                fail refuse("sliver: ${sight.fmt.fixed(2.0 * fit.spread[1], 4)} wide, under 1.5 voxels", count, rms)
+            }
+            if quadric_rms(w, idx, fit) is .Some(curved) && curved < FACET_RATIO * rms {
+                fail refuse("facet of a curved surface: a quadric leaves ${sight.fmt.fixed(curved, 4)} RMS where the plane leaves ${sight.fmt.fixed(rms, 4)}", count, rms)
+            }
+        },
+        .Cylinder { c, a, r } => {
+            let e = frame(a)
+            let bins: [u64; 36] = [0; 36]
+            let lo: f64 = std.f64.INFINITY
+            let hi: f64 = -std.f64.INFINITY
+            for i in idx {
+                let q = sight.geom.sub(w.p[i], c)
+                let angle = std.f64.atan2(sight.geom.dot(q, e.1), sight.geom.dot(q, e.0)) * sight.geom.RAD + 180.0
+                bins[std.num.min((angle / 10.0).to_u64(), 35u64)] += 1
+                let s = sight.geom.dot(q, a)
+                lo = std.f64.min(lo, s)
+                hi = std.f64.max(hi, s)
+            }
+            let floor = std.num.max(count / 360, 2u64)
+            let covered: u64 = 0
+            for b in bins { if b >= floor { covered += 1 } }
+            coverage = covered.to_f64() * 10.0
+            span = (lo, hi)
+            if coverage < 100.0 {
+                fail refuse("covers ${sight.fmt.fixed(coverage, 0)} deg of arc; 100 deg are needed to fix a radius", count, rms)
+            }
+            let arc = coverage * (std.f64.PI / 180.0)
+            if r * (1.0 - std.f64.cos(arc / 4.0)) < 2.0 * par.tol && coverage < 180.0 {
+                fail refuse("arc is too shallow against the tolerance to tell a cylinder from a plane", count, rms)
+            }
+            if hi - lo < 3.0 * w.cell {
+                fail refuse("only ${sight.fmt.fixed(hi - lo, 4)} long along the axis, under 3 voxels", count, rms)
+            }
+            let sigma_r = fit.sigma_size * inflation
+            let sigma_axis = (fit.sigma_angle * inflation) * sight.geom.RAD
+            if sigma_r > MAX_RADIUS_SIGMA * r || sigma_axis > MAX_AXIS_SIGMA_DEG {
+                fail refuse("radius ${sight.fmt.fixed(r, 4)} +- ${sight.fmt.fixed(sigma_r, 4)} and axis +- ${sight.fmt.fixed(sigma_axis, 2)} deg are not pinned down: a radius must be known to ${sight.fmt.fixed(MAX_RADIUS_SIGMA * 100.0, 0)}% and an axis to ${sight.fmt.display(MAX_AXIS_SIGMA_DEG)} deg", count, rms)
+            }
+            if fit_plane(positions(w, idx)) is .Some(flat) && flat.rms <= 1.5 * rms {
+                fail refuse("a plane explains the same points as well", count, rms)
+            }
+        },
+        .Sphere { c, r } => {
+            let bins: [u64; 128] = [0; 128]
+            for i in idx {
+                let q = sight.geom.sub(w.p[i], c)
+                let z = (std.f64.clamp(q[2] / r, -1.0, 1.0) + 1.0) * 4.0
+                let az = (std.f64.atan2(q[1], q[0]) * sight.geom.RAD + 180.0) / 22.5
+                bins[std.num.min(z.to_u64(), 7u64) * 16 + std.num.min(az.to_u64(), 15u64)] += 1
+            }
+            let covered: u64 = 0
+            for b in bins { if b >= 2 { covered += 1 } }
+            coverage = covered.to_f64() / 128.0
+            if coverage < 0.12 {
+                fail refuse("covers ${sight.fmt.fixed(coverage * 100.0, 0)}% of the sphere; 12% is needed to fix a radius", count, rms)
+            }
+            let sigma_r = fit.sigma_size * inflation
+            if sigma_r > MAX_RADIUS_SIGMA * r {
+                fail refuse("radius ${sight.fmt.fixed(r, 4)} +- ${sight.fmt.fixed(sigma_r, 4)} is not pinned down: a radius must be known to ${sight.fmt.fixed(MAX_RADIUS_SIGMA * 100.0, 0)}%", count, rms)
+            }
+        },
+    }
+    let contrast = contrast_of(w, idx, fit.shape, par.tol)
+    if contrast < 0.6 {
+        fail refuse("only ${sight.fmt.fixed(contrast * 100.0, 0)}% of the nearby points within 3 tolerances lie within 1: rough ground, not a surface", count, rms)
+    }
+    Found {
+        fit: fit,
+        idx: move idx,
+        correlation: correlation,
+        inflation: inflation,
+        contrast: contrast,
+        coverage: coverage,
+        span: span,
+        normal_spread: normal_spread,
+    }
+}
+
+/// The members of `pool` on the surface, in pool order.
+priv fn collect(w: Work, pool: [u64], banned: [bool], shape: Shape, tol: f64, cos_min: f64) -> Vec<u64> needs { sight.Par } {
+    sight.scheduler.map_spans<u64>(pool.len(), 4096, |span| {
+        let out: Vec<u64> = []
+        for k in span.lo..span.hi {
+            let i = pool[k]
+            if !banned[i] && shape.fits(w.p[i], w.n[i], tol, cos_min) { out.push(i) }
+        }
+        out
+    })
+}
+
+/// How the tolerance was chosen: an automatic one may be widened once for a warped panel.
+@derive(Copy, Eq)
+enum ToleranceMode {
+    Explicit
+    Automatic
+}
+
+/// Fits surfaces at the tolerance in `par`.
+pub fn detect(w: Work, par: Params) -> (Vec<Found>, Vec<Rejected>) needs { sight.Par } {
+    detect_inner(w, par, .Explicit)
+}
+
+/// [[detect]] for a tolerance that was chosen from the cloud's noise.
+pub fn detect_automatic(w: Work, par: Params) -> (Vec<Found>, Vec<Rejected>) needs { sight.Par } {
+    detect_inner(w, par, .Automatic)
+}
+
+@derive(Copy)
+struct Draw { p: [f64; 3], n: [f64; 3] }
+
+priv fn pick(mut rng: sight.geom.Rng, len: u64) -> u64 {
+    std.num.min((rng.next_f64() * len.to_f64()).to_u64(), len - 1)
+}
+
+priv fn support(points: [Draw], shape: Shape, tol: f64, cos_min: f64) -> u64 {
+    let score: u64 = 0
+    match shape {
+        .Plane { n, d } => {
+            for q in points {
+                if (sight.geom.dot(n, q.p) - d).abs() <= tol && sight.geom.dot(n, q.n).abs() >= cos_min { score += 1 }
+            }
+        },
+        _ => {
+            for q in points { if shape.fits(q.p, q.n, tol, cos_min) { score += 1 } }
+        },
+    }
+    score
+}
+
+/// A shortlisted shape with the connected patch it gathers, empty when too small.
+struct Measured { shape: Shape, patch: Vec<u64> }
+
+/// The last of the largest patches of `kind`.
+priv fn best_of(measured: [Measured], kind: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..measured.len() {
+        if measured[i].patch.len() == 0 || measured[i].shape.kind() != kind { continue }
+        let better = match best {
+            .Some(b) => measured[i].patch.len() >= measured[b].patch.len(),
+            .None => true,
+        }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+priv fn patch_size(measured: [Measured], at: Option<u64>) -> f64 {
+    match at { .Some(i) => measured[i].patch.len().to_f64(), .None => 0.0 }
+}
+
+priv fn detect_inner(w: Work, par: Params, mode: ToleranceMode) -> (Vec<Found>, Vec<Rejected>) needs { sight.Par } {
+    let n = w.len()
+    let active: Vec<bool> = Vec.filled(n, true)
+    let banned: Vec<Vec<bool>> = []
+    for _ in 0..3u64 { banned.push(Vec.filled(n, false)) }
+    let rng = sight.geom.Rng.new(par.seed)
+    let levels = std.f64.clamp(std.f64.log2(w.extent / w.cell).ceil(), 2.0, 14.0).to_u64()
+    let radii: (f64, f64) = (2.0 * w.cell, 2.0 * w.extent)
+    let found: Vec<Found> = []
+    let rejected: Vec<Rejected> = []
+    let stall: u64 = 0
+    for _round in 0..240u64 {
+        let pool: Vec<u64> = []
+        for i in 0..n { if active[i] { pool.push(i) } }
+        if pool.len() < par.min_inliers { break }
+        let sample: Vec<u64> = []
+        if pool.len() <= 12000 {
+            sample = pool.clone()
+        } else {
+            for _ in 0..12000u64 { sample.push(pool[pick(mut rng, pool.len())]) }
+        }
+        let scale = pool.len().to_f64() / sample.len().to_f64()
+        let candidates: Vec<Shape> = []
+        for _ in 0..2500 * (1 + stall) {
+            let i = pool[pick(mut rng, pool.len())]
+            let shift = 3 * (1 + pick(mut rng, levels))
+            let prefix = w.key[i] >> shift
+            let lo = std.slice.partition_point(w.key, |k| (k >> shift) < prefix)
+            let hi = std.slice.partition_point(w.key, |k| (k >> shift) <= prefix)
+            let other: [u64; 2] = [i, i]
+            for slot in 0..2u64 {
+                for _ in 0..6u64 {
+                    let j = lo + pick(mut rng, hi - lo)
+                    if active[j] && j != i && j != other[0] {
+                        other[slot] = j
+                        break
+                    }
+                }
+            }
+            if other[0] == i || other[1] == i { continue }
+            let p: [[f64; 3]; 3] = [w.p[i], w.p[other[0]], w.p[other[1]]]
+            let nr: [[f64; 3]; 3] = [w.n[i], w.n[other[0]], w.n[other[1]]]
+            if !banned[0][i] && plane_from(p, nr, par.cos_strict) is .Some(s) { candidates.push(s) }
+            if !banned[1][i] && cylinder_from(p, nr, par.tol, par.cos_strict, radii) is .Some(s) { candidates.push(s) }
+            if !banned[2][i] && sphere_from(p, nr, par.tol, par.cos_strict, radii) is .Some(s) { candidates.push(s) }
+        }
+        // Gather each random sample once per round instead of chasing two
+        // indices and a ban mask for every hypothesis. Repeated draws retain
+        // their weight. The original sample length still sets the threshold.
+        let draws: Vec<Vec<Draw>> = []
+        for kind in 0..3u64 {
+            let wanted = false
+            for s in candidates { if s.kind() == kind { wanted = true } }
+            let points: Vec<Draw> = []
+            if wanted {
+                for i in sample { if !banned[kind][i] { points.push(Draw { p: w.p[i], n: w.n[i] }) } }
+            }
+            draws.push(move points)
+        }
+        let scores = sight.scheduler.map<u64>(candidates.len(), |c| {
+            support(draws[candidates[c].kind()], candidates[c], par.tol, par.cos_strict)
+        })
+        let scored: Vec<(u64, u64)> = []
+        for c in 0..scores.len() {
+            if scores[c].to_f64() * scale >= 0.4 * par.min_inliers.to_f64() && scores[c] >= 6 { scored.push((scores[c], c)) }
+        }
+        scored.sort_unstable_by(|a, b| {
+            if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal }
+        })
+        let shortlist: Vec<Shape> = []
+        let taken: [u64; 3] = [0; 3]
+        for entry in scored {
+            let kind = candidates[entry.1].kind()
+            if taken[kind] < 6 {
+                taken[kind] += 1
+                shortlist.push(candidates[entry.1])
+            }
+        }
+        let measured = sight.scheduler.map<Measured>(shortlist.len(), |s| {
+            let shape = shortlist[s]
+            let kind = shape.kind()
+            let first = collect(w, pool, banned[kind], shape, par.tol, par.cos_strict)
+            let better = shape
+            if refit(shape, positions(w, first)) is .Some(f) { better = f.shape }
+            let patch = largest_component(w, collect(w, pool, banned[kind], better, par.tol, par.cos_strict))
+            if patch.len() < par.min_inliers { patch = [] }
+            Measured { shape: better, patch: patch }
+        })
+        let plane = best_of(measured, 0)
+        let cylinder = best_of(measured, 1)
+        let sphere = best_of(measured, 2)
+        let curved: Option<u64> = if patch_size(measured, sphere) > patch_size(measured, cylinder) { sphere } else { cylinder }
+        let winner: Option<u64> = if plane.is_some() && patch_size(measured, plane) >= 0.85 * patch_size(measured, curved) { plane } else { curved }
+        let .Some(at) = winner else {
+            stall += 1
+            if stall >= 4 { break }
+            continue
+        }
+        stall = 0
+        let kind = measured[at].shape.kind()
+        let shape = measured[at].shape
+        let patch = measured[at].patch.clone()
+        let last: Option<Fit> = .None
+        for _ in 0..4u64 {
+            let .Some(fit) = refit(shape, positions(w, patch)) else { break }
+            shape = fit.shape
+            let next = largest_component(w, collect(w, pool, banned[kind], shape, par.tol, par.cos_loose))
+            if next.len() < 10 { break }
+            patch = move next
+            last = refit(shape, positions(w, patch))
+            if last is .Some(f) { shape = f.shape }
+        }
+        let verdict: Option<Found> = .None
+        let why = refuse("least-squares refinement failed", patch.len(), 0.0)
+        if last is .Some(fit) {
+            let final_patch = largest_component(w, collect(w, pool, banned[kind], fit.shape, par.tol, par.cos_loose))
+            if refit(fit.shape, positions(w, final_patch)) is .Some(f) {
+                patch = move final_patch
+                try {
+                    verdict = .Some(validate_patch(mode, w, par, pool, banned[kind], f, patch)?)
+                } catch {
+                    e => why = e,
+                }
+            } else {
+                why.rms = fit.rms
+            }
+        }
+        match move verdict {
+            .Some(f) => {
+                for i in f.idx { active[i] = false }
+                found.push(move f)
+            },
+            .None => {
+                for i in patch { banned[kind][i] = true }
+                rejected.push(Rejected { kind: KINDS[kind].clone(), reason: why.reason.clone(), inliers: why.inliers, rms: why.rms })
+            },
+        }
+    }
+    merge_fragments(w, par, mut found)
+    (found, rejected)
+}

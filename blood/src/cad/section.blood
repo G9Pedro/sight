@@ -1,0 +1,571 @@
+/// Planar sections of the cloud and of the fitted model.
+namespace sight.cad
+
+pub struct Cut {
+    pub label: str
+    pub point: [f64; 3]
+    pub normal: [f64; 3]
+}
+
+priv fn single(spec: str, numbers: [f64]) -> f64 fails { sight.Error } {
+    if numbers.len() == 1 && numbers[0].is_finite() { return numbers[0] }
+    fail sight.invalid("--section \"$spec\": give one value")
+}
+
+/// Reads `axis=value`, `up=distance` (from the dominant plane) or `n=nx,ny,nz,d`.
+pub fn parse_cut(spec: str, up: Option<([f64; 3], [f64; 3])>) -> Cut fails { sight.Error } {
+    let at: u64 = 0
+    while at < spec.len() && spec.byte(at) != 61u8 { at += 1 }
+    if at == spec.len() { fail sight.invalid("--section \"$spec\": write axis=value, e.g. z=1.5") }
+    let axis = spec[0..at].trim()
+    let value = spec[at + 1..spec.len()].clone()
+    let numbers: Vec<f64> = []
+    let pieces = value.split(",")
+    for k in 0..pieces.len() {
+        try {
+            numbers.push(std.num.parse_f64(pieces[k].trim())?)
+        } catch {
+            _ => fail sight.invalid("--section \"$spec\": \"$value\" is not a number"),
+        }
+    }
+    let label = spec.clone()
+    if axis == "x" {
+        return Cut { label: label, point: [single(spec, numbers)?, 0.0, 0.0], normal: [1.0, 0.0, 0.0] }
+    }
+    if axis == "y" {
+        return Cut { label: label, point: [0.0, single(spec, numbers)?, 0.0], normal: [0.0, 1.0, 0.0] }
+    }
+    if axis == "z" {
+        return Cut { label: label, point: [0.0, 0.0, single(spec, numbers)?], normal: [0.0, 0.0, 1.0] }
+    }
+    if axis == "up" {
+        let .Some(base) = up else {
+            fail sight.invalid("--section \"$spec\": no dominant plane was fitted to measure \"up\" from; use x=, y=, z= or n=")
+        }
+        return Cut { label: label, point: sight.geom.add(base.0, base.1, single(spec, numbers)?), normal: base.1 }
+    }
+    if axis == "n" {
+        let finite = true
+        for v in numbers { if !v.is_finite() { finite = false } }
+        if numbers.len() != 4 || !finite || sight.geom.norm([numbers[0], numbers[1], numbers[2]]) < 1e-9 {
+            fail sight.invalid("--section \"$spec\": give n=nx,ny,nz,d")
+        }
+        let len = sight.geom.norm([numbers[0], numbers[1], numbers[2]])
+        let normal: [f64; 3] = [numbers[0] / len, numbers[1] / len, numbers[2] / len]
+        let origin: [f64; 3] = [0.0; 3]
+        return Cut { label: label, point: sight.geom.add(origin, normal, numbers[3] / len), normal: normal }
+    }
+    fail sight.invalid("--section \"$spec\": unknown axis \"$axis\" (x, y, z, up or n)")
+}
+
+@inline
+priv fn cell_of(p: [f64; 2], cell: f64) -> (i64, i64) {
+    ((p[0] / cell).floor().to_i64(), (p[1] / cell).floor().to_i64())
+}
+
+/// Point indices bucketed by grid cell, each bucket in input order.
+struct Bins {
+    slot: std.Map<(i64, i64), u64>
+    cells: Vec<Vec<u64>>
+}
+
+priv fn bin(points: [[f64; 2]], cell: f64) -> Bins {
+    let slot: std.Map<(i64, i64), u64> = std.Map.new()
+    let cells: Vec<Vec<u64>> = []
+    for i in 0..points.len() {
+        let key = cell_of(points[i], cell)
+        let at: u64 = cells.len()
+        if slot.get_view(key) is .Some(seen) {
+            at = seen.to_owned()
+        } else {
+            slot.insert(key, at)
+            cells.push([])
+        }
+        cells[at].push(i)
+    }
+    Bins { slot: move slot, cells: move cells }
+}
+
+priv fn near(grid: Bins, p: [f64; 2], cell: f64, reach: i64) -> Vec<u64> {
+    let c = cell_of(p, cell)
+    let out: Vec<u64> = []
+    for dx in -reach..reach + 1 {
+        for dy in -reach..reach + 1 {
+            let at: u64 = 0
+            if grid.slot.get_view((c.0 + dx, c.1 + dy)) is .Some(seen) { at = seen.to_owned() } else { continue }
+            for k in 0..grid.cells[at].len() { out.push(grid.cells[at][k]) }
+        }
+    }
+    out
+}
+
+struct CellSum {
+    key: (i64, i64)
+    x: f64
+    y: f64
+    count: u64
+}
+
+priv fn centroids(points: [[f64; 2]], cell: f64, min_count: u64) -> Vec<[f64; 2]> {
+    let slot: std.Map<(i64, i64), u64> = std.Map.new()
+    let sums: Vec<CellSum> = []
+    for p in points {
+        let key = cell_of(p, cell)
+        let at: u64 = sums.len()
+        if slot.get_view(key) is .Some(seen) {
+            at = seen.to_owned()
+        } else {
+            slot.insert(key, at)
+            sums.push(CellSum { key: key, x: 0.0, y: 0.0, count: 0 })
+        }
+        sums[at].x += p[0]
+        sums[at].y += p[1]
+        sums[at].count += 1
+    }
+    let order: Vec<u64> = []
+    for i in 0..sums.len() { if sums[i].count >= min_count { order.push(i) } }
+    order.sort_unstable_by(|a, b| {
+        let p = sums[a].key
+        let q = sums[b].key
+        if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else if p.1 < q.1 { .Less } else if p.1 > q.1 { .Greater } else { .Equal }
+    })
+    let out: Vec<[f64; 2]> = Vec.with_capacity(order.len())
+    for i in order { out.push([sums[i].x / sums[i].count.to_f64(), sums[i].y / sums[i].count.to_f64()]) }
+    out
+}
+
+/// Projects each point onto the line its neighbourhood runs along, when it has one.
+priv fn thin(points: [[f64; 2]], cell: f64) -> Vec<[f64; 2]> {
+    let grid = bin(points, cell)
+    let radius = 2.5 * cell
+    let out: Vec<[f64; 2]> = Vec.with_capacity(points.len())
+    for p in points {
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let m: f64 = 0.0
+        let local: Vec<[f64; 2]> = []
+        for j in near(grid, p, cell, 3) {
+            let q = points[j]
+            if (q[0] - p[0]).hypot(q[1] - p[1]) <= radius {
+                sx += q[0]
+                sy += q[1]
+                m += 1.0
+                local.push(q)
+            }
+        }
+        if local.len() < 3 {
+            out.push(p)
+            continue
+        }
+        let mean: [f64; 2] = [sx / m, sy / m]
+        let xx: f64 = 0.0
+        let xy: f64 = 0.0
+        let yy: f64 = 0.0
+        for q in local {
+            let d: [f64; 2] = [q[0] - mean[0], q[1] - mean[1]]
+            xx += d[0] * d[0]
+            xy += d[0] * d[1]
+            yy += d[1] * d[1]
+        }
+        let angle = 0.5 * std.f64.atan2(2.0 * xy, xx - yy)
+        let dir: [f64; 2] = [std.f64.cos(angle), std.f64.sin(angle)]
+        let major = xx * dir[0] * dir[0] + 2.0 * xy * dir[0] * dir[1] + yy * dir[1] * dir[1]
+        if xx + yy - major > 0.4 * major {
+            out.push(p)
+            continue
+        }
+        let t = (p[0] - mean[0]) * dir[0] + (p[1] - mean[1]) * dir[1]
+        out.push([mean[0] + t * dir[0], mean[1] + t * dir[1]])
+    }
+    out
+}
+
+/// A polyline in cut-plane coordinates.
+struct Traced2 {
+    points: Vec<[f64; 2]>
+    closed: bool
+}
+
+priv fn step_from(nodes: [[f64; 2]], grid: Bins, cell: f64, from: u64, dir: Option<[f64; 2]>, used: [bool]) -> Option<u64> {
+    let p = nodes[from]
+    let reach = 2.3 * cell
+    let best: Option<u64> = .None
+    let best_cost: f64 = std.f64.INFINITY
+    for j in near(grid, p, cell, 3) {
+        if used[j] || j == from { continue }
+        let d: [f64; 2] = [nodes[j][0] - p[0], nodes[j][1] - p[1]]
+        let len = d[0].hypot(d[1])
+        if len > reach || len < 1e-12 { continue }
+        let turn: f64 = 1.0
+        if dir is .Some(v) { turn = (d[0] * v[0] + d[1] * v[1]) / len }
+        if turn < 0.2 { continue }
+        let cost = len / cell + 1.5 * (1.0 - turn)
+        if best.is_none() || cost < best_cost {
+            best_cost = cost
+            best = .Some(j)
+        }
+    }
+    best
+}
+
+priv fn absorb(nodes: [[f64; 2]], grid: Bins, cell: f64, at: u64, mut used: [bool]) {
+    let p = nodes[at]
+    for j in near(grid, p, cell, 1) {
+        if (nodes[j][0] - p[0]).hypot(nodes[j][1] - p[1]) <= 0.8 * cell { used[j] = true }
+    }
+    used[at] = true
+}
+
+priv fn chain(nodes: [[f64; 2]], cell: f64) -> Vec<Traced2> {
+    let grid = bin(nodes, cell)
+    let reach = 2.3 * cell
+    let used: Vec<bool> = Vec.filled(nodes.len(), false)
+    let degree: Vec<u64> = Vec.with_capacity(nodes.len())
+    for p in nodes {
+        let count: u64 = 0
+        for j in near(grid, p, cell, 3) {
+            if (nodes[j][0] - p[0]).hypot(nodes[j][1] - p[1]) <= reach { count += 1 }
+        }
+        degree.push(count)
+    }
+    let order: Vec<u64> = []
+    for i in 0..nodes.len() { order.push(i) }
+    order.sort_by(|a, b| {
+        if degree[a] < degree[b] { .Less } else if degree[a] > degree[b] { .Greater } else { .Equal }
+    })
+    let lines: Vec<Traced2> = []
+    for start in order {
+        if used[start] { continue }
+        absorb(nodes, grid, cell, start, mut used)
+        let line: Vec<u64> = []
+        line.push(start)
+        for pass in 0..2u64 {
+            loop {
+                let last = line[line.len() - 1]
+                let dir: Option<[f64; 2]> = .None
+                if line.len() > 1 {
+                    let back = line[line.len() - std.num.min(line.len(), 4u64)]
+                    let d: [f64; 2] = [nodes[last][0] - nodes[back][0], nodes[last][1] - nodes[back][1]]
+                    let len = std.f64.max(d[0].hypot(d[1]), 1e-300)
+                    dir = .Some([d[0] / len, d[1] / len])
+                }
+                let .Some(next) = step_from(nodes, grid, cell, last, dir, used) else { break }
+                absorb(nodes, grid, cell, next, mut used)
+                line.push(next)
+            }
+            if pass == 0 { line.reverse() }
+        }
+        if line.len() < 5 { continue }
+        let pts: Vec<[f64; 2]> = []
+        for i in line { pts.push(nodes[i]) }
+        let length: f64 = -0.0
+        for k in 0..pts.len() - 1 { length += (pts[k + 1][0] - pts[k][0]).hypot(pts[k + 1][1] - pts[k][1]) }
+        if length < 8.0 * cell { continue }
+        let gap = (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1])
+        let closed = gap <= 2.5 * cell && length > 12.0 * cell
+        lines.push(Traced2 { points: sight.cad.outline.simplify_open(pts, 0.4 * cell), closed: closed })
+    }
+    lines
+}
+
+priv fn cut_cloud(
+    points: [sight.auto_types.DensePoint],
+    cut: Cut,
+    u: [f64; 3],
+    v: [f64; 3],
+    cell: f64,
+    half_thickness: f64,
+) -> Vec<Traced2> needs { sight.Par } {
+    let origin = cut.point
+    let normal = cut.normal
+    let flat = sight.scheduler.map_spans<[f64; 2]>(points.len(), 4096, |span| {
+        let out: Vec<[f64; 2]> = []
+        for k in span.lo..span.hi {
+            let q: [f64; 3] = [points[k].xyz[0].to_f64(), points[k].xyz[1].to_f64(), points[k].xyz[2].to_f64()]
+            if !(q[0].is_finite() && q[1].is_finite() && q[2].is_finite()) { continue }
+            let d = sight.geom.sub(q, origin)
+            if sight.geom.dot(d, normal).abs() <= half_thickness { out.push([sight.geom.dot(d, u), sight.geom.dot(d, v)]) }
+        }
+        out
+    })
+    let dense = centroids(flat, cell, 2)
+    let grid = bin(dense, cell)
+    let nodes: Vec<[f64; 2]> = []
+    for p in dense { if near(grid, p, cell, 2).len() >= 3 { nodes.push(p) } }
+    for _ in 0..3u64 { nodes = thin(nodes, cell) }
+    chain(centroids(nodes, 0.7 * cell, 1), cell)
+}
+
+priv fn lift(cut: Cut, u: [f64; 3], v: [f64; 3], p: [f64; 2]) -> [f64; 3] {
+    sight.geom.add(sight.geom.add(cut.point, u, p[0]), v, p[1])
+}
+
+/// A polyline in model coordinates.
+struct Traced3 {
+    points: Vec<[f64; 3]>
+    closed: bool
+}
+
+priv fn uv_on(p: [f64; 3], pl: PlanePrim) -> [f64; 2] {
+    let d = sight.geom.sub(p, pl.point)
+    [sight.geom.dot(d, pl.u), sight.geom.dot(d, pl.v)]
+}
+
+priv fn ring_hits(ring: [[f64; 2]], o: [f64; 2], t: [f64; 2], mut hits: Vec<f64>) {
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        let sa = (a[0] - o[0]) * t[1] - (a[1] - o[1]) * t[0]
+        let sb = (b[0] - o[0]) * t[1] - (b[1] - o[1]) * t[0]
+        if (sa > 0.0) != (sb > 0.0) {
+            let f = sa / (sa - sb)
+            let p: [f64; 2] = [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]
+            hits.push((p[0] - o[0]) * t[0] + (p[1] - o[1]) * t[1])
+        }
+    }
+}
+
+priv fn row3(v: [f64; 3]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in 0..3u64 { out.push(v[k]) }
+    out
+}
+
+priv fn plane_cut(pl: PlanePrim, cut: Cut) -> Vec<Traced3> {
+    let across = sight.geom.cross(pl.normal, cut.normal)
+    if sight.geom.norm(across) < 1e-6 { return [] }
+    let dir = sight.geom.unit(across)
+    let m: Vec<Vec<f64>> = []
+    m.push(row3(pl.normal))
+    m.push(row3(cut.normal))
+    m.push(row3(dir))
+    let rhs: Vec<f64> = []
+    rhs.push(pl.offset)
+    rhs.push(sight.geom.dot(cut.normal, cut.point))
+    rhs.push(sight.geom.dot(dir, pl.point))
+    let .Some(x) = sight.linalg.solve_small(m, rhs) else { return [] }
+    let origin: [f64; 3] = [x[0], x[1], x[2]]
+    let o = uv_on(origin, pl)
+    let t: [f64; 2] = [sight.geom.dot(dir, pl.u), sight.geom.dot(dir, pl.v)]
+    let hits: Vec<f64> = []
+    ring_hits(pl.outline.outer, o, t, mut hits)
+    for k in 0..pl.outline.holes.len() { ring_hits(pl.outline.holes[k], o, t, mut hits) }
+    hits.sort_unstable_by(|a, b| sight.linalg.total_order(a, b))
+    let out: Vec<Traced3> = []
+    let k: u64 = 0
+    while k + 1 < hits.len() {
+        if hits[k + 1] - hits[k] > 1e-9 {
+            let line: Vec<[f64; 3]> = []
+            line.push(sight.geom.add(origin, dir, hits[k]))
+            line.push(sight.geom.add(origin, dir, hits[k + 1]))
+            out.push(Traced3 { points: move line, closed: false })
+        }
+        k += 2
+    }
+    out
+}
+
+priv fn rim(c: CylinderPrim, e1: [f64; 3], e2: [f64; 3], angle: f64) -> [f64; 3] {
+    sight.geom.add(sight.geom.add(c.base, e1, c.radius * std.f64.cos(angle)), e2, c.radius * std.f64.sin(angle))
+}
+
+priv fn segment(a: [f64; 3], b: [f64; 3]) -> Traced3 {
+    let line: Vec<[f64; 3]> = []
+    line.push(a)
+    line.push(b)
+    Traced3 { points: move line, closed: false }
+}
+
+priv fn within_height(t: f64, height: f64) -> bool { t >= 0.0 && t <= height }
+
+priv fn cylinder_cut(c: CylinderPrim, cut: Cut) -> Vec<Traced3> {
+    let (e1, e2) = frame(c.axis)
+    let along = sight.geom.dot(cut.normal, c.axis)
+    let offset = sight.geom.dot(cut.normal, cut.point)
+    let out: Vec<Traced3> = []
+    if along.abs() < 1e-6 {
+        let delta = sight.geom.dot(cut.normal, c.base) - offset
+        if delta.abs() >= c.radius { return out }
+        let phase = std.f64.atan2(sight.geom.dot(cut.normal, e2), sight.geom.dot(cut.normal, e1))
+        let open = std.f64.acos(-delta / c.radius)
+        let a = rim(c, e1, e2, phase + open)
+        let b = rim(c, e1, e2, phase - open)
+        let a2 = sight.geom.add(a, c.axis, c.height)
+        let b2 = sight.geom.add(b, c.axis, c.height)
+        if c.solid {
+            let line: Vec<[f64; 3]> = []
+            line.push(a)
+            line.push(a2)
+            line.push(b2)
+            line.push(b)
+            out.push(Traced3 { points: move line, closed: true })
+        } else {
+            out.push(segment(a, a2))
+            out.push(segment(b, b2))
+        }
+        return out
+    }
+    let steps: u64 = 144
+    let feet: Vec<[f64; 3]> = Vec.with_capacity(steps)
+    let heights: Vec<f64> = Vec.with_capacity(steps)
+    for i in 0..steps {
+        let angle = i.to_f64() / steps.to_f64() * (2.0 * std.f64.PI)
+        let g = rim(c, e1, e2, angle)
+        feet.push(g)
+        heights.push((offset - sight.geom.dot(cut.normal, g)) / along)
+    }
+    let outside: Option<u64> = .None
+    for i in 0..steps {
+        if !within_height(heights[i], c.height) {
+            outside = .Some(i)
+            break
+        }
+    }
+    let .Some(first) = outside else {
+        let line: Vec<[f64; 3]> = []
+        for i in 0..steps { line.push(sight.geom.add(feet[i], c.axis, heights[i])) }
+        out.push(Traced3 { points: move line, closed: true })
+        return out
+    }
+    let arcs: Vec<Vec<[f64; 3]>> = []
+    let current: Vec<[f64; 3]> = []
+    for k in 1..steps + 1 {
+        let i = (first + k) % steps
+        let prev = (first + k - 1) % steps
+        let g = feet[i]
+        let t = heights[i]
+        let gp = feet[prev]
+        let tp = heights[prev]
+        let inside_now = within_height(t, c.height)
+        if inside_now != within_height(tp, c.height) {
+            let beyond = if inside_now { tp } else { t }
+            let bound: f64 = if beyond < 0.0 { 0.0 } else { c.height }
+            let f = (bound - tp) / (t - tp)
+            let edge = sight.geom.add(sight.geom.add(gp, sight.geom.sub(g, gp), f), c.axis, bound)
+            current.push(edge)
+            if !inside_now {
+                arcs.push(current.clone())
+                current.clear()
+            }
+        }
+        if inside_now { current.push(sight.geom.add(g, c.axis, t)) }
+    }
+    arcs.retain(|a| a.len() >= 2)
+    if c.solid && arcs.len() != 0 {
+        let line: Vec<[f64; 3]> = []
+        for k in 0..arcs.len() {
+            for p in arcs[k] { line.push(p) }
+        }
+        out.push(Traced3 { points: move line, closed: true })
+    } else {
+        for k in 0..arcs.len() { out.push(Traced3 { points: arcs[k].clone(), closed: false }) }
+    }
+    out
+}
+
+priv fn sphere_cut(s: SpherePrim, cut: Cut, u: [f64; 3], v: [f64; 3]) -> Vec<Traced3> {
+    let delta = sight.geom.dot(cut.normal, sight.geom.sub(s.center, cut.point))
+    if delta.abs() >= s.radius { return [] }
+    let r = (s.radius * s.radius - delta * delta).sqrt()
+    let centre = sight.geom.add(s.center, cut.normal, -delta)
+    let line: Vec<[f64; 3]> = []
+    for i in 0..96u64 {
+        let a = i.to_f64() / 96.0 * (2.0 * std.f64.PI)
+        line.push(sight.geom.add(sight.geom.add(centre, u, r * std.f64.cos(a)), v, r * std.f64.sin(a)))
+    }
+    let out: Vec<Traced3> = []
+    out.push(Traced3 { points: move line, closed: true })
+    out
+}
+
+priv fn box_corner(b: BoxPrim, bits: u64) -> [f64; 3] {
+    let p = b.center
+    for m in 0..3u64 {
+        let half = if (bits >> m) & 1 == 1 { b.size[m] / 2.0 } else { -b.size[m] / 2.0 }
+        p = sight.geom.add(p, b.axes[m], half)
+    }
+    p
+}
+
+priv fn turn_about(p: [f64; 3], mid: [f64; 3], u: [f64; 3], v: [f64; 3]) -> f64 {
+    let d = sight.geom.sub(p, mid)
+    std.f64.atan2(sight.geom.dot(d, v), sight.geom.dot(d, u))
+}
+
+priv fn box_cut(b: BoxPrim, cut: Cut, u: [f64; 3], v: [f64; 3]) -> Vec<Traced3> {
+    let hits: Vec<[f64; 3]> = []
+    for a in 0..8u64 {
+        for m in 0..3u64 {
+            if (a >> m) & 1 == 1 { continue }
+            let p = box_corner(b, a)
+            let q = box_corner(b, a | (1u64 << m))
+            let sp = sight.geom.dot(cut.normal, sight.geom.sub(p, cut.point))
+            let sq = sight.geom.dot(cut.normal, sight.geom.sub(q, cut.point))
+            if (sp > 0.0) != (sq > 0.0) { hits.push(sight.geom.add(p, sight.geom.sub(q, p), sp / (sp - sq))) }
+        }
+    }
+    if hits.len() < 3 { return [] }
+    let mid: [f64; 3] = [0.0; 3]
+    for h in hits { mid = sight.geom.add(mid, h, 1.0 / hits.len().to_f64()) }
+    hits.sort_by(|a, b| sight.linalg.total_order(turn_about(a, mid, u, v), turn_about(b, mid, u, v)))
+    let out: Vec<Traced3> = []
+    out.push(Traced3 { points: move hits, closed: true })
+    out
+}
+
+pub fn section(
+    index: u64,
+    cut: Cut,
+    points: [sight.auto_types.DensePoint],
+    primitives: [Primitive],
+    cell: f64,
+    half_thickness: f64,
+) -> Section needs { sight.Par } {
+    let (u, v) = frame(cut.normal)
+    let polylines: Vec<Polyline> = []
+    let cloud = cut_cloud(points, cut, u, v, cell, half_thickness)
+    for k in 0..cloud.len() {
+        let lifted: Vec<[f64; 3]> = []
+        for p in cloud[k].points { lifted.push(lift(cut, u, v, p)) }
+        polylines.push(Polyline {
+            source: "cloud",
+            primitive: .None,
+            closed: cloud[k].closed,
+            points: move lifted,
+            uv: cloud[k].points.clone(),
+        })
+    }
+    for n in 0..primitives.len() {
+        let lines: Vec<Traced3> = match primitives[n] {
+            .Plane(p) => if p.view().part_of.is_none() { plane_cut(p.view(), cut) } else { [] },
+            .Cylinder(c) => cylinder_cut(c.view(), cut),
+            .Sphere(s) => sphere_cut(s.view(), cut, u, v),
+            .Box(b) => box_cut(b.view(), cut, u, v),
+        }
+        let id = primitives[n].id()
+        for k in 0..lines.len() {
+            let uv: Vec<[f64; 2]> = []
+            for p in lines[k].points {
+                let d = sight.geom.sub(p, cut.point)
+                uv.push([sight.geom.dot(d, u), sight.geom.dot(d, v)])
+            }
+            polylines.push(Polyline {
+                source: "model",
+                primitive: .Some(id.clone()),
+                closed: lines[k].closed,
+                points: lines[k].points.clone(),
+                uv: move uv,
+            })
+        }
+    }
+    Section {
+        id: "section-${index + 1}",
+        label: cut.label.clone(),
+        point: cut.point,
+        normal: cut.normal,
+        u: u,
+        v: v,
+        thickness: 2.0 * half_thickness,
+        polylines: move polylines,
+    }
+}

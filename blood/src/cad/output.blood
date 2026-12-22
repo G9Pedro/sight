@@ -1,0 +1,375 @@
+/// Derive drawings, interchange files and a compact summary from a fitted model.
+namespace sight.cad
+
+/// `x` to nine significant digits, as `format!("{x:.8e}")` parses back.
+priv fn nine_digits(x: f64) -> f64 {
+    let s: str = ""
+    let long: str = ""
+    long.push_f64_sci(x, 18u8)
+    if halfway_after_even(long) {
+        let lead: u64 = if x < 0.0 { 11 } else { 10 }
+        let exponent: u64 = 0
+        for i in 0..long.len() { if long.byte(i) == 'e' { exponent = i } }
+        s.push(long[0..lead].clone())
+        s.push(long[exponent..long.len()].clone())
+    } else {
+        s.push_f64_sci(x, 8u8)
+    }
+    match (try std.num.parse_f64(s)).ok() {
+        .Some(r) => r,
+        .None => x,
+    }
+}
+
+/// Whether the digits after the ninth are exactly one half and the ninth is even, where Rust
+/// rounds down and `push_f64_sci` rounds up.
+priv fn halfway_after_even(sci: str) -> bool {
+    let digits: u64 = 0
+    let ninth: u8 = 0
+    for i in 0..sci.len() {
+        let c = sci.byte(i)
+        if c == 'e' { return digits > 9 && ninth % 2 == 0 }
+        if c < '0' || c > '9' { continue }
+        digits += 1
+        if digits == 9 { ninth = c - '0' }
+        if digits == 10 && c != '5' { return false }
+        if digits > 10 && c != '0' { return false }
+    }
+    false
+}
+
+priv fn rounded(v: sight.json.Value) -> sight.json.Value {
+    match v {
+        .Float(x) => {
+            if !x.is_finite() { return .Null }
+            let r = nine_digits(x)
+            .Float(if r == 0.0 { 0.0 } else { r })
+        },
+        .Array(a) => {
+            let out: Vec<sight.json.Value> = Vec.with_capacity(a.len())
+            for i in 0..a.len() { out.push(rounded(a[i])) }
+            .Array(move out)
+        },
+        .Object(o) => {
+            let out = sight.json.Map.new()
+            for i in 0..o.len() {
+                let key = o.key_at(i).to_owned()
+                out.set(key, rounded(o.value_at(i)))
+            }
+            .Object(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// The `cad.json` document.
+pub fn to_json(model: CadModel) -> sight.json.Value {
+    rounded(sight.json.Encode.encode(model))
+}
+
+priv fn circle(centre: [f64; 3], axis: [f64; 3], r: f64) -> Vec<[f64; 3]> {
+    let (e1, e2) = frame(axis)
+    let out: Vec<[f64; 3]> = Vec.with_capacity(72)
+    for i in 0..72u64 {
+        let a = i.to_f64() / 72.0 * (2.0 * std.f64.PI)
+        out.push(sight.geom.add(sight.geom.add(centre, e1, r * std.f64.cos(a)), e2, r * std.f64.sin(a)))
+    }
+    out
+}
+
+priv fn draw(mut out: Vec<sight.cad.dxf.DxfLine>, layer: str, closed: bool, move points: Vec<[f64; 3]>) {
+    out.push(sight.cad.dxf.DxfLine { layer: layer.clone(), closed: closed, flat: false, points: move points })
+}
+
+priv fn two(a: [f64; 3], b: [f64; 3]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    out.push(a)
+    out.push(b)
+    out
+}
+
+priv fn solid_corner(b: BoxPrim, x: f64, y: f64, z: f64) -> [f64; 3] {
+    let across = sight.geom.add(b.center, b.axes[0], x * b.size[0] / 2.0)
+    let along = sight.geom.add(across, b.axes[1], y * b.size[1] / 2.0)
+    sight.geom.add(along, b.axes[2], z * b.size[2] / 2.0)
+}
+
+priv fn draw_plane(mut out: Vec<sight.cad.dxf.DxfLine>, p: PlanePrim) {
+    draw(mut out, p.id, true, p.outline3d.outer.clone())
+    for k in 0..p.outline3d.holes.len() { draw(mut out, p.id, true, p.outline3d.holes[k].clone()) }
+}
+
+priv fn draw_cylinder(mut out: Vec<sight.cad.dxf.DxfLine>, c: CylinderPrim) {
+    draw(mut out, c.id, true, circle(c.base, c.axis, c.radius))
+    draw(mut out, c.id, true, circle(c.top, c.axis, c.radius))
+    draw(mut out, c.id, false, two(c.base, c.top))
+}
+
+priv fn draw_sphere(mut out: Vec<sight.cad.dxf.DxfLine>, s: SpherePrim) {
+    let axes: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    for axis in axes { draw(mut out, s.id, true, circle(s.center, axis, s.radius)) }
+}
+
+priv fn draw_box(mut out: Vec<sight.cad.dxf.DxfLine>, b: BoxPrim) {
+    let ring: [(f64, f64); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    let ends: [f64; 2] = [-1.0, 1.0]
+    for z in ends {
+        let loop_points: Vec<[f64; 3]> = []
+        for k in 0..4u64 { loop_points.push(solid_corner(b, ring[k].0, ring[k].1, z)) }
+        draw(mut out, b.id, true, move loop_points)
+    }
+    for k in 0..4u64 {
+        draw(mut out, b.id, false, two(solid_corner(b, ring[k].0, ring[k].1, -1.0), solid_corner(b, ring[k].0, ring[k].1, 1.0)))
+    }
+}
+
+pub fn dxf_lines(model: CadModel) -> Vec<sight.cad.dxf.DxfLine> {
+    let out: Vec<sight.cad.dxf.DxfLine> = []
+    for i in 0..model.primitives.len() {
+        match model.primitives[i] {
+            .Plane(p) => draw_plane(mut out, p.view()),
+            .Cylinder(c) => draw_cylinder(mut out, c.view()),
+            .Sphere(s) => draw_sphere(mut out, s.view()),
+            .Box(b) => draw_box(mut out, b.view()),
+        }
+    }
+    for s in 0..model.sections.len() {
+        let id = model.sections[s].id.clone()
+        for k in 0..model.sections[s].polylines.len() {
+            let source = model.sections[s].polylines[k].source.clone()
+            draw(
+                mut out,
+                "$id-$source",
+                model.sections[s].polylines[k].closed,
+                model.sections[s].polylines[k].points.clone(),
+            )
+        }
+    }
+    out
+}
+
+pub fn section_dxf_lines(s: Section) -> Vec<sight.cad.dxf.DxfLine> {
+    let out: Vec<sight.cad.dxf.DxfLine> = []
+    for k in 0..s.polylines.len() {
+        let points: Vec<[f64; 3]> = []
+        for p in s.polylines[k].uv { points.push([p[0], p[1], 0.0]) }
+        out.push(sight.cad.dxf.DxfLine {
+            layer: s.polylines[k].source.clone(),
+            closed: s.polylines[k].closed,
+            flat: true,
+            points: move points,
+        })
+    }
+    out
+}
+
+@derive(Copy)
+pub struct ExportOptions {
+    pub step: bool
+    pub dxf: bool
+    pub ply: bool
+}
+
+priv fn save(path: str, text: str) -> () needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch {
+        e => fail sight.Error.Io { path: .Some(path.clone()), text: sight.codec.os_text(e) },
+    }
+}
+
+priv fn file_label(label: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let taken: u64 = 0
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if c >= 128u8 && c < 192u8 { continue }
+        if taken == 40 { break }
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        out.push_byte(if keep { c } else { '_' })
+        taken += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn checked_step(text: str) -> sight.cad.step.StepCheck fails { sight.Error } {
+    try {
+        sight.cad.step.check_step(text)?
+    } catch {
+        e => fail sight.invalid("$STEP_FILE failed its own check: ${e.message()}"),
+    }
+}
+
+priv fn checked_dxf(name: str, text: str) -> sight.cad.dxf.DxfCheck fails { sight.Error } {
+    try {
+        sight.cad.dxf.check_dxf(text)?
+    } catch {
+        e => fail sight.invalid("$name failed its own check: ${e.message()}"),
+    }
+}
+
+priv fn step_report(check: sight.cad.step.StepCheck) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("path", STEP_FILE)
+    m.put("schema", "AP214 (AUTOMOTIVE_DESIGN)")
+    m.put("entities", check.entities)
+    m.put("solids", check.solids)
+    m.put("openShells", check.open_shells)
+    m.put("faces", check.faces)
+    .Object(move m)
+}
+
+priv fn dxf_report(polylines: u64) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("path", DXF_FILE)
+    m.put("version", "R12 (AC1009)")
+    m.put("polylines", polylines)
+    .Object(move m)
+}
+
+priv fn section_report(section: str, path: str, polylines: u64) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("section", section.clone())
+    m.put("path", path.clone())
+    m.put("polylines", polylines)
+    .Object(move m)
+}
+
+/// Writes the requested interchange files and `cad.json` into `out`.
+pub fn export(mut fit: CadFit, out: str, e: ExportOptions) -> () needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(out)? } catch { err => fail sight.invalid("$out: ${sight.codec.os_text(err)}") }
+    let start = std.sys.Clock.now()
+    let exports = sight.json.Map.new()
+    exports.put("json", JSON_FILE)
+    if e.step {
+        let text = sight.cad.step.write_step(fit.model, "sight-cad")
+        let check = checked_step(text)?
+        save(sight.cli.join_path(out, STEP_FILE), text)?
+        exports.set("step", step_report(check))
+    }
+    if e.dxf {
+        let text = sight.cad.dxf.write_dxf(dxf_lines(fit.model))
+        let check = checked_dxf(DXF_FILE, text)?
+        save(sight.cli.join_path(out, DXF_FILE), text)?
+        exports.set("dxf", dxf_report(check.polylines))
+        let files: Vec<sight.json.Value> = []
+        for s in 0..fit.model.sections.len() {
+            let id = fit.model.sections[s].id.clone()
+            let name = "$id-${file_label(fit.model.sections[s].label)}.dxf"
+            let cut_text = sight.cad.dxf.write_dxf(section_dxf_lines(fit.model.sections[s]))
+            let cut_check = checked_dxf(name, cut_text)?
+            save(sight.cli.join_path(out, name), cut_text)?
+            files.push(section_report(id, name, cut_check.polylines))
+        }
+        if files.len() != 0 { exports.set("sectionDxf", .Array(move files)) }
+    }
+    if e.ply {
+        let faces: Vec<[u32; 3]> = []
+        sight.auto_types.write_ply(sight.cli.join_path(out, SEGMENTS_FILE), fit.segments, faces)?
+        exports.put("segments", SEGMENTS_FILE)
+    }
+    fit.model.exports = move exports
+    fit.model.timings.put("exportSeconds", (std.sys.Clock.now() - start).to_f64() / 1e9)
+    let text = to_json(fit.model).compact()?
+    save(sight.cli.join_path(out, JSON_FILE), text)?
+}
+
+priv fn count_kind(model: CadModel, kind: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..model.primitives.len() {
+        let is: u64 = match model.primitives[i] {
+            .Plane(_) => 0,
+            .Cylinder(_) => 1,
+            .Sphere(_) => 2,
+            .Box(_) => 3,
+        }
+        if is == kind { count += 1 }
+    }
+    count
+}
+
+priv fn brief_head(id: str, inliers: u64, rms: f64) -> sight.json.Map {
+    let m = sight.json.Map.new()
+    m.put("id", id.clone())
+    m.put("inliers", inliers)
+    m.put("rms", rms)
+    m
+}
+
+priv fn plane_brief(p: PlanePrim) -> sight.json.Value {
+    let m = brief_head(p.id, p.inliers, p.rms)
+    m.put("area", p.area)
+    m.put("size", p.size)
+    m.put("sigmaOffset", p.sigma.offset)
+    m.put("sigmaNormalDeg", p.sigma.normal_deg)
+    m.put("partOf", p.part_of.clone())
+    .Object(move m)
+}
+
+priv fn cylinder_brief(c: CylinderPrim) -> sight.json.Value {
+    let m = brief_head(c.id, c.inliers, c.rms)
+    m.put("radius", c.radius)
+    m.put("sigmaRadius", c.sigma.radius)
+    m.put("height", c.height)
+    m.put("arcDeg", c.arc_deg)
+    m.put("sigmaAxisDeg", c.sigma.axis_deg)
+    .Object(move m)
+}
+
+priv fn sphere_brief(s: SpherePrim) -> sight.json.Value {
+    let m = brief_head(s.id, s.inliers, s.rms)
+    m.put("radius", s.radius)
+    m.put("sigmaRadius", s.sigma.radius)
+    m.put("coverage", s.coverage)
+    .Object(move m)
+}
+
+priv fn box_brief(b: BoxPrim) -> sight.json.Value {
+    let m = brief_head(b.id, b.inliers, b.rms)
+    m.put("size", b.size)
+    m.put("sigmaSize", b.sigma.size)
+    m.put("faces", b.faces.clone())
+    .Object(move m)
+}
+
+/// The answer of `sight cad`.
+pub fn summary(model: CadModel, out: str) -> sight.json.Value {
+    let brief: Vec<sight.json.Value> = []
+    for i in 0..model.primitives.len() {
+        brief.push(match model.primitives[i] {
+            .Plane(p) => plane_brief(p.view()),
+            .Cylinder(c) => cylinder_brief(c.view()),
+            .Sphere(s) => sphere_brief(s.view()),
+            .Box(b) => box_brief(b.view()),
+        })
+    }
+    let counts = sight.json.Map.new()
+    counts.put("plane", count_kind(model, 0))
+    counts.put("cylinder", count_kind(model, 1))
+    counts.put("sphere", count_kind(model, 2))
+    counts.put("box", count_kind(model, 3))
+    let cuts: Vec<sight.json.Value> = []
+    for s in 0..model.sections.len() {
+        let m = sight.json.Map.new()
+        m.put("id", model.sections[s].id.clone())
+        m.put("label", model.sections[s].label.clone())
+        m.put("polylines", model.sections[s].polylines.len())
+        cuts.push(.Object(move m))
+    }
+    let v = sight.json.Map.new()
+    v.put("status", "ok")
+    v.put("out", out.clone())
+    v.set("exports", sight.json.Encode.encode(model.exports))
+    v.put("units", model.units.clone())
+    v.put("workingPoints", model.source.working_points)
+    v.put("voxelSize", model.source.voxel_size)
+    v.put("tolerance", model.tolerances.distance)
+    v.put("minInliers", model.tolerances.min_inliers)
+    v.set("counts", .Object(move counts))
+    v.set("primitives", .Array(move brief))
+    v.put("relationships", model.relationships.len())
+    v.put("dimensions", model.dimensions.len())
+    v.set("sections", .Array(move cuts))
+    v.put("rejected", model.rejected_count)
+    v.put("unassignedFraction", model.unassigned_fraction)
+    v.set("timings", sight.json.Encode.encode(model.timings))
+    rounded(.Object(move v))
+}

@@ -1,0 +1,358 @@
+/// The input cloud reduced to one oriented point per occupied voxel.
+namespace sight.cad
+
+priv fn spread(x: u64) -> u64 {
+    let x = x & 0x1F_FFFF
+    x = (x | (x << 32)) & 0x1F00000000FFFF
+    x = (x | (x << 16)) & 0x1F0000FF0000FF
+    x = (x | (x << 8)) & 0x100F00F00F00F00F
+    x = (x | (x << 4)) & 0x10C30C30C30C30C3
+    (x | (x << 2)) & 0x1249249249249249
+}
+
+/// The interleaved key of a grid cell with nonnegative coordinates.
+@inline
+pub fn morton(c: [i32; 3]) -> u64 {
+    spread(c[0].to_u64()) | (spread(c[1].to_u64()) << 1) | (spread(c[2].to_u64()) << 2)
+}
+
+pub const GRID_MAX: i32 = 2097149
+
+@inline
+pub fn in_grid(c: [i32; 3]) -> bool {
+    c[0] >= 2 && c[0] < GRID_MAX && c[1] >= 2 && c[1] < GRID_MAX && c[2] >= 2 && c[2] < GRID_MAX
+}
+
+pub struct Work {
+    pub p: Vec<[f64; 3]>
+    pub n: Vec<[f64; 3]>
+    pub rgb: Vec<[u8; 3]>
+    pub count: Vec<u64>
+    pub ijk: Vec<[i32; 3]>
+    pub key: Vec<u64>
+    pub index: std.Map<u64, u64>
+    pub cell: f64
+    pub oriented: bool
+    pub noise: f64
+    pub extent: f64
+    pub lo: [f64; 3]
+    pub hi: [f64; 3]
+    pub source_points: u64
+}
+
+pub fn Work.len(w: Work) -> u64 { w.p.len() }
+
+/// The voxel at grid cell `c`, if it holds one.
+@inline
+pub fn Work.find(w: Work, c: [i32; 3]) -> Option<u64> {
+    if !in_grid(c) { return .None }
+    match w.index.get_view(morton(c)) {
+        .Some(i) => .Some(i.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Jacobi eigen decomposition of a symmetric 3x3 matrix, eigenvalues ascending.
+pub fn eig3(m: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let a = m
+    let v: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let pairs: [(u64, u64); 3] = [(0, 1), (0, 2), (1, 2)]
+    for _ in 0..24u64 {
+        let off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2]
+        let diag = a[0][0] * a[0][0] + a[1][1] * a[1][1] + a[2][2] * a[2][2]
+        if off <= 1e-26 * diag || off < 1e-300 { break }
+        for k in 0..3u64 {
+            let p = pairs[k].0
+            let q = pairs[k].1
+            if a[p][q].abs() < 1e-300 { continue }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+            let t: f64 = if theta == 0.0 {
+                1.0
+            } else {
+                let sign: f64 = if theta.is_nan() { theta } else if theta > 0.0 { 1.0 } else { -1.0 }
+                sign / (theta.abs() + (theta * theta + 1.0).sqrt())
+            }
+            let c = 1.0 / (t * t + 1.0).sqrt()
+            let s = t * c
+            for r in 0..3u64 {
+                let akp = a[r][p]
+                let akq = a[r][q]
+                a[r][p] = c * akp - s * akq
+                a[r][q] = s * akp + c * akq
+            }
+            for j in 0..3u64 {
+                let apk = a[p][j]
+                let aqk = a[q][j]
+                a[p][j] = c * apk - s * aqk
+                a[q][j] = s * apk + c * aqk
+            }
+            for r in 0..3u64 {
+                let vkp = v[r][p]
+                let vkq = v[r][q]
+                v[r][p] = c * vkp - s * vkq
+                v[r][q] = s * vkp + c * vkq
+            }
+        }
+    }
+    let order: [u64; 3] = [0, 1, 2]
+    if sight.linalg.total_order(a[order[1]][order[1]], a[order[0]][order[0]]) is .Less { order = [order[1], order[0], order[2]] }
+    if sight.linalg.total_order(a[order[2]][order[2]], a[order[1]][order[1]]) is .Less {
+        order = [order[0], order[2], order[1]]
+        if sight.linalg.total_order(a[order[1]][order[1]], a[order[0]][order[0]]) is .Less { order = [order[1], order[0], order[2]] }
+    }
+    let vals: [f64; 3] = [a[order[0]][order[0]], a[order[1]][order[1]], a[order[2]][order[2]]]
+    let vecs: [[f64; 3]; 3] = [
+        [v[0][order[0]], v[1][order[0]], v[2][order[0]]],
+        [v[0][order[1]], v[1][order[1]], v[2][order[1]]],
+        [v[0][order[2]], v[1][order[2]], v[2][order[2]]],
+    ]
+    (vals, vecs)
+}
+
+@derive(Copy)
+pub struct Pca {
+    pub mean: [f64; 3]
+    /// Eigenvectors of the scatter matrix, smallest eigenvalue first.
+    pub vecs: [[f64; 3]; 3]
+    pub vals: [f64; 3]
+    pub count: u64
+}
+
+pub fn pca(points: [[f64; 3]]) -> Pca {
+    let c: [f64; 3] = [0.0; 3]
+    let n = points.len()
+    for p in points { c = sight.geom.add(c, p, 1.0) }
+    if n == 0 {
+        return Pca { mean: c, vecs: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], vals: [0.0; 3], count: 0 }
+    }
+    let count = n.to_f64()
+    c = [c[0] / count, c[1] / count, c[2] / count]
+    let m: [[f64; 3]; 3] = [[0.0; 3], [0.0; 3], [0.0; 3]]
+    for p in points {
+        let d = sight.geom.sub(p, c)
+        for i in 0..3u64 {
+            for j in i..3u64 { m[i][j] += d[i] * d[j] }
+        }
+    }
+    m[1][0] = m[0][1]
+    m[2][0] = m[0][2]
+    m[2][1] = m[1][2]
+    let (vals, vecs) = eig3(m)
+    Pca { mean: c, vecs: vecs, vals: vals, count: n }
+}
+
+priv fn quantile(mut values: Vec<f64>, q: f64) -> f64 {
+    if values.len() == 0 { return 0.0 }
+    values.sort_unstable_by(|x, y| sight.linalg.total_order(x, y))
+    values[((values.len() - 1).to_f64() * q).round().to_u64()]
+}
+
+struct Voxels {
+    p: Vec<[f64; 3]>
+    n: Vec<[f64; 3]>
+    rgb: Vec<[u8; 3]>
+    count: Vec<u64>
+    key: Vec<u64>
+    ijk: Vec<[i32; 3]>
+}
+
+@derive(Copy)
+struct Keyed { key: u64, at: u64 }
+
+@inline
+priv fn grid_cell(xyz: [f32; 3], origin: [f64; 3], cell: f64) -> [i32; 3] {
+    let c: [i32; 3] = [0; 3]
+    for k in 0..3u64 { c[k] = ((xyz[k].to_f64() - origin[k]) / cell).to_i32() + 2 }
+    c
+}
+
+/// Keys no grid cell can have, so points outside the box sort to the end.
+const OUTSIDE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn voxelise(points: [sight.auto_types.DensePoint], origin: [f64; 3], hi: [f64; 3], cell: f64) -> Voxels needs { sight.Par } {
+    let all = sight.scheduler.map<Keyed>(points.len(), |i| {
+        let outside = Keyed { key: OUTSIDE, at: i }
+        for k in 0..3u64 {
+            let x = points[i].xyz[k].to_f64()
+            if !x.is_finite() || x < origin[k] || x > hi[k] { return outside }
+        }
+        let c = grid_cell(points[i].xyz, origin, cell)
+        if in_grid(c) { Keyed { key: morton(c), at: i } } else { outside }
+    })
+    let keyed: Vec<Keyed> = Vec.with_capacity(all.len())
+    for k in all { if k.key != OUTSIDE { keyed.push(k) } }
+    keyed.sort_unstable_by(|x, y| {
+        if x.key < y.key { .Less } else if x.key > y.key { .Greater } else if x.at < y.at { .Less } else if x.at > y.at { .Greater } else { .Equal }
+    })
+    let v = Voxels { p: [], n: [], rgb: [], count: [], key: [], ijk: [] }
+    let start: u64 = 0
+    while start < keyed.len() {
+        let key = keyed[start].key
+        let end = start
+        let sp: [f64; 3] = [0.0; 3]
+        let sn: [f64; 3] = [0.0; 3]
+        let sc: [f64; 3] = [0.0; 3]
+        while end < keyed.len() && keyed[end].key == key {
+            let at = keyed[end].at
+            for k in 0..3u64 {
+                sp[k] += points[at].xyz[k].to_f64()
+                let nk = points[at].normal[k].to_f64()
+                sn[k] += if nk.is_finite() { nk } else { 0.0 }
+                sc[k] += points[at].rgb[k].to_f64()
+            }
+            end += 1
+        }
+        let m = (end - start).to_f64()
+        let c = grid_cell(points[keyed[start].at].xyz, origin, cell)
+        v.p.push([sp[0] / m, sp[1] / m, sp[2] / m])
+        v.n.push(sn)
+        v.rgb.push([(sc[0] / m).to_u8(), (sc[1] / m).to_u8(), (sc[2] / m).to_u8()])
+        v.count.push(end - start)
+        v.key.push(key)
+        v.ijk.push(c)
+        start = end
+    }
+    v
+}
+
+@derive(Copy)
+struct Local { normal: [f64; 3], roughness: f64, kept: bool }
+
+/// Voxelises the finite points, at `voxel` metres or at a size near `max_points` voxels, and
+/// gives each voxel the normal of its neighbourhood.
+pub fn build(points: [sight.auto_types.DensePoint], voxel: Option<f64>, max_points: u64) -> Work needs { sight.Par } fails { sight.Error } {
+    let finite: Vec<u64> = []
+    for i in 0..points.len() {
+        let x = points[i].xyz
+        if x[0].is_finite() && x[1].is_finite() && x[2].is_finite() { finite.push(i) }
+    }
+    if finite.len() < 50 {
+        fail sight.invalid("cloud has ${finite.len()} finite points; at least 50 are needed")
+    }
+    let stride = std.num.max(finite.len() / 200000, 1u64)
+    let lo: [f64; 3] = [0.0; 3]
+    let hi: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let axis: Vec<f64> = []
+        let i: u64 = 0
+        while i < finite.len() {
+            axis.push(points[finite[i]].xyz[k].to_f64())
+            i += stride
+        }
+        lo[k] = quantile(mut axis, 0.005)
+        hi[k] = quantile(mut axis, 0.995)
+    }
+    let extent: f64 = 0.0
+    for k in 0..3u64 { extent = std.f64.max(extent, hi[k] - lo[k]) }
+    if extent.is_nan() || extent <= 0.0 { fail sight.invalid("cloud has no spatial extent") }
+    let pad = 0.5 * extent
+    let origin: [f64; 3] = [lo[0] - pad, lo[1] - pad, lo[2] - pad]
+    let top: [f64; 3] = [hi[0] + pad, hi[1] + pad, hi[2] + pad]
+    let with_normals: u64 = 0
+    let at: u64 = 0
+    while at < finite.len() {
+        let normal = points[finite[at]].normal
+        let length2: f64 = -0.0
+        for k in 0..3u64 { length2 += normal[k].to_f64() * normal[k].to_f64() }
+        if length2 > 0.25 { with_normals += 1 }
+        at += stride
+    }
+    let oriented = with_normals * 2 > finite.len() / stride
+    let floor = extent * 4.0 / GRID_MAX.to_f64()
+    let wanted: f64 = extent / 256.0
+    if voxel is .Some(v) && v > 0.0 { wanted = v }
+    let cell = std.f64.max(wanted, floor)
+    let vox = voxelise(points, origin, top, cell)
+    if voxel.is_none() {
+        for _ in 0..5u64 {
+            let n = vox.p.len()
+            let dense = finite.len().to_f64() / std.num.max(n, 1u64).to_f64()
+            if n <= max_points && (n.to_f64() >= 0.6 * max_points.to_f64() || dense < 6.0) { break }
+            let ratio = std.f64.max((n.to_f64() / (0.8 * max_points.to_f64())).sqrt(), (4.0 / dense).sqrt())
+            cell = std.f64.max(cell * ratio, floor)
+            vox = voxelise(points, origin, top, cell)
+        }
+    }
+    let lookup: std.Map<u64, u64> = std.Map.with_capacity(vox.key.len())
+    for i in 0..vox.key.len() { lookup.insert(vox.key[i], i) }
+    let locals = sight.scheduler.map<Local>(vox.p.len(), |i| {
+        let none = Local { normal: [0.0; 3], roughness: 0.0, kept: false }
+        let c = vox.ijk[i]
+        let near: Vec<u64> = Vec.with_capacity(48)
+        let close: u64 = 0
+        for dx in -2i32..3i32 {
+            for dy in -2i32..3i32 {
+                for dz in -2i32..3i32 {
+                    let q: [i32; 3] = [c[0] + dx, c[1] + dy, c[2] + dz]
+                    if !in_grid(q) { continue }
+                    if lookup.get_view(morton(q)) is .Some(j) {
+                        near.push(j.to_owned())
+                        if dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1 && dz >= -1 && dz <= 1 { close += 1 }
+                    }
+                }
+            }
+        }
+        if near.len() < 8 || close < 3 { return none }
+        let around: Vec<[f64; 3]> = Vec.with_capacity(near.len())
+        for j in near { around.push(vox.p[j]) }
+        let s = pca(around)
+        let normal = s.vecs[0]
+        if oriented {
+            let hint: [f64; 3] = [0.0; 3]
+            for j in near { hint = sight.geom.add(hint, vox.n[j], 1.0) }
+            if sight.geom.dot(hint, normal) < 0.0 { normal = [-normal[0], -normal[1], -normal[2]] }
+        }
+        if !(sight.geom.norm(normal) > 0.5) { return none }
+        Local { normal: sight.geom.unit(normal), roughness: (std.f64.max(s.vals[0], 0.0) / s.count.to_f64()).sqrt(), kept: true }
+    })
+    let w = Work {
+        p: [],
+        n: [],
+        rgb: [],
+        count: [],
+        ijk: [],
+        key: [],
+        index: std.Map.new(),
+        cell: cell,
+        oriented: oriented,
+        noise: 0.0,
+        extent: extent,
+        lo: lo,
+        hi: hi,
+        source_points: finite.len(),
+    }
+    let rough: Vec<f64> = []
+    for i in 0..locals.len() {
+        if !locals[i].kept { continue }
+        w.index.insert(vox.key[i], w.p.len())
+        w.p.push(vox.p[i])
+        w.n.push(locals[i].normal)
+        w.rgb.push(vox.rgb[i])
+        w.count.push(vox.count[i])
+        w.ijk.push(vox.ijk[i])
+        w.key.push(vox.key[i])
+        rough.push(locals[i].roughness)
+    }
+    if w.p.len() < 30 {
+        fail sight.invalid("only ${w.p.len()} voxels survive the density filter at cell size ${sight.fmt.fixed(cell, 4)}; the cloud is too sparse")
+    }
+    w.noise = quantile(mut rough, 0.5)
+    w
+}
+
+/// The vertices of a PLY file.
+pub fn read_ply(path: str) -> Vec<sight.auto_types.DensePoint> needs { std.sys.Fs } fails { sight.Error } {
+    let bytes: Vec<u8> = []
+    try {
+        bytes = std.sys.Fs.read(path)?
+    } catch {
+        e => fail sight.Error.Io { path: .Some(path.clone()), text: sight.codec.os_text(e) },
+    }
+    let points: Vec<sight.auto_types.DensePoint> = []
+    try {
+        points = sight.mesh_io.cad_points(bytes)?
+    } catch {
+        e => fail sight.invalid("$path: ${e.message()}"),
+    }
+    points
+}

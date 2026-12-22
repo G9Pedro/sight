@@ -1,0 +1,80 @@
+/// Test a borderline plane against a wider neighbourhood before banning its patch.
+/// Local PCA roughness can underestimate long-range variation across a flat panel.
+namespace sight.cad
+
+priv fn validate_patch(
+    mode: ToleranceMode,
+    work: Work,
+    params: Params,
+    pool: [u64],
+    banned: [bool],
+    fit: Fit,
+    patch: [u64],
+) -> Found needs { sight.Par } fails { Refusal } {
+    let copy: Vec<u64> = Vec.with_capacity(patch.len())
+    for i in patch { copy.push(i) }
+    try {
+        return validate(work, params, fit, move copy)?
+    } catch {
+        e => {
+            if mode == .Automatic && recover_plane(work, params, pool, banned, fit, patch) is .Some(found) {
+                return found
+            }
+            fail e
+        },
+    }
+}
+
+priv fn accepted(work: Work, params: Params, fit: Fit, move idx: Vec<u64>) -> Option<Found> needs { sight.Par } {
+    let out: Option<Found> = .None
+    try {
+        out = .Some(validate(work, params, fit, move idx)?)
+    } catch {
+        _ => (),
+    }
+    out
+}
+
+priv fn recover_plane(
+    work: Work,
+    params: Params,
+    pool: [u64],
+    banned: [bool],
+    fit: Fit,
+    patch: [u64],
+) -> Option<Found> needs { sight.Par } {
+    // Restrict the retry to broad, strongly supported planes that narrowly
+    // failed the half-band RMS test. Never rescue a thin strip or curved fit.
+    if !(fit.shape is .Plane { .. })
+        || patch.len() < params.min_inliers.saturating_mul(8)
+        || fit.spread[1] < 4.0 * work.cell
+        || fit.rms <= 0.5 * params.tol
+        || fit.rms > 0.55 * params.tol {
+        return .None
+    }
+
+    // A uniform slab stays too thick when the sampling band grows. A surface
+    // concentrated about a plane should pass all tests, including contrast
+    // and the quadratic curvature comparison, at the broader scale.
+    let broad = params
+    broad.tol = 1.4 * params.tol
+    let neighbours = collect(work, pool, banned, fit.shape, broad.tol, broad.cos_loose)
+    let around = largest_component(work, neighbours)
+    let expanded = fit_plane(positions(work, around))?
+    let witness = accepted(work, broad, expanded, move around)?
+
+    // Only use points from the original connected patch for the reported
+    // plane. Reserve ten percent of the distance budget for the final refit.
+    let inner = collect(work, patch, banned, witness.fit.shape, 0.9 * params.tol, params.cos_loose)
+    let core = largest_component(work, inner)
+    // A refit may move a boundary point out of the distance or normal band.
+    // Remove such points monotonically. Reject a patch that fails to settle.
+    for _ in 0..4u64 {
+        if core.len() < patch.len() - patch.len() / 5 { return .None }
+        let refined = fit_plane(positions(work, core))?
+        let retained = collect(work, core, banned, refined.shape, params.tol, params.cos_loose)
+        if retained.len() == core.len() { return accepted(work, params, refined, move core) }
+        core = largest_component(work, retained)
+    }
+    .None
+}

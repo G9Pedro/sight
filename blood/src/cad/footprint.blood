@@ -1,0 +1,180 @@
+/// Automatic silhouettes for noisy planar patches. A narrow distance band
+/// can split one warped reconstruction into several residual layers. Extra
+/// samples can extend its outline, never its fit, RMS or covariance.
+namespace sight.cad
+
+priv fn residual_candidate(parent: Found, patch: Found, band: f64) -> bool {
+    let n: [f64; 3] = [0.0; 3]
+    match parent.fit.shape {
+        .Plane { n: normal, .. } => n = normal,
+        _ => return false,
+    }
+    let other: [f64; 3] = [0.0; 3]
+    match patch.fit.shape {
+        .Plane { n: normal, .. } => other = normal,
+        _ => return false,
+    }
+    // Preserve independently resolved features even if they fall within
+    // the larger plane's noise envelope.
+    patch.idx.len().saturating_mul(4) < parent.idx.len()
+        && patch.fit.rms > 0.4 * parent.fit.rms
+        && sight.geom.dot(n, other).abs() >= std.f64.cos(3.0 * (std.f64.PI / 180.0))
+        && parent.fit.shape.at(patch.fit.center).0.abs() <= band
+}
+
+priv fn grow(
+    w: Work,
+    parent: Found,
+    band: f64,
+    blocked: [bool],
+    mut reached: [bool],
+    owners: [u64],
+    mut sources: [u64],
+) -> Vec<u64> {
+    let n: [f64; 3] = [0.0; 3]
+    match parent.fit.shape {
+        .Plane { n: normal, .. } => n = normal,
+        _ => return [],
+    }
+    let queue = parent.idx.clone()
+    for i in queue { reached[i] = true }
+    let at: u64 = 0
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        let c = w.ijk[i]
+        for x in -1i32..2i32 {
+            for y in -1i32..2i32 {
+                for z in -1i32..2i32 {
+                    let .Some(k) = w.find([c[0] + x, c[1] + y, c[2] + z]) else { continue }
+                    if reached[k] || blocked[k] || !parent.fit.shape.fits(w.p[k], w.n[k], band, 0.98) { continue }
+                    // Traversal must follow actual neighbouring samples. Stop
+                    // at missing rows, abrupt depth jumps and folded edges.
+                    let d = sight.geom.sub(w.p[k], w.p[i])
+                    let r = sight.geom.norm(d)
+                    if r > 1.7 * w.cell || sight.geom.dot(d, n).abs() > 1.25 * parent.fit.rms + 0.03 * r { continue }
+                    if owners[k] != owners[i] && owners[k] != std.u64.MAX { sources[owners[k]] += 1 }
+                    reached[k] = true
+                    queue.push(k)
+                }
+            }
+        }
+    }
+    queue
+}
+
+// A traced polygon can lose a disconnected island. Verify that the
+// surviving loop covers each original fit, with one outline cell of slack.
+priv fn represented(w: Work, plane: PlanePrim, f: Found) -> bool {
+    let covered: u64 = 0
+    let count: u64 = 0
+    let step = (f.idx.len() + 127) / 128
+    let at: u64 = 0
+    while at < f.idx.len() {
+        let d = sight.geom.sub(w.p[f.idx[at]], plane.point)
+        let p: [f64; 2] = [sight.geom.dot(d, plane.u), sight.geom.dot(d, plane.v)]
+        let inside = sight.cad.outline.inside(plane.outline.outer, p)
+            || sight.cad.outline.distance_to_loop(plane.outline.outer, p) <= 2.0 * w.cell
+        if inside {
+            let in_hole = false
+            for hole in plane.outline.holes {
+                if sight.cad.outline.inside(hole, p) && sight.cad.outline.distance_to_loop(hole, p) > 2.0 * w.cell {
+                    in_hole = true
+                }
+            }
+            if !in_hole { covered += 1 }
+        }
+        count += 1
+        at += step
+    }
+    covered * 5 >= count * 4
+}
+
+/// Extends the outline of broad noisy planes over their residual layers, dropping the patches
+/// that become part of them. Returns the outline-only samples of each surviving fit.
+pub fn footprints(w: Work, par: Params, mut found: Vec<Found>, mut rejected: Vec<Rejected>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..found.len() { out.push([]) }
+    let reached: Vec<bool> = Vec.filled(w.len(), false)
+    let blocked: Vec<bool> = Vec.filled(w.len(), false)
+    let owners: Vec<u64> = Vec.filled(w.len(), std.u64.MAX)
+    let remove: Vec<bool> = Vec.filled(found.len(), false)
+    for index in 0..found.len() {
+        for k in found[index].idx {
+            blocked[k] = true
+            owners[k] = index
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..found.len() { order.push(i) }
+    order.sort_by(|a, b| {
+        if found[a].idx.len() > found[b].idx.len() { .Less } else if found[a].idx.len() < found[b].idx.len() { .Greater } else { .Equal }
+    })
+    for i in order {
+        if remove[i]
+            || found[i].fit.shape.kind() != 0
+            || found[i].idx.len() < par.min_inliers.saturating_mul(8)
+            || found[i].fit.spread[1] < 4.0 * w.cell
+            || found[i].fit.rms < 0.2 * par.tol {
+            continue
+        }
+        // The displacement from the fitted plane cannot exceed half a voxel,
+        // the quantisation scale of the reported outline.
+        let band = std.f64.min(std.f64.min(5.0 * par.tol, 10.0 * found[i].fit.rms), 0.5 * w.cell)
+        if band <= par.tol { continue }
+        let candidates: Vec<u64> = []
+        for j in 0..found.len() {
+            if !remove[j] && residual_candidate(found[i], found[j], band) { candidates.push(j) }
+        }
+        for j in candidates {
+            for k in found[j].idx { blocked[k] = false }
+        }
+        let sources: Vec<u64> = Vec.filled(found.len(), 0u64)
+        let queue = grow(w, found[i], band, blocked, mut reached, owners, mut sources)
+        // An isolated bridge cannot establish a shared surface. Require
+        // repeated independent crossings along with broad patch coverage.
+        // If a distinct patch was touched, do not traverse it to claim
+        // evidence on the far side.
+        let absorbed: Vec<u64> = []
+        let conflict = false
+        for j in candidates {
+            let cover: u64 = 0
+            for k in found[j].idx { if reached[k] { cover += 1 } }
+            if cover * 5 >= found[j].idx.len() * 4 && sources[j] >= std.num.max((found[j].idx.len() + 4) / 5, 4u64) {
+                absorbed.push(j)
+            } else if cover != 0 {
+                conflict = true
+            }
+            for k in found[j].idx { blocked[k] = true }
+        }
+        for k in queue { reached[k] = false }
+        if conflict || queue.len() == found[i].idx.len() { continue }
+        let boundary: Vec<u64> = []
+        for at in found[i].idx.len()..queue.len() { boundary.push(queue[at]) }
+        let lost = false
+        try {
+            let traced = plane_with_boundary(w, found[i], boundary)?
+            if !represented(w, traced.plane, found[i]) { lost = true }
+            for j in absorbed { if !represented(w, traced.plane, found[j]) { lost = true } }
+        } catch {
+            _ => lost = true,
+        }
+        if lost { continue }
+        for j in absorbed { remove[j] = true }
+        for k in boundary { blocked[k] = true }
+        out[i] = move boundary
+    }
+    let i = found.len()
+    while i > 0 {
+        i -= 1
+        if !remove[i] { continue }
+        try {
+            let g = found.remove(i)?
+            rejected.push(Rejected { kind: "plane", reason: "residual support on an existing plane", inliers: g.idx.len(), rms: g.fit.rms })
+            let _samples = out.remove(i)?
+        } catch {
+            _ => (),
+        }
+    }
+    out
+}

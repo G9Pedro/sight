@@ -1,0 +1,255 @@
+/// CAD document types and their stable JSON representation.
+namespace sight.cad
+
+@derive(sight.json.Encode)
+pub struct PlaneSigma {
+    pub offset: f64,
+    @sight.json.Encode(key: "normalDeg") pub normal_deg: f64,
+    pub outline: f64,
+}
+
+@derive(sight.json.Encode)
+pub struct PlaneOutline {
+    pub outer: Vec<[f64; 2]>,
+    pub holes: Vec<Vec<[f64; 2]>>,
+}
+
+@derive(sight.json.Encode)
+pub struct PlaneOutline3 {
+    pub outer: Vec<[f64; 3]>,
+    pub holes: Vec<Vec<[f64; 3]>>,
+}
+
+@derive(sight.json.Encode)
+pub struct PlanePrim {
+    pub id: str,
+    pub inliers: u64,
+    @sight.json.Encode(key: "sourcePoints") pub source_points: u64,
+    /// Additional working samples used to trace the outline, excluded from the plane fit.
+    @sight.json.Encode(key: "boundaryPoints", omit: true) pub boundary_points: Option<u64>,
+    pub rms: f64,
+    @sight.json.Encode(key: "residualCorrelation") pub residual_correlation: f64,
+    pub contrast: f64,
+    @sight.json.Encode(key: "normalSpreadDeg") pub normal_spread_deg: f64,
+    pub color: [u8; 3],
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+    pub offset: f64,
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    pub sigma: PlaneSigma,
+    pub area: f64,
+    pub size: [f64; 2],
+    pub outline: PlaneOutline,
+    pub outline3d: PlaneOutline3,
+    @sight.json.Encode(key: "partOf", omit: true) pub part_of: Option<str>,
+}
+
+@derive(sight.json.Encode)
+pub struct CylinderSigma {
+    pub radius: f64,
+    @sight.json.Encode(key: "axisDeg") pub axis_deg: f64,
+    pub position: f64,
+    pub height: f64,
+}
+
+@derive(sight.json.Encode)
+pub struct CylinderPrim {
+    pub id: str,
+    pub inliers: u64,
+    @sight.json.Encode(key: "sourcePoints") pub source_points: u64,
+    pub rms: f64,
+    @sight.json.Encode(key: "residualCorrelation") pub residual_correlation: f64,
+    pub contrast: f64,
+    @sight.json.Encode(key: "normalSpreadDeg") pub normal_spread_deg: f64,
+    pub color: [u8; 3],
+    pub center: [f64; 3],
+    pub axis: [f64; 3],
+    pub base: [f64; 3],
+    pub top: [f64; 3],
+    pub radius: f64,
+    pub height: f64,
+    @sight.json.Encode(key: "arcDeg") pub arc_deg: f64,
+    pub solid: bool,
+    pub sigma: CylinderSigma,
+}
+
+@derive(sight.json.Encode)
+pub struct SphereSigma {
+    pub center: f64,
+    pub radius: f64,
+}
+
+@derive(sight.json.Encode)
+pub struct SpherePrim {
+    pub id: str,
+    pub inliers: u64,
+    @sight.json.Encode(key: "sourcePoints") pub source_points: u64,
+    pub rms: f64,
+    @sight.json.Encode(key: "residualCorrelation") pub residual_correlation: f64,
+    pub contrast: f64,
+    @sight.json.Encode(key: "normalSpreadDeg") pub normal_spread_deg: f64,
+    pub color: [u8; 3],
+    pub center: [f64; 3],
+    pub radius: f64,
+    pub coverage: f64,
+    pub sigma: SphereSigma,
+}
+
+@derive(sight.json.Encode)
+pub struct BoxSigma {
+    pub size: [f64; 3],
+    pub center: f64,
+    @sight.json.Encode(key: "axesDeg") pub axes_deg: f64,
+}
+
+@derive(sight.json.Encode)
+pub struct BoxPrim {
+    pub id: str,
+    pub inliers: u64,
+    @sight.json.Encode(key: "sourcePoints") pub source_points: u64,
+    pub rms: f64,
+    pub color: [u8; 3],
+    pub center: [f64; 3],
+    pub axes: [[f64; 3]; 3],
+    pub size: [f64; 3],
+    pub faces: Vec<str>,
+    pub bounds: [[str; 2]; 3],
+    @sight.json.Encode(key: "squarenessDeg") pub squareness_deg: f64,
+    pub sigma: BoxSigma,
+}
+
+pub enum Primitive {
+    Plane { p: Box<PlanePrim> }
+    Cylinder { p: Box<CylinderPrim> }
+    Sphere { p: Box<SpherePrim> }
+    Box { p: Box<BoxPrim> }
+}
+
+impl sight.json.Encode for Primitive {
+    fn encode(x: Self) -> sight.json.Value {
+        let (tag, fields) = match x {
+            .Plane(p) => ("plane", sight.json.Encode.encode(p.view())),
+            .Cylinder(p) => ("cylinder", sight.json.Encode.encode(p.view())),
+            .Sphere(p) => ("sphere", sight.json.Encode.encode(p.view())),
+            .Box(p) => ("box", sight.json.Encode.encode(p.view())),
+        }
+        let out = sight.json.Map.new()
+        out.put("type", tag)
+        if fields is .Object(m) {
+            for i in 0..m.len() {
+                let key = m.key_at(i).to_owned()
+                out.set(key, m.value_at(i).to_owned())
+            }
+        }
+        .Object(move out)
+    }
+}
+
+pub fn Primitive.id(x: Primitive) -> str {
+    match x {
+        .Plane(p) => p.view().id.clone(),
+        .Cylinder(p) => p.view().id.clone(),
+        .Sphere(p) => p.view().id.clone(),
+        .Box(p) => p.view().id.clone(),
+    }
+}
+
+@derive(sight.json.Encode)
+pub struct Relationship {
+    pub kind: str,
+    pub a: str,
+    pub b: str,
+    pub deviation: f64,
+    pub tolerance: f64,
+    pub unit: str,
+}
+
+@derive(sight.json.Encode)
+pub struct Dimension {
+    pub id: str,
+    pub kind: str,
+    pub value: f64,
+    pub sigma: f64,
+    pub refs: Vec<str>,
+    pub line: [[f64; 3]; 2],
+}
+
+@derive(sight.json.Encode)
+pub struct Polyline {
+    pub source: str,
+    @sight.json.Encode(omit: true) pub primitive: Option<str>,
+    pub closed: bool,
+    pub points: Vec<[f64; 3]>,
+    pub uv: Vec<[f64; 2]>,
+}
+
+@derive(sight.json.Encode)
+pub struct Section {
+    pub id: str,
+    pub label: str,
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    pub thickness: f64,
+    pub polylines: Vec<Polyline>,
+}
+
+@derive(sight.json.Encode)
+pub struct RejectedFit {
+    pub kind: str,
+    pub reason: str,
+    pub inliers: u64,
+    pub rms: f64,
+}
+
+@derive(sight.json.Encode)
+pub struct FrameInfo {
+    pub kind: str,
+    pub up: [f64; 3],
+    @sight.json.Encode(key: "upSource") pub up_source: str,
+}
+
+@derive(sight.json.Encode)
+pub struct Bounds {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+@derive(sight.json.Encode)
+pub struct SourceInfo {
+    pub path: str,
+    pub points: u64,
+    @sight.json.Encode(key: "workingPoints") pub working_points: u64,
+    @sight.json.Encode(key: "voxelSize") pub voxel_size: f64,
+    @sight.json.Encode(key: "noiseSigma") pub noise_sigma: f64,
+    @sight.json.Encode(key: "orientedNormals") pub oriented_normals: bool,
+    pub bounds: Bounds,
+}
+
+@derive(sight.json.Encode)
+pub struct Tolerances {
+    pub distance: f64,
+    @sight.json.Encode(key: "minInliers") pub min_inliers: u64,
+    @sight.json.Encode(key: "angleDeg") pub angle_deg: f64,
+}
+
+@derive(sight.json.Encode)
+pub struct CadModel {
+    pub schema: str,
+    pub generator: str,
+    pub units: str,
+    pub frame: FrameInfo,
+    pub source: SourceInfo,
+    pub tolerances: Tolerances,
+    pub primitives: Vec<Primitive>,
+    pub relationships: Vec<Relationship>,
+    pub dimensions: Vec<Dimension>,
+    pub sections: Vec<Section>,
+    pub rejected: Vec<RejectedFit>,
+    @sight.json.Encode(key: "rejectedCount") pub rejected_count: u64,
+    @sight.json.Encode(key: "unassignedFraction") pub unassigned_fraction: f64,
+    pub exports: sight.json.Map,
+    pub timings: sight.json.Map,
+}

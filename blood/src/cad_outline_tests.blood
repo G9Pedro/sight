@@ -1,0 +1,69 @@
+/// The Rust module's own tests of outline tracing and panel stabilisation.
+namespace sight.cad.outline
+
+test "traces a rectangle with a hole" {
+    let pts: Vec<[f64; 2]> = []
+    for i in 0..200u64 {
+        for j in 0..120u64 {
+            let p = [i.to_f64() * 0.01, j.to_f64() * 0.01]
+            if std.f64.hypot(p[0] - 1.0, p[1] - 0.6) > 0.3 { pts.push(p) }
+        }
+    }
+    let .Some(o) = trace(pts, 0.02) else { assert false; return }
+    assert o.holes.len() == 1
+    let expect = 2.0 * 1.2 - std.f64.PI * 0.09
+    assert (o.area - expect).abs() < 0.03 * expect
+    assert o.outer.len() <= 12
+    assert signed_area(o.outer) > 0.0 && signed_area(o.holes[0]) < 0.0
+}
+
+test "simple polygon checks" {
+    let square: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    assert is_simple(square)
+    let bowtie: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]]
+    assert !is_simple(bowtie)
+    assert inside(square, [0.5, 0.5]) && !inside(square, [1.5, 0.5])
+}
+
+priv fn noisy_panel() -> Outline {
+    let outer: Vec<[f64; 2]> = [
+        [0.0, 0.0], [20.0, 0.0], [40.0, 0.0], [60.0, 0.0], [60.0, 10.0], [60.0, 20.0], [60.0, 30.0], [60.0, 40.0],
+        [52.0, 40.0], [50.0, 41.0], [47.0, 40.0], [32.0, 40.0], [26.0, 39.0], [20.0, 40.0], [10.0, 40.0],
+        [0.0, 40.0], [0.0, 30.0], [0.0, 20.0], [0.0, 10.0],
+    ]
+    let hole: Vec<[f64; 2]> = [[8.0, 8.0], [8.0, 12.0], [12.0, 12.0], [12.0, 8.0]]
+    let area = signed_area(outer) + signed_area(hole)
+    let holes: Vec<Vec<[f64; 2]>> = [move hole]
+    Outline { outer: move outer, cell: 1.0, holes: move holes, area: area }
+}
+
+priv fn same_points(a: [[f64; 2]], b: [[f64; 2]]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i][0] != b[i][0] || a[i][1] != b[i][1] { return false } }
+    true
+}
+
+test "rough edges recover the supported extent without losing a hole" {
+    let o = noisy_panel()
+    let hole = o.holes[0].clone()
+    stabilize(mut o)
+    assert same_points(o.outer, [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]])
+    assert o.holes.len() == 1 && same_points(o.holes[0], hole)
+    assert o.area == 2384.0
+}
+
+test "shallow slots, deep bays and holes near an edge are preserved" {
+    let slot = noisy_panel()
+    let notch: [[f64; 2]; 4] = [[24.0, 0.0], [24.0, 1.0], [26.0, 1.0], [26.0, 0.0]]
+    for i in 0..4u64 { slot.outer.insert(2 + i, notch[i])? }
+    let bay = noisy_panel()
+    bay.outer[12][1] = 34.0
+    let edge = noisy_panel()
+    edge.holes[0][0][0] = 0.25
+    let panels: Vec<Outline> = [move slot, move bay, move edge]
+    for k in 0..panels.len() {
+        let original = panels[k].outer.clone()
+        stabilize(mut panels[k])
+        assert same_points(panels[k].outer, original)
+    }
+}

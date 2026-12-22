@@ -1,0 +1,193 @@
+/// Fit point clouds and export CAD documents. The CLI and automatic pipeline share these entry points.
+namespace sight.cad
+
+pub const JSON_FILE: str = "cad.json"
+pub const STEP_FILE: str = "cad.step"
+pub const DXF_FILE: str = "cad.dxf"
+pub const SEGMENTS_FILE: str = "cad-segments.ply"
+
+pub struct CadArgs {
+    pub input: str
+    pub out: str
+    pub export: ExportOptions
+    pub sections: Vec<str>
+    pub min_inliers: Option<u64>
+    pub tolerance: Option<f64>
+    pub voxel: Option<f64>
+    pub max_points: Option<u64>
+    pub units: Option<str>
+}
+
+priv fn flag_value(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if flags.get_view(key.clone()) is .Some(v) && v is .Some(text) { out = .Some(text.clone()) }
+    out
+}
+
+priv fn number_flag(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<f64> fails { sight.Error } {
+    let .Some(s) = flag_value(flags, key) else { return .None }
+    if (try std.num.parse_f64(s)).ok() is .Some(v) && v.is_finite() && v > 0.0 { return .Some(v) }
+    fail sight.invalid("--$key \"$s\" is not a positive number")
+}
+
+priv fn count_flag(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<u64> fails { sight.Error } {
+    let .Some(s) = flag_value(flags, key) else { return .None }
+    if (try std.text.parse_u64(s)).ok() is .Some(v) && v > 0 { return .Some(v) }
+    fail sight.invalid("--$key \"$s\" is not a count")
+}
+
+/// `argv` is the raw command line: `--section` repeats, which the flag map cannot hold.
+pub fn parse_args(pos: [str], flags: std.OrderedMap<str, Option<str>>, argv: [str]) -> CadArgs fails { sight.Error } {
+    let usage = sight.command_spec.cad_usage()
+    if pos.len() < 2 { fail sight.invalid("sight cad: give a cloud or an auto output directory\n  $usage") }
+    let .Some(out) = flag_value(flags, "out") else { fail sight.invalid("sight cad: give --out <dir>\n  $usage") }
+    let sections: Vec<str> = []
+    for i in 0..argv.len() {
+        if i + 1 < argv.len() && argv[i] == "--section" { sections.push(argv[i + 1].clone()) }
+    }
+    for a in argv {
+        if a.starts_with("--section=") { sections.push(a[10..a.len()].clone()) }
+    }
+    let units = flag_value(flags, "units")
+    if units is .Some(u) && u != "m" && u != "arbitrary" { fail sight.invalid("--units \"$u\": use m or arbitrary") }
+    CadArgs {
+        input: pos[1].clone(),
+        out: move out,
+        export: ExportOptions {
+            step: flags.contains("step"),
+            dxf: flags.contains("dxf"),
+            ply: flags.contains("ply"),
+        },
+        sections: move sections,
+        min_inliers: count_flag(flags, "min-inliers")?,
+        tolerance: number_flag(flags, "tolerance")?,
+        voxel: number_flag(flags, "voxel")?,
+        max_points: count_flag(flags, "max-points")?,
+        units: move units,
+    }
+}
+
+priv fn units_of(frame_kind: str) -> str {
+    if frame_kind == "local" || frame_kind == "reference" { "m" } else { "arbitrary" }
+}
+
+/// A `result.json` that names the frame it was solved in.
+struct RunResult {
+    value: sight.json.Value
+    kind: str
+}
+
+priv fn frame_of(path: str) -> Option<RunResult> needs { std.sys.Fs } {
+    let text = (try sight.cli.read_utf8(path)).ok()?
+    let value = (try sight.json.parse(text)).ok()?
+    let kind: Option<str> = .None
+    if value.get("frame") is .Some(f) && f.as_str() is .Some(k) { kind = .Some(k.to_owned()) }
+    let .Some(found) = move kind else { return .None }
+    .Some(RunResult { value: move value, kind: move found })
+}
+
+/// The cloud to read and the frame it is in, from a `.ply` or an `auto` output directory.
+priv fn resolve(input: str) -> (str, str) needs { std.sys.Fs } fails { sight.Error } {
+    if kind_of(input) == .Some(std.sys.FileKind.Dir) {
+        let result = sight.cli.join_path(input, "result.json")
+        let found = frame_of(result)
+        let .Some(run_result) = move found else {
+            fail sight.invalid("$input: no readable result.json with a frame; pass the .ply itself")
+        }
+        let name: Option<str> = .None
+        if run_result.value.pointer("/geometry/path") is .Some(p) && p.as_str() is .Some(n) { name = .Some(n.to_owned()) }
+        let .Some(cloud) = name else { fail sight.invalid("$result: this run produced no geometry") }
+        return (sight.cli.join_path(input, cloud), run_result.kind.clone())
+    }
+    if kind_of(input) != .Some(std.sys.FileKind.File) { fail sight.invalid("$input: no such file or directory") }
+    let dir = sight.cli.parent_dir(input)
+    let name = file_name(input)
+    let beside: Vec<str> = []
+    let suffixes: [str; 2] = ["sparse.ply", "dense.ply"]
+    for i in 0..2u64 {
+        let suffix = suffixes[i].clone()
+        if name.ends_with(suffix) {
+            let prefix = name[0..name.len() - suffix.len()].clone()
+            beside.push(sight.cli.join_path(dir, "${prefix}result.json"))
+        }
+    }
+    beside.push(sight.cli.join_path(dir, "result.json"))
+    let kind: str = "unknown"
+    for path in beside {
+        let found = frame_of(path)
+        let .Some(run_result) = move found else { continue }
+        kind = run_result.kind.clone()
+        break
+    }
+    (input.clone(), kind)
+}
+
+/// What `path` names, following symbolic links.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() {
+        .Some(s) => .Some(s.kind),
+        .None => .None,
+    }
+}
+
+priv fn file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1 } }
+    path[start..path.len()].clone()
+}
+
+/// `sight cad`: reads the cloud, fits it, writes the files and returns the summary.
+pub fn run(args: CadArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let start = std.sys.Clock.now()
+    let (path, frame_kind) = resolve(args.input)?
+    let points = read_ply(path)?
+    let load = (std.sys.Clock.now() - start).to_f64() / 1e9
+    let opts = CadOptions.new()
+    opts.tolerance = args.tolerance
+    opts.min_inliers = args.min_inliers
+    opts.voxel = args.voxel
+    opts.max_points = args.max_points ?? opts.max_points
+    opts.sections = args.sections.clone()
+    opts.units = units_of(frame_kind)
+    if args.units is .Some(u) { opts.units = u.clone() }
+    opts.frame_kind = frame_kind.clone()
+    opts.source_path = file_name(path)
+    let fit = fit_cloud(points, opts)?
+    fit.model.timings.put("loadSeconds", load)
+    export(mut fit, args.out, args.export)?
+    fit.model.timings.put("totalSeconds", (std.sys.Clock.now() - start).to_f64() / 1e9)
+    summary(fit.model, args.out)
+}
+
+priv fn copy_key(mut to: sight.json.Map, from_value: sight.json.Value, key: str) {
+    let v: sight.json.Value = .Null
+    if from_value.get(key) is .Some(x) { v = x.to_owned() }
+    to.set(key, move v)
+}
+
+/// The `cad` step of `sight auto`: STEP, DXF and `cad.json` for the cloud it built.
+pub fn run_for_auto(
+    points: [sight.auto_types.DensePoint],
+    out: str,
+    frame_kind: str,
+    geometry: str,
+) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let opts = CadOptions.new()
+    opts.units = units_of(frame_kind)
+    opts.frame_kind = frame_kind.clone()
+    opts.source_path = geometry.clone()
+    let fit = fit_cloud(points, opts)?
+    export(mut fit, out, ExportOptions { step: true, dxf: true, ply: false })?
+    let s = summary(fit.model, out)
+    let m = sight.json.Map.new()
+    m.put("path", JSON_FILE)
+    m.put("schema", SCHEMA)
+    m.put("step", STEP_FILE)
+    m.put("dxf", DXF_FILE)
+    m.put("units", fit.model.units.clone())
+    copy_key(mut m, s, "counts")
+    copy_key(mut m, s, "relationships")
+    copy_key(mut m, s, "dimensions")
+    copy_key(mut m, s, "rejected")
+    .Object(move m)
+}

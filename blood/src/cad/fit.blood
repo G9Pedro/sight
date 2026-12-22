@@ -1,0 +1,312 @@
+/// The three fitted shapes: minimal samples for RANSAC and least squares refits.
+namespace sight.cad
+
+@derive(Copy)
+pub enum Shape {
+    Plane { n: [f64; 3], d: f64 }
+    Sphere { c: [f64; 3], r: f64 }
+    Cylinder { c: [f64; 3], a: [f64; 3], r: f64 }
+}
+
+/// Plane 0, cylinder 1, sphere 2.
+pub fn Shape.kind(s: Shape) -> u64 {
+    match s {
+        .Plane { .. } => 0,
+        .Cylinder { .. } => 1,
+        .Sphere { .. } => 2,
+    }
+}
+
+/// The signed distance with the unnormalized radial vector and its length. Most RANSAC
+/// comparisons are outliers, so the three divisions wait until the distance test passes.
+@inline
+priv fn Shape.distance_and_axis(s: Shape, p: [f64; 3]) -> (f64, [f64; 3], f64) {
+    let v: [f64; 3] = [0.0; 3]
+    let radius: f64 = 0.0
+    match s {
+        .Plane { n, d } => return (sight.geom.dot(n, p) - d, n, 1.0),
+        .Sphere { c, r } => {
+            v = sight.geom.sub(p, c)
+            radius = r
+        },
+        .Cylinder { c, a, r } => {
+            let q = sight.geom.sub(p, c)
+            v = sight.geom.add(q, a, -sight.geom.dot(q, a))
+            radius = r
+        },
+    }
+    let length = sight.geom.norm(v)
+    (length - radius, v, length)
+}
+
+@inline
+priv fn direction(v: [f64; 3], length: f64) -> [f64; 3] {
+    if length > 1e-300 { [v[0] / length, v[1] / length, v[2] / length] } else { [0.0, 0.0, 1.0] }
+}
+
+/// The signed distance of `p` and the surface normal there.
+pub fn Shape.at(s: Shape, p: [f64; 3]) -> (f64, [f64; 3]) {
+    let (d, v, length) = s.distance_and_axis(p)
+    (d, direction(v, length))
+}
+
+@inline
+pub fn Shape.fits(s: Shape, p: [f64; 3], n: [f64; 3], tol: f64, cos_min: f64) -> bool {
+    let (d, v, length) = s.distance_and_axis(p)
+    d.abs() <= tol && sight.geom.dot(direction(v, length), n).abs() >= cos_min
+}
+
+/// Two unit vectors that complete `a` to a right-handed frame.
+pub fn frame(a: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let seed: [f64; 3] = if a[0].abs() < 0.7 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let e1 = sight.geom.unit(sight.geom.add(seed, a, -sight.geom.dot(seed, a)))
+    (e1, sight.geom.cross(a, e1))
+}
+
+priv fn closest_between(p1: [f64; 3], n1: [f64; 3], p2: [f64; 3], n2: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let w = sight.geom.sub(p1, p2)
+    let b = sight.geom.dot(n1, n2)
+    let denom = 1.0 - b * b
+    if denom < 0.03 { return .None }
+    let d = sight.geom.dot(n1, w)
+    let e = sight.geom.dot(n2, w)
+    let t = (b * e - d) / denom
+    let s = (e - b * d) / denom
+    .Some((sight.geom.add(p1, n1, t), sight.geom.add(p2, n2, s)))
+}
+
+pub fn plane_from(p: [[f64; 3]; 3], n: [[f64; 3]; 3], cos_min: f64) -> Option<Shape> {
+    let e1 = sight.geom.sub(p[1], p[0])
+    let e2 = sight.geom.sub(p[2], p[0])
+    let c = sight.geom.cross(e1, e2)
+    if sight.geom.norm(c) < 0.15 * sight.geom.norm(e1) * sight.geom.norm(e2) || sight.geom.norm(c) < 1e-300 { return .None }
+    let normal = sight.geom.unit(c)
+    for v in n { if sight.geom.dot(v, normal).abs() < cos_min { return .None } }
+    .Some(Shape.Plane { n: normal, d: sight.geom.dot(normal, p[0]) })
+}
+
+pub fn sphere_from(p: [[f64; 3]; 3], n: [[f64; 3]; 3], tol: f64, cos_min: f64, r_range: (f64, f64)) -> Option<Shape> {
+    let (a, b) = closest_between(p[0], n[0], p[1], n[1])?
+    let c: [f64; 3] = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]
+    let r0 = sight.geom.norm(sight.geom.sub(p[0], c))
+    let r1 = sight.geom.norm(sight.geom.sub(p[1], c))
+    let r = (r0 + r1) / 2.0
+    if !(r >= r_range.0 && r <= r_range.1)
+        || (r0 - r1).abs() > 2.0 * tol
+        || sight.geom.norm(sight.geom.sub(a, b)) > std.f64.max(tol, 0.1 * r) {
+        return .None
+    }
+    let s = Shape.Sphere { c: c, r: r }
+    if s.fits(p[2], n[2], tol, cos_min) { .Some(s) } else { .None }
+}
+
+priv fn flatten(v: [f64; 3], a: [f64; 3]) -> [f64; 3] { sight.geom.add(v, a, -sight.geom.dot(v, a)) }
+
+pub fn cylinder_from(p: [[f64; 3]; 3], n: [[f64; 3]; 3], tol: f64, cos_min: f64, r_range: (f64, f64)) -> Option<Shape> {
+    let axis = sight.geom.cross(n[0], n[1])
+    if sight.geom.norm(axis) < 0.2 { return .None }
+    let a = sight.geom.unit(axis)
+    let q0 = flatten(p[0], a)
+    let q1 = flatten(p[1], a)
+    let m0 = sight.geom.unit(flatten(n[0], a))
+    let m1 = sight.geom.unit(flatten(n[1], a))
+    let (x0, x1) = closest_between(q0, m0, q1, m1)?
+    let c: [f64; 3] = [(x0[0] + x1[0]) / 2.0, (x0[1] + x1[1]) / 2.0, (x0[2] + x1[2]) / 2.0]
+    let r0 = sight.geom.norm(sight.geom.sub(q0, c))
+    let r1 = sight.geom.norm(sight.geom.sub(q1, c))
+    let r = (r0 + r1) / 2.0
+    if !(r >= r_range.0 && r <= r_range.1) || (r0 - r1).abs() > 2.0 * tol { return .None }
+    let s = Shape.Cylinder { c: c, a: a, r: r }
+    if s.fits(p[2], n[2], tol, cos_min) { .Some(s) } else { .None }
+}
+
+@derive(Copy)
+pub struct Fit {
+    pub shape: Shape
+    pub rms: f64
+    pub center: [f64; 3]
+    pub axes: [[f64; 3]; 2]
+    pub sigma_size: f64
+    pub sigma_angle: f64
+    pub sigma_position: f64
+    pub spread: [f64; 2]
+}
+
+pub fn fit_plane(points: [[f64; 3]]) -> Option<Fit> {
+    if points.len() < 4 { return .None }
+    let s = pca(points)
+    let vals = s.vals
+    let axes = s.vecs
+    let c = s.mean
+    let n = s.count.to_f64()
+    if vals[1].is_nan() || vals[1] <= 0.0 { return .None }
+    let s2 = std.f64.max(vals[0], 0.0) / std.f64.max(n - 3.0, 1.0)
+    .Some(Fit {
+        shape: Shape.Plane { n: axes[0], d: sight.geom.dot(axes[0], c) },
+        rms: (std.f64.max(vals[0], 0.0) / n).sqrt(),
+        center: c,
+        axes: [axes[2], axes[1]],
+        sigma_size: (s2 / n).sqrt(),
+        sigma_angle: (s2 / vals[2] + s2 / vals[1]).sqrt(),
+        sigma_position: 0.0,
+        spread: [(vals[2] / n).sqrt(), (vals[1] / n).sqrt()],
+    })
+}
+
+priv fn invert(m: [Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let n = m.len()
+    let cols: Vec<Vec<f64>> = []
+    for j in 0..n {
+        let e: Vec<f64> = Vec.filled(n, 0.0f64)
+        e[j] = 1.0
+        cols.push(sight.linalg.solve_small(m, e)?)
+    }
+    let out: Vec<Vec<f64>> = []
+    for i in 0..n {
+        let row: Vec<f64> = []
+        for j in 0..n { row.push(cols[j][i]) }
+        out.push(move row)
+    }
+    .Some(move out)
+}
+
+priv fn zero_matrix(n: u64) -> Vec<Vec<f64>> {
+    let m: Vec<Vec<f64>> = []
+    for _ in 0..n { m.push(Vec.filled(n, 0.0f64)) }
+    m
+}
+
+pub fn fit_sphere(points: [[f64; 3]], start: Option<([f64; 3], f64)>) -> Option<Fit> {
+    let n = points.len()
+    if n < 8 { return .None }
+    let c: [f64; 3] = [0.0; 3]
+    let r: f64 = 0.0
+    if start is .Some(s) {
+        c = s.0
+        r = s.1
+    } else {
+        let mean = pca(points).mean
+        let m = zero_matrix(4)
+        let b: Vec<f64> = Vec.filled(4, 0.0f64)
+        for p in points {
+            let q = sight.geom.sub(p, mean)
+            let row: [f64; 4] = [2.0 * q[0], 2.0 * q[1], 2.0 * q[2], 1.0]
+            let rhs = sight.geom.dot(q, q)
+            for i in 0..4u64 {
+                b[i] += row[i] * rhs
+                for j in 0..4u64 { m[i][j] += row[i] * row[j] }
+            }
+        }
+        let x = sight.linalg.solve_small(m, b)?
+        let centre: [f64; 3] = [x[0], x[1], x[2]]
+        let r2 = x[3] + sight.geom.dot(centre, centre)
+        if r2.is_nan() || r2 <= 0.0 { return .None }
+        c = sight.geom.add(mean, centre, 1.0)
+        r = r2.sqrt()
+    }
+    let normal = zero_matrix(4)
+    let sse: f64 = 0.0
+    for it in 0..12u64 {
+        let m = zero_matrix(4)
+        let g: Vec<f64> = Vec.filled(4, 0.0f64)
+        sse = 0.0
+        for p in points {
+            let v = sight.geom.sub(p, c)
+            let l = std.f64.max(sight.geom.norm(v), 1e-300)
+            let res = l - r
+            let row: [f64; 4] = [-v[0] / l, -v[1] / l, -v[2] / l, -1.0]
+            sse += res * res
+            for i in 0..4u64 {
+                g[i] -= row[i] * res
+                for j in 0..4u64 { m[i][j] += row[i] * row[j] }
+            }
+        }
+        normal = move m
+        if it == 11 { break }
+        let step = sight.linalg.solve_small(normal, g)?
+        c = [c[0] + step[0], c[1] + step[1], c[2] + step[2]]
+        r += step[3]
+        if r <= 0.0 || !r.is_finite() { return .None }
+    }
+    let cov = invert(normal)?
+    let count = n.to_f64()
+    let s2 = sse / std.f64.max(count - 4.0, 1.0)
+    .Some(Fit {
+        shape: Shape.Sphere { c: c, r: r },
+        rms: (sse / count).sqrt(),
+        center: c,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        sigma_size: std.f64.max(s2 * cov[3][3], 0.0).sqrt(),
+        sigma_angle: 0.0,
+        sigma_position: std.f64.max(s2 * (cov[0][0] + cov[1][1] + cov[2][2]), 0.0).sqrt(),
+        spread: [0.0; 2],
+    })
+}
+
+pub fn fit_cylinder(points: [[f64; 3]], start: ([f64; 3], [f64; 3], f64)) -> Option<Fit> {
+    let n = points.len()
+    if n < 10 { return .None }
+    let c = start.0
+    let a = sight.geom.unit(start.1)
+    let r = start.2
+    let normal = zero_matrix(5)
+    let sse: f64 = 0.0
+    let e = frame(a)
+    for it in 0..16u64 {
+        let along: f64 = -0.0
+        for p in points { along += sight.geom.dot(sight.geom.sub(p, c), a) }
+        let mean_s = along / n.to_f64()
+        c = sight.geom.add(c, a, mean_s)
+        e = frame(a)
+        let m = zero_matrix(5)
+        let g: Vec<f64> = Vec.filled(5, 0.0f64)
+        sse = 0.0
+        for p in points {
+            let q = sight.geom.sub(p, c)
+            let s = sight.geom.dot(q, a)
+            let v = sight.geom.add(q, a, -s)
+            let l = std.f64.max(sight.geom.norm(v), 1e-300)
+            let u: [f64; 3] = [v[0] / l, v[1] / l, v[2] / l]
+            let res = l - r
+            let u1 = sight.geom.dot(u, e.0)
+            let u2 = sight.geom.dot(u, e.1)
+            let row: [f64; 5] = [-u1, -u2, -s * u1, -s * u2, -1.0]
+            sse += res * res
+            for i in 0..5u64 {
+                g[i] -= row[i] * res
+                for j in 0..5u64 { m[i][j] += row[i] * row[j] }
+            }
+        }
+        normal = move m
+        if it == 15 { break }
+        let step = sight.linalg.solve_small(normal, g)?
+        let squares: f64 = -0.0
+        for v in step { squares += v * v }
+        if squares.sqrt() < 1e-11 * r { break }
+        c = sight.geom.add(sight.geom.add(c, e.0, step[0]), e.1, step[1])
+        a = sight.geom.unit(sight.geom.add(sight.geom.add(a, e.0, step[2]), e.1, step[3]))
+        r += step[4]
+        if r <= 0.0 || !r.is_finite() { return .None }
+    }
+    let cov = invert(normal)?
+    let count = n.to_f64()
+    let s2 = sse / std.f64.max(count - 5.0, 1.0)
+    .Some(Fit {
+        shape: Shape.Cylinder { c: c, a: a, r: r },
+        rms: (sse / count).sqrt(),
+        center: c,
+        axes: [a, e.0],
+        sigma_size: std.f64.max(s2 * cov[4][4], 0.0).sqrt(),
+        sigma_angle: std.f64.max(s2 * (cov[2][2] + cov[3][3]), 0.0).sqrt(),
+        sigma_position: std.f64.max(s2 * (cov[0][0] + cov[1][1]), 0.0).sqrt(),
+        spread: [0.0; 2],
+    })
+}
+
+pub fn refit(shape: Shape, points: [[f64; 3]]) -> Option<Fit> {
+    match shape {
+        .Plane { .. } => fit_plane(points),
+        .Sphere { c, r } => fit_sphere(points, .Some((c, r))),
+        .Cylinder { c, a, r } => fit_cylinder(points, (c, a, r)),
+    }
+}

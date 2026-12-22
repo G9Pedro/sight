@@ -1,0 +1,355 @@
+/// Rasterised outline tracing of a planar patch: close, keep the largest region, walk its edges and
+/// simplify the loops.
+namespace sight.cad.outline
+
+pub struct Outline {
+    pub outer: Vec<[f64; 2]>
+    pub holes: Vec<Vec<[f64; 2]>>
+    pub area: f64
+    pub cell: f64
+}
+
+pub fn signed_area(poly: [[f64; 2]]) -> f64 {
+    let n = poly.len()
+    let sum: f64 = -0.0
+    for i in 0..n { sum += poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1] }
+    sum / 2.0
+}
+
+pub fn inside(poly: [[f64; 2]], p: [f64; 2]) -> bool {
+    let n = poly.len()
+    let hit = false
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+            hit = !hit
+        }
+    }
+    hit
+}
+
+@inline
+priv fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+priv fn on_segment(p: [f64; 2], q: [f64; 2], r: [f64; 2], o: f64) -> bool {
+    o == 0.0
+        && r[0] >= std.f64.min(p[0], q[0])
+        && r[0] <= std.f64.max(p[0], q[0])
+        && r[1] >= std.f64.min(p[1], q[1])
+        && r[1] <= std.f64.max(p[1], q[1])
+}
+
+priv fn crosses(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let o1 = orient(a, b, c)
+    let o2 = orient(a, b, d)
+    let o3 = orient(c, d, a)
+    let o4 = orient(c, d, b)
+    if (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0) && o1 != 0.0 && o2 != 0.0 && o3 != 0.0 && o4 != 0.0 {
+        return true
+    }
+    on_segment(a, b, c, o1) || on_segment(a, b, d, o2) || on_segment(c, d, a, o3) || on_segment(c, d, b, o4)
+}
+
+@inline
+priv fn same_point(a: [f64; 2], b: [f64; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+pub fn is_simple(poly: [[f64; 2]]) -> bool {
+    let n = poly.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        for j in i + 1..n {
+            if j == i + 1 || (i == 0 && j == n - 1) {
+                if same_point(poly[i], poly[j]) { return false }
+                continue
+            }
+            if crosses(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]) { return false }
+        }
+    }
+    true
+}
+
+pub fn loops_cross(a: [[f64; 2]], b: [[f64; 2]]) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if crosses(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]) { return true }
+        }
+    }
+    false
+}
+
+priv fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let len2 = dx * dx + dy * dy
+    let t: f64 = 0.0
+    if len2 > 0.0 { t = std.f64.clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2, 0.0, 1.0) }
+    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
+pub fn simplify_open(points: [[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
+    let n = points.len()
+    let out: Vec<[f64; 2]> = []
+    if n < 3 {
+        for p in points { out.push(p) }
+        return out
+    }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let stack: Vec<(u64, u64)> = []
+    stack.push((0, n - 1))
+    loop {
+        let .Some(range) = (try stack.pop()).ok() else { break }
+        let a = range.0
+        let b = range.1
+        let worst = eps
+        let at: Option<u64> = .None
+        for i in a + 1..b {
+            let d = segment_distance(points[i], points[a], points[b])
+            if d > worst {
+                worst = d
+                at = .Some(i)
+            }
+        }
+        if at is .Some(i) {
+            keep[i] = true
+            stack.push((a, i))
+            stack.push((i, b))
+        }
+    }
+    for i in 0..n { if keep[i] { out.push(points[i]) } }
+    out
+}
+
+pub fn simplify_closed(poly: [[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
+    let n = poly.len()
+    let whole: Vec<[f64; 2]> = []
+    for p in poly { whole.push(p) }
+    if n < 5 { return whole }
+    let far: u64 = 0
+    for i in 1..n {
+        if sight.linalg.total_order(dist(poly[0], poly[i]), dist(poly[0], poly[far])) != .Less { far = i }
+    }
+    if far == 0 { return whole }
+    let first = simplify_open(poly[0..far + 1], eps)
+    let tail: Vec<[f64; 2]> = []
+    for i in far..n { tail.push(poly[i]) }
+    tail.push(poly[0])
+    let second = simplify_open(tail, eps)
+    first.truncate(first.len() - 1)
+    for i in 0..second.len() - 1 { first.push(second[i]) }
+    first
+}
+
+@inline
+priv fn dist(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+
+pub fn distance_to_loop(poly: [[f64; 2]], p: [f64; 2]) -> f64 {
+    let n = poly.len()
+    let best: f64 = std.f64.INFINITY
+    for i in 0..n { best = std.f64.min(best, segment_distance(p, poly[i], poly[(i + 1) % n])) }
+    best
+}
+
+struct Grid {
+    w: u64
+    h: u64
+    on: Vec<bool>
+}
+
+priv fn Grid.get(g: Grid, x: i64, y: i64) -> bool {
+    x >= 0 && y >= 0 && x.to_u64() < g.w && y.to_u64() < g.h && g.on[y.to_u64() * g.w + x.to_u64()]
+}
+
+priv fn Grid.morph(mut g: Grid, grow: bool) {
+    let next: Vec<bool> = Vec.filled(g.on.len(), false)
+    for y in 0..g.h.to_i64() {
+        for x in 0..g.w.to_i64() {
+            let any = false
+            let all = true
+            for dy in -1i64..2i64 {
+                for dx in -1i64..2i64 {
+                    let v = g.get(x + dx, y + dy)
+                    any = any || v
+                    all = all && v
+                }
+            }
+            next[y.to_u64() * g.w + x.to_u64()] = if grow { any } else { all }
+        }
+    }
+    g.on = move next
+}
+
+priv fn visit(g: Grid, state: bool, id: u64, j: u64, mut labels: [u64], mut stack: Vec<u64>) {
+    if g.on[j] == state && labels[j] == std.u64.MAX {
+        labels[j] = id
+        stack.push(j)
+    }
+}
+
+/// The 4-connected regions of one state: a label per cell and the size of each region.
+priv fn Grid.label(g: Grid, state: bool) -> (Vec<u64>, Vec<u64>) {
+    let labels: Vec<u64> = Vec.filled(g.on.len(), std.u64.MAX)
+    let sizes: Vec<u64> = []
+    let stack: Vec<u64> = []
+    for start in 0..g.on.len() {
+        if g.on[start] != state || labels[start] != std.u64.MAX { continue }
+        let id: u64 = sizes.len()
+        let size: u64 = 0
+        labels[start] = id
+        stack.push(start)
+        loop {
+            let .Some(i) = (try stack.pop()).ok() else { break }
+            size += 1
+            let x = i % g.w
+            let y = i / g.w
+            if x > 0 { visit(g, state, id, i - 1, mut labels, mut stack) }
+            if x + 1 < g.w { visit(g, state, id, i + 1, mut labels, mut stack) }
+            if y > 0 { visit(g, state, id, i - g.w, mut labels, mut stack) }
+            if y + 1 < g.h { visit(g, state, id, i + g.w, mut labels, mut stack) }
+        }
+        sizes.push(size)
+    }
+    (labels, sizes)
+}
+
+/// The centre of the filled cells that meet at a lattice vertex.
+priv fn place(g: Grid, v: (i64, i64), lo: [f64; 2], margin: u64, cell: f64) -> [f64; 2] {
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let m: f64 = 0.0
+    let around: [(i64, i64); 4] = [(v.0 - 1, v.1 - 1), (v.0, v.1 - 1), (v.0 - 1, v.1), (v.0, v.1)]
+    for c in around {
+        if g.get(c.0, c.1) {
+            sx += c.0.to_f64() + 0.5
+            sy += c.1.to_f64() + 0.5
+            m += 1.0
+        }
+    }
+    [lo[0] + (sx / m - margin.to_f64()) * cell, lo[1] + (sy / m - margin.to_f64()) * cell]
+}
+
+pub fn trace(points: [[f64; 2]], pitch: f64) -> Option<Outline> {
+    if points.len() < 3 || pitch.is_nan() || pitch <= 0.0 { return .None }
+    let lo: [f64; 2] = [std.f64.INFINITY; 2]
+    let hi: [f64; 2] = [-std.f64.INFINITY; 2]
+    for p in points {
+        for k in 0..2u64 {
+            lo[k] = std.f64.min(lo[k], p[k])
+            hi[k] = std.f64.max(hi[k], p[k])
+        }
+    }
+    let cell = pitch
+    while ((hi[0] - lo[0]) / cell + 7.0) * ((hi[1] - lo[1]) / cell + 7.0) > 6e6 { cell *= 1.5 }
+    let margin: u64 = 3
+    let w = ((hi[0] - lo[0]) / cell).to_u64() + 1 + 2 * margin
+    let h = ((hi[1] - lo[1]) / cell).to_u64() + 1 + 2 * margin
+    let grid = Grid { w: w, h: h, on: Vec.filled(w * h, false) }
+    for p in points {
+        let x = ((p[0] - lo[0]) / cell).to_u64() + margin
+        let y = ((p[1] - lo[1]) / cell).to_u64() + margin
+        grid.on[std.num.min(y, h - 1) * w + std.num.min(x, w - 1)] = true
+    }
+    grid.morph(true)
+    grid.morph(false)
+    let closed = grid.on.clone()
+    grid.morph(false)
+    grid.morph(true)
+    let any = false
+    for v in grid.on { if v { any = true } }
+    if !any { grid.on = move closed }
+    let kept = grid.label(true)
+    if kept.1.len() == 0 { return .None }
+    let keep: u64 = 0
+    for i in 0..kept.1.len() { if kept.1[i] >= kept.1[keep] { keep = i } }
+    for i in 0..grid.on.len() { grid.on[i] = kept.0[i] == keep }
+    let min_hole = std.num.max(25u64, kept.1[keep] / 200)
+    let bg = grid.label(false)
+    let outside = bg.0[0]
+    for i in 0..grid.on.len() {
+        if !grid.on[i] && bg.0[i] != outside && bg.1[bg.0[i]] < min_hole { grid.on[i] = true }
+    }
+    // Two cells that only touch at a corner would make the boundary ambiguous.
+    loop {
+        let changed = false
+        for y in 0..h.to_i64() - 1 {
+            for x in 0..w.to_i64() - 1 {
+                let a = grid.get(x, y)
+                let b = grid.get(x + 1, y)
+                let c = grid.get(x, y + 1)
+                let d = grid.get(x + 1, y + 1)
+                if (a && d && !b && !c) || (b && c && !a && !d) {
+                    let at = y.to_u64() * w + x.to_u64()
+                    grid.on[at] = true
+                    grid.on[at + 1] = true
+                    grid.on[at + w] = true
+                    grid.on[at + w + 1] = true
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    // Directed boundary edges between lattice vertices, numbered in (x, y) order.
+    let rows = h + 1
+    let next: Vec<u64> = Vec.filled((w + 1) * rows, std.u64.MAX)
+    for cy in 0..h {
+        for cx in 0..w {
+            let x = cx.to_i64()
+            let y = cy.to_i64()
+            if !grid.get(x, y) { continue }
+            if !grid.get(x, y - 1) { next[cx * rows + cy] = (cx + 1) * rows + cy }
+            if !grid.get(x + 1, y) { next[(cx + 1) * rows + cy] = (cx + 1) * rows + cy + 1 }
+            if !grid.get(x, y + 1) { next[(cx + 1) * rows + cy + 1] = cx * rows + cy + 1 }
+            if !grid.get(x - 1, y) { next[cx * rows + cy + 1] = cx * rows + cy }
+        }
+    }
+    let loops: Vec<Vec<[f64; 2]>> = []
+    for start in 0..next.len() {
+        if next[start] == std.u64.MAX { continue }
+        let lattice: Vec<u64> = []
+        let at = start
+        while next[at] != std.u64.MAX {
+            let to = next[at]
+            next[at] = std.u64.MAX
+            lattice.push(at)
+            at = to
+        }
+        if at != start || lattice.len() < 4 { continue }
+        let pts: Vec<[f64; 2]> = []
+        for v in lattice {
+            let p = place(grid, ((v / rows).to_i64(), (v % rows).to_i64()), lo, margin, cell)
+            if pts.len() == 0 || dist(pts[pts.len() - 1], p) > 1e-9 * cell { pts.push(p) }
+        }
+        while pts.len() > 1 && dist(pts[0], pts[pts.len() - 1]) <= 1e-9 * cell { pts.truncate(pts.len() - 1) }
+        let raw_area = signed_area(pts)
+        if pts.len() < 3 || raw_area.abs() < 2.0 * cell * cell { continue }
+        let simple = simplify_closed(pts, 0.75 * cell)
+        let ok = simple.len() >= 3 && is_simple(simple) && signed_area(simple) * raw_area > 0.0
+        if ok { loops.push(move simple) } else { loops.push(move pts) }
+    }
+    if loops.len() == 0 { return .None }
+    let outer_at: u64 = 0
+    for i in 1..loops.len() {
+        if sight.linalg.total_order(signed_area(loops[i]), signed_area(loops[outer_at])) != .Less { outer_at = i }
+    }
+    let outer = loops[outer_at].clone()
+    if signed_area(outer) <= 0.0 || !is_simple(outer) { return .None }
+    let holes: Vec<Vec<[f64; 2]>> = []
+    for i in 0..loops.len() {
+        if i == outer_at || signed_area(loops[i]) >= 0.0 || !is_simple(loops[i]) { continue }
+        let enclosed = true
+        for p in loops[i] { if !inside(outer, p) { enclosed = false } }
+        if !enclosed || loops_cross(loops[i], outer) { continue }
+        let apart = true
+        for k in 0..holes.len() { if loops_cross(loops[i], holes[k]) { apart = false } }
+        if apart { holes.push(loops[i].clone()) }
+    }
+    let inner: f64 = -0.0
+    for k in 0..holes.len() { inner += signed_area(holes[k]) }
+    let area = signed_area(outer) + inner
+    .Some(Outline { outer: move outer, holes: move holes, area: area, cell: cell })
+}

@@ -1,0 +1,436 @@
+/// Boxes, relationships and dimensions derived from the fitted primitives.
+namespace sight.cad
+
+const PERPENDICULAR_DEG: f64 = 6.0
+
+priv fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    std.f64.acos(std.f64.min(sight.geom.dot(a, b).abs(), 1.0)) * sight.geom.RAD
+}
+
+priv fn off_square(a: [f64; 3], b: [f64; 3]) -> f64 { (90.0 - angle_deg(a, b)).abs() }
+
+@derive(Copy)
+struct Corner {
+    faces: [u64; 3]
+    outward: [[f64; 3]; 3]
+    score: u64
+}
+
+priv fn quantile_low(mut values: Vec<f64>) -> f64 {
+    values.sort_unstable_by(|a, b| sight.linalg.total_order(a, b))
+    values[(values.len().to_f64() * 0.005).to_u64()]
+}
+
+priv fn reaches_corner(pl: PlanePrim, x: [f64; 3], cell: f64) -> bool {
+    let d = sight.geom.sub(x, pl.point)
+    let uv: [f64; 2] = [sight.geom.dot(d, pl.u), sight.geom.dot(d, pl.v)]
+    let reach = std.f64.max(4.0 * cell, 0.15 * pl.size[1])
+    sight.cad.outline.inside(pl.outline.outer, uv) || sight.cad.outline.distance_to_loop(pl.outline.outer, uv) <= reach
+}
+
+priv fn corner_at(planes: [PlanePrim], f: [u64; 3], cell: f64, oriented: bool) -> Option<Corner> {
+    let rows: Vec<Vec<f64>> = []
+    let rhs: Vec<f64> = []
+    for p in f {
+        let normal = planes[p].normal
+        let row: Vec<f64> = []
+        for k in 0..3u64 { row.push(normal[k]) }
+        rows.push(move row)
+        rhs.push(planes[p].offset)
+    }
+    let solved = sight.linalg.solve_small(rows, rhs)?
+    let x: [f64; 3] = [solved[0], solved[1], solved[2]]
+    for p in f { if !reaches_corner(planes[p], x, cell) { return .None } }
+    let outward: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let convex = true
+    for a in 0..3u64 {
+        let nrm = planes[f[a]].normal
+        let sides: Vec<f64> = []
+        for b in 0..3u64 {
+            if b != a { sides.push(sight.geom.dot(nrm, sight.geom.sub(planes[f[b]].point, x))) }
+        }
+        if oriented {
+            convex = convex && sides[0] < 0.0 && sides[1] < 0.0
+            outward[a] = nrm
+        } else {
+            convex = convex && sides[0] * sides[1] > 0.0
+            outward[a] = if sides[0] < 0.0 { nrm } else { [-nrm[0], -nrm[1], -nrm[2]] }
+        }
+    }
+    if !convex { return .None }
+    let score: u64 = 0
+    for p in f { score += planes[p].inliers }
+    .Some(Corner { faces: f, outward: outward, score: score })
+}
+
+/// What closes a box on the side opposite a corner face.
+struct Far {
+    gap: f64
+    plane: u64
+    support: bool
+}
+
+priv fn opposite(
+    planes: [PlanePrim],
+    faces: [u64; 3],
+    axes: [[f64; 3]; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
+    m: u64,
+    cell: f64,
+    oriented: bool,
+) -> Option<Far> {
+    let o1 = (m + 1) % 3
+    let o2 = (m + 2) % 3
+    let face_area = (hi[o1] - lo[o1]) * (hi[o2] - lo[o2])
+    let reach = std.f64.max(4.0 * cell, 0.15 * (hi[m] - lo[m]))
+    let best: Option<Far> = .None
+    let best_gap: f64 = std.f64.INFINITY
+    let others: [u64; 2] = [o1, o2]
+    for p in 0..planes.len() {
+        if p == faces[0] || p == faces[1] || p == faces[2]
+            || planes[p].part_of.is_some()
+            || angle_deg(planes[p].normal, axes[m]) > PERPENDICULAR_DEG {
+            continue
+        }
+        let at = sight.geom.dot(axes[m], planes[p].point)
+        let gap = (at - lo[m]).abs()
+        if gap > reach { continue }
+        let facing = sight.geom.dot(planes[p].normal, axes[m])
+        let support = planes[p].area > 2.0 * face_area
+        if oriented && ((support && facing < 0.0) || (!support && facing > 0.0)) { continue }
+        if !support {
+            let within = true
+            for o in others {
+                let c = sight.geom.dot(axes[o], planes[p].point)
+                let slack = 0.1 * (hi[o] - lo[o])
+                within = within && c >= lo[o] - slack && c <= hi[o] + slack
+            }
+            if !within { continue }
+        }
+        if best.is_none() || gap < best_gap {
+            best_gap = gap
+            best = .Some(Far { gap: gap, plane: p, support: support })
+        }
+    }
+    best
+}
+
+/// Groups mutually perpendicular planes around convex corners into boxes and marks their faces.
+pub fn boxes(mut planes: Vec<PlanePrim>, points: [Vec<[f64; 3]>], cell: f64, oriented: bool, up: [f64; 3]) -> Vec<BoxPrim> {
+    let n = planes.len()
+    let corners: Vec<Corner> = []
+    for i in 0..n {
+        for j in i + 1..n {
+            if off_square(planes[i].normal, planes[j].normal) > PERPENDICULAR_DEG { continue }
+            for k in j + 1..n {
+                if off_square(planes[i].normal, planes[k].normal) > PERPENDICULAR_DEG
+                    || off_square(planes[j].normal, planes[k].normal) > PERPENDICULAR_DEG {
+                    continue
+                }
+                if corner_at(planes, [i, j, k], cell, oriented) is .Some(c) { corners.push(c) }
+            }
+        }
+    }
+    corners.sort_by(|a, b| {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    })
+    let out: Vec<BoxPrim> = []
+    for corner in corners {
+        let faces = corner.faces
+        if planes[faces[0]].part_of.is_some() || planes[faces[1]].part_of.is_some() || planes[faces[2]].part_of.is_some() {
+            continue
+        }
+        let a1 = corner.outward[0]
+        let a2 = sight.geom.unit(sight.geom.add(corner.outward[1], a1, -sight.geom.dot(corner.outward[1], a1)))
+        let a3 = sight.geom.cross(a1, a2)
+        if sight.geom.dot(a3, corner.outward[2]) < 0.0 { a3 = [-a3[0], -a3[1], -a3[2]] }
+        let axes: [[f64; 3]; 3] = [a1, a2, a3]
+        let hi: [f64; 3] = [0.0; 3]
+        for m in 0..3u64 { hi[m] = sight.geom.dot(axes[m], planes[faces[m]].point) }
+        let lo: [f64; 3] = [0.0; 3]
+        for m in 0..3u64 {
+            let along: Vec<f64> = []
+            for o in 0..3u64 {
+                if o == m { continue }
+                for k in 0..points[faces[o]].len() { along.push(sight.geom.dot(points[faces[o]][k], axes[m])) }
+            }
+            lo[m] = quantile_low(mut along)
+        }
+        let lo_sigma: [f64; 3] = [cell; 3]
+        let source: Vec<[str; 2]> = []
+        for m in 0..3u64 { source.push(["extent", planes[faces[m]].id.clone()]) }
+        let members: Vec<u64> = []
+        for p in faces { members.push(p) }
+        for m in 0..3u64 {
+            let .Some(far) = opposite(planes, faces, axes, lo, hi, m, cell, oriented) else { continue }
+            let p = far.plane
+            lo[m] = sight.geom.dot(axes[m], planes[p].point)
+            lo_sigma[m] = planes[p].sigma.offset
+            source[m][0] = if far.support { "support:${planes[p].id}" } else { planes[p].id.clone() }
+            if !far.support { members.push(p) }
+        }
+        let size: [f64; 3] = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+        let thick = true
+        for s in size { if !(s >= 3.0 * cell) { thick = false } }
+        if !thick { continue }
+        let plausible = true
+        for m in 0..3u64 {
+            let face = size[(m + 1) % 3] * size[(m + 2) % 3]
+            let area = planes[faces[m]].area
+            plausible = plausible && area >= 0.3 * face && area <= 1.6 * face
+        }
+        if !plausible { continue }
+        let size_sigma: [f64; 3] = [0.0; 3]
+        for m in 0..3u64 { size_sigma[m] = planes[faces[m]].sigma.offset.hypot(lo_sigma[m]) }
+        let center: [f64; 3] = [0.0; 3]
+        for m in 0..3u64 { center = sight.geom.add(center, axes[m], (hi[m] + lo[m]) / 2.0) }
+        let tall: u64 = 0
+        for m in 1..3u64 {
+            if sight.linalg.total_order(sight.geom.dot(axes[m], up).abs(), sight.geom.dot(axes[tall], up).abs()) != .Less {
+                tall = m
+            }
+        }
+        let flat: Vec<u64> = []
+        for m in 0..3u64 { if m != tall { flat.push(m) } }
+        flat.sort_by(|a, b| sight.linalg.total_order(size[b], size[a]))
+        let order: [u64; 3] = [flat[0], flat[1], tall]
+        let ordered: [[f64; 3]; 3] = [axes[order[0]], axes[order[1]], axes[order[2]]]
+        if sight.geom.dot(ordered[2], up) < 0.0 {
+            ordered[2] = [-ordered[2][0], -ordered[2][1], -ordered[2][2]]
+        }
+        if sight.geom.dot(sight.geom.cross(ordered[0], ordered[1]), ordered[2]) < 0.0 {
+            ordered[1] = [-ordered[1][0], -ordered[1][1], -ordered[1][2]]
+        }
+        let id = "box-${out.len() + 1}"
+        let inliers: u64 = 0
+        let source_points: u64 = 0
+        let sse: f64 = -0.0
+        let face_ids: Vec<str> = []
+        for p in members {
+            inliers += planes[p].inliers
+            source_points += planes[p].source_points
+            sse += planes[p].rms * planes[p].rms * planes[p].inliers.to_f64()
+            face_ids.push(planes[p].id.clone())
+        }
+        let squareness: f64 = 0.0
+        for a in 0..3u64 {
+            squareness = std.f64.max(squareness, off_square(planes[faces[a]].normal, planes[faces[(a + 1) % 3]].normal))
+        }
+        let tilt: f64 = -0.0
+        for p in faces { tilt += planes[p].sigma.normal_deg * planes[p].sigma.normal_deg }
+        let variance: f64 = -0.0
+        for s in size_sigma { variance += s * s }
+        let b = BoxPrim {
+            id: id.clone(),
+            inliers: inliers,
+            source_points: source_points,
+            rms: (sse / std.num.max(inliers, 1u64).to_f64()).sqrt(),
+            color: planes[faces[0]].color,
+            center: center,
+            axes: ordered,
+            size: [size[order[0]], size[order[1]], size[order[2]]],
+            faces: move face_ids,
+            bounds: [source[order[0]].clone(), source[order[1]].clone(), source[order[2]].clone()],
+            squareness_deg: squareness,
+            sigma: BoxSigma {
+                size: [size_sigma[order[0]], size_sigma[order[1]], size_sigma[order[2]]],
+                center: 0.5 * variance.sqrt(),
+                axes_deg: (tilt / 3.0).sqrt(),
+            },
+        }
+        for p in members { planes[p].part_of = .Some(id.clone()) }
+        out.push(move b)
+    }
+    out
+}
+
+priv fn angle_tolerance(base: f64, a: f64, b: f64) -> f64 {
+    std.f64.min(std.f64.max(base, 2.0 * a.hypot(b)), 2.0 * base)
+}
+
+priv fn relate_pair(mut out: Vec<Relationship>, kind: str, a: str, b: str, deviation: f64, tolerance: f64, unit: str) {
+    out.push(Relationship {
+        kind: kind.clone(),
+        a: a.clone(),
+        b: b.clone(),
+        deviation: deviation,
+        tolerance: tolerance,
+        unit: unit.clone(),
+    })
+}
+
+struct Round {
+    id: str
+    radius: f64
+    sigma: f64
+}
+
+pub fn relationships(
+    planes: [PlanePrim],
+    cylinders: [CylinderPrim],
+    spheres: [SpherePrim],
+    angle_tol: f64,
+    distance_tol: f64,
+) -> Vec<Relationship> {
+    let out: Vec<Relationship> = []
+    for i in 0..planes.len() {
+        for j in i + 1..planes.len() {
+            let angle = angle_deg(planes[i].normal, planes[j].normal)
+            let tol = angle_tolerance(angle_tol, planes[i].sigma.normal_deg, planes[j].sigma.normal_deg)
+            if angle <= tol {
+                let gap = std.f64.max(
+                    (sight.geom.dot(planes[i].normal, planes[j].point) - planes[i].offset).abs(),
+                    (sight.geom.dot(planes[j].normal, planes[i].point) - planes[j].offset).abs(),
+                )
+                if gap <= distance_tol {
+                    relate_pair(mut out, "coplanar", planes[i].id, planes[j].id, gap, distance_tol, "length")
+                } else {
+                    relate_pair(mut out, "parallel", planes[i].id, planes[j].id, angle, tol, "deg")
+                }
+            } else if (90.0 - angle).abs() <= tol {
+                relate_pair(mut out, "perpendicular", planes[i].id, planes[j].id, (90.0 - angle).abs(), tol, "deg")
+            }
+        }
+        for c in 0..cylinders.len() {
+            let angle = angle_deg(planes[i].normal, cylinders[c].axis)
+            let tol = angle_tolerance(angle_tol, planes[i].sigma.normal_deg, cylinders[c].sigma.axis_deg)
+            if angle <= tol {
+                relate_pair(mut out, "perpendicular", planes[i].id, cylinders[c].id, angle, tol, "deg")
+            } else if (90.0 - angle).abs() <= tol {
+                relate_pair(mut out, "parallel", planes[i].id, cylinders[c].id, (90.0 - angle).abs(), tol, "deg")
+            }
+        }
+    }
+    for i in 0..cylinders.len() {
+        for j in i + 1..cylinders.len() {
+            let angle = angle_deg(cylinders[i].axis, cylinders[j].axis)
+            let tol = angle_tolerance(angle_tol, cylinders[i].sigma.axis_deg, cylinders[j].sigma.axis_deg)
+            if angle <= tol {
+                let d = sight.geom.sub(cylinders[j].center, cylinders[i].center)
+                let gap = sight.geom.norm(sight.geom.add(d, cylinders[i].axis, -sight.geom.dot(d, cylinders[i].axis)))
+                if gap <= distance_tol {
+                    relate_pair(mut out, "coaxial", cylinders[i].id, cylinders[j].id, gap, distance_tol, "length")
+                } else {
+                    relate_pair(mut out, "parallel", cylinders[i].id, cylinders[j].id, angle, tol, "deg")
+                }
+            } else if (90.0 - angle).abs() <= tol {
+                relate_pair(mut out, "perpendicular", cylinders[i].id, cylinders[j].id, (90.0 - angle).abs(), tol, "deg")
+            }
+        }
+    }
+    let round: Vec<Round> = []
+    for c in 0..cylinders.len() {
+        round.push(Round { id: cylinders[c].id.clone(), radius: cylinders[c].radius, sigma: cylinders[c].sigma.radius })
+    }
+    for s in 0..spheres.len() {
+        round.push(Round { id: spheres[s].id.clone(), radius: spheres[s].radius, sigma: spheres[s].sigma.radius })
+    }
+    for i in 0..round.len() {
+        for j in i + 1..round.len() {
+            let tol = std.f64.max(distance_tol, 2.0 * round[i].sigma.hypot(round[j].sigma))
+            let gap = (round[i].radius - round[j].radius).abs()
+            if gap <= tol {
+                relate_pair(mut out, "equalRadius", round[i].id, round[j].id, gap, tol, "length")
+            }
+        }
+    }
+    out
+}
+
+priv fn dimension(mut out: Vec<Dimension>, kind: str, value: f64, sigma: f64, move refs: Vec<str>, line: [[f64; 3]; 2]) {
+    let id = "dim-${out.len() + 1}"
+    out.push(Dimension { id: id, kind: kind.clone(), value: value, sigma: sigma, refs: move refs, line: line })
+}
+
+priv fn one_ref(id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(id.clone())
+    out
+}
+
+priv fn plane_index(planes: [PlanePrim], id: str) -> Option<u64> {
+    for i in 0..planes.len() { if planes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn dimensions(
+    planes: [PlanePrim],
+    cylinders: [CylinderPrim],
+    spheres: [SpherePrim],
+    solids: [BoxPrim],
+    relations: [Relationship],
+) -> Vec<Dimension> {
+    let out: Vec<Dimension> = []
+    for r in 0..relations.len() {
+        if relations[r].kind != "parallel" { continue }
+        let .Some(a) = plane_index(planes, relations[r].a) else { continue }
+        let .Some(b) = plane_index(planes, relations[r].b) else { continue }
+        let d = sight.geom.sub(planes[b].point, planes[a].point)
+        let along = sight.geom.dot(planes[a].normal, d)
+        let lateral = sight.geom.norm(sight.geom.add(d, planes[a].normal, -along))
+        let lever = lateral * (planes[a].sigma.normal_deg * (std.f64.PI / 180.0))
+        let sigma = (planes[a].sigma.offset * planes[a].sigma.offset
+            + planes[b].sigma.offset * planes[b].sigma.offset
+            + lever * lever).sqrt()
+        let refs = one_ref(planes[a].id)
+        refs.push(planes[b].id.clone())
+        dimension(
+            mut out,
+            "planeDistance",
+            along.abs(),
+            sigma,
+            move refs,
+            [sight.geom.add(planes[b].point, planes[a].normal, -along), planes[b].point],
+        )
+    }
+    for k in 0..cylinders.len() {
+        let e = frame(cylinders[k].axis).0
+        dimension(
+            mut out,
+            "cylinderDiameter",
+            2.0 * cylinders[k].radius,
+            2.0 * cylinders[k].sigma.radius,
+            one_ref(cylinders[k].id),
+            [
+                sight.geom.add(cylinders[k].center, e, -cylinders[k].radius),
+                sight.geom.add(cylinders[k].center, e, cylinders[k].radius),
+            ],
+        )
+        dimension(
+            mut out,
+            "cylinderHeight",
+            cylinders[k].height,
+            cylinders[k].sigma.height,
+            one_ref(cylinders[k].id),
+            [cylinders[k].base, cylinders[k].top],
+        )
+    }
+    for k in 0..spheres.len() {
+        let x: [f64; 3] = [1.0, 0.0, 0.0]
+        dimension(
+            mut out,
+            "sphereDiameter",
+            2.0 * spheres[k].radius,
+            2.0 * spheres[k].sigma.radius,
+            one_ref(spheres[k].id),
+            [sight.geom.add(spheres[k].center, x, -spheres[k].radius), sight.geom.add(spheres[k].center, x, spheres[k].radius)],
+        )
+    }
+    let kinds: [str; 3] = ["boxLength", "boxWidth", "boxHeight"]
+    for k in 0..solids.len() {
+        let corner = solids[k].center
+        for m in 0..3u64 { corner = sight.geom.add(corner, solids[k].axes[m], -solids[k].size[m] / 2.0) }
+        for m in 0..3u64 {
+            dimension(
+                mut out,
+                kinds[m],
+                solids[k].size[m],
+                solids[k].sigma.size[m],
+                one_ref(solids[k].id),
+                [corner, sight.geom.add(corner, solids[k].axes[m], solids[k].size[m])],
+            )
+        }
+    }
+    out
+}

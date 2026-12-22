@@ -1,0 +1,576 @@
+/// Every expected line below was printed by `oracle/cad.rs` against the Rust release.
+namespace sight.cad
+
+const TEST_DIR: str = "/tmp/sight_cad_tests_blood"
+const NOISE: f64 = 0.002
+const BORED_STEP: str = "8612 15073962407298845453"
+const SOLID_STEP: str = "7102 16883811328536877796"
+
+priv fn box_expected() -> Vec<str> {
+    [
+        "box.points 302115 1065873765253344712",
+        "box.json 12452 9431831481354585701",
+        "box.model 12452 9431831481354585701",
+        "box.step 25680 10529624201053305056",
+        "box.dxf 8747 8850155561387883229",
+        "box.ply 1724237 9123231712635375750",
+        "box.check 546 1 1 APPLICATION_CONTEXT=1,APPLICATION_PROTOCOL_DEFINITION=1,PRODUCT_CONTEXT=1,PRODUCT=1,PRODUCT_RELATED_PRODUCT_CATEGORY=1,PRODUCT_DEFINITION_FORMATION=1,PRODUCT_DEFINITION_CONTEXT=1,PRODUCT_DEFINITION=1,PRODUCT_DEFINITION_SHAPE=1,LENGTH_UNIT=1,NAMED_UNIT=3,SI_UNIT=3,PLANE_ANGLE_UNIT=1,SOLID_ANGLE_UNIT=1,UNCERTAINTY_MEASURE_WITH_UNIT=1,GEOMETRIC_REPRESENTATION_CONTEXT=1,GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT=1,GLOBAL_UNIT_ASSIGNED_CONTEXT=1,REPRESENTATION_CONTEXT=1,CARTESIAN_POINT=118,DIRECTION=73,AXIS2_PLACEMENT_3D=8,SHAPE_REPRESENTATION=1,SHAPE_DEFINITION_REPRESENTATION=1,VERTEX_POINT=53,VECTOR=57,LINE=57,EDGE_CURVE=57,ORIENTED_EDGE=69,EDGE_LOOP=8,FACE_OUTER_BOUND=7,FACE_BOUND=1,PLANE=7,ADVANCED_FACE=7,OPEN_SHELL=1,CLOSED_SHELL=1,MANIFOLD_SOLID_BREP=1,ADVANCED_BREP_SHAPE_REPRESENTATION=1,SHAPE_REPRESENTATION_RELATIONSHIP=2,SHELL_BASED_SURFACE_MODEL=1,MANIFOLD_SURFACE_SHAPE_REPRESENTATION=1",
+        "box.dxfcheck 13 88 9 PLANE-1=2,PLANE-2=1,PLANE-3=1,PLANE-4=1,PLANE-5=1,PLANE-6=1,BOX-1=6",
+    ]
+}
+
+priv fn boxcut_expected() -> Vec<str> {
+    [
+        "boxcut.points 302115 1065873765253344712",
+        "boxcut.json 17640 16038636738855137547",
+        "boxcut.model 17640 16038636738855137547",
+        "boxcut.step 25686 17294969888511324910",
+        "boxcut.dxf 15480 14194476680122501830",
+        "boxcut.ply 1724237 9123231712635375750",
+        "boxcut.check 546 1 1 APPLICATION_CONTEXT=1,APPLICATION_PROTOCOL_DEFINITION=1,PRODUCT_CONTEXT=1,PRODUCT=1,PRODUCT_RELATED_PRODUCT_CATEGORY=1,PRODUCT_DEFINITION_FORMATION=1,PRODUCT_DEFINITION_CONTEXT=1,PRODUCT_DEFINITION=1,PRODUCT_DEFINITION_SHAPE=1,LENGTH_UNIT=1,NAMED_UNIT=3,SI_UNIT=3,PLANE_ANGLE_UNIT=1,SOLID_ANGLE_UNIT=1,UNCERTAINTY_MEASURE_WITH_UNIT=1,GEOMETRIC_REPRESENTATION_CONTEXT=1,GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT=1,GLOBAL_UNIT_ASSIGNED_CONTEXT=1,REPRESENTATION_CONTEXT=1,CARTESIAN_POINT=118,DIRECTION=73,AXIS2_PLACEMENT_3D=8,SHAPE_REPRESENTATION=1,SHAPE_DEFINITION_REPRESENTATION=1,VERTEX_POINT=53,VECTOR=57,LINE=57,EDGE_CURVE=57,ORIENTED_EDGE=69,EDGE_LOOP=8,FACE_OUTER_BOUND=7,FACE_BOUND=1,PLANE=7,ADVANCED_FACE=7,OPEN_SHELL=1,CLOSED_SHELL=1,MANIFOLD_SOLID_BREP=1,ADVANCED_BREP_SHAPE_REPRESENTATION=1,SHAPE_REPRESENTATION_RELATIONSHIP=2,SHELL_BASED_SURFACE_MODEL=1,MANIFOLD_SURFACE_SHAPE_REPRESENTATION=1",
+        "boxcut.dxfcheck 19 161 13 PLANE-1=2,PLANE-2=1,PLANE-3=1,PLANE-4=1,PLANE-5=1,PLANE-6=1,BOX-1=6,SECTION-1-CLOUD=1,SECTION-1-MODEL=1,SECTION-2-CLOUD=2,SECTION-2-MODEL=2",
+        "boxcut.section-1-up_0.2.dxf 2104 14362101400346102546",
+        "boxcut.section-2-n_0_0_1_0.9.dxf 4348 16710681062643159560",
+    ]
+}
+
+priv fn cylinder_expected() -> Vec<str> {
+    [
+        "cylinder.points 380762 10928099962481908072",
+        "cylinder.json 15754 11105490623870170666",
+        "cylinder.model 15754 11105490623870170666",
+        "cylinder.step 14244 5322113915192543029",
+        "cylinder.dxf 30608 11969578096957559906",
+        "cylinder.ply 2064518 8877514425120969297",
+        "cylinder.check 297 1 1 APPLICATION_CONTEXT=1,APPLICATION_PROTOCOL_DEFINITION=1,PRODUCT_CONTEXT=1,PRODUCT=1,PRODUCT_RELATED_PRODUCT_CATEGORY=1,PRODUCT_DEFINITION_FORMATION=1,PRODUCT_DEFINITION_CONTEXT=1,PRODUCT_DEFINITION=1,PRODUCT_DEFINITION_SHAPE=1,LENGTH_UNIT=1,NAMED_UNIT=3,SI_UNIT=3,PLANE_ANGLE_UNIT=1,SOLID_ANGLE_UNIT=1,UNCERTAINTY_MEASURE_WITH_UNIT=1,GEOMETRIC_REPRESENTATION_CONTEXT=1,GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT=1,GLOBAL_UNIT_ASSIGNED_CONTEXT=1,REPRESENTATION_CONTEXT=1,CARTESIAN_POINT=62,DIRECTION=41,AXIS2_PLACEMENT_3D=7,SHAPE_REPRESENTATION=1,SHAPE_DEFINITION_REPRESENTATION=1,VERTEX_POINT=28,VECTOR=27,LINE=27,EDGE_CURVE=29,ORIENTED_EDGE=32,EDGE_LOOP=5,FACE_OUTER_BOUND=4,FACE_BOUND=1,PLANE=3,ADVANCED_FACE=4,OPEN_SHELL=1,CIRCLE=2,CYLINDRICAL_SURFACE=1,CLOSED_SHELL=1,MANIFOLD_SOLID_BREP=1,ADVANCED_BREP_SHAPE_REPRESENTATION=1,SHAPE_REPRESENTATION_RELATIONSHIP=2,SHELL_BASED_SURFACE_MODEL=1,MANIFOLD_SURFACE_SHAPE_REPRESENTATION=1",
+        "cylinder.dxfcheck 7 349 6 PLANE-1=2,CYLINDER-1=3,SECTION-1-CLOUD=1,SECTION-1-MODEL=1",
+        "cylinder.section-1-up_0.75.dxf 12678 14181238552506026240",
+    ]
+}
+
+priv fn sphere_expected() -> Vec<str> {
+    [
+        "sphere.points 399506 5188646145140198525",
+        "sphere.json 5099 17275055190288900757",
+        "sphere.model 5099 17275055190288900757",
+        "sphere.step 21099 12246236008789886773",
+        "sphere.dxf 22039 16152738083856047792",
+        "sphere.ply 2178647 4812774793399474875",
+        "sphere.check 446 1 1 APPLICATION_CONTEXT=1,APPLICATION_PROTOCOL_DEFINITION=1,PRODUCT_CONTEXT=1,PRODUCT=1,PRODUCT_RELATED_PRODUCT_CATEGORY=1,PRODUCT_DEFINITION_FORMATION=1,PRODUCT_DEFINITION_CONTEXT=1,PRODUCT_DEFINITION=1,PRODUCT_DEFINITION_SHAPE=1,LENGTH_UNIT=1,NAMED_UNIT=3,SI_UNIT=3,PLANE_ANGLE_UNIT=1,SOLID_ANGLE_UNIT=1,UNCERTAINTY_MEASURE_WITH_UNIT=1,GEOMETRIC_REPRESENTATION_CONTEXT=1,GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT=1,GLOBAL_UNIT_ASSIGNED_CONTEXT=1,REPRESENTATION_CONTEXT=1,CARTESIAN_POINT=104,DIRECTION=56,AXIS2_PLACEMENT_3D=3,SHAPE_REPRESENTATION=1,SHAPE_DEFINITION_REPRESENTATION=1,VERTEX_POINT=51,VECTOR=50,LINE=50,EDGE_CURVE=50,ORIENTED_EDGE=50,EDGE_LOOP=1,FACE_OUTER_BOUND=1,PLANE=1,ADVANCED_FACE=2,OPEN_SHELL=1,VERTEX_LOOP=1,FACE_BOUND=1,SPHERICAL_SURFACE=1,CLOSED_SHELL=1,MANIFOLD_SOLID_BREP=1,ADVANCED_BREP_SHAPE_REPRESENTATION=1,SHAPE_REPRESENTATION_RELATIONSHIP=2,SHELL_BASED_SURFACE_MODEL=1,MANIFOLD_SURFACE_SHAPE_REPRESENTATION=1",
+        "sphere.dxfcheck 4 266 4 PLANE-1=1,SPHERE-1=3",
+    ]
+}
+
+priv fn clutter_expected() -> Vec<str> {
+    [
+        "clutter.points 210000 4571273834044048006",
+        "clutter.json 7408 12673738092928564588",
+        "clutter.model 7408 12673738092928564588",
+        "clutter.step 1433 10163592019220683584",
+        "clutter.dxf 392 16313998297580191998",
+        "clutter.ply 2862369 849294157777495322",
+        "clutter.check 20 0 0 APPLICATION_CONTEXT=1,APPLICATION_PROTOCOL_DEFINITION=1,PRODUCT_CONTEXT=1,PRODUCT=1,PRODUCT_RELATED_PRODUCT_CATEGORY=1,PRODUCT_DEFINITION_FORMATION=1,PRODUCT_DEFINITION_CONTEXT=1,PRODUCT_DEFINITION=1,PRODUCT_DEFINITION_SHAPE=1,LENGTH_UNIT=1,NAMED_UNIT=3,SI_UNIT=3,PLANE_ANGLE_UNIT=1,SOLID_ANGLE_UNIT=1,UNCERTAINTY_MEASURE_WITH_UNIT=1,GEOMETRIC_REPRESENTATION_CONTEXT=1,GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT=1,GLOBAL_UNIT_ASSIGNED_CONTEXT=1,REPRESENTATION_CONTEXT=1,CARTESIAN_POINT=1,DIRECTION=2,AXIS2_PLACEMENT_3D=1,SHAPE_REPRESENTATION=1,SHAPE_DEFINITION_REPRESENTATION=1",
+        "clutter.dxfcheck 0 0 0 ",
+    ]
+}
+
+struct Scene {
+    points: Vec<sight.auto_types.DensePoint>,
+    rng: sight.geom.Rng,
+    rot: [f64; 9],
+    shift: [f64; 3],
+}
+
+fn Scene.new(seed: u64) -> Scene {
+    Scene {
+        points: [],
+        rng: sight.geom.Rng.new(seed),
+        rot: sight.geom.rodrigues([0.3, -0.2, 0.5]),
+        shift: [2.0, -1.0, 0.5],
+    }
+}
+
+fn Scene.place(s: Scene, p: [f64; 3]) -> [f64; 3] { sight.geom.add(sight.geom.mv3(s.rot, p), s.shift, 1.0) }
+
+fn Scene.turn(s: Scene, d: [f64; 3]) -> [f64; 3] { sight.geom.mv3(s.rot, d) }
+
+fn Scene.push(mut s: Scene, p: [f64; 3], n: [f64; 3]) {
+    let jitter = NOISE * s.rng.gauss()
+    let moved = sight.geom.add(p, n, jitter)
+    let at = s.place(moved)
+    let facing = s.turn(n)
+    s.points.push(sight.auto_types.DensePoint {
+        xyz: [at[0].to_f32(), at[1].to_f32(), at[2].to_f32()],
+        normal: [facing[0].to_f32(), facing[1].to_f32(), facing[2].to_f32()],
+        rgb: [180, 170, 160],
+        sigma_m: 0.0,
+    })
+}
+
+fn Scene.patch(mut s: Scene, origin: [f64; 3], a: [f64; 3], b: [f64; 3], step: f64, skip: fn([f64; 3]) -> bool) {
+    let n = sight.geom.unit(sight.geom.cross(a, b))
+    let na = (sight.geom.norm(a) / step).to_u64()
+    let nb = (sight.geom.norm(b) / step).to_u64()
+    for i in 0..na {
+        for j in 0..nb {
+            let u = (i.to_f64() + s.rng.next_f64()) / na.to_f64()
+            let v = (j.to_f64() + s.rng.next_f64()) / nb.to_f64()
+            let p = sight.geom.add(sight.geom.add(origin, a, u), b, v)
+            if !skip(p) { s.push(p, n) }
+        }
+    }
+}
+
+fn Scene.outliers(mut s: Scene, count: u64, lo: [f64; 3], hi: [f64; 3]) {
+    for _ in 0..count {
+        let x = s.rng.range(lo[0], hi[0])
+        let y = s.rng.range(lo[1], hi[1])
+        let z = s.rng.range(lo[2], hi[2])
+        let n = random_direction(mut s.rng)
+        s.push([x, y, z], n)
+    }
+}
+
+priv fn random_direction(mut rng: sight.geom.Rng) -> [f64; 3] {
+    let x = rng.gauss()
+    let y = rng.gauss()
+    let z = rng.gauss()
+    sight.geom.unit([x, y, z])
+}
+
+priv fn box_scene() -> Scene {
+    let s = Scene.new(11)
+    let (l, w, h) = (1.0f64, 0.6f64, 0.4f64)
+    s.patch([-1.5, -1.7, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], 0.008, |p| p[0] > 0.0 && p[0] < 1.0 && p[1] > 0.0 && p[1] < 0.6)
+    s.patch([0.0, 0.0, h], [l, 0.0, 0.0], [0.0, w, 0.0], 0.006, |_p| false)
+    s.patch([0.0, 0.0, 0.0], [l, 0.0, 0.0], [0.0, 0.0, h], 0.006, |_p| false)
+    s.patch([0.0, w, 0.0], [0.0, 0.0, h], [l, 0.0, 0.0], 0.006, |_p| false)
+    s.patch([0.0, 0.0, 0.0], [0.0, 0.0, h], [0.0, w, 0.0], 0.006, |_p| false)
+    s.patch([l, 0.0, 0.0], [0.0, w, 0.0], [0.0, 0.0, h], 0.006, |_p| false)
+    let n = s.points.len() / 30
+    s.outliers(n, [-1.5, -1.7, -0.3], [2.5, 2.3, 1.2])
+    s
+}
+
+priv fn cylinder_scene() -> Scene {
+    let s = Scene.new(5)
+    let (r, h) = (0.5f64, 1.5f64)
+    s.patch([-2.0, -2.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], 0.008, |p| std.f64.hypot(p[0], p[1]) < 0.5)
+    let rings = (h / 0.006).to_u64()
+    let around = (std.f64.TAU * r / 0.006).to_u64()
+    for i in 0..rings {
+        for j in 0..around {
+            let a = (j.to_f64() + s.rng.next_f64()) / around.to_f64() * std.f64.TAU
+            let z = (i.to_f64() + s.rng.next_f64()) / rings.to_f64() * h
+            s.push([r * a.cos(), r * a.sin(), z], [a.cos(), a.sin(), 0.0])
+        }
+    }
+    let n = s.points.len() / 30
+    s.outliers(n, [-2.0, -2.0, -0.3], [2.0, 2.0, 2.0])
+    s
+}
+
+priv fn sphere_scene() -> Scene {
+    let s = Scene.new(23)
+    let r = 0.7
+    s.patch([-2.0, -2.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], 0.008, |_p| false)
+    let count = (4.0 * std.f64.PI * r * r / (0.006 * 0.006)).to_u64()
+    for _ in 0..count {
+        let n = random_direction(mut s.rng)
+        if n[2] > -0.6 { s.push(sight.geom.add([0.2, -0.1, 1.0], n, r), n) }
+    }
+    let n = s.points.len() / 30
+    s.outliers(n, [-2.0, -2.0, -0.3], [2.0, 2.0, 2.0])
+    s
+}
+
+priv fn clutter_scene() -> Scene {
+    let s = Scene.new(3)
+    s.outliers(150000, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])
+    for _ in 0..60000u64 {
+        let n = random_direction(mut s.rng)
+        let r = 0.5 * (1.0 + 0.15 * (7.0 * n[0]).sin() * (5.0 * n[1]).cos() + 0.1 * (9.0 * n[2]).sin())
+        s.push(sight.geom.add([3.0, 0.0, 0.0], n, r), n)
+    }
+    s
+}
+
+priv fn test_fnv(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in b { h = (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+priv fn size_and_hash(text: str) -> str { "${text.len()} ${test_fnv(std.bytes.of_str(text))}" }
+
+/// A STEP file without the header line that carries the wall clock.
+priv fn untimed(step: str) -> str {
+    let out: str = ""
+    for line in std.text.lines(step) {
+        if !line.starts_with("FILE_NAME") {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn keep(mut seen: Vec<str>, key: str, text: str) -> () needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.write("$TEST_DIR/$key", std.bytes.of_str(text))? } catch { _ => fail sight.invalid("write $key") }
+    seen.push("$key ${size_and_hash(text)}")
+}
+
+priv fn without_timings(value: sight.json.Value) -> str fails { sight.Error } {
+    let kept = sight.json.Map.new()
+    if value is .Object(m) {
+        for i in 0..m.len() {
+            let key = m.key_at(i).to_owned()
+            if key != "timings" { kept.set(key, m.value_at(i).to_owned()) }
+        }
+    }
+    let out: sight.json.Value = .Object(move kept)
+    out.compact()?
+}
+
+priv fn counts_text(counts: sight.json.Map) -> str {
+    let parts: Vec<str> = []
+    for i in 0..counts.len() {
+        let key = counts.key_at(i).to_owned()
+        let value = counts.value_at(i).as_u64() ?? 0
+        parts.push("$key=$value")
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn layers_text(layers: std.OrderedMap<str, u64>) -> str {
+    let parts: Vec<str> = []
+    layers.for_each(|k, v| { parts.push("$k=$v") })
+    std.text.join(parts, ",")
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { sight.Error } {
+    sight.cli.read_utf8(path)?
+}
+
+priv fn fit_scene(s: Scene, sections: [str]) -> CadFit needs { std.sys.Clock, sight.Par } fails { sight.Error } {
+    let opts = CadOptions.new()
+    opts.sections = sections.to_vec()
+    opts.units = "m"
+    opts.frame_kind = "local"
+    fit_cloud(s.points, opts)?
+}
+
+/// Fits, exports and describes a scene the way the oracle does.
+priv fn describe(name: str, s: Scene, mut fit: CadFit) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { sight.Error } {
+    let seen: Vec<str> = []
+    let bits = std.bytes.Bytes.new()
+    for p in s.points {
+        for v in p.xyz { bits.push_u32_le(v.to_bits()) }
+        for v in p.normal { bits.push_u32_le(v.to_bits()) }
+    }
+    seen.push("$name.points ${s.points.len()} ${test_fnv(bits.view_of())}")
+    let dir = "$TEST_DIR/$name"
+    export(mut fit, dir, ExportOptions { step: true, dxf: true, ply: true })?
+    keep(mut seen, "$name.model", without_timings(to_json(fit.model))?)?
+    let step = sight.cad.step.write_step(fit.model, name)
+    keep(mut seen, "$name.step", untimed(step))?
+    let dxf = sight.cad.dxf.write_dxf(dxf_lines(fit.model))
+    keep(mut seen, "$name.dxf", dxf)?
+    let ply = try { std.sys.Fs.read("$dir/cad-segments.ply")? } catch { _ => fail sight.invalid("no ply") }
+    seen.push("$name.ply ${ply.len()} ${test_fnv(ply.view_of())}")
+    let c = sight.cad.step.check_step(step)?
+    seen.push("$name.check ${c.entities} ${c.solids} ${c.open_shells} ${counts_text(c.counts)}")
+    let d = sight.cad.dxf.check_dxf(dxf)?
+    seen.push("$name.dxfcheck ${d.polylines} ${d.vertices} ${d.closed} ${layers_text(d.layers)}")
+    let written = sight.json.parse(read_text("$dir/cad.json")?)?
+    if written.pointer("/exports/sectionDxf") is .Some(list) && list.as_array() is .Some(items) {
+        for i in 0..items.len() {
+            let entry = items[i].clone()
+            if entry.get("path") is .Some(p) && p.as_str() is .Some(path) {
+                let file = path.to_owned()
+                keep(mut seen, "$name.$file", read_text("$dir/$file")?)?
+            }
+        }
+    }
+    keep(mut seen, "$name.json", without_timings(written)?)?
+    seen
+}
+
+priv fn same_lines(seen: [str], want: [str]) -> bool needs { std.sys.Stdio } {
+    let ok = seen.len() == want.len()
+    for w in want {
+        let found = false
+        for s in seen { if s == w { found = true } }
+        if !found {
+            ok = false
+            std.sys.Stdio.eprintln("missing: $w")
+        }
+    }
+    if !ok { for s in seen { std.sys.Stdio.eprintln("got: $s") } }
+    ok
+}
+
+priv fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    std.f64.min(sight.geom.dot(a, b).abs(), 1.0).acos() * sight.geom.RAD
+}
+
+priv fn within_sigma(got: f64, want: f64, sigma: f64, k: f64) -> bool {
+    sigma > 0.0 && sigma.is_finite() && (got - want).abs() <= k * sigma
+}
+
+priv fn prepare() -> () needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(TEST_DIR)? } catch { _ => fail sight.invalid("no scratch directory") }
+}
+
+test "a box on the ground is recovered within its sigmas and written as Rust writes it" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        prepare()?
+        let scene = box_scene()
+        let f = fit_scene(scene, [])?
+        let boxes: u64 = 0
+        let grounds: u64 = 0
+        for k in 0..f.model.primitives.len() {
+            if f.model.primitives[k] is .Box(held) {
+                boxes += 1
+                let b = held.view()
+                let wanted: [f64; 3] = [1.0, 0.6, 0.4]
+                for m in 0..3u64 {
+                    assert within_sigma(b.size[m], wanted[m], b.sigma.size[m], 4.0)
+                    assert b.sigma.size[m] < 0.01
+                }
+                let centre = scene.place([0.5, 0.3, 0.2])
+                assert sight.geom.norm(sight.geom.sub(b.center, centre)) <= 4.0 * b.sigma.center + 1e-4
+                assert angle_between(b.axes[2], scene.turn([0.0, 0.0, 1.0])) < 0.5
+                assert angle_between(b.axes[0], scene.turn([1.0, 0.0, 0.0])) < 0.5
+                assert b.squareness_deg < 0.5 && b.rms < 2.0 * NOISE
+                assert b.faces.len() == 5
+                assert b.bounds[2][0].starts_with("support:")
+            }
+            if f.model.primitives[k] is .Plane(held) && grounds == 0 && held.view().part_of.is_none() {
+                grounds += 1
+                let g = held.view()
+                assert g.outline.holes.len() == 1
+                assert (g.area - (16.0 - 0.6)).abs() < 0.3
+                let origin = scene.place([0.0, 0.0, 0.0])
+                assert within_sigma(g.offset, sight.geom.dot(g.normal, origin), g.sigma.offset, 4.0)
+                assert angle_between(g.normal, scene.turn([0.0, 0.0, 1.0])) <= 4.0 * g.sigma.normal_deg
+            }
+        }
+        assert boxes == 1 && grounds == 1
+        for kind in ["boxLength", "boxWidth", "boxHeight"] {
+            let found = false
+            for k in 0..f.model.dimensions.len() { if f.model.dimensions[k].kind == kind { found = true } }
+            assert found
+        }
+        for kind in ["perpendicular", "parallel"] {
+            let found = false
+            for k in 0..f.model.relationships.len() { if f.model.relationships[k].kind == kind { found = true } }
+            assert found
+        }
+        let check = sight.cad.step.check_step(sight.cad.step.write_step(f.model, "box"))?
+        assert check.solids == 1 && check.open_shells == 1 && check.faces == 7
+        assert check.count("CLOSED_SHELL") == 1 && check.count("ADVANCED_FACE") == 7 && check.count("FACE_BOUND") == 1
+        let seen = describe("box", scene, mut f)?
+        assert same_lines(seen, box_expected())
+    }
+}
+
+test "a cylinder on a plane is recovered within its sigmas and sectioned" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        prepare()?
+        let scene = cylinder_scene()
+        let f = fit_scene(scene, ["up=0.75"])?
+        let cylinders: u64 = 0
+        for k in 0..f.model.primitives.len() {
+            let .Cylinder(held) = f.model.primitives[k] else { continue }
+            cylinders += 1
+            let c = held.view()
+            assert within_sigma(c.radius, 0.5, c.sigma.radius, 4.0)
+            assert c.sigma.radius < 0.002
+            assert within_sigma(c.height, 1.5, c.sigma.height, 4.0)
+            let axis = scene.turn([0.0, 0.0, 1.0])
+            assert angle_between(c.axis, axis) <= 4.0 * c.sigma.axis_deg
+            let centre = scene.place([0.0, 0.0, 0.75])
+            let d = sight.geom.sub(c.center, centre)
+            let along = sight.geom.dot(d, axis)
+            assert sight.geom.norm(sight.geom.add(d, axis, -along)) <= 4.0 * c.sigma.position
+            assert c.solid && c.arc_deg >= 350.0 && c.rms < 2.0 * NOISE
+            let perpendicular = false
+            for r in 0..f.model.relationships.len() {
+                if f.model.relationships[r].kind == "perpendicular" && f.model.relationships[r].b == c.id { perpendicular = true }
+            }
+            assert perpendicular
+            let diameters: u64 = 0
+            for j in 0..f.model.dimensions.len() {
+                if f.model.dimensions[j].kind != "cylinderDiameter" { continue }
+                diameters += 1
+                assert within_sigma(f.model.dimensions[j].value, 1.0, f.model.dimensions[j].sigma, 4.0)
+            }
+            assert diameters > 0
+            let models: u64 = 0
+            let closed_clouds: u64 = 0
+            for j in 0..f.model.sections[0].polylines.len() {
+                let line_source = f.model.sections[0].polylines[j].source.clone()
+                let closed = f.model.sections[0].polylines[j].closed
+                let of_cylinder = f.model.sections[0].polylines[j].primitive == .Some(c.id.clone())
+                if line_source == "model" && of_cylinder {
+                    models += 1
+                    assert closed
+                    for p in f.model.sections[0].polylines[j].points {
+                        assert (sight.geom.norm(sight.geom.sub(p, centre)) - 0.5).abs() < 0.005
+                    }
+                }
+                if line_source == "cloud" && closed {
+                    closed_clouds += 1
+                    for p in f.model.sections[0].polylines[j].points {
+                        assert (sight.geom.norm(sight.geom.sub(p, centre)) - 0.5).abs() < 0.02
+                    }
+                }
+            }
+            assert models == 1 && closed_clouds == 1
+        }
+        assert cylinders == 1
+        let check = sight.cad.step.check_step(sight.cad.step.write_step(f.model, "cylinder"))?
+        assert check.solids == 1 && check.open_shells == 1
+        assert check.count("CYLINDRICAL_SURFACE") == 1 && check.count("CIRCLE") == 2
+        let flat = sight.cad.dxf.write_dxf(section_dxf_lines(f.model.sections[0]))
+        assert sight.cad.dxf.check_dxf(flat)?.polylines == f.model.sections[0].polylines.len()
+        let seen = describe("cylinder", scene, mut f)?
+        assert same_lines(seen, cylinder_expected())
+    }
+}
+
+test "a sphere is recovered within its sigmas" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        prepare()?
+        let scene = sphere_scene()
+        let f = fit_scene(scene, [])?
+        let spheres: u64 = 0
+        for k in 0..f.model.primitives.len() {
+            if f.model.primitives[k] is .Cylinder(_) || f.model.primitives[k] is .Box(_) { assert false }
+            let .Sphere(held) = f.model.primitives[k] else { continue }
+            spheres += 1
+            let ball = held.view()
+            assert within_sigma(ball.radius, 0.7, ball.sigma.radius, 4.0)
+            assert ball.sigma.radius < 0.002
+            let centre = scene.place([0.2, -0.1, 1.0])
+            assert sight.geom.norm(sight.geom.sub(ball.center, centre)) <= 4.0 * ball.sigma.center
+            assert ball.coverage > 0.6 && ball.rms < 2.0 * NOISE
+        }
+        assert spheres == 1
+        let check = sight.cad.step.check_step(sight.cad.step.write_step(f.model, "sphere"))?
+        assert check.solids == 1 && check.count("SPHERICAL_SURFACE") == 1 && check.count("VERTEX_LOOP") == 1
+        let seen = describe("sphere", scene, mut f)?
+        assert same_lines(seen, sphere_expected())
+    }
+}
+
+test "clutter is rejected, not fitted" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        prepare()?
+        let scene = clutter_scene()
+        let f = fit_scene(scene, [])?
+        assert f.model.primitives.len() == 0
+        assert f.model.unassigned_fraction > 0.999
+        let _empty = sight.cad.step.check_step(sight.cad.step.write_step(f.model, "empty"))?
+        let _flat = sight.cad.dxf.check_dxf(sight.cad.dxf.write_dxf(dxf_lines(f.model)))?
+        let seen = describe("clutter", scene, mut f)?
+        assert same_lines(seen, clutter_expected())
+    }
+}
+
+priv fn first_replaced(s: str, from: str, to: str) -> str {
+    let out: str = ""
+    let found = (try std.text.find(s, from)).ok()
+    let .Some(at) = found else { return s.clone() }
+    out.push(s[0..at].clone())
+    out.push(to)
+    out.push(s[at + from.len()..s.len()].clone())
+    out
+}
+
+priv fn refusal(text: str) -> str {
+    try {
+        let _checked = sight.cad.step.check_step(text)?
+        "accepted"
+    } catch { e => e.message() }
+}
+
+test "exported files are well formed and damage to them is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        prepare()?
+        let scene = box_scene()
+        let f = fit_scene(scene, ["up=0.2", "n=0,0,1,0.9"])?
+        let seen = describe("boxcut", scene, mut f)?
+        assert same_lines(seen, boxcut_expected())
+
+        let step = read_text("$TEST_DIR/boxcut/cad.step")?
+        let check = sight.cad.step.check_step(step)?
+        assert check.solids == 1
+        let past = check.entities + 50
+        assert refusal(first_replaced(step, "#1)", "#$past)")).contains("not defined")
+        let edge_loop: str = ""
+        for line in std.text.lines(step) {
+            if line.contains("EDGE_LOOP") {
+                edge_loop = line.clone()
+                break
+            }
+        }
+        let after = std.text.split(edge_loop, "',(")
+        let members = std.text.split(after[1], ",")
+        let first = members[0].clone()
+        let broken = first_replaced(edge_loop, first, "#1")
+        assert refusal(std.text.replace(step, edge_loop, broken)) != "accepted"
+        let dropped = first_replaced(edge_loop, "$first,", "")
+        assert refusal(std.text.replace(step, edge_loop, dropped)).contains("not closed")
+        assert refusal(std.text.replace(step, "ENDSEC;\nEND-ISO-10303-21;", "END-ISO-10303-21;")) != "accepted"
+
+        let dxf = read_text("$TEST_DIR/boxcut/cad.dxf")?
+        let flat = sight.cad.dxf.check_dxf(dxf)?
+        assert flat.polylines >= 8 && flat.layers.contains("BOX-1") && flat.layers.contains("SECTION-1-MODEL")
+        let damaged = try { let _d = sight.cad.dxf.check_dxf(first_replaced(dxf, "SEQEND", "VERTEX"))?; false } catch { _ => true }
+        assert damaged
+        let cut_short = try { let _d = sight.cad.dxf.check_dxf(dxf[0..dxf.len() - 8])?; false } catch { _ => true }
+        assert cut_short
+    }
+}
+
+test "an edge fit box is written as the Rust release writes it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let .Some(bored) = edge_box_text(.Some(0.032)) else { assert false; return }
+        assert size_and_hash(untimed(bored)) == BORED_STEP
+        let .Some(solid) = edge_box_text(.None) else { assert false; return }
+        assert size_and_hash(untimed(solid)) == SOLID_STEP
+    }
+}
+
+priv fn edge_box_text(bore: Option<f64>) -> Option<str> needs { std.sys.Clock } {
+    let part = BoxPrim {
+        id: "edge-fit",
+        inliers: 360,
+        source_points: 0,
+        rms: 0.0,
+        color: [160, 160, 160],
+        center: [0.001, -0.002, 0.0005],
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        size: [0.24, 0.18, 0.08],
+        faces: [],
+        bounds: [["", ""], ["", ""], ["", ""]],
+        squareness_deg: 0.0,
+        sigma: BoxSigma { size: [0.0005, 0.0006, 0.0015], center: 0.0004, axes_deg: 0.0 },
+    }
+    .Some(sight.cad.step.write_edge_box(move part, bore))
+}
+
+test "model numbers round as Rust rounds them and counts parse as Rust parses them" {
+    assert nine_digits(0.0001220703125) == 1.22070312e-4
+    assert nine_digits(0.000244140625) == 2.44140625e-4
+    assert nine_digits(1.000000005) == 1.0
+    assert nine_digits(123456.7890625) == 123456.789
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    flags.insert("out", .Some("o"))
+    flags.insert("max-points", .Some("+5"))
+    let args = parse_args(["cad", "cloud.ply"], flags, ["--section", "up=1", "--section=x=2"])?
+    assert args.max_points == .Some(5)
+    assert args.sections.len() == 2 && args.sections[0] == "up=1" && args.sections[1] == "x=2"
+}

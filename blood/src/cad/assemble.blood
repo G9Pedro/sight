@@ -1,0 +1,436 @@
+/// Convert fitted supports into oriented primitives and assemble their relationships.
+namespace sight.cad
+
+const SOLID_ARC_DEG: f64 = 270.0
+
+pub const SCHEMA: str = "sight.cad/1"
+pub const ANGLE_TOLERANCE_DEG: f64 = 3.0
+
+pub struct CadOptions {
+    pub tolerance: Option<f64>
+    pub min_inliers: Option<u64>
+    pub voxel: Option<f64>
+    pub max_points: u64
+    pub sections: Vec<str>
+    pub seed: u64
+    pub units: str
+    pub frame_kind: str
+    pub source_path: str
+}
+
+pub fn CadOptions.new() -> CadOptions {
+    CadOptions {
+        tolerance: .None,
+        min_inliers: .None,
+        voxel: .None,
+        max_points: 300000,
+        sections: [],
+        seed: 7,
+        units: "arbitrary",
+        frame_kind: "unknown",
+        source_path: "",
+    }
+}
+
+pub struct CadFit {
+    pub model: CadModel
+    pub segments: Vec<sight.auto_types.DensePoint>
+}
+
+/// A plane primitive with the positions of the voxels that fitted it.
+pub struct Traced {
+    pub plane: PlanePrim
+    pub points: Vec<[f64; 3]>
+}
+
+@inline
+priv fn negated(v: [f64; 3]) -> [f64; 3] { [-v[0], -v[1], -v[2]] }
+
+priv fn channel(v: f64) -> u8 { std.f64.clamp(v.round(), 0.0, 255.0).to_u8() }
+
+/// The point-weighted colour of a support and the number of source points behind it.
+priv fn tally(w: Work, idx: [u64]) -> ([u8; 3], u64) {
+    let sum: [f64; 3] = [0.0; 3]
+    let total: f64 = 0.0
+    for i in idx {
+        let c = w.count[i].to_f64()
+        for k in 0..3u64 { sum[k] += c * w.rgb[i][k].to_f64() }
+        total += c
+    }
+    let t = std.f64.max(total, 1.0)
+    ([channel(sum[0] / t), channel(sum[1] / t), channel(sum[2] / t)], total.to_u64())
+}
+
+pub fn build_plane(w: Work, f: Found) -> Traced fails { sight.Error } {
+    let none: Vec<u64> = []
+    plane_with_boundary(w, f, none)?
+}
+
+priv fn flatten_onto(p: [f64; 3], point: [f64; 3], u: [f64; 3], v: [f64; 3]) -> [f64; 2] {
+    let d = sight.geom.sub(p, point)
+    [sight.geom.dot(d, u), sight.geom.dot(d, v)]
+}
+
+priv fn lift_loop(ring: [[f64; 2]], point: [f64; 3], u: [f64; 3], v: [f64; 3]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(ring.len())
+    for q in ring { out.push(sight.geom.add(sight.geom.add(point, u, q[0]), v, q[1])) }
+    out
+}
+
+pub fn plane_with_boundary(w: Work, f: Found, boundary: [u64]) -> Traced fails { sight.Error } {
+    let n: [f64; 3] = [0.0; 3]
+    match f.fit.shape {
+        .Plane { n: found_normal, .. } => n = found_normal,
+        _ => fail sight.invalid("not a plane"),
+    }
+    let facing: f64 = -0.0
+    for i in f.idx { facing += sight.geom.dot(w.n[i], n) }
+    let normal = if w.oriented && facing < 0.0 { negated(n) } else { n }
+    let u = sight.geom.unit(sight.geom.add(f.fit.axes[0], normal, -sight.geom.dot(f.fit.axes[0], normal)))
+    let v = sight.geom.cross(normal, u)
+    let point = f.fit.center
+    let points = positions(w, f.idx)
+    let flat: Vec<[f64; 2]> = Vec.with_capacity(points.len() + boundary.len())
+    for p in points { flat.push(flatten_onto(p, point, u, v)) }
+    for i in boundary { flat.push(flatten_onto(w.p[i], point, u, v)) }
+    let traced = sight.cad.outline.trace(flat, 2.0 * w.cell)
+    if traced.is_none() { fail sight.invalid("inliers do not form a region with a clean boundary") }
+    let .Some(o) = move traced else { fail sight.invalid("inliers do not form a region with a clean boundary") }
+    if boundary.len() != 0 { sight.cad.outline.stabilize(mut o) }
+    let lo: [f64; 2] = [std.f64.INFINITY; 2]
+    let hi: [f64; 2] = [-std.f64.INFINITY; 2]
+    for p in o.outer {
+        for k in 0..2u64 {
+            lo[k] = std.f64.min(lo[k], p[k])
+            hi[k] = std.f64.max(hi[k], p[k])
+        }
+    }
+    let a = hi[0] - lo[0]
+    let b = hi[1] - lo[1]
+    let holes3: Vec<Vec<[f64; 3]>> = []
+    for k in 0..o.holes.len() { holes3.push(lift_loop(o.holes[k], point, u, v)) }
+    let outline3d = PlaneOutline3 { outer: lift_loop(o.outer, point, u, v), holes: move holes3 }
+    let tallied = tally(w, f.idx)
+    let boundary_points: Option<u64> = .None
+    if boundary.len() != 0 { boundary_points = .Some(boundary.len()) }
+    let part_of: Option<str> = .None
+    let prim = PlanePrim {
+        id: "",
+        inliers: f.idx.len(),
+        source_points: tallied.1,
+        boundary_points: boundary_points,
+        rms: f.fit.rms,
+        residual_correlation: f.correlation,
+        contrast: f.contrast,
+        normal_spread_deg: f.normal_spread,
+        color: tallied.0,
+        point: point,
+        normal: normal,
+        offset: sight.geom.dot(normal, point),
+        u: u,
+        v: v,
+        sigma: PlaneSigma {
+            offset: f.fit.sigma_size * f.inflation,
+            normal_deg: (f.fit.sigma_angle * f.inflation) * sight.geom.RAD,
+            outline: o.cell / 2.0,
+        },
+        area: o.area,
+        size: [std.f64.max(a, b), std.f64.min(a, b)],
+        outline: PlaneOutline { outer: o.outer.clone(), holes: o.holes.clone() },
+        outline3d: move outline3d,
+        part_of: move part_of,
+    }
+    Traced { plane: move prim, points: move points }
+}
+
+priv fn build_cylinder(w: Work, f: Found, up: [f64; 3]) -> Option<CylinderPrim> {
+    let c: [f64; 3] = [0.0; 3]
+    let a: [f64; 3] = [0.0; 3]
+    let r: f64 = 0.0
+    match f.fit.shape {
+        .Cylinder { c: centre, a: axis_found, r: radius } => {
+            c = centre
+            a = axis_found
+            r = radius
+        },
+        _ => return .None,
+    }
+    let axis = if sight.geom.dot(a, up) < 0.0 { negated(a) } else { a }
+    let lo: f64 = std.f64.INFINITY
+    let hi: f64 = -std.f64.INFINITY
+    for i in f.idx {
+        let s = sight.geom.dot(sight.geom.sub(w.p[i], c), axis)
+        lo = std.f64.min(lo, s)
+        hi = std.f64.max(hi, s)
+    }
+    let tallied = tally(w, f.idx)
+    .Some(CylinderPrim {
+        id: "",
+        inliers: f.idx.len(),
+        source_points: tallied.1,
+        rms: f.fit.rms,
+        residual_correlation: f.correlation,
+        contrast: f.contrast,
+        normal_spread_deg: f.normal_spread,
+        color: tallied.0,
+        center: sight.geom.add(c, axis, (lo + hi) / 2.0),
+        axis: axis,
+        base: sight.geom.add(c, axis, lo),
+        top: sight.geom.add(c, axis, hi),
+        radius: r,
+        height: hi - lo,
+        arc_deg: f.coverage,
+        solid: f.coverage >= SOLID_ARC_DEG,
+        sigma: CylinderSigma {
+            radius: f.fit.sigma_size * f.inflation,
+            axis_deg: (f.fit.sigma_angle * f.inflation) * sight.geom.RAD,
+            position: f.fit.sigma_position * f.inflation,
+            height: w.cell * 0.70710678118654752440,
+        },
+    })
+}
+
+priv fn build_sphere(w: Work, f: Found) -> Option<SpherePrim> {
+    let c: [f64; 3] = [0.0; 3]
+    let r: f64 = 0.0
+    match f.fit.shape {
+        .Sphere { c: centre, r: radius } => {
+            c = centre
+            r = radius
+        },
+        _ => return .None,
+    }
+    let tallied = tally(w, f.idx)
+    .Some(SpherePrim {
+        id: "",
+        inliers: f.idx.len(),
+        source_points: tallied.1,
+        rms: f.fit.rms,
+        residual_correlation: f.correlation,
+        contrast: f.contrast,
+        normal_spread_deg: f.normal_spread,
+        color: tallied.0,
+        center: c,
+        radius: r,
+        coverage: f.coverage,
+        sigma: SphereSigma {
+            center: f.fit.sigma_position * f.inflation,
+            radius: f.fit.sigma_size * f.inflation,
+        },
+    })
+}
+
+const PALETTE: [[u8; 3]; 10] = [
+    [230, 80, 60],
+    [60, 140, 230],
+    [70, 190, 90],
+    [240, 180, 40],
+    [160, 90, 220],
+    [40, 200, 200],
+    [240, 120, 180],
+    [150, 200, 50],
+    [250, 140, 60],
+    [110, 110, 240],
+]
+
+priv fn lap(mut timings: sight.json.Map, name: str, mut started: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    timings.put(name, (now - started).to_f64() / 1e9)
+    started = now
+}
+
+priv fn cos_of(degrees: f64) -> f64 { std.f64.cos(degrees * (std.f64.PI / 180.0)) }
+
+pub fn fit_cloud(points: [sight.auto_types.DensePoint], opts: CadOptions) -> CadFit needs { std.sys.Clock, sight.Par } fails { sight.Error } {
+    let timings = sight.json.Map.new()
+    let clock = std.sys.Clock.now()
+    if opts.tolerance is .Some(t) && (t <= 0.0 || !t.is_finite()) {
+        fail sight.invalid("--tolerance ${sight.fmt.display(t)} must be a positive length")
+    }
+    let w = build(points, opts.voxel, std.num.max(opts.max_points, 1000u64))?
+    lap(mut timings, "voxelSeconds", mut clock)
+    let tol = opts.tolerance ?? std.f64.clamp(3.0 * w.noise, 0.1 * w.cell, 1.5 * w.cell)
+    let min_inliers = std.num.max(opts.min_inliers ?? std.num.max(w.len() / 400, 50u64), 12u64)
+    let par = Params {
+        tol: tol,
+        min_inliers: min_inliers,
+        cos_strict: cos_of(25.0),
+        cos_loose: cos_of(40.0),
+        seed: opts.seed,
+    }
+    let (found, refused) = if opts.tolerance.is_none() { detect_automatic(w, par) } else { detect(w, par) }
+    let boundaries: Vec<Vec<u64>> = []
+    if opts.tolerance.is_none() { boundaries = footprints(w, par, mut found, mut refused) }
+    lap(mut timings, "detectSeconds", mut clock)
+
+    let rejected: Vec<RejectedFit> = []
+    for r in refused {
+        rejected.push(RejectedFit { kind: r.kind.clone(), reason: r.reason.clone(), inliers: r.inliers, rms: r.rms })
+    }
+    let traced: Vec<Traced> = []
+    let traced_at: Vec<u64> = []
+    let none: Vec<u64> = []
+    for at in 0..found.len() {
+        if found[at].fit.shape.kind() != 0 { continue }
+        try {
+            let made = if at < boundaries.len() {
+                plane_with_boundary(w, found[at], boundaries[at])?
+            } else {
+                plane_with_boundary(w, found[at], none)?
+            }
+            traced.push(move made)
+            traced_at.push(at)
+        } catch {
+            e => rejected.push(RejectedFit { kind: "plane", reason: e.message(), inliers: found[at].idx.len(), rms: found[at].fit.rms }),
+        }
+    }
+    // Largest planes first. Indices are sorted so the primitives move once.
+    let by_area: Vec<u64> = []
+    for i in 0..traced.len() { by_area.push(i) }
+    by_area.sort_by(|a, b| sight.linalg.total_order(traced[b].plane.area, traced[a].plane.area))
+    let owner: Vec<str> = []
+    for _ in 0..found.len() { owner.push("") }
+    let planes: Vec<PlanePrim> = []
+    let plane_points: Vec<Vec<[f64; 3]>> = []
+    for i in by_area {
+        let plane = traced[i].plane.clone()
+        plane.id = "plane-${planes.len() + 1}"
+        owner[traced_at[i]] = plane.id.clone()
+        planes.push(move plane)
+        plane_points.push(traced[i].points.clone())
+    }
+    let up: [f64; 3] = [0.0, 0.0, 1.0]
+    let up_source: str = "default +z: no plane was fitted"
+    let ground: Option<[f64; 3]> = .None
+    if planes.len() != 0 {
+        up = planes[0].normal
+        up_source = "normal of ${planes[0].id}"
+        ground = .Some(planes[0].point)
+    }
+
+    let cylinders: Vec<CylinderPrim> = []
+    let cylinder_order: Vec<(u64, u64)> = []
+    let raw_cylinders: Vec<CylinderPrim> = []
+    for at in 0..found.len() {
+        let made = build_cylinder(w, found[at], up)
+        let .Some(c) = move made else { continue }
+        cylinder_order.push((at, raw_cylinders.len()))
+        raw_cylinders.push(move c)
+    }
+    cylinder_order.sort_by(|a, b| {
+        let x = raw_cylinders[a.1].inliers
+        let y = raw_cylinders[b.1].inliers
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    })
+    for entry in cylinder_order {
+        let c = raw_cylinders[entry.1].clone()
+        c.id = "cylinder-${cylinders.len() + 1}"
+        owner[entry.0] = c.id.clone()
+        cylinders.push(move c)
+    }
+    let spheres: Vec<SpherePrim> = []
+    let sphere_order: Vec<(u64, u64)> = []
+    let raw_spheres: Vec<SpherePrim> = []
+    for at in 0..found.len() {
+        let made = build_sphere(w, found[at])
+        let .Some(s) = move made else { continue }
+        sphere_order.push((at, raw_spheres.len()))
+        raw_spheres.push(move s)
+    }
+    sphere_order.sort_by(|a, b| {
+        let x = raw_spheres[a.1].inliers
+        let y = raw_spheres[b.1].inliers
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    })
+    for entry in sphere_order {
+        let s = raw_spheres[entry.1].clone()
+        s.id = "sphere-${spheres.len() + 1}"
+        owner[entry.0] = s.id.clone()
+        spheres.push(move s)
+    }
+
+    let found_boxes = boxes(mut planes, plane_points, w.cell, w.oriented, up)
+    let related = relationships(planes, cylinders, spheres, ANGLE_TOLERANCE_DEG, tol)
+    let measured = dimensions(planes, cylinders, spheres, found_boxes, related)
+
+    let primitives: Vec<Primitive> = []
+    for p in planes { primitives.push(.Plane { p: Box.new(p.clone()) }) }
+    for c in cylinders { primitives.push(.Cylinder { p: Box.new(c.clone()) }) }
+    for s in spheres { primitives.push(.Sphere { p: Box.new(s.clone()) }) }
+    let order: Vec<str> = []
+    for k in 0..primitives.len() { order.push(primitives[k].id().clone()) }
+    for b in found_boxes { primitives.push(.Box { p: Box.new(b.clone()) }) }
+
+    let colour: Vec<[u8; 3]> = Vec.filled(w.len(), [96u8, 96, 96])
+    let assigned: u64 = 0
+    for at in 0..found.len() {
+        if owner[at].len() == 0 { continue }
+        let slot: u64 = 0
+        for k in 0..order.len() {
+            if order[k] == owner[at] {
+                slot = k
+                break
+            }
+        }
+        assigned += found[at].idx.len()
+        for i in found[at].idx { colour[i] = PALETTE[slot % PALETTE.len()] }
+    }
+    let segments: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(w.len())
+    for i in 0..w.len() {
+        segments.push(sight.auto_types.DensePoint {
+            xyz: [w.p[i][0].to_f32(), w.p[i][1].to_f32(), w.p[i][2].to_f32()],
+            normal: [w.n[i][0].to_f32(), w.n[i][1].to_f32(), w.n[i][2].to_f32()],
+            rgb: colour[i],
+            sigma_m: 0.0,
+        })
+    }
+    lap(mut timings, "modelSeconds", mut clock)
+
+    let sections: Vec<Section> = []
+    for i in 0..opts.sections.len() {
+        let base: Option<([f64; 3], [f64; 3])> = .None
+        if ground is .Some(g) { base = .Some((g, up)) }
+        let cut = sight.cad.parse_cut(opts.sections[i], base)?
+        sections.push(section(i, cut, points, primitives, w.cell, 0.75 * w.cell))
+    }
+    lap(mut timings, "sectionSeconds", mut clock)
+
+    let worst: Vec<u64> = []
+    for i in 0..rejected.len() { worst.push(i) }
+    worst.sort_by(|a, b| {
+        let x = rejected[a].inliers
+        let y = rejected[b].inliers
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    })
+    let listed: Vec<RejectedFit> = []
+    for i in worst {
+        if listed.len() == 40 { break }
+        listed.push(rejected[i].clone())
+    }
+    let model = CadModel {
+        schema: SCHEMA.clone(),
+        generator: "sight 0.1.3",
+        units: opts.units.clone(),
+        frame: FrameInfo { kind: opts.frame_kind.clone(), up: up, up_source: move up_source },
+        source: SourceInfo {
+            path: opts.source_path.clone(),
+            points: w.source_points,
+            working_points: w.len(),
+            voxel_size: w.cell,
+            noise_sigma: w.noise,
+            oriented_normals: w.oriented,
+            bounds: Bounds { min: w.lo, max: w.hi },
+        },
+        tolerances: Tolerances { distance: tol, min_inliers: min_inliers, angle_deg: ANGLE_TOLERANCE_DEG },
+        primitives: move primitives,
+        relationships: move related,
+        dimensions: move measured,
+        sections: move sections,
+        rejected: move listed,
+        rejected_count: rejected.len(),
+        unassigned_fraction: 1.0 - assigned.to_f64() / std.num.max(w.len(), 1u64).to_f64(),
+        exports: sight.json.Map.new(),
+        timings: move timings,
+    }
+    CadFit { model: move model, segments: move segments }
+}

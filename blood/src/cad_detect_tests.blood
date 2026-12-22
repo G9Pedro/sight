@@ -1,0 +1,240 @@
+/// The Rust module's own tests of residual layers, fragment merging and borderline planes.
+namespace sight.cad
+
+priv fn detect_test_cloud(points: [sight.auto_types.DensePoint]) -> Work needs { sight.Par } fails { sight.Error } {
+    build(points, .Some(1.0), 10000)?
+}
+
+priv fn flat_point(x: f32, y: f32, z: f32) -> sight.auto_types.DensePoint {
+    sight.auto_types.DensePoint { xyz: [x, y, z], normal: [0.0, 0.0, 1.0], rgb: [128, 128, 128], sigma_m: 0.0 }
+}
+
+priv fn strict_params(min_inliers: u64) -> Params {
+    Params { tol: 0.1, min_inliers: min_inliers, cos_strict: 0.9, cos_loose: 0.75, seed: 1 }
+}
+
+priv fn plane_of(w: Work, idx: [u64]) -> Fit fails { sight.Error } {
+    let .Some(fit) = fit_plane(positions(w, idx)) else { fail sight.invalid("no plane") }
+    fit
+}
+
+/// The surface fitted to `idx`, which the test expects to be accepted.
+priv fn found_patch(w: Work, par: Params, move idx: Vec<u64>) -> Found needs { sight.Par } fails { sight.Error } {
+    let fit = plane_of(w, idx)?
+    let .Some(found) = accepted(w, par, fit, move idx) else { fail sight.invalid("patch refused") }
+    found
+}
+
+priv fn every_index(n: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..n { ids.push(i) }
+    ids
+}
+
+/// A square panel with a hole, part of it lifted into a noisy second layer.
+priv fn holed_panel(stripes: bool, gap: f32, offset: f32, noise: f32) -> Vec<sight.auto_types.DensePoint> {
+    let points: Vec<sight.auto_types.DensePoint> = []
+    for x in 0..64u64 {
+        for y in 0..64u64 {
+            if x >= 20 && x < 44 && y >= 20 && y < 44 { continue }
+            let tail = if stripes { x % 7 == 3 } else { x >= 54 }
+            let sign: f32 = if (x + y) % 2 == 0 { 1.0 } else { -1.0 }
+            let at: f32 = x.to_f64().to_f32()
+            let px: f32 = if tail { at + gap } else { at }
+            let pz: f32 = if tail { offset + sign * noise } else { sign * 0.025 }
+            points.push(flat_point(px, y.to_f64().to_f32(), pz))
+        }
+    }
+    points
+}
+
+priv fn layer_of(w: Work, stripes: bool, tail: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..w.len() {
+        let x = w.p[i][0]
+        let inside = if stripes { x.to_i64() % 7 == 3 } else { x >= 54.0 }
+        if inside == tail { ids.push(i) }
+    }
+    ids
+}
+
+priv fn same_ids(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+test "a noisy boundary layer does not move the fit or fill the cutout" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let w = detect_test_cloud(holed_panel(true, 0.0, 0.06, 0.02))?
+        let par = strict_params(50)
+        let found: Vec<Found> = []
+        found.push(found_patch(w, par, layer_of(w, true, false))?)
+        found.push(found_patch(w, par, layer_of(w, true, true))?)
+        let original = found[0].idx.clone()
+        let shape = found[0].fit.shape
+        let rms = found[0].fit.rms
+        let rejected: Vec<Rejected> = []
+        let boundary = footprints(w, par, mut found, mut rejected)
+        assert found.len() == 1 && rejected.len() == 1
+        assert same_ids(found[0].idx, original)
+        assert "${shape.kind()}" == "${found[0].fit.shape.kind()}" && found[0].fit.rms == rms
+        assert boundary[0].len() > 0
+        let traced = plane_with_boundary(w, found[0], boundary[0])?
+        assert traced.plane.inliers == original.len()
+        assert traced.plane.boundary_points == .Some(boundary[0].len())
+        assert traced.plane.outline.holes.len() == 1
+    }
+}
+
+test "gaps, steps and resolved strips are not residual layers" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let cases: [(bool, f32, f32, f32); 4] = [
+            (false, 2.5, 0.06, 0.02),
+            (false, 0.0, 0.06, 0.02),
+            (false, 0.0, 0.18, 0.02),
+            (true, 0.0, 0.06, 0.0),
+        ]
+        for k in 0..4u64 {
+            let (stripes, gap, offset, noise) = cases[k]
+            let w = detect_test_cloud(holed_panel(stripes, gap, offset, noise))?
+            let par = strict_params(50)
+            let found: Vec<Found> = []
+            found.push(found_patch(w, par, layer_of(w, stripes, false))?)
+            found.push(found_patch(w, par, layer_of(w, stripes, true))?)
+            let rejected: Vec<Rejected> = []
+            let boundary = footprints(w, par, mut found, mut rejected)
+            assert found.len() == 2 && rejected.len() == 0
+            for j in 0..boundary.len() { assert boundary[j].len() == 0 }
+        }
+    }
+}
+
+test "four panels survive ten coarse grid fragments" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.Clock.Live } {
+        // Pitch two, with a quarter-cell phase shift across strip boundaries.
+        let pts: Vec<sight.auto_types.DensePoint> = []
+        let rows: [(f32, u64); 4] = [(0.0, 3), (21.0, 3), (42.0, 2), (68.75, 2)]
+        for k in 0..4u64 {
+            let (y0, strips) = rows[k]
+            for strip in 0..strips {
+                for col in 0..7u64 {
+                    let shift: f32 = if strip > 0 && col == 0 { 0.25 } else { 0.0 }
+                    let x = (14 * strip + 2 * col).to_f64().to_f32() + shift
+                    for y in 0..16u64 { pts.push(flat_point(x, y0 + y.to_f64().to_f32(), 0.0)) }
+                }
+            }
+        }
+        let w = detect_test_cloud(pts)?
+        let remaining = every_index(w.len())
+        let pieces: u64 = 0
+        while remaining.len() > 0 {
+            let component = largest_component(w, remaining)
+            assert component.len() > 0
+            let used: Vec<bool> = Vec.filled(w.len(), false)
+            for i in component { used[i] = true }
+            let rest: Vec<u64> = []
+            for i in remaining { if !used[i] { rest.push(i) } }
+            remaining = move rest
+            pieces += 1
+        }
+        assert pieces == 10
+        let opts = CadOptions.new()
+        opts.voxel = .Some(1.0)
+        opts.min_inliers = .Some(30)
+        let result = fit_cloud(pts, opts)?
+        let planes: u64 = 0
+        let inliers: u64 = 0
+        for k in 0..result.model.primitives.len() {
+            let .Plane(held) = result.model.primitives[k] else { continue }
+            planes += 1
+            inliers += held.view().inliers
+            assert held.view().size[0] > 23.0 && held.view().size[1] > 11.0
+        }
+        assert planes == 4 && inliers == w.len()
+    }
+}
+
+test "separated, stepped and corner touching panels remain distinct" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        // Even a short empty stripe matters when rows on both sides are dense.
+        let cases: [(f32, f32, f32); 5] = [(2.25, 0.0, 0.0), (6.0, 0.0, 0.0), (1.0, 0.0, 0.2), (1.0, 0.0, 0.02), (1.0, 11.0, 0.0)]
+        for k in 0..5u64 {
+            let (dx, dy, dz) = cases[k]
+            let pts: Vec<sight.auto_types.DensePoint> = []
+            for x in 0..12u64 {
+                for y in 0..12u64 {
+                    pts.push(flat_point(x.to_f64().to_f32(), y.to_f64().to_f32(), 0.0))
+                    pts.push(flat_point(11.0 + dx + x.to_f64().to_f32(), dy + y.to_f64().to_f32(), dz))
+                }
+            }
+            let w = detect_test_cloud(pts)?
+            let par = strict_params(30)
+            let found: Vec<Found> = []
+            for right in [false, true] {
+                let ids: Vec<u64> = []
+                for i in 0..w.len() { if (w.p[i][0] > 11.0) == right { ids.push(i) } }
+                found.push(found_patch(w, par, move ids)?)
+            }
+            merge_fragments(w, par, mut found)
+            assert found.len() == 2
+        }
+    }
+}
+
+/// One in ten observations lies near the edge of the original band. Signs alternate in both
+/// axes, so neither half becomes a second surface.
+priv fn layered_panel() -> Vec<sight.auto_types.DensePoint> {
+    let points: Vec<sight.auto_types.DensePoint> = []
+    for x in 0..40u64 {
+        for y in 0..40u64 {
+            let sign: f32 = if (x + y) % 2 == 0 { 1.0 } else { -1.0 }
+            let depth: f32 = if x % 10 == 0 { 0.095 } else { 0.044 }
+            points.push(flat_point(x.to_f64().to_f32(), y.to_f64().to_f32(), sign * depth))
+        }
+    }
+    points
+}
+
+test "a strong plane keeps only a valid core" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let work = detect_test_cloud(layered_panel())?
+        let ids = every_index(work.len())
+        let params = strict_params(50)
+        let fit = plane_of(work, ids)?
+        let banned: Vec<bool> = Vec.filled(ids.len(), false)
+        let refused = try { let _f = validate_patch(.Explicit, work, params, ids, banned, fit, ids)?; false } catch { _ => true }
+        assert refused
+        let recovered = (try validate_patch(.Automatic, work, params, ids, banned, fit, ids)).ok()
+        let .Some(kept) = move recovered else { assert false; return }
+        assert kept.fit.rms < 0.05
+        assert kept.idx.len() < ids.len()
+        assert kept.idx.len() >= ids.len() * 8 / 10
+        let weak = strict_params(ids.len() / 4)
+        assert recover_plane(work, weak, ids, banned, fit, ids).is_none()
+        let masked: Vec<bool> = Vec.filled(ids.len(), true)
+        assert recover_plane(work, params, ids, masked, fit, ids).is_none()
+    }
+}
+
+test "broader support must be flat too" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let work = detect_test_cloud(layered_panel())?
+        // A second pair of layers outside the initial band defeats the broad-plane test even
+        // though the selected middle patch looks good.
+        let core: Vec<u64> = []
+        for i in 0..work.len() {
+            if work.p[i][1].to_u64() % 4 == 0 {
+                work.p[i][2] = if work.p[i][2] < 0.0 { -0.13 } else { 0.13 }
+            } else {
+                core.push(i)
+            }
+        }
+        let pool = every_index(work.len())
+        let params = strict_params(50)
+        let fit = plane_of(work, core)?
+        let banned: Vec<bool> = Vec.filled(pool.len(), false)
+        assert recover_plane(work, params, core, banned, fit, core).is_some()
+        assert recover_plane(work, params, pool, banned, fit, core).is_none()
+    }
+}

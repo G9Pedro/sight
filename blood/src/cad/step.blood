@@ -1,0 +1,1017 @@
+/// AP214 STEP text for the fitted primitives, and a parser that checks a written file is
+/// internally consistent: references, attribute kinds, geometry and watertight shells.
+namespace sight.cad.step
+
+priv fn trim_zeros(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == 48 { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn real(x: f64) -> str {
+    if x == 0.0 || !x.is_finite() { return "0." }
+    let s = trim_zeros(sight.fmt.fixed(x, 9))
+    if s == "-0." { "0." } else { s }
+}
+
+priv fn text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c > 126 || c == 92 { continue }
+        out.push_byte(c)
+        if c == 39 { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn refs(ids: [u64]) -> str {
+    let out = ""
+    for i in 0..ids.len() {
+        if i > 0 { out.push(",") }
+        out.push("#${ids[i]}")
+    }
+    out
+}
+
+struct Writer { lines: Vec<str> }
+
+priv fn Writer.add(mut w: Writer, body: str) -> u64 {
+    w.lines.push(body.clone())
+    w.lines.len()
+}
+
+priv fn Writer.point(mut w: Writer, p: [f64; 3]) -> u64 {
+    w.add("CARTESIAN_POINT('',(${real(p[0])},${real(p[1])},${real(p[2])}))")
+}
+
+priv fn Writer.dir(mut w: Writer, d: [f64; 3]) -> u64 {
+    let d = sight.geom.unit(d)
+    w.add("DIRECTION('',(${real(d[0])},${real(d[1])},${real(d[2])}))")
+}
+
+priv fn Writer.placement(mut w: Writer, origin: [f64; 3], z: [f64; 3], x: [f64; 3]) -> u64 {
+    let x = sight.geom.unit(sight.geom.add(x, z, -sight.geom.dot(x, z) / sight.geom.dot(z, z)))
+    let o = w.point(origin)
+    let zd = w.dir(z)
+    let xd = w.dir(x)
+    w.add("AXIS2_PLACEMENT_3D('',#$o,#$zd,#$xd)")
+}
+
+priv fn Writer.vertex(mut w: Writer, p: [f64; 3]) -> u64 {
+    let c = w.point(p)
+    w.add("VERTEX_POINT('',#$c)")
+}
+
+priv fn Writer.line_edge(mut w: Writer, va: u64, vb: u64, a: [f64; 3], b: [f64; 3]) -> u64 {
+    let d = sight.geom.sub(b, a)
+    let p = w.point(a)
+    let dir = w.dir(d)
+    let v = w.add("VECTOR('',#$dir,${real(sight.geom.norm(d))})")
+    let line = w.add("LINE('',#$p,#$v)")
+    w.add("EDGE_CURVE('',#$va,#$vb,#$line,.T.)")
+}
+
+priv fn Writer.circle_edge(mut w: Writer, v: u64, centre: [f64; 3], axis: [f64; 3], x: [f64; 3], r: f64) -> u64 {
+    let ax = w.placement(centre, axis, x)
+    let circle = w.add("CIRCLE('',#$ax,${real(r)})")
+    w.add("EDGE_CURVE('',#$v,#$v,#$circle,.T.)")
+}
+
+priv fn Writer.oriented(mut w: Writer, edge: u64, forward: bool) -> u64 {
+    let sense: str = if forward { ".T." } else { ".F." }
+    w.add("ORIENTED_EDGE('',*,*,#$edge,$sense)")
+}
+
+priv fn Writer.bound(mut w: Writer, oriented: [u64], outer: bool) -> u64 {
+    let l = w.add("EDGE_LOOP('',(${refs(oriented)}))")
+    let kind: str = if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }
+    w.add("$kind('',#$l,.T.)")
+}
+
+priv fn Writer.plane_face(mut w: Writer, origin: [f64; 3], normal: [f64; 3], x: [f64; 3], bounds: [u64]) -> u64 {
+    let ax = w.placement(origin, normal, x)
+    let plane = w.add("PLANE('',#$ax)")
+    w.add("ADVANCED_FACE('',(${refs(bounds)}),#$plane,.T.)")
+}
+
+priv fn Writer.polygon_bound(mut w: Writer, ring: [[f64; 3]], outer: bool) -> u64 {
+    let verts: Vec<u64> = []
+    for p in ring { verts.push(w.vertex(p)) }
+    let n = ring.len()
+    let edges: Vec<u64> = []
+    for i in 0..n {
+        let e = w.line_edge(verts[i], verts[(i + 1) % n], ring[i], ring[(i + 1) % n])
+        edges.push(w.oriented(e, true))
+    }
+    w.bound(edges, outer)
+}
+
+priv fn clean_ring(ring: [[f64; 3]], min_edge: f64) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    for p in ring {
+        if out.len() == 0 || sight.geom.norm(sight.geom.sub(p, out[out.len() - 1])) > min_edge { out.push(p) }
+    }
+    while out.len() > 1 && sight.geom.norm(sight.geom.sub(out[0], out[out.len() - 1])) <= min_edge {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+priv fn lift_ring(p: sight.cad.PlanePrim, ring: [[f64; 2]]) -> Vec<[f64; 3]> {
+    let points: Vec<[f64; 3]> = []
+    for q in ring { points.push(sight.geom.add(sight.geom.add(p.point, p.u, q[0]), p.v, q[1])) }
+    clean_ring(points, 1e-7)
+}
+
+priv fn plane_shell(mut w: Writer, p: sight.cad.PlanePrim) -> Option<u64> {
+    let outer = lift_ring(p, p.outline.outer)
+    if outer.len() < 3 { return .None }
+    let bounds: Vec<u64> = []
+    bounds.push(w.polygon_bound(outer, true))
+    for hole in p.outline.holes {
+        let ring = lift_ring(p, hole)
+        if ring.len() >= 3 { bounds.push(w.polygon_bound(ring, false)) }
+    }
+    let normal = sight.geom.cross(p.u, p.v)
+    let face = w.plane_face(p.point, normal, p.u, bounds)
+    .Some(w.add("OPEN_SHELL('${text(p.id)}',(#$face))"))
+}
+
+priv fn cylinder_faces(mut w: Writer, c: sight.cad.CylinderPrim) -> Vec<u64> {
+    let a = sight.geom.unit(c.axis)
+    let x = sight.cad.frame(a).0
+    let top = sight.geom.add(c.base, a, c.height)
+    let p1 = sight.geom.add(c.base, x, c.radius)
+    let p2 = sight.geom.add(top, x, c.radius)
+    let v1 = w.vertex(p1)
+    let v2 = w.vertex(p2)
+    let low = w.circle_edge(v1, c.base, a, x, c.radius)
+    let high = w.circle_edge(v2, top, a, x, c.radius)
+    let seam = w.line_edge(v1, v2, p1, p2)
+    let ring: [u64; 4] = [w.oriented(low, true), w.oriented(seam, true), w.oriented(high, false), w.oriented(seam, false)]
+    let side_bound = w.bound(ring, true)
+    let ax = w.placement(c.base, a, x)
+    let surface = w.add("CYLINDRICAL_SURFACE('',#$ax,${real(c.radius)})")
+    let faces: Vec<u64> = []
+    faces.push(w.add("ADVANCED_FACE('',(#$side_bound),#$surface,.T.)"))
+    if c.solid {
+        let down: [f64; 3] = [-a[0], -a[1], -a[2]]
+        let e: [u64; 1] = [w.oriented(low, false)]
+        let b: [u64; 1] = [w.bound(e, true)]
+        faces.push(w.plane_face(c.base, down, x, b))
+        let e2: [u64; 1] = [w.oriented(high, true)]
+        let b2: [u64; 1] = [w.bound(e2, true)]
+        faces.push(w.plane_face(top, a, x, b2))
+    }
+    faces
+}
+
+priv fn sphere_face(mut w: Writer, s: sight.cad.SpherePrim) -> u64 {
+    let up: [f64; 3] = [0.0, 0.0, 1.0]
+    let pole = w.vertex(sight.geom.add(s.center, up, -s.radius))
+    let l = w.add("VERTEX_LOOP('',#$pole)")
+    let b = w.add("FACE_BOUND('',#$l,.T.)")
+    let ax = w.placement(s.center, up, [1.0, 0.0, 0.0])
+    let surface = w.add("SPHERICAL_SURFACE('',#$ax,${real(s.radius)})")
+    w.add("ADVANCED_FACE('',(#$b),#$surface,.T.)")
+}
+
+/// Full-depth circular cut. The two rims belong both to the planar end faces
+/// and to the inward-facing cylinder, with opposite orientation on each use.
+priv fn bore(mut w: Writer, lo: [f64; 3], hi: [f64; 3], z: [f64; 3], x: [f64; 3], r: f64) -> (u64, [u64; 2]) {
+    let a = sight.geom.add(lo, x, r)
+    let b = sight.geom.add(hi, x, r)
+    let va = w.vertex(a)
+    let vb = w.vertex(b)
+    let low = w.circle_edge(va, lo, z, x, r)
+    let high = w.circle_edge(vb, hi, z, x, r)
+    let seam = w.line_edge(va, vb, a, b)
+    let ring: [u64; 4] = [w.oriented(low, false), w.oriented(seam, true), w.oriented(high, true), w.oriented(seam, false)]
+    let bound = w.bound(ring, true)
+    let ax = w.placement(lo, z, x)
+    let surface = w.add("CYLINDRICAL_SURFACE('',#$ax,${real(r)})")
+    let wall = w.add("ADVANCED_FACE('',(#$bound),#$surface,.F.)")
+    let bottom: [u64; 1] = [w.oriented(low, true)]
+    let top: [u64; 1] = [w.oriented(high, false)]
+    let rings: [u64; 2] = [w.bound(bottom, false), w.bound(top, false)]
+    (wall, rings)
+}
+
+priv fn box_faces(mut w: Writer, b: sight.cad.BoxPrim, bore_radius: Option<f64>) -> Vec<u64> {
+    let points: Vec<[f64; 3]> = []
+    for bits in 0..8u64 {
+        let p = b.center
+        for m in 0..3u64 {
+            let half: f64 = if (bits >> m) & 1 == 1 { b.size[m] / 2.0 } else { -b.size[m] / 2.0 }
+            p = sight.geom.add(p, b.axes[m], half)
+        }
+        points.push(p)
+    }
+    let verts: Vec<u64> = []
+    for p in points { verts.push(w.vertex(p)) }
+    let edges: std.Map<u64, u64> = std.Map.new()
+    let faces: Vec<u64> = []
+    let holes: Option<[u64; 2]> = .None
+    if bore_radius is .Some(radius) {
+        let lo = sight.geom.add(b.center, b.axes[2], -b.size[2] / 2.0)
+        let hi = sight.geom.add(b.center, b.axes[2], b.size[2] / 2.0)
+        let (wall, rings) = bore(mut w, lo, hi, b.axes[2], b.axes[0], radius)
+        faces.push(wall)
+        holes = .Some(rings)
+    }
+    for m in 0..3u64 {
+        let o1 = (m + 1) % 3
+        let o2 = (m + 2) % 3
+        for side in 0..2u64 {
+            let base = side << m
+            let ring: [u64; 4] = [base, base | (1u64 << o1), base | (1u64 << o1) | (1u64 << o2), base | (1u64 << o2)]
+            if side == 0 { ring = [ring[3], ring[2], ring[1], ring[0]] }
+            let oriented: Vec<u64> = []
+            for i in 0..4u64 {
+                let from = ring[i]
+                let to = ring[(i + 1) % 4]
+                let lo = std.num.min(from, to)
+                let hi = std.num.max(from, to)
+                let key = lo * 8 + hi
+                let edge: u64 = 0
+                if edges.get_view(key) is .Some(e) {
+                    edge = e.to_owned()
+                } else {
+                    edge = w.line_edge(verts[lo], verts[hi], points[lo], points[hi])
+                    edges.insert(key, edge)
+                }
+                oriented.push(w.oriented(edge, from < to))
+            }
+            let bound = w.bound(oriented, true)
+            let outward: [f64; 3] = if side == 1 { b.axes[m] } else { [-b.axes[m][0], -b.axes[m][1], -b.axes[m][2]] }
+            let bounds: Vec<u64> = [bound]
+            if m == 2 && holes is .Some(rings) { bounds.push(rings[side]) }
+            faces.push(w.plane_face(points[ring[0]], outward, b.axes[o1], bounds))
+        }
+    }
+    faces
+}
+
+priv fn pad(n: i64, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// `YYYY-MM-DDTHH:MM:SS` in UTC.
+priv fn timestamp() -> str needs { std.sys.Clock } {
+    let secs: i64 = std.num.max(std.sys.Clock.wall().ns / 1000000000, 0i64)
+    let days = secs / 86400
+    let rem = secs % 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y: i64 = yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 })
+    "${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}T${pad(rem / 3600, 2)}:${pad(rem % 3600 / 60, 2)}:${pad(rem % 60, 2)}"
+}
+
+/// The STEP file of every primitive in `model`.
+pub fn write_step(model: sight.cad.CadModel, name: str) -> str needs { std.sys.Clock } {
+    write_shapes(model.primitives, name, .None)
+}
+
+/// The STEP file of one box, optionally with a through bore along its third axis.
+pub fn write_edge_box(move b: sight.cad.BoxPrim, bore_radius: Option<f64>) -> str needs { std.sys.Clock } {
+    let primitives: Vec<sight.cad.Primitive> = [sight.cad.Primitive.Box { p: Box.new(move b) }]
+    write_shapes(primitives, "edge-fit", bore_radius)
+}
+
+priv fn write_shapes(primitives: [sight.cad.Primitive], name: str, bore_radius: Option<f64>) -> str needs { std.sys.Clock } {
+    let w = Writer { lines: [] }
+    let app = w.add("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
+    w.add("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#$app)")
+    let product_context = w.add("PRODUCT_CONTEXT('',#$app,'mechanical')")
+    let product = w.add("PRODUCT('${text(name)}','${text(name)}','',(#$product_context))")
+    w.add("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$$,(#$product))")
+    let formation = w.add("PRODUCT_DEFINITION_FORMATION('','',#$product)")
+    let definition_context = w.add("PRODUCT_DEFINITION_CONTEXT('part definition',#$app,'design')")
+    let definition = w.add("PRODUCT_DEFINITION('design','',#$formation,#$definition_context)")
+    let shape = w.add("PRODUCT_DEFINITION_SHAPE('','',#$definition)")
+    let length = w.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($$,.METRE.) )")
+    let angle = w.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($$,.RADIAN.) )")
+    let solid_angle = w.add("( NAMED_UNIT(*) SI_UNIT($$,.STERADIAN.) SOLID_ANGLE_UNIT() )")
+    let accuracy = w.add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#$length,'distance_accuracy_value','confusion accuracy')")
+    let context = w.add("( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$accuracy)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#$length,#$angle,#$solid_angle)) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') )")
+    let zero: [f64; 3] = [0.0, 0.0, 0.0]
+    let origin = w.placement(zero, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+    let root = w.add("SHAPE_REPRESENTATION('',(#$origin),#$context)")
+    w.add("SHAPE_DEFINITION_REPRESENTATION(#$shape,#$root)")
+    let solids: Vec<u64> = []
+    let shells: Vec<u64> = []
+    for prim in primitives {
+        match prim {
+            .Plane(p) => {
+                if p.view().part_of.is_none() {
+                    if plane_shell(mut w, p.view()) is .Some(s) { shells.push(s) }
+                }
+            },
+            .Cylinder(c) => {
+                let faces = cylinder_faces(mut w, c.view())
+                let id = text(c.view().id)
+                if c.view().solid {
+                    let shell = w.add("CLOSED_SHELL('',(${refs(faces)}))")
+                    solids.push(w.add("MANIFOLD_SOLID_BREP('$id',#$shell)"))
+                } else {
+                    shells.push(w.add("OPEN_SHELL('$id',(${refs(faces)}))"))
+                }
+            },
+            .Sphere(s) => {
+                let face = sphere_face(mut w, s.view())
+                let shell = w.add("CLOSED_SHELL('',(#$face))")
+                solids.push(w.add("MANIFOLD_SOLID_BREP('${text(s.view().id)}',#$shell)"))
+            },
+            .Box(b) => {
+                let faces = box_faces(mut w, b.view(), bore_radius)
+                let shell = w.add("CLOSED_SHELL('',(${refs(faces)}))")
+                solids.push(w.add("MANIFOLD_SOLID_BREP('${text(b.view().id)}',#$shell)"))
+            },
+        }
+    }
+    if solids.len() > 0 {
+        let rep = w.add("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#$origin,${refs(solids)}),#$context)")
+        w.add("SHAPE_REPRESENTATION_RELATIONSHIP('','',#$root,#$rep)")
+    }
+    if shells.len() > 0 {
+        let surface = w.add("SHELL_BASED_SURFACE_MODEL('',(${refs(shells)}))")
+        let rep = w.add("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#$origin,#$surface),#$context)")
+        w.add("SHAPE_REPRESENTATION_RELATIONSHIP('','',#$root,#$rep)")
+    }
+    let out = "ISO-10303-21;\nHEADER;\n"
+    out.push("FILE_DESCRIPTION(('sight scan-to-CAD primitives'),'2;1');\n")
+    out.push("FILE_NAME('${text(name)}.step','${timestamp()}',('sight'),(''),'sight 0.1.3','sight 0.1.3','');\n")
+    out.push("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n")
+    for i in 0..w.lines.len() { out.push("#${i + 1} = ${w.lines[i]};\n") }
+    out.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    out
+}
+
+enum Arg {
+    Ref { id: u64 }
+    Num { value: f64 }
+    Str { value: str }
+    Enum { name: str }
+    Unset
+    Derived
+    List { items: Vec<Arg> }
+    Typed { name: str, args: Vec<Arg> }
+}
+
+/// The text as Rust's `{:?}` quotes it.
+pub fn debug_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 || c == 92 {
+            out.push_byte(92)
+            out.push_byte(c)
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 0 {
+            out.push_str("\\0")
+        } else if c < 32 || c == 127 {
+            let hex = "0123456789abcdef"
+            let v = c.to_u64()
+            out.push_str("\\u{")
+            if v >= 16 { out.push_byte(hex.byte(v / 16)) }
+            out.push_byte(hex.byte(v % 16))
+            out.push_str("}")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Arg.debug(a: Arg) -> str {
+    match a {
+        .Ref(id) => "Ref($id)",
+        .Num(v) => "Num(${sight.fmt.debug(v)})",
+        .Str(s) => "Str(${debug_str(s)})",
+        .Enum(s) => "Enum(${debug_str(s)})",
+        .Unset => "Unset",
+        .Derived => "Derived",
+        .List(items) => "List(${debug_args(items)})",
+        .Typed { name, args } => "Typed(${debug_str(name)}, ${debug_args(args)})",
+    }
+}
+
+priv fn debug_args(items: [Arg]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(items[i].debug())
+    }
+    out.push("]")
+    out
+}
+
+struct Parser { s: str, at: u64 }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn Parser.space(mut p: Parser) {
+    while p.at < p.s.len() {
+        let c = p.s.byte(p.at)
+        if !(c == 32 || c == 9 || c == 10 || c == 12 || c == 13) { break }
+        p.at += 1
+    }
+}
+
+priv fn Parser.peek(mut p: Parser) -> Option<u8> {
+    p.space()
+    if p.at < p.s.len() { .Some(p.s.byte(p.at)) } else { .None }
+}
+
+priv fn Parser.looking_at(mut p: Parser, c: u8) -> bool {
+    match p.peek() { .Some(got) => got == c, .None => false }
+}
+
+priv fn Parser.expect(mut p: Parser, c: u8) fails { sight.Error } {
+    if p.looking_at(c) {
+        p.at += 1
+        return
+    }
+    let one: [u8; 1] = [c]
+    fail sight.format("expected '${std.text.from_utf8_lossy(one)}' at byte ${p.at} of \"${p.s}\"")
+}
+
+priv fn Parser.name(mut p: Parser) -> str {
+    p.space()
+    let start = p.at
+    while p.at < p.s.len() {
+        let c = p.s.byte(p.at)
+        if !(is_alpha(c) || is_digit(c) || c == 95) { break }
+        p.at += 1
+    }
+    p.s[start..p.at].clone()
+}
+
+priv fn Parser.bad(p: Parser) -> sight.Error { sight.invalid("cannot read value in \"${p.s}\"") }
+
+priv fn Parser.list(mut p: Parser) -> Vec<Arg> fails { sight.Error } {
+    p.expect(40)?
+    let out: Vec<Arg> = []
+    if p.looking_at(41) {
+        p.at += 1
+        return out
+    }
+    loop {
+        out.push(p.arg()?)
+        if p.looking_at(44) {
+            p.at += 1
+        } else if p.looking_at(41) {
+            p.at += 1
+            return out
+        } else {
+            fail sight.format("unbalanced list in \"${p.s}\"")
+        }
+    }
+    out
+}
+
+priv fn Parser.arg(mut p: Parser) -> Arg fails { sight.Error } {
+    let .Some(c) = p.peek() else { fail p.bad() }
+    if c == 35 {
+        p.at += 1
+        let digits = p.name()
+        let .Some(id) = (try std.num.parse_u64(digits)).ok() else { fail p.bad() }
+        return .Ref(id)
+    }
+    if c == 39 {
+        p.at += 1
+        let out = std.bytes.Bytes.new()
+        loop {
+            if p.at >= p.s.len() { fail p.bad() }
+            let b = p.s.byte(p.at)
+            p.at += 1
+            if b == 39 {
+                if p.at < p.s.len() && p.s.byte(p.at) == 39 {
+                    p.at += 1
+                } else {
+                    break
+                }
+            }
+            out.push_byte(b)
+        }
+        return .Str(std.text.from_utf8_lossy(out))
+    }
+    if c == 46 && p.at + 1 < p.s.len() && is_alpha(p.s.byte(p.at + 1)) {
+        p.at += 1
+        let name = p.name()
+        p.expect(46)?
+        return .Enum(name)
+    }
+    if c == 36 {
+        p.at += 1
+        return .Unset
+    }
+    if c == 42 {
+        p.at += 1
+        return .Derived
+    }
+    if c == 40 { return .List(p.list()?) }
+    if is_alpha(c) {
+        let name = p.name()
+        let args = p.list()?
+        return .Typed { name: name, args: args }
+    }
+    let start = p.at
+    while p.at < p.s.len() {
+        let b = p.s.byte(p.at)
+        if !(is_digit(b) || b == 43 || b == 45 || b == 46 || b == 69 || b == 101) { break }
+        p.at += 1
+    }
+    let word = p.s[start..p.at].clone()
+    let end = word.len()
+    while end > 0 && word.byte(end - 1) == 46 { end -= 1 }
+    if (try std.num.parse_f64(word[0..end].clone())).ok() is .Some(v) { return .Num(v) }
+    let .Some(v) = (try std.num.parse_f64(word.replace(".E", ".0E"))).ok() else { fail p.bad() }
+    .Num(v)
+}
+
+priv fn statements(body: str) -> Vec<str> fails { sight.Error } {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        if c == 39 { quoted = !quoted }
+        if c == 59 && !quoted {
+            out.push(body[start..i].clone().trim())
+            start = i + 1
+        }
+    }
+    if quoted || body[start..body.len()].clone().trim().len() != 0 {
+        fail sight.invalid("unterminated statement or string")
+    }
+    out
+}
+
+struct Part { name: str, args: Vec<Arg> }
+
+/// What a written file holds.
+pub struct StepCheck {
+    pub entities: u64
+    /// Instances of each entity name, in order of first use.
+    pub counts: sight.json.Map
+    pub solids: u64
+    pub open_shells: u64
+    pub faces: u64
+}
+
+/// The number of instances of `name`.
+pub fn StepCheck.count(c: StepCheck, name: str) -> u64 {
+    match c.counts.get(name) {
+        .Some(v) => v.as_u64().unwrap_or(0),
+        .None => 0,
+    }
+}
+
+/// The attribute kinds of each entity, space separated: `s` string, `n` number, `r` positive
+/// real, `b` logical, `e` enumeration, `3` coordinates, `$` anything, `*` derived, `#A|B` a
+/// reference and `L#A` a nonempty list of references.
+priv fn schema(name: str) -> Option<str> {
+    let spec: str = match name {
+        "APPLICATION_CONTEXT" => "s",
+        "APPLICATION_PROTOCOL_DEFINITION" => "s s n #APPLICATION_CONTEXT",
+        "PRODUCT_CONTEXT" => "s #APPLICATION_CONTEXT s",
+        "PRODUCT" => "s s s L#PRODUCT_CONTEXT",
+        "PRODUCT_RELATED_PRODUCT_CATEGORY" => "s $$ L#PRODUCT",
+        "PRODUCT_DEFINITION_FORMATION" => "s s #PRODUCT",
+        "PRODUCT_DEFINITION_CONTEXT" => "s #APPLICATION_CONTEXT s",
+        "PRODUCT_DEFINITION" => "s s #PRODUCT_DEFINITION_FORMATION #PRODUCT_DEFINITION_CONTEXT",
+        "PRODUCT_DEFINITION_SHAPE" => "s s #PRODUCT_DEFINITION",
+        "SHAPE_DEFINITION_REPRESENTATION" => "#PRODUCT_DEFINITION_SHAPE #SHAPE_REPRESENTATION",
+        "SHAPE_REPRESENTATION" => "s L#AXIS2_PLACEMENT_3D #GEOMETRIC_REPRESENTATION_CONTEXT",
+        "ADVANCED_BREP_SHAPE_REPRESENTATION" => "s L#AXIS2_PLACEMENT_3D|MANIFOLD_SOLID_BREP #GEOMETRIC_REPRESENTATION_CONTEXT",
+        "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" => "s L#AXIS2_PLACEMENT_3D|SHELL_BASED_SURFACE_MODEL #GEOMETRIC_REPRESENTATION_CONTEXT",
+        "SHAPE_REPRESENTATION_RELATIONSHIP" => "s s #SHAPE_REPRESENTATION #ADVANCED_BREP_SHAPE_REPRESENTATION|MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+        "UNCERTAINTY_MEASURE_WITH_UNIT" => "$$ #LENGTH_UNIT s s",
+        "LENGTH_UNIT" => "",
+        "PLANE_ANGLE_UNIT" => "",
+        "SOLID_ANGLE_UNIT" => "",
+        "NAMED_UNIT" => "*",
+        "SI_UNIT" => "$$ e",
+        "GEOMETRIC_REPRESENTATION_CONTEXT" => "n",
+        "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT" => "L#UNCERTAINTY_MEASURE_WITH_UNIT",
+        "GLOBAL_UNIT_ASSIGNED_CONTEXT" => "L#NAMED_UNIT",
+        "REPRESENTATION_CONTEXT" => "s s",
+        "CARTESIAN_POINT" => "s 3",
+        "DIRECTION" => "s 3",
+        "VECTOR" => "s #DIRECTION r",
+        "LINE" => "s #CARTESIAN_POINT #VECTOR",
+        "CIRCLE" => "s #AXIS2_PLACEMENT_3D r",
+        "AXIS2_PLACEMENT_3D" => "s #CARTESIAN_POINT #DIRECTION #DIRECTION",
+        "PLANE" => "s #AXIS2_PLACEMENT_3D",
+        "CYLINDRICAL_SURFACE" => "s #AXIS2_PLACEMENT_3D r",
+        "SPHERICAL_SURFACE" => "s #AXIS2_PLACEMENT_3D r",
+        "VERTEX_POINT" => "s #CARTESIAN_POINT",
+        "EDGE_CURVE" => "s #VERTEX_POINT #VERTEX_POINT #LINE|CIRCLE b",
+        "ORIENTED_EDGE" => "s * * #EDGE_CURVE b",
+        "EDGE_LOOP" => "s L#ORIENTED_EDGE",
+        "VERTEX_LOOP" => "s #VERTEX_POINT",
+        "FACE_OUTER_BOUND" => "s #EDGE_LOOP|VERTEX_LOOP b",
+        "FACE_BOUND" => "s #EDGE_LOOP|VERTEX_LOOP b",
+        "ADVANCED_FACE" => "s L#FACE_OUTER_BOUND|FACE_BOUND #PLANE|CYLINDRICAL_SURFACE|SPHERICAL_SURFACE b",
+        "OPEN_SHELL" => "s L#ADVANCED_FACE",
+        "CLOSED_SHELL" => "s L#ADVANCED_FACE",
+        "MANIFOLD_SOLID_BREP" => "s #CLOSED_SHELL",
+        "SHELL_BASED_SURFACE_MODEL" => "s L#OPEN_SHELL|CLOSED_SHELL",
+        _ => return .None,
+    }
+    .Some(spec)
+}
+
+struct File { instances: std.Map<u64, Vec<Part>> }
+
+priv fn File.is(f: File, id: u64, name: str) -> bool {
+    if f.instances.get_view(id) is .Some(parts) {
+        for k in 0..parts.len() { if parts[k].name == name { return true } }
+    }
+    false
+}
+
+priv fn File.args(f: File, id: u64, name: str) -> view Vec<Arg> from { f } fails { sight.Error } {
+    if f.instances.get_view(id) is .Some(parts) {
+        for i in 0..parts.len() {
+            if parts[i].name == name { return parts[i].args }
+        }
+    }
+    fail sight.invalid("#$id is not a $name")
+}
+
+priv fn File.reference(f: File, id: u64, name: str, at: u64) -> u64 fails { sight.Error } {
+    let args = f.args(id, name)?
+    if at < args.len() && args[at] is .Ref(r) { return r }
+    fail sight.format("#$id $name attribute $at is not a reference")
+}
+
+priv fn File.number(f: File, id: u64, name: str, at: u64) -> f64 fails { sight.Error } {
+    let args = f.args(id, name)?
+    if at < args.len() && args[at] is .Num(v) { return v }
+    fail sight.format("#$id $name attribute $at is not a number")
+}
+
+priv fn File.flag(f: File, id: u64, name: str, at: u64) -> bool fails { sight.Error } {
+    let args = f.args(id, name)?
+    if at < args.len() && args[at] is .Enum(v) { return v == "T" }
+    fail sight.format("#$id $name attribute $at is not a logical")
+}
+
+priv fn File.list(f: File, id: u64, name: str, at: u64) -> Vec<u64> fails { sight.Error } {
+    let args = f.args(id, name)?
+    if at < args.len() && args[at] is .List(items) {
+        let out: Vec<u64> = []
+        for item in items {
+            match item {
+                .Ref(r) => out.push(r),
+                _ => fail sight.format("#$id $name list holds a non-reference"),
+            }
+        }
+        return out
+    }
+    fail sight.format("#$id $name attribute $at is not a list")
+}
+
+priv fn File.triple(f: File, id: u64, name: str) -> [f64; 3] fails { sight.Error } {
+    let args = f.args(id, name)?
+    if 1 < args.len() && args[1] is .List(items) && items.len() == 3 {
+        let v: [f64; 3] = [0.0; 3]
+        for k in 0..3u64 {
+            match items[k] {
+                .Num(x) => v[k] = x,
+                _ => fail sight.format("#$id $name holds a non-number"),
+            }
+        }
+        return v
+    }
+    fail sight.format("#$id $name does not hold three coordinates")
+}
+
+priv fn File.vertex(f: File, id: u64) -> [f64; 3] fails { sight.Error } {
+    f.triple(f.reference(id, "VERTEX_POINT", 1)?, "CARTESIAN_POINT")?
+}
+
+priv fn File.placement(f: File, id: u64) -> ([f64; 3], [f64; 3], [f64; 3]) fails { sight.Error } {
+    let o = f.triple(f.reference(id, "AXIS2_PLACEMENT_3D", 1)?, "CARTESIAN_POINT")?
+    let z = f.triple(f.reference(id, "AXIS2_PLACEMENT_3D", 2)?, "DIRECTION")?
+    let x = f.triple(f.reference(id, "AXIS2_PLACEMENT_3D", 3)?, "DIRECTION")?
+    if sight.geom.dot(z, x).abs() > 1e-6 {
+        fail sight.format("#$id AXIS2_PLACEMENT_3D axis and reference direction are not perpendicular")
+    }
+    (o, z, x)
+}
+
+@derive(Copy)
+struct End { from: u64, to: u64, edge: u64, forward: bool }
+
+priv fn File.ends(f: File, oriented: u64) -> End fails { sight.Error } {
+    let edge = f.reference(oriented, "ORIENTED_EDGE", 3)?
+    let forward = f.flag(oriented, "ORIENTED_EDGE", 4)?
+    let a = f.reference(edge, "EDGE_CURVE", 1)?
+    let b = f.reference(edge, "EDGE_CURVE", 2)?
+    if forward { End { from: a, to: b, edge: edge, forward: true } } else { End { from: b, to: a, edge: edge, forward: false } }
+}
+
+priv fn File.on_surface(f: File, surface: u64, p: [f64; 3], eps: f64) -> bool fails { sight.Error } {
+    let name: str = ""
+    if f.instances.get_view(surface) is .Some(parts) && parts.len() > 0 { name = parts[0].name.clone() }
+    let (o, z, _) = f.placement(f.reference(surface, name, 1)?)?
+    let d = sight.geom.sub(p, o)
+    if name == "PLANE" {
+        sight.geom.dot(d, z).abs() <= eps
+    } else if name == "CYLINDRICAL_SURFACE" {
+        (sight.geom.norm(sight.geom.add(d, z, -sight.geom.dot(d, z))) - f.number(surface, name, 2)?).abs() <= eps
+    } else {
+        (sight.geom.norm(d) - f.number(surface, name, 2)?).abs() <= eps
+    }
+}
+
+priv fn File.target(f: File, id: u64, name: str, at: u64, r: u64, allowed: str) fails { sight.Error } {
+    if f.instances.get_view(r).is_none() {
+        fail sight.format("#$id $name refers to #$r, which is not defined")
+    }
+    for a in allowed.split("|") { if f.is(r, a) { return } }
+    fail sight.format("#$id $name attribute ${at + 1} refers to #$r, which is not a $allowed")
+}
+
+priv fn all_finite(items: [Arg]) -> bool {
+    for i in items {
+        if !(i is .Num(v) && v.is_finite()) { return false }
+    }
+    true
+}
+
+priv fn check_attribute(file: File, id: u64, name: str, at: u64, spec: str, arg: Arg) fails { sight.Error } {
+    let plain = spec == "$$"
+        || (spec == "s" && arg is .Str(_))
+        || (spec == "*" && arg is .Derived)
+        || (spec == "n" && arg is .Num(_))
+        || (spec == "e" && arg is .Enum(_))
+    if plain { return }
+    if spec == "r" && arg is .Num(v) && v > 0.0 && v.is_finite() { return }
+    if spec == "b" && arg is .Enum(flag) && (flag == "T" || flag == "F") { return }
+    if spec == "3" && arg is .List(items) && items.len() == 3 && all_finite(items) { return }
+    let what = spec.clone()
+    if spec.starts_with("#") && arg is .Ref(r) {
+        file.target(id, name, at, r, spec[1..spec.len()].clone())?
+        return
+    }
+    let listed = false
+    if spec.starts_with("L#") && arg is .List(refs_in) && refs_in.len() > 0 {
+        let allowed = spec[2..spec.len()].clone()
+        for item in refs_in {
+            match item {
+                .Ref(r) => file.target(id, name, at, r, allowed)?,
+                _ => {
+                    listed = true
+                    break
+                },
+            }
+        }
+        if !listed { return }
+    }
+    if listed {
+        what = "a list of references"
+    } else if spec == "s" {
+        what = "a string"
+    } else if spec == "r" {
+        what = "a positive real"
+    } else if spec == "b" {
+        what = ".T. or .F."
+    } else if spec == "3" {
+        what = "three reals"
+    }
+    fail sight.format("#$id $name attribute ${at + 1} should be $what, found ${arg.debug()}")
+}
+
+priv fn find(s: str, needle: str) -> Option<u64> { (try s.find(needle)).ok() }
+
+priv fn check_header(header: str) fails { sight.Error } {
+    let end = header.len()
+    while end > 0 && (header.byte(end - 1) == 32 || (header.byte(end - 1) >= 9 && header.byte(end - 1) <= 13)) { end -= 1 }
+    let trimmed = header[0..end].clone()
+    if !trimmed.ends_with("ENDSEC;") { fail sight.invalid("HEADER section is not closed") }
+    let list = statements(trimmed[0..trimmed.len() - 7].clone())?
+    let needed_names: [str; 3] = ["FILE_DESCRIPTION", "FILE_NAME", "FILE_SCHEMA"]
+    let expected_counts: [u64; 3] = [2, 7, 1]
+    for k in 0..3u64 {
+        let needed = needed_names[k].clone()
+        let found: Option<str> = .None
+        for s in list {
+            if s.starts_with(needed) {
+                found = .Some(s.clone())
+                break
+            }
+        }
+        let .Some(statement) = found else { fail sight.invalid("header has no $needed") }
+        let p = Parser { s: statement, at: 0 }
+        p.name()
+        let args = p.list()?
+        let expected = expected_counts[k]
+        if args.len() != expected {
+            fail sight.format("$needed has ${args.len()} attributes, expected $expected")
+        }
+    }
+}
+
+/// Reads a STEP file back and refuses anything inconsistent.
+pub fn check_step(source: str) -> StepCheck fails { sight.Error } {
+    let trimmed = source.trim()
+    if !trimmed.starts_with("ISO-10303-21;") || !trimmed.ends_with("END-ISO-10303-21;") {
+        fail sight.invalid("missing ISO-10303-21 envelope")
+    }
+    let .Some(header_at) = find(trimmed, "HEADER;") else { fail sight.invalid("no HEADER section") }
+    let .Some(data_at) = find(trimmed, "DATA;") else { fail sight.invalid("no DATA section") }
+    if data_at < header_at + 7 { fail sight.invalid("HEADER section is not closed") }
+    check_header(trimmed[header_at + 7..data_at].clone())?
+    let rest = trimmed[data_at + 5..trimmed.len()].clone()
+    let body: str = ""
+    if rest.ends_with("END-ISO-10303-21;") {
+        body = rest[0..rest.len() - 17].clone().trim()
+    }
+    if !body.ends_with("ENDSEC;") { fail sight.invalid("DATA section is not closed") }
+    let file = File { instances: std.Map.new() }
+    let order: Vec<u64> = []
+    for st in statements(body[0..body.len() - 7].clone())? {
+        let p = Parser { s: st.clone(), at: 0 }
+        p.expect(35)?
+        let .Some(id) = (try std.num.parse_u64(p.name())).ok() else { fail sight.invalid("bad instance name in \"$st\"") }
+        p.expect(61)?
+        let parts: Vec<Part> = []
+        if p.looking_at(40) {
+            p.at += 1
+            while !p.looking_at(41) {
+                let name = p.name()
+                if name.len() == 0 { fail sight.format("bad complex instance \"$st\"") }
+                let args = p.list()?
+                parts.push(Part { name: name, args: args })
+            }
+            p.at += 1
+        } else {
+            let name = p.name()
+            let args = p.list()?
+            parts.push(Part { name: name, args: args })
+        }
+        if p.peek().is_some() { fail sight.format("trailing text in \"$st\"") }
+        if file.instances.get_view(id).is_some() { fail sight.format("#$id is defined twice") }
+        file.instances.insert(id, move parts)
+        order.push(id)
+    }
+    let counts = sight.json.Map.new()
+    for id in order {
+        let .Some(parts) = file.instances.get_view(id) else { continue }
+        for k in 0..parts.len() {
+            let part = parts[k].clone()
+            let .Some(joined) = schema(part.name) else { fail sight.invalid("#$id: unknown entity ${part.name}") }
+            let spec: Vec<str> = []
+            if joined.len() > 0 { spec = joined.split(" ") }
+            if spec.len() != part.args.len() {
+                fail sight.format("#$id ${part.name} has ${part.args.len()} attributes, expected ${spec.len()}")
+            }
+            for at in 0..spec.len() { check_attribute(file, id, part.name, at, spec[at], part.args[at])? }
+            let seen: u64 = match counts.get(part.name) {
+                .Some(v) => v.as_u64().unwrap_or(0),
+                .None => 0,
+            }
+            counts.put(part.name, seen + 1)
+        }
+    }
+    let scale: f64 = 1.0
+    for id in order {
+        if file.is(id, "CARTESIAN_POINT") {
+            for v in file.triple(id, "CARTESIAN_POINT")? { scale = std.f64.max(scale, v.abs()) }
+        }
+    }
+    let eps = 1e-6 * scale
+    let faces: u64 = 0
+    let solids: u64 = 0
+    let open_shells: u64 = 0
+    for id in order {
+        if file.is(id, "DIRECTION") && (sight.geom.norm(file.triple(id, "DIRECTION")?) - 1.0).abs() > 1e-6 {
+            fail sight.format("#$id DIRECTION is not a unit vector")
+        }
+        if file.is(id, "EDGE_CURVE") { check_edge(file, id, eps)? }
+        if file.is(id, "EDGE_LOOP") {
+            let edges = file.list(id, "EDGE_LOOP", 1)?
+            let n = edges.len()
+            for i in 0..n {
+                let here = file.ends(edges[i])?
+                let next = file.ends(edges[(i + 1) % n])?
+                if here.to != next.from {
+                    fail sight.format("#$id EDGE_LOOP is not closed between edges ${i + 1} and ${(i + 1) % n + 1}")
+                }
+            }
+        }
+        if file.is(id, "ADVANCED_FACE") {
+            faces += 1
+            check_face(file, id, eps)?
+        }
+        if file.is(id, "OPEN_SHELL") { open_shells += 1 }
+        if file.is(id, "MANIFOLD_SOLID_BREP") { solids += 1 }
+        if file.is(id, "CLOSED_SHELL") { check_watertight(file, id)? }
+    }
+    let check = StepCheck { entities: order.len(), counts: move counts, solids: solids, open_shells: open_shells, faces: faces }
+    let single: [str; 4] = ["PRODUCT", "PRODUCT_DEFINITION", "SHAPE_DEFINITION_REPRESENTATION", "GEOMETRIC_REPRESENTATION_CONTEXT"]
+    for needed in single {
+        if check.count(needed) != 1 { fail sight.format("expected exactly one $needed") }
+    }
+    check
+}
+
+priv fn check_edge(file: File, id: u64, eps: f64) fails { sight.Error } {
+    let a = file.vertex(file.reference(id, "EDGE_CURVE", 1)?)?
+    let b = file.vertex(file.reference(id, "EDGE_CURVE", 2)?)?
+    let curve = file.reference(id, "EDGE_CURVE", 3)?
+    if file.is(curve, "LINE") {
+        let start = file.triple(file.reference(curve, "LINE", 1)?, "CARTESIAN_POINT")?
+        let vector = file.reference(curve, "LINE", 2)?
+        let dir = file.triple(file.reference(vector, "VECTOR", 1)?, "DIRECTION")?
+        let span = sight.geom.sub(b, a)
+        if sight.geom.norm(span) <= eps { fail sight.format("#$id EDGE_CURVE on a line has coincident ends") }
+        let off_a = sight.geom.norm(sight.geom.cross(sight.geom.sub(a, start), dir))
+        let off_b = sight.geom.norm(sight.geom.cross(sight.geom.sub(b, start), dir))
+        if off_a > eps || off_b > eps || sight.geom.dot(span, dir) <= 0.0 {
+            fail sight.format("#$id EDGE_CURVE vertices do not lie along its LINE")
+        }
+    } else {
+        let (o, z, _) = file.placement(file.reference(curve, "CIRCLE", 1)?)?
+        let r = file.number(curve, "CIRCLE", 2)?
+        let ends: [[f64; 3]; 2] = [a, b]
+        for p in ends {
+            let d = sight.geom.sub(p, o)
+            if sight.geom.dot(d, z).abs() > eps || (sight.geom.norm(d) - r).abs() > eps {
+                fail sight.format("#$id EDGE_CURVE vertex is off its CIRCLE")
+            }
+        }
+    }
+}
+
+priv fn bound_loop(file: File, b: u64) -> u64 fails { sight.Error } {
+    let name: str = if file.is(b, "FACE_OUTER_BOUND") { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }
+    file.reference(b, name, 1)?
+}
+
+priv fn check_face(file: File, id: u64, eps: f64) fails { sight.Error } {
+    let surface = file.reference(id, "ADVANCED_FACE", 2)?
+    let bounds = file.list(id, "ADVANCED_FACE", 1)?
+    let outer: u64 = 0
+    for b in bounds { if file.is(b, "FACE_OUTER_BOUND") { outer += 1 } }
+    if outer > 1 { fail sight.format("#$id ADVANCED_FACE has more than one outer bound") }
+    for b in bounds {
+        let l = bound_loop(file, b)?
+        let vertices: Vec<u64> = []
+        if file.is(l, "VERTEX_LOOP") {
+            vertices.push(file.reference(l, "VERTEX_LOOP", 1)?)
+        } else {
+            for e in file.list(l, "EDGE_LOOP", 1)? { vertices.push(file.ends(e)?.from) }
+        }
+        for v in vertices {
+            if !file.on_surface(surface, file.vertex(v)?, eps)? {
+                fail sight.format("#$id ADVANCED_FACE vertex #$v is off its surface")
+            }
+        }
+    }
+}
+
+priv fn check_watertight(file: File, id: u64) fails { sight.Error } {
+    let uses: std.BTreeMap<u64, (u64, u64)> = std.BTreeMap.new()
+    for face in file.list(id, "CLOSED_SHELL", 1)? {
+        for b in file.list(face, "ADVANCED_FACE", 1)? {
+            let l = bound_loop(file, b)?
+            if file.is(l, "VERTEX_LOOP") { continue }
+            for e in file.list(l, "EDGE_LOOP", 1)? {
+                let end = file.ends(e)?
+                let count: (u64, u64) = (0, 0)
+                if uses.get_view(end.edge) is .Some(c) { count = c.to_owned() }
+                if end.forward { count.0 += 1 } else { count.1 += 1 }
+                uses.insert(end.edge, count)
+            }
+        }
+    }
+    let bad: Option<(u64, u64, u64)> = .None
+    uses.for_each(|edge, u| {
+        if bad.is_none() && !(u.0 == 1 && u.1 == 1) { bad = .Some((edge, u.0, u.1)) }
+    })
+    if bad is .Some(b) {
+        fail sight.format("#$id CLOSED_SHELL is not watertight: edge #${b.0} is used ${b.1} times forward and ${b.2} reversed")
+    }
+}

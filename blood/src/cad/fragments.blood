@@ -1,0 +1,208 @@
+/// Reconcile plane patches split by the phase of the coarse connectivity grid.
+/// The existence of a common plane is insufficient. Support must continue
+/// across the seam at the sampling pitch measured on both sides.
+namespace sight.cad
+
+const REACH: f64 = 2.5
+
+@derive(Copy)
+struct PatchBounds { lo: [f64; 3], hi: [f64; 3] }
+
+priv fn patch_bounds(w: Work, f: Found) -> PatchBounds {
+    let lo: [f64; 3] = [std.f64.INFINITY; 3]
+    let hi: [f64; 3] = [-std.f64.INFINITY; 3]
+    for i in f.idx {
+        for k in 0..3u64 {
+            lo[k] = std.f64.min(lo[k], w.p[i][k])
+            hi[k] = std.f64.max(hi[k], w.p[i][k])
+        }
+    }
+    PatchBounds { lo: lo, hi: hi }
+}
+
+priv fn PatchBounds.near(a: PatchBounds, b: PatchBounds, r: f64) -> bool {
+    for k in 0..3u64 {
+        if !(a.lo[k] <= b.hi[k] + r && b.lo[k] <= a.hi[k] + r) { return false }
+    }
+    true
+}
+
+// Look behind a seam sample for the first point in the same sampling
+// direction. Using the nearest continuation prevents skipping a row to
+// explain away a real gap between densely sampled panels.
+priv fn continued(w: Work, i: u64, j: u64, members: [u8]) -> bool {
+    let d = sight.geom.sub(w.p[i], w.p[j])
+    let length = sight.geom.norm(d)
+    let c = w.ijk[i]
+    let pitch: f64 = std.f64.INFINITY
+    for dx in -4i32..5i32 {
+        for dy in -4i32..5i32 {
+            for dz in -4i32..5i32 {
+                let .Some(k) = w.find([c[0] + dx, c[1] + dy, c[2] + dz]) else { continue }
+                if k == i || members[k] != members[i] { continue }
+                let v = sight.geom.sub(w.p[k], w.p[i])
+                let l = sight.geom.norm(v)
+                if sight.geom.dot(d, v) >= 0.93 * length * l { pitch = std.f64.min(pitch, l) }
+            }
+        }
+    }
+    pitch.is_finite() && length <= 1.35 * pitch
+}
+
+@inline
+priv fn bin_of(c: [i32; 3]) -> [i32; 3] { [c[0] >> 2, c[1] >> 2, c[2] >> 2] }
+
+priv fn seam(w: Work, a: Found, b: Found, mut members: [u8]) -> bool {
+    let slot: std.Map<u64, u64> = std.Map.new()
+    let bins: Vec<Vec<u64>> = []
+    for i in a.idx { members[i] = 1 }
+    for i in b.idx {
+        members[i] = 2
+        let key = morton(bin_of(w.ijk[i]))
+        let at: u64 = bins.len()
+        if slot.get_view(key) is .Some(seen) {
+            at = seen.to_owned()
+        } else {
+            slot.insert(key, at)
+            bins.push([])
+        }
+        bins[at].push(i)
+    }
+    let anchors: Vec<[f64; 3]> = []
+    let supported = false
+    for i in a.idx {
+        let c = bin_of(w.ijk[i])
+        let best: Option<u64> = .None
+        let dist = REACH * w.cell
+        for dx in -1i32..2i32 {
+            for dy in -1i32..2i32 {
+                for dz in -1i32..2i32 {
+                    let q: [i32; 3] = [c[0] + dx, c[1] + dy, c[2] + dz]
+                    if q[0] < 0 || q[1] < 0 || q[2] < 0 { continue }
+                    let at: u64 = 0
+                    if slot.get_view(morton(q)) is .Some(seen) { at = seen.to_owned() } else { continue }
+                    for j in bins[at] {
+                        let r = sight.geom.norm(sight.geom.sub(w.p[i], w.p[j]))
+                        if r < dist {
+                            dist = r
+                            best = .Some(j)
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(j) = best else { continue }
+        if w.oriented && sight.geom.dot(w.n[i], w.n[j]) < 0.9 { continue }
+        let crowded = false
+        for p in anchors { if sight.geom.norm(sight.geom.sub(p, w.p[i])) < 1.9 * w.cell { crowded = true } }
+        if crowded { continue }
+        if continued(w, i, j, members) && continued(w, j, i, members) {
+            anchors.push(w.p[i])
+            if anchors.len() >= 4 {
+                let spread = false
+                for p in anchors { if sight.geom.norm(sight.geom.sub(p, anchors[0])) >= 6.0 * w.cell { spread = true } }
+                if spread {
+                    supported = true
+                    break
+                }
+            }
+        }
+    }
+    for i in a.idx { members[i] = 0 }
+    for i in b.idx { members[i] = 0 }
+    supported
+}
+
+priv fn covers(w: Work, plane: PlanePrim, f: Found) -> bool {
+    let covered: u64 = 0
+    let samples: u64 = 0
+    let step = (f.idx.len() + 127) / 128
+    let at: u64 = 0
+    while at < f.idx.len() {
+        let d = sight.geom.sub(w.p[f.idx[at]], plane.point)
+        let p: [f64; 2] = [sight.geom.dot(d, plane.u), sight.geom.dot(d, plane.v)]
+        if sight.cad.outline.inside(plane.outline.outer, p)
+            || sight.cad.outline.distance_to_loop(plane.outline.outer, p) <= 2.0 * w.cell {
+            covered += 1
+        }
+        samples += 1
+        at += step
+    }
+    covered * 10 >= samples * 9
+}
+
+priv fn join_panels(w: Work, par: Params, a: Found, b: Found, mut members: [u8]) -> Option<Found> needs { sight.Par } {
+    let na: [f64; 3] = [0.0; 3]
+    match a.fit.shape {
+        .Plane { n, .. } => na = n,
+        _ => return .None,
+    }
+    let nb: [f64; 3] = [0.0; 3]
+    match b.fit.shape {
+        .Plane { n, .. } => nb = n,
+        _ => return .None,
+    }
+    // A generous user detection tolerance must not erase a smaller, but
+    // well-resolved, step between clean panels. Allow for extrapolation of
+    // each independently fitted plane to the other patch's centroid.
+    let baseline = sight.geom.norm(sight.geom.sub(a.fit.center, b.fit.center))
+    let ua = a.inflation * std.f64.hypot(a.fit.sigma_size, baseline * a.fit.sigma_angle)
+    let ub = b.inflation * std.f64.hypot(b.fit.sigma_size, baseline * b.fit.sigma_angle)
+    let offset_limit = std.f64.min(std.f64.max(3.0 * std.f64.hypot(ua, ub), 1e-6 * w.cell), 0.5 * par.tol)
+    if sight.geom.dot(na, nb).abs() < std.f64.cos(1.0 * (std.f64.PI / 180.0))
+        || a.fit.shape.at(b.fit.center).0.abs() > offset_limit
+        || b.fit.shape.at(a.fit.center).0.abs() > offset_limit
+        || !seam(w, a, b, mut members) {
+        return .None
+    }
+    let idx: Vec<u64> = a.idx.clone()
+    for i in b.idx { idx.push(i) }
+    idx.sort_unstable()
+    let fit = fit_plane(positions(w, idx))?
+    for i in idx { if !fit.shape.fits(w.p[i], w.n[i], par.tol, par.cos_loose) { return .None } }
+    let merged = accepted(w, par, fit, move idx)?
+    // Outline tracing keeps the largest connected region. Never allow it
+    // to silently discard one of the joined support sets.
+    let held = false
+    try {
+        let traced = build_plane(w, merged)?
+        held = covers(w, traced.plane, a) && covers(w, traced.plane, b)
+    } catch {
+        _ => (),
+    }
+    if held { .Some(move merged) } else { .None }
+}
+
+/// Joins plane patches that continue each other across a seam.
+pub fn merge_fragments(w: Work, par: Params, mut found: Vec<Found>) needs { sight.Par } {
+    let planes: u64 = 0
+    for f in found { if f.fit.shape.kind() == 0 { planes += 1 } }
+    if planes < 2 { return }
+    let bounds: Vec<PatchBounds> = []
+    for f in found { bounds.push(patch_bounds(w, f)) }
+    let members: Vec<u8> = Vec.filled(w.len(), 0u8)
+    let i: u64 = 0
+    while i < found.len() {
+        let j = i + 1
+        while j < found.len() {
+            if bounds[i].near(bounds[j], REACH * w.cell) {
+                let joined = join_panels(w, par, found[i], found[j], mut members)
+                if joined.is_some() {
+                    let .Some(combined) = move joined else { break }
+                    bounds[i] = patch_bounds(w, combined)
+                    found[i] = move combined
+                    try {
+                        let _gone = found.remove(j)?
+                        let _extent = bounds.remove(j)?
+                    } catch {
+                        _ => (),
+                    }
+                    j = i + 1
+                    continue
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
