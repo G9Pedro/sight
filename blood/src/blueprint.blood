@@ -116,21 +116,27 @@ priv fn palette(theme: BlueprintTheme) -> Palette {
 pub fn xml_escape(s: str) -> str {
     let out: str = ""
     let b: [u8] = s
-    for c in b {
-        if c == '&' {
-            out.push("&amp;")
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let entity: str = if c == '&' {
+            "&amp;"
         } else if c == '<' {
-            out.push("&lt;")
+            "&lt;"
         } else if c == '>' {
-            out.push("&gt;")
+            "&gt;"
         } else if c == '"' {
-            out.push("&quot;")
+            "&quot;"
         } else if c == '\'' {
-            out.push("&apos;")
+            "&apos;"
         } else {
-            out.push_byte(c)
+            continue
         }
+        out.push(s[start..i])
+        out.push(entity)
+        start = i + 1
     }
+    out.push(s[start..s.len()])
     out
 }
 
@@ -154,17 +160,15 @@ priv fn char_count(s: str) -> u64 {
 
 /// The first `n` characters of `s`.
 priv fn first_chars(s: str, n: u64) -> str {
-    let out: str = ""
     let b: [u8] = s
     let seen: u64 = 0
-    for c in b {
-        if (c & 0xc0) != 0x80 {
-            if seen == n { break }
+    for i in 0..b.len() {
+        if (b[i] & 0xc0) != 0x80 {
+            if seen == n { return s[0..i].clone() }
             seen += 1
         }
-        out.push_byte(c)
     }
-    out
+    s.clone()
 }
 
 priv fn nice_grid_step(span: f64) -> f64 {

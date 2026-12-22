@@ -1,0 +1,107 @@
+/// Parity with the renders `oracle/blueprint.rs` makes through `look`.
+namespace sight.look
+
+const DIR: str = "/tmp/sight_blueprint_tests"
+
+priv fn gradient() -> sight.image.Img {
+    let img = sight.image.Img.new(1280, 720, [0, 0, 0])
+    for y in 0..720u64 {
+        for x in 0..1280u64 {
+            img.set(x.to_i64(), y.to_i64(), [(x / 8).to_u8(), (y / 6).to_u8(), ((x + y) / 12).to_u8()])
+        }
+    }
+    img
+}
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+/// The scenes `oracle/blueprint.rs` draws, written beside their frame and read back.
+priv fn load_scene(tag: str, text: str) -> sight.scene.Scene needs { std.sys.Fs } fails { sight.Error } {
+    let path = "$DIR/$tag.json"
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => fail sight.invalid("cannot write $path") }
+    sight.cli.load(path)?
+}
+
+priv fn scene_text(tag: str) -> str {
+    match tag {
+        "full" => FULL_SCENE,
+        "bare" => BARE_SCENE,
+        _ => KINDS_SCENE,
+    }
+}
+
+const FULL_SCENE: str = r#"{"version":1,"site":"pad <alpha> & \"west\"","views":{"v<&1>":{"frame":"frame.png","size":[1280.0,720.0]}},"points":{"A<base>&\"0\"":{"v<&1>":[463.6911001944241,417.37814569536425]},"B":{"v<&1>":[818.1088998055759,418.27814569536423]},"C":{"v<&1>":[786.9641741565134,370.68609593199756]},"mast_top":{"v<&1>":[456.2110897222645,239.72665148063783]},"shadow_tip":{"v<&1>":[612.5005686394254,398.241308793456]}},"circles":{"pad_ring":{"rim":{"v<&1>":[[758.7392665370506,418.27814569536423],[737.6573233233989,404.5842068483578],[694.3795343840188,395.4021341570156],[640.0,392.2022621423819],[585.6204656159812,395.4021341570156],[542.3426766766011,404.5842068483578],[521.2607334629494,418.27814569536423],[531.4159831578992,433.5042735042735],[574.6319110344107,445.7767474093223],[640.0,450.5349794238683],[705.3680889655893,445.7767474093223],[748.5840168421008,433.50427350427356]]},"diameter":"rocket-hull-3-7m.diameter","sigma":0.02}},"level":{"ground":["A<base>&\"0\"","B","C"]},"vertical":[["A<base>&\"0\"","mast_top"]],"bars":[{"name":"rail","a":"A<base>&\"0\"","b":"B","length":"rail-standard.gauge","sigma":0.005}],"shadows":[{"top":"mast_top","tip":"shadow_tip","view":"v<&1>","sigmaDeg":0.5}],"measures":[{"name":"span <A&B>","kind":"distance","a":"A<base>&\"0\"","b":"B"},{"name":"corner_ang","kind":"angle","a":"A<base>&\"0\"","b":"B","c":"C"}],"state":{"solves":1,"cameras":{"v<&1>":{"f":1100.0,"cx":640.0,"cy":360.0,"r":[1.0,-0.0,0.0,0.0,-0.19086965910222414,-0.9816153896685813,0.0,0.9816153896685813,-0.19086965910222414],"t":[-0.0,0.9816153896685815,18.52799047999447],"k1":0.0}},"positions":{"A<base>&\"0\"":[-3.0,0.0,0.0],"B":[3.0,0.0,0.0],"C":[3.0,4.0,0.0],"mast_top":[-3.0,0.0,3.0],"shadow_tip":[-0.5,1.5,0.0],"occluded_hook":[0.0,2.5,2.2],"pad_ring.center":[0.0,0.0,0.0]},"radii":{"pad_ring":2.0},"measures":{"span <A&B>":{"value":6.0,"errorM":0.015,"history":[]},"corner_ang":{"value":90.0,"errorM":0.4,"history":[]}},"journal":[]}}"#
+const BARE_SCENE: str = r#"{"version":1,"views":{"v<&1>":{"frame":"frame.png","size":[1280.0,720.0]}},"points":{"A<base>&\"0\"":{"v<&1>":[463.6911001944241,417.37814569536425]},"B":{"v<&1>":[818.1088998055759,418.27814569536423]},"C":{"v<&1>":[786.9641741565134,370.68609593199756]},"mast_top":{"v<&1>":[456.2110897222645,239.72665148063783]},"shadow_tip":{"v<&1>":[612.5005686394254,398.241308793456]}},"circles":{"pad_ring":{"rim":{"v<&1>":[[758.7392665370506,418.27814569536423],[737.6573233233989,404.5842068483578],[694.3795343840188,395.4021341570156],[640.0,392.2022621423819],[585.6204656159812,395.4021341570156],[542.3426766766011,404.5842068483578],[521.2607334629494,418.27814569536423],[531.4159831578992,433.5042735042735],[574.6319110344107,445.7767474093223],[640.0,450.5349794238683],[705.3680889655893,445.7767474093223],[748.5840168421008,433.50427350427356]]},"diameter":"rocket-hull-3-7m.diameter","sigma":0.02}},"level":{"ground":["A<base>&\"0\"","B","C"]},"vertical":[["A<base>&\"0\"","mast_top"]],"bars":[{"name":"rail","a":"A<base>&\"0\"","b":"B","length":"rail-standard.gauge","sigma":0.005}],"shadows":[{"top":"mast_top","tip":"shadow_tip","view":"v<&1>","sigmaDeg":0.5}],"measures":[{"name":"span <A&B>","kind":"distance","a":"A<base>&\"0\"","b":"B"},{"name":"corner_ang","kind":"angle","a":"A<base>&\"0\"","b":"B","c":"C"}]}"#
+const KINDS_SCENE: str = r#"{"version":1,"site":"pad <alpha> & \"west\"","views":{"v<&1>":{"frame":"missing \"frame\".png","size":[1280.0,720.0]}},"points":{"A<base>&\"0\"":{"v<&1>":[463.6911001944241,417.37814569536425]},"B":{"v<&1>":[818.1088998055759,418.27814569536423]},"C":{"v<&1>":[786.9641741565134,370.68609593199756]},"mast_top":{"v<&1>":[456.2110897222645,239.72665148063783]},"shadow_tip":{"v<&1>":[612.5005686394254,398.241308793456]}},"circles":{"pad_ring":{"rim":{"v<&1>":[[758.7392665370506,418.27814569536423],[737.6573233233989,404.5842068483578],[694.3795343840188,395.4021341570156],[640.0,392.2022621423819],[585.6204656159812,395.4021341570156],[542.3426766766011,404.5842068483578],[521.2607334629494,418.27814569536423],[531.4159831578992,433.5042735042735],[574.6319110344107,445.7767474093223],[640.0,450.5349794238683],[705.3680889655893,445.7767474093223],[748.5840168421008,433.50427350427356]]},"diameter":"rocket-hull-3-7m.diameter","sigma":0.02,"orientation":"Vertical"}},"vertical":[["A<base>&\"0\"","mast_top"]],"bars":[{"name":"rail","a":"A<base>&\"0\"","b":"B","length":"rail-standard.gauge","sigma":0.005}],"shadows":[{"top":"mast_top","tip":"shadow_tip","view":"v<&1>","sigmaDeg":0.5}],"datum":"B","measures":[{"kind":"x","a":"C"},{"kind":"y","a":"C"},{"kind":"z","a":"mast_top"},{"kind":"height","a":"mast_top"},{"kind":"height","a":"A<base>&\"0\"","b":"mast_top"},{"kind":"rise","a":"A<base>&\"0\"","b":"mast_top"},{"kind":"length","a":"A<base>&\"0\"","b":"C"},{"kind":"plan","a":"A<base>&\"0\"","b":"C"},{"kind":"diameter","a":"pad_ring"},{"kind":"angle3d","a":"A<base>&\"0\"","b":"B","c":"mast_top"},{"kind":"angle","a":"C","b":"B","c":"A<base>&\"0\""},{"kind":"area","a":"B","b":"C"}],"state":{"solves":1,"cameras":{"v<&1>":{"f":1100.0,"cx":640.0,"cy":360.0,"r":[1.0,-0.0,0.0,0.0,-0.19086965910222414,-0.9816153896685813,0.0,0.9816153896685813,-0.19086965910222414],"t":[-0.0,0.9816153896685815,18.52799047999447],"k1":0.0}},"positions":{"A<base>&\"0\"":[-3.0,0.0,0.0],"B":[3.0,0.0,0.0],"C":[3.0,4.0,0.0],"mast_top":[-3.0,0.0,3.0],"shadow_tip":[-0.5,1.5,0.0],"occluded_hook":[0.0,2.5,2.2],"pad_ring.center":[0.0,0.0,0.0]},"radii":{"pad_ring":2.0},"measures":{"span <A&B>":{"value":6.0,"errorM":0.015,"history":[]},"corner_ang":{"value":90.0,"errorM":0.4,"history":[]}},"journal":[]}}"#
+
+priv fn shot(res: sight.json.Value) -> str needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = try { std.sys.Fs.read("$DIR/look.png")? } catch { _ => fail sight.invalid("no look.png") }
+    "${fnv(bytes)} ${res.compact()?}"
+}
+
+priv fn look_lines() -> Vec<str> needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(DIR)? } catch { _ => () }
+    sight.image.save_png(gradient(), "$DIR/frame.png")?
+    let path = "$DIR/scene.json"
+    let png = "$DIR/look.png"
+    let tags: [str; 3] = ["full", "bare", "kinds"]
+    let out: Vec<str> = []
+    for tag in tags {
+        let sc = load_scene(tag, scene_text(tag))?
+        let framed = load_scene("framed", FULL_SCENE)?
+        sc.views = framed.views.clone()
+        let whole = look(sc, path, "v<&1>", .None, .None, .Some(png.clone()))?
+        out.push("LOOK $tag whole ${shot(whole)?}")
+        let zoom = look(sc, path, "v<&1>", .Some([400.0, 500.0]), .None, .Some(png.clone()))?
+        out.push("LOOK $tag zoom ${shot(zoom)?}")
+        let edge = look(sc, path, "v<&1>", .Some([3.0, 7.0]), .Some(41.0), .Some(png.clone()))?
+        out.push("LOOK $tag edge ${shot(edge)?}")
+        let tiny = look(sc, path, "v<&1>", .Some([640.5, 360.25]), .Some(6.0), .Some(png.clone()))?
+        out.push("LOOK $tag tiny ${shot(tiny)?}")
+        let targets: [(str, [f64; 2]); 3] = [
+            ("one", [400.0, 500.0]),
+            ("two", [1275.0, 4.0]),
+            ("a long target name that will not fit", [640.0, 360.0]),
+        ]
+        let plate = look_plate(sc, path, "v<&1>", targets, 55.0, .Some(png.clone()))?
+        out.push("PLATE $tag ${shot(plate)?}")
+    }
+    out
+}
+
+test "look and look plate draw what Rust draws" {
+    let want: Vec<str> = []
+    want.push(r#"LOOK full whole 3987178425872973855 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[0.0,0.0,1280.0,720.0],"zoom":1.0,"gridPx":100.0,"marks":[{"n":1,"name":"pad_ring","at":[640.0,418.28],"diameterM":4.0,"kind":"circle"},{"n":2,"name":"A<base>&\"0\"","at":[463.69,417.38],"kind":"picked","reproj":[461.89,418.28],"residPx":2.01},{"n":3,"name":"B","at":[818.11,418.28],"kind":"picked","reproj":[818.11,418.28],"residPx":0.0},{"n":4,"name":"C","at":[786.96,370.69],"kind":"picked","reproj":[786.96,370.69],"residPx":0.0},{"n":5,"name":"mast_top","at":[456.21,239.73],"kind":"picked","reproj":[456.21,239.73],"residPx":0.0},{"n":6,"name":"shadow_tip","at":[612.5,398.24],"kind":"picked","reproj":[612.5,398.24],"residPx":0.0},{"n":7,"name":"occluded_hook","at":[640.0,271.46],"kind":"predicted"}],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"zoom where you will pick: sight look /tmp/sight_blueprint_tests/scene.json v<&1> X,Y --r 30"}"#)
+    want.push(r#"LOOK full zoom 18426687930178316979 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[360.0,460.0,440.0,540.0],"zoom":11.25,"gridPx":10.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"LOOK full edge 8876777283303796952 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[-38.0,-34.0,44.0,48.0],"zoom":10.98,"gridPx":10.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"LOOK full tiny 13598339210189234694 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[634.5,354.25,646.5,366.25],"zoom":40.0,"gridPx":2.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"PLATE full 15347330879576460814 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","view":"v<&1>","tiles":3,"radiusPx":55.0,"targets":[{"label":"one","at":[400.0,500.0]},{"label":"two","at":[1275.0,4.0]},{"label":"a long target name that will not fit","at":[640.0,360.0]}]}"#)
+    want.push(r#"LOOK bare whole 1599065754000968032 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[0.0,0.0,1280.0,720.0],"zoom":1.0,"gridPx":100.0,"marks":[{"n":1,"name":"A<base>&\"0\"","at":[463.69,417.38],"kind":"picked"},{"n":2,"name":"B","at":[818.11,418.28],"kind":"picked"},{"n":3,"name":"C","at":[786.96,370.69],"kind":"picked"},{"n":4,"name":"mast_top","at":[456.21,239.73],"kind":"picked"},{"n":5,"name":"shadow_tip","at":[612.5,398.24],"kind":"picked"}],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"zoom where you will pick: sight look /tmp/sight_blueprint_tests/scene.json v<&1> X,Y --r 30"}"#)
+    want.push(r#"LOOK bare zoom 18426687930178316979 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[360.0,460.0,440.0,540.0],"zoom":11.25,"gridPx":10.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"LOOK bare edge 8876777283303796952 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[-38.0,-34.0,44.0,48.0],"zoom":10.98,"gridPx":10.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"LOOK bare tiny 13598339210189234694 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[634.5,354.25,646.5,366.25],"zoom":40.0,"gridPx":2.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"PLATE bare 4815738640347291655 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","view":"v<&1>","tiles":3,"radiusPx":55.0,"targets":[{"label":"one","at":[400.0,500.0]},{"label":"two","at":[1275.0,4.0]},{"label":"a long target name that will not fit","at":[640.0,360.0]}]}"#)
+    want.push(r#"LOOK kinds whole 14485295591271252452 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[0.0,0.0,1280.0,720.0],"zoom":1.0,"gridPx":100.0,"marks":[{"n":1,"name":"pad_ring","at":[640.0,418.28],"diameterM":4.0,"kind":"circle"},{"n":2,"name":"A<base>&\"0\"","at":[463.69,417.38],"kind":"picked","reproj":[461.89,418.28],"residPx":2.01},{"n":3,"name":"B","at":[818.11,418.28],"kind":"picked","reproj":[818.11,418.28],"residPx":0.0},{"n":4,"name":"C","at":[786.96,370.69],"kind":"picked","reproj":[786.96,370.69],"residPx":0.0},{"n":5,"name":"mast_top","at":[456.21,239.73],"kind":"picked","reproj":[456.21,239.73],"residPx":0.0},{"n":6,"name":"shadow_tip","at":[612.5,398.24],"kind":"picked","reproj":[612.5,398.24],"residPx":0.0},{"n":7,"name":"occluded_hook","at":[640.0,271.46],"kind":"predicted"}],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"zoom where you will pick: sight look /tmp/sight_blueprint_tests/scene.json v<&1> X,Y --r 30"}"#)
+    want.push(r#"LOOK kinds zoom 18426687930178316979 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[360.0,460.0,440.0,540.0],"zoom":11.25,"gridPx":10.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"LOOK kinds edge 8876777283303796952 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[-38.0,-34.0,44.0,48.0],"zoom":10.98,"gridPx":10.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"LOOK kinds tiny 13598339210189234694 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","frame":[1280.0,720.0],"shows":[634.5,354.25,646.5,366.25],"zoom":40.0,"gridPx":2.0,"marks":[],"read":"Adaptive pixel grid with frame coordinates. Magenta crosses: picks. Green crosses + orange arrows: solved reprojections and residual vectors. Cyan circles + ellipses: predicted unpicked points with 2-sigma uncertainty. Teal ellipses: fitted 360-degree circle rims.","next":"pick what you read: sight pick /tmp/sight_blueprint_tests/scene.json <name>@v<&1>=X,Y"}"#)
+    want.push(r#"PLATE kinds 2999848811827456262 {"ok":true,"image":"/tmp/sight_blueprint_tests/look.png","view":"v<&1>","tiles":3,"radiusPx":55.0,"targets":[{"label":"one","at":[400.0,500.0]},{"label":"two","at":[1275.0,4.0]},{"label":"a long target name that will not fit","at":[640.0,360.0]}]}"#)
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let got: Vec<str> = []
+        try { got = look_lines()? } catch { e => got.push(e.message()) }
+        std.test.assert_eq("lines", differing(got, want), "")
+    }
+}
+
+priv fn differing(got: Vec<str>, want: Vec<str>) -> str {
+    let out: str = ""
+    if got.len() != want.len() { out.push("\n${got.len()} lines, not ${want.len()}: ${got[0]}") }
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] != want[i] { out.push("\n$i got  ${got[i]}\n$i want ${want[i]}") }
+    }
+    out
+}

@@ -1,0 +1,335 @@
+/// The ports of `tests/blueprint_hygiene.rs`, and parity with `oracle/blueprint.rs`.
+namespace sight.blueprint
+
+const DIR: str = "/tmp/sight_blueprint_svg"
+
+priv fn gradient() -> sight.image.Img {
+    let img = sight.image.Img.new(1280, 720, [0, 0, 0])
+    for y in 0..720u64 {
+        for x in 0..1280u64 {
+            img.set(x.to_i64(), y.to_i64(), [(x / 8).to_u8(), (y / 6).to_u8(), ((x + y) / 12).to_u8()])
+        }
+    }
+    img
+}
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+/// The scenes `oracle/blueprint.rs` draws, written beside their frame and read back.
+priv fn load_scene(tag: str, text: str) -> sight.scene.Scene needs { std.sys.Fs } fails { sight.Error } {
+    let path = "$DIR/$tag.json"
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => fail sight.invalid("cannot write $path") }
+    sight.cli.load(path)?
+}
+
+priv fn scene_text(tag: str) -> str {
+    match tag {
+        "full" => FULL_SCENE,
+        "bare" => BARE_SCENE,
+        _ => KINDS_SCENE,
+    }
+}
+
+const FULL_SCENE: str = r#"{"version":1,"site":"pad <alpha> & \"west\"","views":{"v<&1>":{"frame":"frame.png","size":[1280.0,720.0]}},"points":{"A<base>&\"0\"":{"v<&1>":[463.6911001944241,417.37814569536425]},"B":{"v<&1>":[818.1088998055759,418.27814569536423]},"C":{"v<&1>":[786.9641741565134,370.68609593199756]},"mast_top":{"v<&1>":[456.2110897222645,239.72665148063783]},"shadow_tip":{"v<&1>":[612.5005686394254,398.241308793456]}},"circles":{"pad_ring":{"rim":{"v<&1>":[[758.7392665370506,418.27814569536423],[737.6573233233989,404.5842068483578],[694.3795343840188,395.4021341570156],[640.0,392.2022621423819],[585.6204656159812,395.4021341570156],[542.3426766766011,404.5842068483578],[521.2607334629494,418.27814569536423],[531.4159831578992,433.5042735042735],[574.6319110344107,445.7767474093223],[640.0,450.5349794238683],[705.3680889655893,445.7767474093223],[748.5840168421008,433.50427350427356]]},"diameter":"rocket-hull-3-7m.diameter","sigma":0.02}},"level":{"ground":["A<base>&\"0\"","B","C"]},"vertical":[["A<base>&\"0\"","mast_top"]],"bars":[{"name":"rail","a":"A<base>&\"0\"","b":"B","length":"rail-standard.gauge","sigma":0.005}],"shadows":[{"top":"mast_top","tip":"shadow_tip","view":"v<&1>","sigmaDeg":0.5}],"measures":[{"name":"span <A&B>","kind":"distance","a":"A<base>&\"0\"","b":"B"},{"name":"corner_ang","kind":"angle","a":"A<base>&\"0\"","b":"B","c":"C"}],"state":{"solves":1,"cameras":{"v<&1>":{"f":1100.0,"cx":640.0,"cy":360.0,"r":[1.0,-0.0,0.0,0.0,-0.19086965910222414,-0.9816153896685813,0.0,0.9816153896685813,-0.19086965910222414],"t":[-0.0,0.9816153896685815,18.52799047999447],"k1":0.0}},"positions":{"A<base>&\"0\"":[-3.0,0.0,0.0],"B":[3.0,0.0,0.0],"C":[3.0,4.0,0.0],"mast_top":[-3.0,0.0,3.0],"shadow_tip":[-0.5,1.5,0.0],"occluded_hook":[0.0,2.5,2.2],"pad_ring.center":[0.0,0.0,0.0]},"radii":{"pad_ring":2.0},"measures":{"span <A&B>":{"value":6.0,"errorM":0.015,"history":[]},"corner_ang":{"value":90.0,"errorM":0.4,"history":[]}},"journal":[]}}"#
+const BARE_SCENE: str = r#"{"version":1,"views":{"v<&1>":{"frame":"frame.png","size":[1280.0,720.0]}},"points":{"A<base>&\"0\"":{"v<&1>":[463.6911001944241,417.37814569536425]},"B":{"v<&1>":[818.1088998055759,418.27814569536423]},"C":{"v<&1>":[786.9641741565134,370.68609593199756]},"mast_top":{"v<&1>":[456.2110897222645,239.72665148063783]},"shadow_tip":{"v<&1>":[612.5005686394254,398.241308793456]}},"circles":{"pad_ring":{"rim":{"v<&1>":[[758.7392665370506,418.27814569536423],[737.6573233233989,404.5842068483578],[694.3795343840188,395.4021341570156],[640.0,392.2022621423819],[585.6204656159812,395.4021341570156],[542.3426766766011,404.5842068483578],[521.2607334629494,418.27814569536423],[531.4159831578992,433.5042735042735],[574.6319110344107,445.7767474093223],[640.0,450.5349794238683],[705.3680889655893,445.7767474093223],[748.5840168421008,433.50427350427356]]},"diameter":"rocket-hull-3-7m.diameter","sigma":0.02}},"level":{"ground":["A<base>&\"0\"","B","C"]},"vertical":[["A<base>&\"0\"","mast_top"]],"bars":[{"name":"rail","a":"A<base>&\"0\"","b":"B","length":"rail-standard.gauge","sigma":0.005}],"shadows":[{"top":"mast_top","tip":"shadow_tip","view":"v<&1>","sigmaDeg":0.5}],"measures":[{"name":"span <A&B>","kind":"distance","a":"A<base>&\"0\"","b":"B"},{"name":"corner_ang","kind":"angle","a":"A<base>&\"0\"","b":"B","c":"C"}]}"#
+const KINDS_SCENE: str = r#"{"version":1,"site":"pad <alpha> & \"west\"","views":{"v<&1>":{"frame":"missing \"frame\".png","size":[1280.0,720.0]}},"points":{"A<base>&\"0\"":{"v<&1>":[463.6911001944241,417.37814569536425]},"B":{"v<&1>":[818.1088998055759,418.27814569536423]},"C":{"v<&1>":[786.9641741565134,370.68609593199756]},"mast_top":{"v<&1>":[456.2110897222645,239.72665148063783]},"shadow_tip":{"v<&1>":[612.5005686394254,398.241308793456]}},"circles":{"pad_ring":{"rim":{"v<&1>":[[758.7392665370506,418.27814569536423],[737.6573233233989,404.5842068483578],[694.3795343840188,395.4021341570156],[640.0,392.2022621423819],[585.6204656159812,395.4021341570156],[542.3426766766011,404.5842068483578],[521.2607334629494,418.27814569536423],[531.4159831578992,433.5042735042735],[574.6319110344107,445.7767474093223],[640.0,450.5349794238683],[705.3680889655893,445.7767474093223],[748.5840168421008,433.50427350427356]]},"diameter":"rocket-hull-3-7m.diameter","sigma":0.02,"orientation":"Vertical"}},"vertical":[["A<base>&\"0\"","mast_top"]],"bars":[{"name":"rail","a":"A<base>&\"0\"","b":"B","length":"rail-standard.gauge","sigma":0.005}],"shadows":[{"top":"mast_top","tip":"shadow_tip","view":"v<&1>","sigmaDeg":0.5}],"datum":"B","measures":[{"kind":"x","a":"C"},{"kind":"y","a":"C"},{"kind":"z","a":"mast_top"},{"kind":"height","a":"mast_top"},{"kind":"height","a":"A<base>&\"0\"","b":"mast_top"},{"kind":"rise","a":"A<base>&\"0\"","b":"mast_top"},{"kind":"length","a":"A<base>&\"0\"","b":"C"},{"kind":"plan","a":"A<base>&\"0\"","b":"C"},{"kind":"diameter","a":"pad_ring"},{"kind":"angle3d","a":"A<base>&\"0\"","b":"B","c":"mast_top"},{"kind":"angle","a":"C","b":"B","c":"A<base>&\"0\""},{"kind":"area","a":"B","b":"C"}],"state":{"solves":1,"cameras":{"v<&1>":{"f":1100.0,"cx":640.0,"cy":360.0,"r":[1.0,-0.0,0.0,0.0,-0.19086965910222414,-0.9816153896685813,0.0,0.9816153896685813,-0.19086965910222414],"t":[-0.0,0.9816153896685815,18.52799047999447],"k1":0.0}},"positions":{"A<base>&\"0\"":[-3.0,0.0,0.0],"B":[3.0,0.0,0.0],"C":[3.0,4.0,0.0],"mast_top":[-3.0,0.0,3.0],"shadow_tip":[-0.5,1.5,0.0],"occluded_hook":[0.0,2.5,2.2],"pad_ring.center":[0.0,0.0,0.0]},"radii":{"pad_ring":2.0},"measures":{"span <A&B>":{"value":6.0,"errorM":0.015,"history":[]},"corner_ang":{"value":90.0,"errorM":0.4,"history":[]}},"journal":[]}}"#
+
+const SOLVED: str = r#"{"sun":{"elevationDeg":42.5,"azimuthDeg":210.0},"circles":[{"name":"pad_ring","diameterM":4.0,"errorM":0.012}],"measures":[{"name":"span <A&B>","value":6.0,"errorM":0.015,"unit":"m"},{"name":"corner_ang","value":90.0,"errorDeg":0.4,"unit":"deg"}],"backprojections":{"v<&1>":{"hidden_bolt":{"at":[707.1521694647739,300.033291718685],"ground":[705.9986352653791,398.241308793456]}}}}"#
+
+priv fn svg_lines() -> Vec<str> needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(DIR)? } catch { _ => () }
+    sight.image.save_png(gradient(), "$DIR/frame.png")?
+    let solved = sight.json.parse(SOLVED)?
+    let base = BlueprintOpts.default()
+    let light = BlueprintOpts { theme: .Light, embed_image: true, vec_scale: 12.0, grid_step_px: .None }
+    let coarse = BlueprintOpts { grid_step_px: .Some(130.0), vec_scale: 3.5, embed_image: false, theme: .Dark }
+    let options: [(str, BlueprintOpts); 3] = [("base", base), ("light", light), ("coarse", coarse)]
+    let tags: [str; 3] = ["full", "bare", "kinds"]
+    let out: Vec<str> = []
+    let path = "$DIR/scene.json"
+    for tag in tags {
+        let sc = load_scene(tag, scene_text(tag))?
+        for k in 0..3u64 {
+            let name: str = options[k].0.clone()
+            let opts = options[k].1
+            let with = render_svg(sc, path, .Some("v<&1>"), .Some(solved.clone()), opts)?
+            out.push("SVG $tag $name solved ${with.len()} ${fnv(with)}")
+            let plain = render_svg(sc, path, .Some("v<&1>"), .None, opts)?
+            out.push("SVG $tag $name plain ${plain.len()} ${fnv(plain)}")
+        }
+    }
+    let full = load_scene("full", FULL_SCENE)?
+    out.push(refusal("noview", full, .Some("nope")))
+    let empty = load_scene("empty", "{}")?
+    out.push(refusal("empty", empty, .None))
+    let nosize = load_scene("bare", BARE_SCENE)?
+    let text = "{\"views\":{\"v<&1>\":{}}}"
+    let sizeless = load_scene("nosize", text)?
+    nosize.views = sizeless.views.clone()
+    out.push(refusal("nosize", nosize, .None))
+    out
+}
+
+priv fn refusal(tag: str, sc: sight.scene.Scene, view_name: Option<str>) -> str needs { std.sys.Fs } {
+    try {
+        let svg = render_svg(sc, "$DIR/scene.json", view_name, .None, BlueprintOpts.default())?
+        "ERR $tag drew ${svg.len()} bytes"
+    } catch { e => "ERR $tag ${e.message()}" }
+}
+
+test "the blueprint of each scene is Rust's, byte for byte" {
+    let want: Vec<str> = []
+    want.push(r#"SVG full base solved 23025 8726013971487568558"#)
+    want.push(r#"SVG full base plain 22308 5190036334998771062"#)
+    want.push(r#"SVG full light solved 480239 8239070247803680391"#)
+    want.push(r#"SVG full light plain 479522 15616009798217589263"#)
+    want.push(r#"SVG full coarse solved 23446 1798755250435694006"#)
+    want.push(r#"SVG full coarse plain 22729 13361041196897294842"#)
+    want.push(r#"SVG bare base solved 18535 9899991647277787709"#)
+    want.push(r#"SVG bare base plain 16471 14027397701330285891"#)
+    want.push(r#"SVG bare light solved 475749 8242806353920359099"#)
+    want.push(r#"SVG bare light plain 473685 7483316351495930549"#)
+    want.push(r#"SVG bare coarse solved 18956 8395822509909573568"#)
+    want.push(r#"SVG bare coarse plain 16892 18214861409869967246"#)
+    want.push(r#"SVG kinds base solved 27986 9331203343680948387"#)
+    want.push(r#"SVG kinds base plain 27269 3966748742995627565"#)
+    want.push(r#"SVG kinds light solved 28123 14758393328522642282"#)
+    want.push(r#"SVG kinds light plain 27406 11977989474045030066"#)
+    want.push(r#"SVG kinds coarse solved 28407 12115517007718490481"#)
+    want.push(r#"SVG kinds coarse plain 27690 12021656886609973639"#)
+    want.push(r#"ERR noview no view "nope""#)
+    want.push(r#"ERR empty scene has no views"#)
+    want.push(r#"ERR nosize view "v<&1>" has no size, readable frame, or solved camera"#)
+    provide { std.sys.SystemFs } {
+        let got: Vec<str> = []
+        try { got = svg_lines()? } catch { e => got.push(e.message()) }
+        std.test.assert_eq("lines", differing(got, want), "")
+    }
+}
+
+priv fn differing(got: Vec<str>, want: Vec<str>) -> str {
+    let out: str = ""
+    if got.len() != want.len() { out.push("\n${got.len()} lines, not ${want.len()}: ${got[0]}") }
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] != want[i] { out.push("\n$i got  ${got[i]}\n$i want ${want[i]}") }
+    }
+    out
+}
+
+/// The `<g id="..">` element of `svg`, or nothing.
+priv fn slice_group(svg: str, id: str) -> str {
+    let opening = "<g id=\"$id\""
+    let .Some(from) = find_from(svg, opening, 0) else { return "" }
+    let .Some(end) = find_from(svg, "</g>", from) else { return "" }
+    svg[from..end + 4].clone()
+}
+
+priv fn find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let hay: [u8] = s
+    let want: [u8] = needle
+    if want.len() > hay.len() { return .None }
+    for i in from..hay.len() - want.len() + 1 {
+        let j: u64 = 0
+        while j < want.len() && hay[i + j] == want[j] { j += 1 }
+        if j == want.len() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn missing(text: str, needles: [str]) -> str {
+    let out: str = ""
+    for n in needles { if !text.contains(n) { out.push(" [$n]") } }
+    out
+}
+
+priv fn layered() -> str needs { std.sys.Fs } fails { sight.Error } {
+    let dir = "/tmp/sight_blueprint_layers"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    sight.image.save_png(sight.image.Img.new(1280, 720, [24, 32, 44]), "$dir/frame.png")?
+    let scene_path = "$dir/scene.json"
+    try { std.sys.Fs.write(scene_path, std.bytes.of_str(FULL_SCENE))? } catch { _ => fail sight.invalid("write") }
+    let sc = sight.cli.load(scene_path)?
+    let solved = sight.json.parse(SOLVED)?
+    let opts = BlueprintOpts { vec_scale: 12.0, grid_step_px: .None, embed_image: false, theme: .Dark }
+    let svg1 = render_svg(sc, scene_path, .Some("v<&1>"), .Some(solved.clone()), opts)?
+    let svg2 = render_svg(sc, scene_path, .Some("v<&1>"), .Some(solved.clone()), opts)?
+    let out: str = ""
+    if svg1 != svg2 { out.push("not deterministic; ") }
+    if !svg1.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>") { out.push("no declaration; ") }
+    if !svg1.ends_with("</svg>\n") { out.push("unclosed; ") }
+    let ids: [str; 9] = ["backdrop", "grid", "horizon", "circles", "shadows", "measures", "occluded", "picks", "hud"]
+    for id in ids { if slice_group(svg1, id).len() == 0 { out.push("no group $id; ") } }
+    let circles: [str; 3] = ["<path data-circle=\"pad_ring\" d=\"M ", " Z\"", "pad_ring Ø4.000 ± 0.012m"]
+    out.push(missing(slice_group(svg1, "circles"), circles))
+    let measures: [str; 4] = ["6.000 ± 0.015m", "90.0° ± 0.4°", " A ", "span &lt;A&amp;B&gt;"]
+    out.push(missing(slice_group(svg1, "measures"), measures))
+    let shadows: [str; 2] = ["SUN EL 42.5°", "stroke-dasharray=\"7,4\""]
+    out.push(missing(slice_group(svg1, "shadows"), shadows))
+    let occluded: [str; 3] = ["occluded_hook", "hidden_bolt", "stroke-dasharray=\"4,3\""]
+    out.push(missing(slice_group(svg1, "occluded"), occluded))
+    let picks = slice_group(svg1, "picks")
+    let picked: [str; 2] = ["A&lt;base&gt;&amp;&quot;0&quot;", "marker-end=\"url(#arr-"]
+    out.push(missing(picks, picked))
+    if picks.contains("A<base>&\"0\"") { out.push("unescaped pick; ") }
+    let hud: [str; 4] = ["1280 x 720 px", "v&lt;&amp;1&gt;", "rail-standard.gauge", "pad &lt;alpha&gt; &amp; &quot;west&quot;"]
+    out.push(missing(slice_group(svg1, "hud"), hud))
+    let horizon: [str; 1] = ["HORIZON | TILT"]
+    out.push(missing(slice_group(svg1, "horizon"), horizon))
+
+    let light = BlueprintOpts { theme: .Light, embed_image: true, vec_scale: 12.0, grid_step_px: .None }
+    let out_svg = "$dir/out/sheet.svg"
+    let meta = write_svg(sc, scene_path, .Some("v<&1>"), out_svg, .Some(solved.clone()), light)?
+    if !(meta.get("ok") is .Some(ok) && ok.as_bool() == .Some(true)) { out.push("not ok; ") }
+    if !(meta.get("theme") is .Some(t) && t.as_str() is .Some(name) && name == "light") { out.push("theme; ") }
+    let written = sight.cli.read_utf8(out_svg)?
+    let sheet: [str; 2] = ["data:image/png;base64,", "#fafbfc"]
+    out.push(missing(written, sheet))
+    if written == svg1 { out.push("same sheet; ") }
+
+    let hook = "$dir/hook.svg"
+    let words: [str; 7] = ["look", scene_path.clone(), "v<&1>", "--svg", hook.clone(), "--theme", "light"]
+    let args = sight.cli.parse(words)
+    let said = sight.look.write_svg_if_requested(sc, scene_path, "v<&1>", .Some(solved), args)?
+    let .Some(res) = said else { return "no hook" }
+    if !(res.get("theme") is .Some(t) && t.as_str() is .Some(name) && name == "light") { out.push("hook theme; ") }
+    if (try { sight.cli.read_utf8(hook)? }).ok() is .None { out.push("no hook file; ") }
+    if xml_escape("a<b>c&d\"e'f") != "a&lt;b&gt;c&amp;d&quot;e&apos;f" { out.push("escape; ") }
+    out
+}
+
+test "svg blueprint renders all layers deterministically with XML escaping" {
+    provide { std.sys.SystemFs } {
+        let got: str = ""
+        try { got = layered()? } catch { e => got.push(e.message()) }
+        std.test.assert_eq("problems", got, "")
+    }
+}
+
+priv fn length_is(p: sight.priors.Priors, id: str, meters: f64, sigma: f64) -> bool {
+    try {
+        let k = p.length(.String(id.clone()))?
+        (k.meters - meters).abs() < 1e-9 && (k.sigma is .Some(s) && (s - sigma).abs() < 1e-9)
+    } catch { _ => false }
+}
+
+priv fn bom_priors() -> bool needs { std.sys.Fs } fails { sight.Error } {
+    let text = "\u{feff}{\"objects\":{\"custom-jig\":{\"category\":\"industrial\",\"name\":\"Calibration jig\",\"length\":1.750,\"sigma\":0.004,\"basis\":\"standard\"}}}"
+    let parsed = sight.priors.Priors.from_json(text)?
+    if !length_is(parsed, "custom-jig.length", 1.750, 0.004) { return false }
+    let dir = "/tmp/sight_blueprint_priors"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let file = "$dir/custom_bom.json"
+    let beam = "\u{feff}{\"objects\":{\"test-beam-bom\":{\"length\":4.25,\"sigma\":0.01,\"basis\":\"standard\"}}}"
+    try { std.sys.Fs.write(file, std.bytes.of_str(beam))? } catch { _ => fail sight.invalid("write") }
+    let extra: [str; 1] = [file]
+    let loaded = sight.priors.Priors.load(extra)?
+    length_is(loaded, "test-beam-bom.length", 4.25, 0.01) && loaded.objects.contains("rail-standard")
+}
+
+test "strip bom and bom prefixed priors load cleanly" {
+    assert sight.priors.strip_bom("\u{feff}{\"ok\":true}") == "{\"ok\":true}"
+    assert sight.priors.strip_bom("{\"ok\":true}") == "{\"ok\":true}"
+    provide { std.sys.SystemFs } {
+        assert try { bom_priors()? } catch { _ => false }
+    }
+}
+
+priv fn resolves(p: sight.priors.Priors, id: str, dim: str, meters: f64, sigma: f64, basis: str) -> bool {
+    let .Some(obj) = p.objects.get_view(id) else { return false }
+    let stated: bool = match obj.basis { .Some(b) => b == basis, .None => false }
+    stated && length_is(p, "$id.$dim", meters, sigma)
+}
+
+priv fn published() -> bool needs { std.sys.Fs } fails { sight.Error } {
+    let extra: Vec<str> = []
+    let priors = sight.priors.Priors.load(extra)?
+    let ok = true
+    ok = ok && resolves(priors, "rail-standard", "width", 1.435, 0.005, "standard")
+    ok = ok && resolves(priors, "rail-standard", "gauge", 1.435, 0.005, "standard")
+    ok = ok && resolves(priors, "rail-standard", "railhead_width", 0.073, 0.005, "standard")
+    ok = ok && resolves(priors, "rail-crosstie-us", "length", 2.591, 0.02, "standard")
+    ok = ok && resolves(priors, "rail-crosstie-us", "width", 0.229, 0.02, "standard")
+    ok = ok && resolves(priors, "rail-crosstie-us", "height", 0.178, 0.02, "standard")
+    ok = ok && resolves(priors, "rail-crosstie-us", "spacing", 0.495, 0.02, "standard")
+    ok = ok && resolves(priors, "rocket-hull-9m", "diameter", 9.0, 0.03, "manufacturer")
+    ok = ok && resolves(priors, "rocket-hull-3-7m", "diameter", 3.66, 0.02, "manufacturer")
+    ok = ok && resolves(priors, "tower-crane-mast-2m", "width", 2.0, 0.05, "typical")
+    ok = ok && resolves(priors, "tower-crane-mast-2m", "height", 3.0, 0.05, "typical")
+    ok = ok && resolves(priors, "jersey-barrier-32in", "height", 0.813, 0.02, "standard")
+    ok = ok && resolves(priors, "jersey-barrier-32in", "width", 0.61, 0.02, "standard")
+    ok = ok && resolves(priors, "jersey-barrier-32in", "length", 3.048, 0.02, "standard")
+    ok = ok && resolves(priors, "parking-stall-9x18", "width", 2.743, 0.12, "typical")
+    ok = ok && resolves(priors, "parking-stall-9x18", "length", 5.486, 0.12, "typical")
+    ok
+}
+
+test "published industrial rail aerospace priors resolve accurately" {
+    provide { std.sys.SystemFs } {
+        assert try { published()? } catch { _ => false }
+    }
+}
+
+priv fn rim_hits() -> u64 needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let dir = "/tmp/sight_blueprint_rim"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    sight.image.save_png(sight.image.Img.new(640, 480, [20, 22, 26]), "$dir/a.png")?
+    let cam = sight.geom.Camera.look_at([0.0, -10.0, 6.0], [0.0, 0.0, 0.0], 700.0, 320.0, 240.0)
+    let rim: str = ""
+    for k in 0..12u64 {
+        let t = k.to_f64() / 12.0 * RING_TAU
+        let (q, _) = cam.project([2.0 * t.cos(), 2.0 * t.sin(), 0.0])
+        if k > 0 { rim.push(",") }
+        rim.push("[${q[0]},${q[1]}]")
+    }
+    let camera = sight.json.to_string(cam)?
+    let text = "{\"views\":{\"a\":{\"frame\":\"a.png\",\"size\":[640,480]}},\"circles\":{\"ring\":{\"rim\":{\"a\":[$rim]},\"diameter\":4.0,\"sigma\":0.01}},\"state\":{\"solves\":1,\"cameras\":{\"a\":$camera},\"positions\":{\"ring.center\":[0,0,0]},\"radii\":{\"ring\":2.0}}}"
+    let scene_path = "$dir/scene.json"
+    try { std.sys.Fs.write(scene_path, std.bytes.of_str(text))? } catch { _ => fail sight.invalid("write") }
+    let sc = sight.cli.load(scene_path)?
+    let out_png = "$dir/look-a.png"
+    let res = sight.look.look(sc, scene_path, "a", .None, .None, .Some(out_png.clone()))?
+    let ringed = false
+    if res.get("marks") is .Some(marks) && marks.as_array() is .Some(list) {
+        for i in 0..list.len() {
+            let m: view sight.json.Value = list[i]
+            if text_of(m, "kind") is .Some(kind) && kind == "circle" && text_of(m, "name") is .Some(name) && name == "ring" {
+                ringed = true
+            }
+        }
+    }
+    if !ringed { fail sight.invalid("no ring mark") }
+    let drawn = sight.image.load(out_png)?
+    if drawn.w != 640 || drawn.h != 480 { fail sight.invalid("size") }
+    let hits: u64 = 0
+    for k in 0..36u64 {
+        let t = k.to_f64() / 36.0 * RING_TAU
+        let (q, _) = cam.project([2.0 * t.cos(), 2.0 * t.sin(), 0.0])
+        let cx = q[0].round().to_i64()
+        let cy = q[1].round().to_i64()
+        let found = false
+        for dy in 0..5u64 {
+            for dx in 0..5u64 {
+                let px = cx + dx.to_i64() - 2
+                let py = cy + dy.to_i64() - 2
+                if px >= 0 && py >= 0 && px < 640 && py < 480 {
+                    let c = drawn.get(px.to_u64(), py.to_u64())
+                    if c[1] > 170 && c[2] > 160 && c[0] < 130 { found = true }
+                }
+            }
+        }
+        if found { hits += 1 }
+    }
+    hits
+}
+
+test "look png draws fitted 360 degree circle rim ellipse" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let hits: u64 = 0
+        try { hits = rim_hits()? } catch { e => std.test.assert_eq("error", e.message(), "") }
+        assert hits >= 32
+    }
+}
