@@ -1,0 +1,39 @@
+namespace sight.cli
+
+/// The priors whose id, name or category mention `query`.
+pub fn prior_list(ctx: Ctx, query: Option<str>) -> sight.json.Value {
+    let q: Option<str> = match query {
+        .Some(s) => .Some(std.text.lower(s)),
+        .None => .None,
+    }
+    let list: Vec<sight.json.Value> = []
+    let objects: view std.OrderedMap<str, sight.priors.Object> = ctx.priors.objects
+    for i in 0..objects.len() {
+        let .Some(id) = objects.key_view_at(i) else { break }
+        let .Some(o) = objects.value_view_at(i) else { break }
+        if q is .Some(want) && !mentions(id.to_owned(), o, want) { continue }
+        let m = sight.json.Map.new()
+        m.put("id", id.to_owned())
+        m.put("category", o.category)
+        m.put("name", o.name)
+        m.put("dims", o.all_dims())
+        m.put("sigma", o.sigma)
+        m.put("basis", o.basis)
+        m.put("source", o.source)
+        list.push(.Object(move m))
+    }
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("count", list.len())
+    out.set("priors", .Array(move list))
+    out.put("use", "bar A B <id>.<dim>, e.g. bar a b container-20.length or pickup-f150-supercrew-55.wheelbase")
+    .Object(move out)
+}
+
+priv fn mentions(id: str, o: sight.priors.Object, want: str) -> bool {
+    contains_text(id.clone(), want)
+        || contains_text(std.text.lower(o.name.clone() ?? ""), want)
+        || contains_text(std.text.lower(o.category.clone() ?? ""), want)
+}
+
+priv fn contains_text(s: str, part: str) -> bool { find_text(s, part).is_some() }

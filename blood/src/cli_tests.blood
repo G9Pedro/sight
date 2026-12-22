@@ -1,0 +1,46 @@
+namespace sight.cli
+
+test "repeated path arguments are kept whole" {
+    let args = parse(["auto", "--video=a\nb", "--video", "c", "--", "--video"])
+    assert args.videos.len() == 2
+    assert args.videos[0] == "a\nb"
+    assert args.videos[1] == "c"
+    assert args.pos.len() == 2
+    assert args.pos[0] == "auto"
+    assert args.pos[1] == "--video"
+}
+
+test "priors stop at the positional delimiter" {
+    let (args, priors) = parse_with_priors(["note", "--priors=first.json", "--priors", "second.json", "--", "--priors", "literal"])
+    assert priors.len() == 2
+    assert priors[0] == "first.json"
+    assert priors[1] == "second.json"
+    assert args.pos.len() == 3
+    assert args.pos[1] == "--priors"
+    assert args.pos[2] == "literal"
+}
+
+test "only actionable failures affect the process" {
+    assert exit_code(cli_value(r#"{"ok":true,"tiles":{"ok":false}}"#), false) == 1
+    assert exit_code(cli_value(r#"{"diagnostics":{"ok":false}}"#), false) == 0
+    assert exit_code(cli_value(r#"{"status":"unavailable","ok":false}"#), true) == 2
+    assert exit_code(cli_value(r#"{"ok":true}"#), true) == 3
+    assert exit_code(cli_value(r#"{"ok":true,"reliability":{"status":"conditional"}}"#), true) == 0
+}
+
+priv fn cli_value(text: str) -> sight.json.Value {
+    let v: sight.json.Value = try { sight.json.parse(text)? } catch { _ => .Null }
+    v
+}
+
+test "a saved scene keeps its wrapper, and a points file is not rewritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/s.json", std.bytes.of_str(r#"{"app":"x","scene":{"version":1,"views":{},"points":{}}}"#))?
+        let scene = load("/w/s.json")?
+        save("/w/s.json", scene)?
+        let text = read_utf8("/w/s.json")?
+        assert find_text(text, "\"app\": \"x\"").is_some()
+        assert find_text(text, "\"scene\"").is_some()
+    }
+}

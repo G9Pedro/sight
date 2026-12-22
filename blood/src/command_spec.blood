@@ -1,0 +1,202 @@
+/// Command descriptions shared by help, the JSON schemas and MCP. CAD has both command line
+/// and MCP entry points; MCP keeps its historical export defaults.
+namespace sight.command_spec
+
+const SUMMARY: str =
+    "Fit CAD primitives with uncertainties, relationships, dimensions, STEP, DXF and section cuts"
+
+@derive(Copy)
+priv enum Kind {
+    Switch { on: bool }
+    Count
+    Length
+    Cuts
+    Units
+}
+
+priv struct OptionSpec {
+    key: str
+    field: str
+    kind: Kind
+    about: str
+}
+
+priv fn spec(key: str, field: str, kind: Kind, about: str) -> OptionSpec {
+    OptionSpec { key: key.clone(), field: field.clone(), kind, about: about.clone() }
+}
+
+priv fn cad_options() -> Vec<OptionSpec> {
+    [
+        spec("step", "step", .Switch(true), "Write cad.step (CLI default off)"),
+        spec("dxf", "dxf", .Switch(true), "Write cad.dxf (CLI default off)"),
+        spec("ply", "ply", .Switch(false), "Export labelled points"),
+        spec("section", "sections", .Cuts, "Repeat for each section plane, e.g. up=1.0"),
+        spec("min-inliers", "minInliers", .Count, "Minimum points supporting a primitive"),
+        spec("tolerance", "tolerance", .Length, "Positive fitting distance in cloud units"),
+        spec("voxel", "voxel", .Length, "Positive sampling cell size in cloud units"),
+        spec("max-points", "maxPoints", .Count, "Maximum number of sampled points"),
+        spec("units", "units", .Units, "Declare the point cloud units"),
+    ]
+}
+
+pub fn cad_usage() -> str {
+    let usage: str = "sight cad <cloud.ply | auto-dir> --out <dir>"
+    for o in cad_options() {
+        let arg = match o.kind {
+            .Switch(_) => "",
+            .Count => " N",
+            .Length => " LENGTH",
+            .Cuts => " axis=value ...",
+            .Units => " m|arbitrary",
+        }
+        usage.push(" [--${o.key}$arg]")
+    }
+    usage
+}
+
+priv fn parsed(text: str) -> sight.json.Value {
+    let v: sight.json.Value = try { sight.json.parse(text)? } catch { _ => .Null }
+    v
+}
+
+pub fn cad_cli() -> sight.json.Value {
+    let flags = sight.json.Map.new()
+    flags.put("--out", "Output directory (required)")
+    for o in cad_options() { flags.put("--${o.key}", o.about.clone()) }
+    let m = sight.json.Map.new()
+    m.put("name", "cad")
+    m.put("category", "3d-reconstruction")
+    m.put("summary", SUMMARY)
+    m.put("usage", cad_usage())
+    m.set("flags", .Object(move flags))
+    m.set("examples", parsed(r#"["sight cad run --out run --step --dxf --section up=1.0"]"#))
+    .Object(move m)
+}
+
+pub fn cad_mcp() -> sight.json.Value {
+    let props = sight.json.Map.new()
+    props.set("input", parsed(r#"{"type":"string"}"#))
+    props.set("out", parsed(r#"{"type":"string"}"#))
+    for o in cad_options() {
+        let schema = match o.kind {
+            .Switch(on) => if on { parsed(r#"{"type":"boolean","default":true}"#) } else { parsed(r#"{"type":"boolean","default":false}"#) },
+            .Count => parsed(r#"{"type":"integer","minimum":1}"#),
+            .Length => parsed(r#"{"type":"number","exclusiveMinimum":0}"#),
+            .Cuts => parsed(r#"{"type":"array","items":{"type":"string"}}"#),
+            .Units => parsed(r#"{"type":"string","enum":["m","arbitrary"]}"#),
+        }
+        schema.put("description", o.about.clone())
+        props.set(o.field, move schema)
+    }
+    let input = sight.json.Map.new()
+    input.put("type", "object")
+    input.set("properties", .Object(move props))
+    input.set("required", parsed(r#"["input","out"]"#))
+    let m = sight.json.Map.new()
+    m.put("name", "sight_cad")
+    m.put("description", SUMMARY)
+    m.set("inputSchema", .Object(move input))
+    .Object(move m)
+}
+
+priv fn required_text(args: sight.json.Value, key: str) -> str fails { sight.Error } {
+    if args.get(key) is .Some(v) && v.as_str() is .Some(s) && s != "" { return s.to_owned() }
+    fail sight.invalid("missing required argument: $key")
+}
+
+/// The command line an MCP `sight_cad` call stands for.
+pub fn cad_argv(args: sight.json.Value) -> Vec<str> fails { sight.Error } {
+    let input = required_text(args, "input")?
+    let out = required_text(args, "out")?
+    let argv: Vec<str> = ["cad", move input, "--out=$out"]
+    for o in cad_options() {
+        let .Some(v) = args.get(o.field) else {
+            if o.kind is .Switch(on) && on { argv.push("--${o.key}") }
+            continue
+        }
+        let bad = "invalid CAD argument: ${o.field}"
+        match o.kind {
+            .Switch(_) => {
+                let .Some(on) = v.as_bool() else { fail sight.invalid(bad) }
+                if on { argv.push("--${o.key}") }
+            },
+            .Count => {
+                let .Some(n) = v.as_u64() else { fail sight.invalid(bad) }
+                argv.push("--${o.key}=$n")
+            },
+            .Length => {
+                let .Some(x) = v.as_f64() else { fail sight.invalid(bad) }
+                argv.push("--${o.key}=${sight.fmt.display(x)}")
+            },
+            .Units => {
+                let .Some(s) = v.as_str() else { fail sight.invalid(bad) }
+                argv.push("--${o.key}=${s.to_owned()}")
+            },
+            .Cuts => {
+                let .Some(items) = v.as_array() else { fail sight.invalid(bad) }
+                for i in 0..items.len() {
+                    let .Some(s) = items[i].as_str() else { fail sight.invalid(bad) }
+                    argv.push("--${o.key}=${s.to_owned()}")
+                }
+            },
+        }
+    }
+    argv
+}
+
+/// Commands with a positional grammar, as the schema lists them.
+pub fn positional() -> Vec<sight.json.Value> {
+    let rows: [(str, str, str); 31] = [
+        ("view", "view <scene> <name> [--frame <png|jpg> | --size W,H | --rm] [--fov DEG [--fov-sigma DEG]] [--range M [--range-sigma LN]] [--tilt DEG --tilt-sigma DEG] [--lens <other view>] [--up X1,Y1,X2,Y2] [--video URL --t S]", "add or change a view"),
+        ("pick", "pick <scene> <point>@<view>=X,Y ... [--sigma PX] [--snap off|corner]", "pick points (X,Y in frame pixels); =- removes"),
+        ("circle", "circle <scene> <name> <view> X,Y X,Y ... [--diameter M|OBJECT.dim] [--sigma M] [--vertical]", "a circle's rim (6+ points, round >180 deg)"),
+        ("cylinder", "cylinder <scene> <name> <view> L0 L1 R0 R1 [--diameter M|OBJECT.dim] [--sigma M] [--axis PT]", "vertical cylinder tangent limbs (X,Y pairs)"),
+        ("bar", "bar <scene> A B <M|OBJECT.DIM> [--sigma M]", "a known length (scale). OBJECT from `sight priors`"),
+        ("rect", "rect <scene> P0 P1 P2 P3 <W> <H> [--orientation horizontal|vertical|any] [--sigma M] [--name N]", "a known-size rectangular facet (locks scale+pose)"),
+        ("coplanar", "coplanar <scene> P0 P1 P2 P3 [P...]", "3D coplanar constraint (sloped roof, ramp, slab)"),
+        ("level", "level <scene> <group> P... [--z M --z-sigma M]", "Constrain a group to one height"),
+        ("vertical", "vertical <scene> A B", "B straight above A"),
+        ("shadow", "shadow <scene> <top> <tip> <view> [--sigma DEG] [--group NAME]", "shared directional sun-shadow ray"),
+        ("curve", "curve <scene> <parabola|circle|catenary> P... [--plane A,B,C] [--sigma M] [--name N]", "planar arch/rib curve through points"),
+        ("bay", "bay <scene> P0 P1 P2 [P...] [--pitch M|OBJECT.DIM] [--indices 0,1,...] [--sigma M] [--name N]", "uniform periodic structural lattice"),
+        ("right", "right <scene> A B C [--3d]", "right angle at B (plan or --3d)"),
+        ("parallel", "parallel <scene> A B C D [--sigma DEG]", "AB parallel to CD, in plan"),
+        ("equal", "equal <scene> A B C D [--sigma M]", "|AB| = |CD|"),
+        ("plane", "plane <scene> <through-pt> <along-pt1> <along-pt2> P...", "Constrain points to a vertical plane"),
+        ("horizon", "horizon <scene> <view> X,Y X,Y ...", "the sea-level or flat horizon"),
+        ("measure", "measure <scene> <kind> A [B [C]] [--name N] [--truth M]", "Add a distance, plan, rise, coordinate, diameter or angle measurement"),
+        ("rm", "rm <scene> <point|pick|view|circle|cylinder|shadow|curve|bay|plane|bar|rect|coplanar|level|measure> <name>", "Remove a named scene item"),
+        ("overlay", "overlay <scene> [view] [--out path] [--vec-scale N] [--svg [path]] [--theme dark|light]", "Draw reprojection crosses, error vectors, circles and metric calipers"),
+        ("rectify", "rectify <scene> <view> <plane> [--ppm N] [--pad M] [--units m|in|both] [--out path]", "metric 1:1 orthographic plane unwarping"),
+        ("ortho", "ortho <scene> [view] [--ppm N] [--z M] [--level G] [--pad M] [--units m|in|both] [--out path]", "ground-plane metric orthophoto with ruler grid"),
+        ("snap", "snap <scene|frame> [view] [X,Y|pt...] [--r PX] [--mode off|corner|edge|rim|edge-pair] [--circle N] [--along PX] [--polarity auto|same|opposite]", "refine corner, saddle or edge-intersection picks"),
+        ("connect", "connect <scene> [viewA viewB] [--wide] [--max-ties N] [--prefix tie] [--apply]", "wide-baseline affine cross-media tie stitching"),
+        ("validate", "validate <scene>", "handedness, mirror-order & epipolar tie audit"),
+        ("predict", "predict <scene> [view] [--apply]", "epipolar & 3D correspondence transfer"),
+        ("eval", "eval <case.json>...", "check measures against known truth"),
+        ("eval-points", "eval-points <case.json>", "measure a points file case blind"),
+        ("version", "version | sight --version", "print the version"),
+        ("note", "note <scene> <text...>", "Set the scene note"),
+        ("import", "import <points-file> <scene>", "Import a points file into a new scene"),
+    ]
+    let all: Vec<sight.json.Value> = []
+    for i in 0..31u64 {
+        let m = sight.json.Map.new()
+        m.put("name", rows[i].0.clone())
+        m.put("usage", "sight ${rows[i].1}")
+        m.put("summary", rows[i].2.clone())
+        m.put("category", if rows[i].0 == "version" { "system" } else { "photo-metrology" })
+        all.push(.Object(move m))
+    }
+    all
+}
+
+/// Request shapes shared by command help, JSON schema discovery and MCP.
+pub fn kernel_tools() -> Vec<sight.json.Value> {
+    [
+        parsed(r#"{"name":"sight_edge_cad","description":"Fit a solid to calibrated image gradients and optionally write STEP","inputSchema":{"type":"object","properties":{"views":{"type":"array"},"centerM":{"type":"array"},"sizeM":{"type":"array"},"sigmaPx":{"type":"number"},"boreDiameterM":{"type":"number"},"scaleSigmaRel":{"type":"number"},"qc":{"type":"object"},"stepPath":{"type":"string"}},"required":["views","centerM","sizeM","sigmaPx"],"additionalProperties":false}}"#),
+        parsed(r#"{"name":"sight_motion","description":"Fit timed calibrated tracks with clock and rolling shutter constraints","inputSchema":{"type":"object","properties":{"timesS":{"type":"array"},"cameras":{"type":"array"},"tracks":{"type":"array"},"links":{"type":"array"},"spans":{"type":"array"},"shadows":{"type":"array"}},"required":["timesS","cameras","tracks"],"additionalProperties":false}}"#),
+        parsed(r#"{"name":"sight_capture","description":"Optimize a continuous six-axis next camera pose for a measured length","inputSchema":{"type":"object","properties":{"scene":{"type":"object"},"required":{"type":"array"},"measure":{"type":"string"},"sizes":{"type":"object"},"maxStepM":{"type":"number"},"from":{"type":"string"}},"required":["scene"],"additionalProperties":false}}"#),
+        parsed(r#"{"name":"sight_prove","description":"Audit proposed lengths, right angles and pixel correspondences against independent scene evidence","inputSchema":{"type":"object","properties":{"scene":{"type":"object"},"matches":{"type":"array"},"scaleBiasBound":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"Maximum common relative metric scale error. Use 0.01 for one percent."},"proposals":{"type":"array"},"limits":{"type":"array"}},"required":["scene"],"additionalProperties":false}}"#),
+    ]
+}

@@ -1,0 +1,120 @@
+// One mapping from wire outcomes to process status and MCP isError. Only the requested
+// outputs are inspected, not nested observations or historical data.
+namespace sight.cli
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Completed
+    Failed
+    Unavailable
+    ReliabilityFailure
+}
+
+pub fn Outcome.from_result(result: sight.json.Value, strict: bool) -> Outcome {
+    if text_at(result, "status", "unavailable") { return .Unavailable }
+    let parts: [str; 6] = ["tiles", "renders", "report", "splat", "mesh", "cad"]
+    let bad = failed(result)
+    for i in 0..6u64 {
+        if result.get(parts[i]) is .Some(part) && failed(part) { bad = true }
+    }
+    if bad { return .Failed }
+    let conditional = match result.get("reliability") {
+        .Some(r) => text_at(r, "status", "conditional"),
+        .None => false,
+    }
+    if strict && !result.is_null() && !conditional { return .ReliabilityFailure }
+    .Completed
+}
+
+priv fn failed(v: sight.json.Value) -> bool {
+    let refused = match v.get("ok") {
+        .Some(ok) => ok.as_bool() == .Some(false),
+        .None => false,
+    }
+    refused || text_at(v, "status", "error") || text_at(v, "status", "failed") || text_at(v, "status", "unavailable")
+}
+
+priv fn text_at(v: sight.json.Value, key: str, want: str) -> bool {
+    let .Some(x) = v.get(key) else { return false }
+    match x {
+        .String(s) => s == want,
+        _ => false,
+    }
+}
+
+pub fn Outcome.code(o: Outcome) -> u8 {
+    match o {
+        .Completed => 0,
+        .Failed => 1,
+        .Unavailable => 2,
+        .ReliabilityFailure => 3,
+    }
+}
+
+pub fn exit_code(result: sight.json.Value, strict: bool) -> u8 { Outcome.from_result(result, strict).code() }
+
+pub struct Execution {
+    pub value: sight.json.Value,
+    pub outcome: Outcome,
+}
+
+pub enum FailureKind {
+    UnknownCommand { name: str }
+    MissingScene { path: str }
+    Usage { text: str }
+    Execution { error: sight.Error }
+    Output { text: str }
+}
+
+pub struct Failure {
+    pub command: str,
+    pub kind: FailureKind,
+}
+
+pub fn FailureKind.message(k: FailureKind) -> str {
+    match k {
+        .UnknownCommand(cmd) => "unknown command \"$cmd\" (run `sight help` or `sight schema`)",
+        .MissingScene(path) => "$path: no such scene (sight init $path)",
+        .Usage(text) => text.clone(),
+        .Execution(error) => error.message(),
+        .Output(text) => "writing command output: $text",
+    }
+}
+
+/// The failure as a library error, for callers that have no use for the kind.
+pub fn FailureKind.into_error(move k: FailureKind) -> sight.Error {
+    match move k {
+        .Execution(error) => error,
+        .Output(text) => sight.Error.Io { path: .None, text }.context("writing command output"),
+        other => sight.invalid(other.message()),
+    }
+}
+
+/// The JSON body printed for a failed command.
+pub fn Failure.json(f: Failure) -> sight.json.Value {
+    let obj: sight.json.Value = match f.kind {
+        .Execution(error) => error.response(),
+        _ => {
+            let m = sight.json.Map.new()
+            m.put("ok", false)
+            m.put("error", f.kind.message())
+            m.put("errorCode", error_code(f.kind))
+            .Object(move m)
+        },
+    }
+    match f.kind {
+        .UnknownCommand(_) => obj.put("hint", "Run `sight schema` for machine-readable command specs or `sight guide` for agent playbooks."),
+        .MissingScene(path) => obj.put("hint", "Run `sight init $path` to create the scene."),
+        _ => (),
+    }
+    obj
+}
+
+priv fn error_code(k: FailureKind) -> str {
+    match k {
+        .UnknownCommand(_) => "unknown_command",
+        .MissingScene(_) => "missing_scene",
+        .Usage(_) => "usage",
+        _ => "output",
+    }
+}

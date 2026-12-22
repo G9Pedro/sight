@@ -1,0 +1,191 @@
+/// Scene files on disk, and the step a caller should take next.
+namespace sight.cli
+
+// A wrapper may hold unrelated application metadata. The payload is located the same way when
+// reading and when writing, and a points import is never overwritten.
+priv fn payload_key(document: sight.json.Value) -> Option<str> {
+    let keys: [str; 3] = ["scene", "bundle", "points"]
+    for i in 0..3u64 {
+        let key: str = keys[i].clone()
+        if key == "points" && document.get("views").is_some() { continue }
+        if document.get(key) is .Some(v) && v.is_object() { return .Some(move key) }
+    }
+    .None
+}
+
+priv fn io_failure(path: str, kind: std.sys.IoKind) -> sight.Error {
+    sight.Error.Io { path: .Some(path.clone()), text: sight.codec.os_text(std.sys.IoError { kind, path: "" }) }
+}
+
+/// The whole of a UTF-8 file, failing as Rust's `read_to_string` does.
+pub fn read_utf8(path: str) -> str needs { std.sys.Fs } fails { sight.Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+        std.Malformed { .. } => fail sight.Error.Io { path: .Some(path.clone()), text: "stream did not contain valid UTF-8" },
+    }
+}
+
+priv fn parse_document(path: str, text: str) -> sight.json.Value fails { sight.Error } {
+    try {
+        sight.json.parse(sight.priors.strip_bom(text))?
+    } catch {
+        e => fail sight.Error.Json { path: .Some(path.clone()), text: e.message() },
+    }
+}
+
+/// The scene in `path`, and whether it was imported from a points file.
+pub fn read_scene(path: str) -> (sight.scene.Scene, bool) needs { std.sys.Fs } fails { sight.Error } {
+    let document = parse_document(path, read_utf8(path)?)?
+    match payload_key(document) {
+        .Some(key) => match document.get(key) {
+            .Some(data) => decode_scene(path, data)?,
+            .None => decode_scene(path, document)?,
+        },
+        .None => decode_scene(path, document)?,
+    }
+}
+
+priv fn decode_scene(path: str, data: sight.json.Value) -> (sight.scene.Scene, bool) fails { sight.Error } {
+    if sight.points.is_points_file(data) {
+        let scene = try { sight.points.to_scene(data)? } catch { e => fail e.context(path) }
+        return (move scene, true)
+    }
+    let scene: sight.scene.Scene = try {
+        sight.json.Decode.decode(data)?
+    } catch {
+        e => fail sight.Error.Json { path: .Some(path.clone()), text: e.message() },
+    }
+    (move scene, false)
+}
+
+pub fn load(path: str) -> sight.scene.Scene needs { std.sys.Fs } fails { sight.Error } {
+    let (scene, _) = read_scene(path)?
+    scene
+}
+
+priv fn existing_document(path: str) -> Option<sight.json.Value> needs { std.sys.Fs } fails { sight.Error } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .None } else { fail io_failure(path, kind) },
+        std.Malformed { .. } => fail sight.Error.Io { path: .Some(path.clone()), text: "stream did not contain valid UTF-8" },
+    }
+    let .Some(t) = text else { return .None }
+    .Some(parse_document(path, t)?)
+}
+
+priv fn is_points_document(doc: sight.json.Value) -> bool {
+    if payload_key(doc) is .Some(key) && doc.get(key) is .Some(data) { return sight.points.is_points_file(data) }
+    sight.points.is_points_file(doc)
+}
+
+/// Writes `sc` to `path`, keeping whatever wrapper the file already has around its scene.
+pub fn save(path: str, sc: sight.scene.Scene) -> () needs { std.sys.Fs } fails { sight.Error } {
+    let old = existing_document(path)?
+    if old is .Some(doc) && is_points_document(doc) {
+        fail sight.invalid("$path is a points file, which sight reads but does not rewrite: make a scene of it once with `sight import $path scene.json`, then work on scene.json")
+    }
+    let encoded = sight.json.Encode.encode(sc)
+    let document: sight.json.Value = match move old {
+        .Some(w) => {
+            let wrapper = move w
+            match payload_key(wrapper) {
+                .Some(key) => {
+                    wrapper.set(key, move encoded)
+                    wrapper
+                },
+                .None => encoded,
+            }
+        },
+        .None => encoded,
+    }
+    let text = try {
+        document.pretty()?
+    } catch {
+        e => fail sight.Error.Json { path: .Some(path.clone()), text: e.message() },
+    }
+    make_parent(path)?
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { e => fail io_failure(path, e.kind) }
+}
+
+/// The directory part of `path`, empty for a bare file name.
+pub fn parent_dir(path: str) -> str {
+    try { std.path.parent(path)? } catch { _ => "" }
+}
+
+/// `path` taken relative to `dir`, as `Path::join` does.
+pub fn join_path(dir: str, path: str) -> str {
+    if path.starts_with("/") || dir == "" { return path.clone() }
+    std.path.join(dir, path)
+}
+
+/// Creates the directory `path` is to be written in.
+pub fn make_parent(path: str) -> () needs { std.sys.Fs } fails { sight.Error } {
+    let dir = parent_dir(path)
+    if dir == "" { return }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_failure(dir, e.kind) }
+}
+
+/// The pixel size of every view, read from its frame when the scene does not state it.
+pub fn sizes(sc: sight.scene.Scene, scene_path: str) -> std.OrderedMap<str, [f64; 2]> needs { std.sys.Fs } fails { sight.Error } {
+    let dir = parent_dir(scene_path)
+    let out: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    for i in 0..sc.views.len() {
+        let .Some(name) = sc.views.key_view_at(i) else { break }
+        let .Some(v) = sc.views.value_view_at(i) else { break }
+        let size: [f64; 2] = match v.size {
+            .Some(s) => s,
+            .None => match v.frame {
+                .Some(f) => sight.imgsize.image_size(join_path(dir, f.clone()))?,
+                .None => fail sight.invalid("view \"${name.to_owned()}\" has no frame or size: `sight view <scene> ${name.to_owned()} --frame <png>` or --size W,H"),
+            },
+        }
+        out.insert(name.to_owned(), size)
+    }
+    out
+}
+
+priv fn picked_points(sc: sight.scene.Scene) -> u64 {
+    let n: u64 = 0
+    for i in 0..sc.points.len() {
+        let .Some(marks) = sc.points.value_view_at(i) else { break }
+        for j in 0..marks.len() {
+            let .Some(view_name) = marks.key_view_at(j) else { break }
+            if sc.views.contains(view_name.to_owned()) {
+                n += 1
+                break
+            }
+        }
+    }
+    n
+}
+
+priv fn is_scaled(sc: sight.scene.Scene) -> bool {
+    if sc.bars.len() != 0 || sc.rects.len() != 0 || sc.control.len() != 0 { return true }
+    for i in 0..sc.circles.len() {
+        let .Some(c) = sc.circles.value_view_at(i) else { break }
+        if c.diameter.is_some() { return true }
+    }
+    for i in 0..sc.cylinders.len() {
+        let .Some(c) = sc.cylinders.value_view_at(i) else { break }
+        if c.diameter.is_some() { return true }
+    }
+    false
+}
+
+/// What to do with this scene now, as one line.
+pub fn next_step(ctx: Ctx, sc: sight.scene.Scene, path: str, sizes: Option<std.OrderedMap<str, [f64; 2]>>) -> str {
+    let .Some(first) = sc.views.key_view_at(0) else { return "add a frame: sight view $path a --frame <png|jpg>" }
+    let v0 = first.to_owned()
+    if picked_points(sc) == 0 { return "see the frame with a pixel grid, then pick: sight look $path $v0" }
+    if !is_scaled(sc) {
+        return "give a scale, a known length between two picked points: sight bar $path A B <meters|object.dim> (sight priors lists objects of published size)"
+    }
+    if sc.measures.len() == 0 {
+        return "say what to measure: sight measure $path distance A B (or rise, plan, z, diameter, angle)"
+    }
+    let .Some(found) = sizes else { return "fix what \"waiting\" says, or see the frame: sight look $path $v0" }
+    "sight explain $path"
+}

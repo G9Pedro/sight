@@ -1,0 +1,95 @@
+// Tokenization only. Repeated path arguments are kept whole, embedded newlines included.
+namespace sight.cli
+
+pub struct Args {
+    pub pos: Vec<str>,
+    pub flags: std.OrderedMap<str, Option<str>>,
+    pub videos: Vec<str>,
+}
+
+priv fn is_switch(flag: str) -> bool {
+    let switches: [str; 30] = [
+        "no-solve", "help", "strict", "pretty", "full", "rm", "dry", "wide", "plate", "vertical",
+        "3d", "embed-image", "mesh", "cad", "step", "dxf", "ply", "tiles", "normals", "render",
+        "report", "progress", "frame-lenses", "no-cameras", "no-cad", "no-grid", "md", "json",
+        "apply", "splat",
+    ]
+    for i in 0..30u64 {
+        if switches[i] == flag { return true }
+    }
+    false
+}
+
+pub fn parse(args: [str]) -> Args {
+    let (parsed, _) = parse_with_priors(args)
+    parsed
+}
+
+/// The arguments and every `--priors` file, in order.
+pub fn parse_with_priors(args: [str]) -> (Args, Vec<str>) {
+    let priors: Vec<str> = []
+    let pos: Vec<str> = []
+    let videos: Vec<str> = []
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        if token == "--" {
+            while i < args.len() {
+                pos.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if !token.starts_with("--") {
+            pos.push(move token)
+            continue
+        }
+        let flag: str = token[2..].clone()
+        let key: str = flag.clone()
+        let value: Option<str> = .None
+        if find_text(flag, "=") is .Some(at) {
+            key = flag[0..at].clone()
+            value = .Some(flag[at + 1..].clone())
+        } else if !is_switch(flag) && i < args.len() && !args[i].starts_with("--") {
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        if key == "priors" {
+            if value is .Some(path) { priors.push(path.clone()) }
+        } else if key == "video" {
+            videos.push(value.clone() ?? "")
+        }
+        flags.insert(move key, move value)
+    }
+    (Args { pos: move pos, flags: move flags, videos: move videos }, move priors)
+}
+
+pub fn Args.has(a: Args, key: str) -> bool { a.flags.contains(key.clone()) }
+
+/// The value of `--key`, when the flag was given one.
+pub fn Args.get(a: Args, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if a.flags.get_view(key.clone()) is .Some(v) && v is .Some(text) { out = .Some(text.clone()) }
+    out
+}
+
+pub fn Args.f(a: Args, key: str) -> Option<f64> fails { sight.Error } {
+    let .Some(text) = a.get(key) else { return .None }
+    .Some(num(text)?)
+}
+
+pub fn Args.count(a: Args, key: str, default: u64) -> u64 fails { sight.Error } {
+    if !a.has(key) { return default }
+    let .Some(raw) = a.get(key) else { fail sight.invalid("--$key needs a nonnegative integer") }
+    match (try std.text.parse_u64(raw)).ok() {
+        .Some(n) => n,
+        .None => fail sight.invalid("--$key needs a nonnegative integer"),
+    }
+}
+
+pub fn Args.need(a: Args, i: u64, what: str) -> str fails { sight.Error } {
+    if i >= a.pos.len() { fail sight.invalid("missing $what") }
+    a.pos[i].clone()
+}
