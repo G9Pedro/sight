@@ -1,0 +1,255 @@
+/// Every line asserted here was printed by `oracle/motion.rs` against the Rust release.
+namespace sight.motion
+
+const BASE: str = "{\"timesS\":[0,1],\"cameras\":[{\"camera\":{\"f\":800,\"cx\":640,\"cy\":360,\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[0,0,0]},\"height\":720},{\"camera\":{\"f\":800,\"cx\":640,\"cy\":360,\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[-1,0,0]},\"height\":720}],\"tracks\":[{\"id\":\"mark\",\"observations\":[{\"camera\":0,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0.25},{\"camera\":1,\"timeS\":0,\"px\":[480,360],\"sigmaPx\":0.25},{\"camera\":0,\"timeS\":1,\"px\":[720,360],\"sigmaPx\":0.25},{\"camera\":1,\"timeS\":1,\"px\":[560,360],\"sigmaPx\":0.25}]}]}"
+
+priv fn edits() -> Vec<(str, Vec<(str, str)>)> {
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    out.push(("example", []))
+    out.push(("times", [("\"timesS\":[0,1]", "\"timesS\":[1,0]")]))
+    out.push(("oneknot", [("\"timesS\":[0,1]", "\"timesS\":[0]")]))
+    out.push(("anchor", [("\"t\":[0,0,0]},\"height\":720", "\"t\":[0,0,0]},\"height\":720,\"fitOffset\":true")]))
+    out.push(("rotation", [("\"t\":[0,0,0]},\"height\":720", "\"t\":[0,0,0]},\"height\":1")]))
+    out.push(("skew", [("\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[0,0,0]", "\"r\":[1,0,0,0,1,0,0,0,-1],\"t\":[0,0,0]")]))
+    out.push(("noid", [("\"id\":\"mark\"", "\"id\":\"\"")]))
+    out.push(("few", [("\"timesS\":[0,1]", "\"timesS\":[0,1,2]")]))
+    out.push(("row", [("[640,360],\"sigmaPx\"", "[640,720],\"sigmaPx\"")]))
+    out.push(("sigma", [("\"camera\":0,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0.25", "\"camera\":0,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0")]))
+    out.push(("camera", [("\"camera\":0,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0.25", "\"camera\":2,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0.25")]))
+    out.push(("accel", [("\"id\":\"mark\"", "\"id\":\"mark\",\"accelerationMps2\":[0,0,0],\"sigmaAccelMps2\":1")]))
+    out.push(("halfaccel", [("\"id\":\"mark\"", "\"id\":\"mark\",\"sigmaAccelMps2\":1")]))
+    out.push(("link", [("\"timesS\"", "\"links\":[{\"tracks\":[0,0],\"lengthM\":1,\"sigmaM\":1}],\"timesS\"")]))
+    out.push(("linkseries", [("\"timesS\"", "\"links\":[{\"tracks\":[0,1],\"lengthM\":1,\"sigmaM\":1,\"alphaPerK\":1}],\"timesS\"")]))
+    out.push(("span", [("\"timesS\"", "\"spans\":[{\"tracks\":[0,1,2],\"knot\":0,\"sigmaM\":1}],\"timesS\"")]))
+    out.push(("shadow", [("\"timesS\"", "\"shadows\":[{\"tracks\":[0,1],\"knot\":0,\"sunDirection\":[0,0,1],\"sigmaM\":1}],\"timesS\"")]))
+    out.push(("unknown", [("\"timesS\"", "\"extra\":1,\"timesS\"")]))
+    out.push(("unknownpick", [("\"camera\":0,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0.25", "\"camera\":0,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0.25,\"z\":1")]))
+    out.push(("missing", [("\"timesS\":[0,1],", "")]))
+    out.push(("missingpx", [("\"px\":[640,360],", "")]))
+    out.push(("type", [("\"height\":720},", "\"height\":\"x\"},")]))
+    out.push(("coverage", [("\"timeS\":1,\"px\":[720", "\"timeS\":9,\"px\":[720")]))
+    out.push(("rank", [("\"t\":[-1,0,0]", "\"t\":[0,0,0]"), ("[480,360]", "[640,360]"), ("[560,360]", "[720,360]")]))
+    out.push(("behind", [("[480,360]", "[800,360]"), ("[560,360]", "[880,360]")]))
+    out.push(("exact", [("\"t\":[-1,0,0]},\"height\":720", "\"t\":[-1,0,0]},\"height\":720,\"fitOffset\":true,\"fitReadout\":true")]))
+    out
+}
+
+priv fn num(v: f64) -> sight.json.Value { sight.json.Value.Float(v) }
+
+priv fn count(v: u64) -> sight.json.Value { sight.json.Value.Unsigned(v) }
+
+priv fn nums(v: [f64]) -> sight.json.Value {
+    let out: Vec<sight.json.Value> = []
+    for x in v { out.push(num(x)) }
+    .Array(move out)
+}
+
+priv fn ids(v: [u64]) -> sight.json.Value {
+    let out: Vec<sight.json.Value> = []
+    for x in v { out.push(count(x)) }
+    .Array(move out)
+}
+
+priv fn camera(x: f64, k1: f64) -> sight.geom.Camera {
+    sight.geom.Camera { f: 800.0, cx: 640.0, cy: 360.0, r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], t: [x, 0.0, 0.0], k1 }
+}
+
+priv fn sensor(x: f64, k1: f64, fit: bool) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("camera", camera(x, k1))
+    m.put("height", 720u64)
+    m.put("fitOffset", fit)
+    m.put("fitReadout", fit)
+    .Object(move m)
+}
+
+priv fn pick(cam: u64, t: f64, px: [f64; 2], sigma: f64) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.set("camera", count(cam))
+    m.set("timeS", num(t))
+    m.set("px", nums(px))
+    m.set("sigmaPx", num(sigma))
+    .Object(move m)
+}
+
+priv fn track(id: str, move picks: Vec<sight.json.Value>) -> sight.json.Map {
+    let m = sight.json.Map.new()
+    m.put("id", id)
+    m.set("observations", .Array(move picks))
+    m
+}
+
+struct Scene { k1: f64, nudge: f64, curve: f64, accel: bool, still: bool }
+
+priv fn plain() -> Scene { Scene { k1: 0.0, nudge: 0.0, curve: 0.0, accel: false, still: false } }
+
+/// The three camera scene of the Rust tests, with a lens, a pixel nudge and curvature to vary.
+priv fn scene(knots: [f64], s: Scene) -> sight.json.Value {
+    let picks: Vec<sight.json.Value> = []
+    let cameras: Vec<sight.json.Value> = []
+    for i in 0..3u64 {
+        let x = i.to_f64() - 1.0
+        let c = camera(x, s.k1)
+        cameras.push(sensor(x, s.k1, i == 1))
+        for k in 1..10u64 {
+            let t = k.to_f64() / 10.0
+            let p = c.project([t, 2.0 * t - 1.0 + s.curve * (t * t), 5.0]).0
+            let timestamp = if i == 1 { t - 0.03 - 0.014 * ((p[1] + 0.5) / 720.0 - 0.5) } else { t }
+            if i == 2 && k == 5 { p[0] += s.nudge }
+            if s.still { p = [480.0 + 160.0 * i.to_f64(), 360.0] }
+            picks.push(pick(i, timestamp, p, 0.1))
+        }
+    }
+    let t = track("corner", move picks)
+    if s.accel {
+        t.set("accelerationMps2", nums([0.0, 2.0 * s.curve, 0.0]))
+        t.set("sigmaAccelMps2", num(0.5))
+    }
+    let tracks: Vec<sight.json.Value> = []
+    tracks.push(.Object(move t))
+    let m = sight.json.Map.new()
+    m.set("timesS", nums(knots))
+    m.set("cameras", .Array(move cameras))
+    m.set("tracks", .Array(move tracks))
+    .Object(move m)
+}
+
+priv fn support(knot: u64, key: str, value: f64) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.set("tracks", ids([0, 1, 2]))
+    m.set("knot", count(knot))
+    m.set(key, num(value))
+    m.set("sigmaM", num(0.0001))
+    .Object(move m)
+}
+
+priv fn coupled(warming: f64) -> sight.json.Value {
+    let tracks: Vec<sight.json.Value> = []
+    for i in 0..3u64 {
+        let picks: Vec<sight.json.Value> = []
+        for k in 0..2u64 {
+            let length = 2.0 + 0.02 * k.to_f64()
+            let sag = if k == 0 { 0.01 } else { 10.0 * (std.f64.cosh(length / 20.0) - 1.0) }
+            let p: [f64; 3] = [(i.to_f64() - 1.0) * length / 2.0, 0.0, if i == 1 { 5.0 - sag } else { 5.0 }]
+            for j in 0..3u64 { picks.push(pick(j, k.to_f64(), camera(j.to_f64() - 1.0, 0.0).project(p).0, 0.01)) }
+        }
+        tracks.push(.Object(track("track-$i", move picks)))
+    }
+    let link = sight.json.Map.new()
+    link.set("tracks", ids([0, 2]))
+    link.set("lengthM", num(2.0))
+    link.set("sigmaM", num(0.0001))
+    link.set("alphaPerK", num(0.001))
+    link.set("deltaK", nums([0.0, warming]))
+    let shadow = sight.json.Map.new()
+    shadow.set("tracks", ids([1, 2]))
+    shadow.set("knot", count(0))
+    shadow.set("sunDirection", nums([1.0, 0.0, 0.01]))
+    shadow.set("sigmaM", num(0.0001))
+    let cameras: Vec<sight.json.Value> = []
+    for i in 0..3u64 { cameras.push(sensor(i.to_f64() - 1.0, 0.0, false)) }
+    let links: Vec<sight.json.Value> = []
+    links.push(.Object(move link))
+    let spans: Vec<sight.json.Value> = []
+    spans.push(support(0, "loadOverEi", 0.048))
+    spans.push(support(1, "catenaryAM", 10.0))
+    let shadows: Vec<sight.json.Value> = []
+    shadows.push(.Object(move shadow))
+    let m = sight.json.Map.new()
+    m.set("timesS", nums([0.0, 1.0]))
+    m.set("cameras", .Array(move cameras))
+    m.set("tracks", .Array(move tracks))
+    m.set("links", .Array(move links))
+    m.set("spans", .Array(move spans))
+    m.set("shadows", .Array(move shadows))
+    .Object(move m)
+}
+
+priv fn fnv(text: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let b: [u8] = text
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn line(name: str, move input: sight.json.Value) -> str needs { sight.Par } {
+    try {
+        let v = run(input)?
+        let text = v.compact()?
+        let reason: str = match v.get("reason") {
+            .Some(r) => match r.as_str() { .Some(s) => s.to_owned(), .None => "ok" },
+            .None => "ok",
+        }
+        "$name $reason ${text.len()} ${fnv(text)}"
+    } catch { e => "$name err ${e.message()}" }
+}
+
+test "captures are fitted and refused as the Rust release does" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let out: Vec<str> = []
+        for case in edits() {
+            let text = BASE.clone()
+            for edit in case.1 {
+                assert std.text.contains(text, edit.0)
+                text = std.text.replace(text, edit.0, edit.1)
+            }
+            let input = try { sight.json.parse(text)? } catch { _ => { assert false; sight.json.Value.Null } }
+            out.push(line(case.0, move input))
+        }
+        let two: [f64; 2] = [0.0, 1.0]
+        let three: [f64; 3] = [0.0, 0.5, 1.0]
+        out.push(line("timing", scene(two, plain())))
+        out.push(line("lens", scene(two, Scene { k1: -0.05, nudge: 0.03, ..plain() })))
+        out.push(line("outlier", scene(two, Scene { nudge: 1000.0, ..plain() })))
+        out.push(line("conflict", scene(two, Scene { nudge: 1.5, ..plain() })))
+        out.push(line("still", scene(two, Scene { still: true, ..plain() })))
+        out.push(line("knots", scene(three, Scene { nudge: 0.05, curve: 0.001, ..plain() })))
+        out.push(line("accel", scene(three, Scene { curve: 0.001, accel: true, ..plain() })))
+        out.push(line("coupled", coupled(10.0)))
+        out.push(line("hot", coupled(100.0)))
+        let want: Vec<str> = std.text.lines(EXPECTED)
+        assert out.len() == 35
+        for i in 0..out.len() {
+            let w = want[i].trim()
+            assert out[i] == w
+        }
+    }
+}
+
+const EXPECTED: str = """
+example ok 886 16155867753962750070
+times err need increasing timesS, 2..32 cameras and 1..64 total track knots
+oneknot err need increasing timesS, 2..32 cameras and 1..64 total track knots
+anchor err camera 0 must anchor time
+rotation err invalid camera rotation, height or focal length
+skew err invalid camera rotation, height or focal length
+noid err invalid track , need unique id, >=2 observations per knot on average, valid camera, row and positive sigmaPx
+few err invalid track mark, need unique id, >=2 observations per knot on average, valid camera, row and positive sigmaPx
+row err invalid track mark, need unique id, >=2 observations per knot on average, valid camera, row and positive sigmaPx
+sigma err invalid track mark, need unique id, >=2 observations per knot on average, valid camera, row and positive sigmaPx
+camera err invalid track mark, need unique id, >=2 observations per knot on average, valid camera, row and positive sigmaPx
+accel err acceleration needs >=3 knots and positive sigmaAccelMps2
+halfaccel err acceleration needs >=3 knots and positive sigmaAccelMps2
+link err invalid length link or temperature series
+linkseries err invalid length link or temperature series
+span err invalid span, specify loadOverEi or catenaryAM
+shadow err invalid shadow, expected tip and top tracks and upward sunDirection
+unknown err unknown field `extra`
+unknownpick err tracks: [0]: observations: [0]: unknown field `z`
+missing err missing field `timesS`
+missingpx err tracks: [0]: observations: [0]: missing field `px`
+type err cameras: [0]: height: expected u32
+coverage check time coverage and calibration 71 2623024107898497081
+rank rank deficient ray bundle, add independent views across the trajectory 106 18298667201302176264
+behind invalid initial depth, distortion or physical configuration 95 17806263391715089540
+exact unobservable motion or timing, fix clocks or add diverse rows and motion 108 13518067305645851452
+timing ok 1128 6302717905510117607
+lens ok 1120 15551709628672715716
+outlier residual conflict 174 2244814888161842824
+conflict residual conflict 174 3457327796585803479
+still unobservable motion or timing, fix clocks or add diverse rows and motion 108 13518067305645851452
+knots ok 1509 8157346154845179610
+accel ok 1505 13239156965470896797
+coupled ok 2054 6608424247328058524
+hot residual conflict 174 6414360458986088206
+"""

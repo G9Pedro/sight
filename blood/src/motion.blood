@@ -1,0 +1,621 @@
+/// Multi-track bundle with piecewise linear motion and shared camera timing. The fixed metric
+/// cameras define the spatial gauge. All times are seconds.
+namespace sight.motion
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+pub struct Capture {
+    @sight.json.Encode(key: "timesS") times_s: Vec<f64>,
+    cameras: Vec<Sensor>,
+    tracks: Vec<Track>,
+    @sight.json.Encode(optional: true) links: Vec<Link>,
+    @sight.json.Encode(optional: true) spans: Vec<Span>,
+    @sight.json.Encode(optional: true) shadows: Vec<Shadow>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct Sensor {
+    camera: sight.geom.Camera,
+    height: u32,
+    @sight.json.Encode(key: "offsetS", optional: true) offset_s: f64,
+    @sight.json.Encode(key: "readoutS", optional: true) readout_s: f64,
+    @sight.json.Encode(key: "fitOffset", optional: true) fit_offset: bool,
+    @sight.json.Encode(key: "fitReadout", optional: true) fit_readout: bool,
+    /// Where the fitted clock values sit among the unknowns.
+    @sight.json.Encode(skip: true) offset: Option<u64>,
+    @sight.json.Encode(skip: true) readout: Option<u64>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct Track {
+    id: str,
+    observations: Vec<Pick>,
+    @sight.json.Encode(key: "accelerationMps2", optional: true) acceleration_mps2: Option<[f64; 3]>,
+    @sight.json.Encode(key: "sigmaAccelMps2", optional: true) sigma_accel_mps2: Option<f64>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct Pick {
+    camera: u64,
+    @sight.json.Encode(key: "timeS") time_s: f64,
+    px: [f64; 2],
+    @sight.json.Encode(key: "sigmaPx") sigma_px: f64,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct Link {
+    tracks: [u64; 2],
+    @sight.json.Encode(key: "lengthM") length_m: f64,
+    @sight.json.Encode(key: "sigmaM") sigma_m: f64,
+    @sight.json.Encode(key: "alphaPerK", optional: true) alpha_per_k: f64,
+    @sight.json.Encode(key: "deltaK", optional: true) delta_k: Option<Vec<f64>>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct Span {
+    /// Left support, midpoint, right support. World Z is up.
+    tracks: [u64; 3],
+    @sight.json.Encode(key: "sigmaM") sigma_m: f64,
+    knot: u64,
+    /// Uniform load divided by flexural rigidity.
+    @sight.json.Encode(key: "loadOverEi", optional: true) load_over_ei: Option<f64>,
+    /// Catenary parameter.
+    @sight.json.Encode(key: "catenaryAM", optional: true) catenary_a_m: Option<f64>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+struct Shadow {
+    tracks: [u64; 2],
+    knot: u64,
+    @sight.json.Encode(key: "sunDirection") sun_direction: [f64; 3],
+    @sight.json.Encode(key: "sigmaM") sigma_m: f64,
+}
+
+/// The normal equations of one linearization.
+struct System {
+    h: sight.linalg.Mat
+    rhs: Vec<f64>
+    cost: f64
+    count: u64
+    /// The largest residual in sigmas and the factor that has it.
+    worst: (f64, u64)
+}
+
+priv fn System.new(n: u64) -> System {
+    System { h: sight.linalg.Mat.zeros(n), rhs: Vec.filled(n, 0.0), cost: 0.0, count: 0, worst: (0.0, 0) }
+}
+
+priv fn System.factor(mut s: System, e: f64, sigma: f64, jac: [(u64, f64)]) {
+    let r = e / sigma
+    s.cost += r * r
+    if r.abs() > s.worst.0 { s.worst = (r.abs(), s.count) }
+    s.count += 1
+    for entry in jac {
+        let (i, a) = (entry.0, entry.1)
+        s.rhs[i] -= (a / sigma) * r
+        for other in jac { s.h.add(i, other.0, (a / sigma) * (other.1 / sigma)) }
+    }
+}
+
+struct Factor { l: sight.linalg.Mat, scale: Vec<f64> }
+
+/// Units are normalized before testing for weak directions. The reported covariance and the
+/// observability check never use the LM damping.
+priv fn System.factorize(s: System, damping: f64) -> Option<Factor> needs { sight.Par } {
+    let h = s.h.clone()
+    let n = h.n
+    let scale: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { scale.push(1.0 / h.at(i, i).sqrt()) }
+    for i in 0..n {
+        for j in 0..n { h.set(i, j, h.at(i, j) * scale[i] * scale[j]) }
+        h.add(i, i, damping)
+    }
+    let .Some(l) = sight.linalg.cholesky(h) else { return .None }
+    for i in 0..n { if !(l.at(i, i) > 1e-6) { return .None } }
+    .Some(Factor { l: move l, scale: move scale })
+}
+
+priv fn Factor.solve(f: Factor, b: [f64]) -> Vec<f64> {
+    let scaled: Vec<f64> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { scaled.push(b[i] * f.scale[i]) }
+    let x = sight.linalg.chol_solve(f.l, scaled)
+    for i in 0..x.len() { x[i] = x[i] * f.scale[i] }
+    x
+}
+
+priv fn xyz(x: [f64], i: u64) -> [f64; 3] { [x[i], x[i + 1], x[i + 2]] }
+
+priv fn Capture.base(c: Capture, t: u64, k: u64) -> u64 { 3 * (c.times_s.len() * t + k) }
+
+priv fn distinct_tracks(ids: [u64], tracks: u64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] >= tracks { return false }
+        for j in 0..i { if ids[j] == ids[i] { return false } }
+    }
+    true
+}
+
+priv fn Capture.check_shape(c: Capture) fails { sight.Error } {
+    let n = c.times_s.len()
+    let bad = n < 2 || c.tracks.len() == 0 || c.cameras.len() < 2 || c.tracks.len() * n > 64 || c.cameras.len() > 32
+    if !bad {
+        for i in 1..n { if c.times_s[i] <= c.times_s[i - 1] { bad = true } }
+    }
+    if bad { fail sight.invalid("need increasing timesS, 2..32 cameras and 1..64 total track knots") }
+    if c.cameras[0].fit_offset { fail sight.invalid("camera 0 must anchor time") }
+}
+
+priv fn valid_sensor(c: Sensor) -> bool {
+    let r = c.camera.r
+    if c.height < 2 || c.camera.f <= 0.0 { return false }
+    for a in 0..3 {
+        if (sight.geom.norm(sight.geom.row(r, a)) - 1.0).abs() > 1e-5 { return false }
+    }
+    let x = sight.geom.row(r, 0)
+    let y = sight.geom.row(r, 1)
+    let skew = sight.geom.norm(sight.geom.sub(sight.geom.cross(x, y), sight.geom.row(r, 2)))
+    !(skew > 1e-5 || sight.geom.dot(x, y).abs() > 1e-5)
+}
+
+priv fn Capture.check_track(c: Capture, i: u64) fails { sight.Error } {
+    let n = c.times_s.len()
+    let t: view Track = c.tracks[i]
+    let bad = t.id == "" || t.observations.len() < 2 * n
+    for j in 0..i { if c.tracks[j].id == t.id { bad = true } }
+    for o in t.observations {
+        if bad { break }
+        bad = o.camera >= c.cameras.len()
+            || o.sigma_px <= 0.0
+            || o.px[1] < 0.0
+            || o.px[1] >= c.cameras[o.camera].height.to_f64()
+    }
+    if bad {
+        fail sight.invalid("invalid track ${t.id}, need unique id, >=2 observations per knot on average, valid camera, row and positive sigmaPx")
+    }
+    let weak = match t.sigma_accel_mps2 { .Some(s) => s <= 0.0 || n < 3, .None => false }
+    if t.acceleration_mps2.is_some() != t.sigma_accel_mps2.is_some() || weak {
+        fail sight.invalid("acceleration needs >=3 knots and positive sigmaAccelMps2")
+    }
+}
+
+priv fn Capture.check_physics(c: Capture) fails { sight.Error } {
+    let n = c.times_s.len()
+    let tracks = c.tracks.len()
+    for l in c.links {
+        let bad = !distinct_tracks(l.tracks, tracks)
+            || l.length_m <= 0.0
+            || l.sigma_m <= 0.0
+            || (l.alpha_per_k != 0.0 && l.delta_k.is_none())
+        if l.delta_k is .Some(d) {
+            if d.len() != n { bad = true }
+            for v in d { if 1.0 + l.alpha_per_k * v <= 0.0 { bad = true } }
+        }
+        if bad { fail sight.invalid("invalid length link or temperature series") }
+    }
+    for s in c.spans {
+        let shape = match (s.load_over_ei, s.catenary_a_m) {
+            (.Some(w), .None) => w >= 0.0,
+            (.None, .Some(a)) => a > 0.0,
+            _ => false,
+        }
+        if !distinct_tracks(s.tracks, tracks) || s.knot >= n || s.sigma_m <= 0.0 || !shape {
+            fail sight.invalid("invalid span, specify loadOverEi or catenaryAM")
+        }
+    }
+    for s in c.shadows {
+        if !distinct_tracks(s.tracks, tracks)
+            || s.knot >= n
+            || s.sigma_m <= 0.0
+            || s.sun_direction[2] <= 0.0
+            || !sight.geom.norm(s.sun_direction).is_finite()
+        {
+            fail sight.invalid("invalid shadow, expected tip and top tracks and upward sunDirection")
+        }
+    }
+}
+
+/// Validates the capture and lays out the unknowns: the knots, then the fitted clock values.
+priv fn Capture.prepare(mut c: Capture) -> Vec<f64> fails { sight.Error } {
+    c.check_shape()?
+    let x: Vec<f64> = Vec.filled(3 * c.times_s.len() * c.tracks.len(), 0.0)
+    for i in 0..c.cameras.len() {
+        if !valid_sensor(c.cameras[i]) { fail sight.invalid("invalid camera rotation, height or focal length") }
+        if c.cameras[i].fit_offset {
+            c.cameras[i].offset = .Some(x.len())
+            x.push(c.cameras[i].offset_s)
+        }
+        if c.cameras[i].fit_readout {
+            c.cameras[i].readout = .Some(x.len())
+            x.push(c.cameras[i].readout_s)
+        }
+    }
+    for i in 0..c.tracks.len() { c.check_track(i)? }
+    c.check_physics()?
+    x
+}
+
+/// Where one observation falls on its track's segment.
+struct Sighting {
+    /// First unknown of the knot the segment starts at.
+    a: u64
+    u: f64
+    dt: f64
+    /// The observation's row relative to the middle row, in image heights.
+    phase: f64
+    delta: [f64; 3]
+}
+
+priv fn Capture.sighting(c: Capture, x: [f64], track: u64, o: Pick) -> Option<Sighting> {
+    let sensor: view Sensor = c.cameras[o.camera]
+    let n = c.times_s.len()
+    let phase = (o.px[1] + 0.5) / sensor.height.to_f64() - 0.5
+    let offset = match sensor.offset { .Some(j) => x[j], .None => sensor.offset_s }
+    let readout = match sensor.readout { .Some(j) => x[j], .None => sensor.readout_s }
+    let time = o.time_s + offset + phase * readout
+    let before: u64 = 0
+    while before < n && c.times_s[before] <= time { before += 1 }
+    let k = std.num.clamp(before, 1, n - 1) - 1
+    let dt = c.times_s[k + 1] - c.times_s[k]
+    let u = (time - c.times_s[k]) / dt
+    if !(u >= -0.25 && u <= 1.25) { return .None }
+    let a = c.base(track, k)
+    let delta = sight.geom.sub(xyz(x, a + 3), xyz(x, a))
+    .Some(Sighting { a, u, dt, phase, delta })
+}
+
+/// One image residual, with its derivative `j` by the point on the track.
+priv fn residual(mut sys: System, sensor: Sensor, at: Sighting, r: f64, j: [f64; 3], sigma: f64, seed: bool) {
+    let jac: Vec<(u64, f64)> = Vec.with_capacity(8)
+    for d in 0..3u64 {
+        jac.push((at.a + d, (1.0 - at.u) * j[d]))
+        jac.push((at.a + d + 3, at.u * j[d]))
+    }
+    if !seed {
+        let rate = sight.geom.dot(at.delta, j) / at.dt
+        if sensor.offset is .Some(b) { jac.push((b, rate)) }
+        if sensor.readout is .Some(b) { jac.push((b, at.phase * rate)) }
+    }
+    sys.factor(r, sigma, jac)
+}
+
+/// The image residuals of one observation; `false` when the point cannot be projected.
+priv fn Capture.observe(c: Capture, x: [f64], at: Sighting, o: Pick, seed: bool, mut sys: System) -> bool {
+    let sensor: view Sensor = c.cameras[o.camera]
+    let cam = sensor.camera
+    if seed {
+        // Cross-multiplied pinhole equations are linear in the knots.
+        let q = cam.undistort(o.px)
+        let principal: [f64; 2] = [cam.cx, cam.cy]
+        for d in 0..2 {
+            let slope = (q[d] - principal[d]) / cam.f
+            let j = sight.geom.add(sight.geom.row(cam.r, d), sight.geom.row(cam.r, 2), -slope)
+            residual(mut sys, sensor, at, cam.t[d] - slope * cam.t[2], j, o.sigma_px, seed)
+        }
+        return true
+    }
+    let p = sight.geom.add(xyz(x, at.a), at.delta, at.u)
+    let (q, z) = cam.project_ideal(p)
+    if z <= 1e-8 { return false }
+    let (pred, jd, _) = cam.distort_with_jac(q)
+    if sight.geom.dist2(cam.undistort(pred), q) > 1e-5 { return false }
+    let principal: [f64; 2] = [cam.cx, cam.cy]
+    for d in 0..2 {
+        let j: [f64; 3] = [0.0; 3]
+        for h in 0..2 {
+            let slope = (q[h] - principal[h]) / cam.f
+            let grad = sight.geom.add(sight.geom.row(cam.r, h), sight.geom.row(cam.r, 2), -slope)
+            j = sight.geom.add(j, grad, jd[d][h] * cam.f / z)
+        }
+        residual(mut sys, sensor, at, pred[d] - o.px[d], j, o.sigma_px, seed)
+    }
+    true
+}
+
+priv fn Capture.accelerations(c: Capture, x: [f64], track: u64, mut sys: System) {
+    let t: view Track = c.tracks[track]
+    let .Some(acc) = t.acceleration_mps2 else { return }
+    let .Some(s) = t.sigma_accel_mps2 else { return }
+    for k in 1..c.times_s.len() - 1 {
+        let l = c.times_s[k] - c.times_s[k - 1]
+        let r = c.times_s[k + 1] - c.times_s[k]
+        let (a, b) = (2.0 / (l * (l + r)), 2.0 / (r * (l + r)))
+        for d in 0..3u64 {
+            let j = c.base(track, k) + d
+            let terms: [(u64, f64); 3] = [(j - 3, a), (j, -a - b), (j + 3, b)]
+            sys.factor(a * (x[j - 3] - x[j]) + b * (x[j + 3] - x[j]) - acc[d], s, terms)
+        }
+    }
+}
+
+/// The normal equations at `x`; `seed` builds the linear system that starts the fit.
+priv fn Capture.assemble(c: Capture, x: [f64], seed: bool) -> Option<System> {
+    let sys = System.new(if seed { c.base(c.tracks.len(), 0) } else { x.len() })
+    for i in 0..c.tracks.len() {
+        for o in c.tracks[i].observations {
+            let .Some(at) = c.sighting(x, i, o) else { return .None }
+            if !c.observe(x, at, o, seed, mut sys) { return .None }
+        }
+        if !seed { c.accelerations(x, i, mut sys) }
+    }
+    if !seed && !c.physics(x, mut sys) { return .None }
+    if sys.cost.is_finite() { .Some(move sys) } else { .None }
+}
+
+priv fn Capture.links_residuals(c: Capture, x: [f64], mut sys: System) -> bool {
+    for l in c.links {
+        for k in 0..c.times_s.len() {
+            let a = c.base(l.tracks[0], k)
+            let b = c.base(l.tracks[1], k)
+            let v = sight.geom.sub(xyz(x, a), xyz(x, b))
+            if sight.geom.norm(v) < 1e-12 { return false }
+            let dir = sight.geom.unit(v)
+            let jac: Vec<(u64, f64)> = []
+            for d in 0..3u64 {
+                jac.push((a + d, dir[d]))
+                jac.push((b + d, -dir[d]))
+            }
+            let warming: f64 = match l.delta_k { .Some(t) => t[k], .None => 0.0 }
+            let target = l.length_m * (1.0 + l.alpha_per_k * warming)
+            sys.factor(sight.geom.norm(v) - target, l.sigma_m, jac)
+        }
+    }
+    true
+}
+
+priv fn Capture.span_residuals(c: Capture, x: [f64], mut sys: System) -> bool {
+    for s in c.spans {
+        let a = c.base(s.tracks[0], s.knot)
+        let m = c.base(s.tracks[1], s.knot)
+        let b = c.base(s.tracks[2], s.knot)
+        let dx = x[b] - x[a]
+        let dy = x[b + 1] - x[a + 1]
+        let length = dx.hypot(dy)
+        if length < 1e-9 { return false }
+        let sag: f64 = 0.0
+        let deriv: f64 = 0.0
+        if s.load_over_ei is .Some(w) {
+            let square = length * length
+            sag = 5.0 * w * (square * square) / 384.0
+            deriv = 5.0 * w * (square * length) / 96.0
+        } else {
+            let .Some(scale) = s.catenary_a_m else { return false }
+            let h = length / (2.0 * scale)
+            let half = std.f64.sinh(h / 2.0)
+            sag = 2.0 * scale * (half * half)
+            deriv = 0.5 * std.f64.sinh(h)
+        }
+        let level: [(u64, f64); 2] = [(a + 2, 1.0), (b + 2, -1.0)]
+        sys.factor(x[a + 2] - x[b + 2], s.sigma_m, level)
+        for d in 0..2u64 {
+            let middle: [(u64, f64); 3] = [(m + d, 1.0), (a + d, -0.5), (b + d, -0.5)]
+            sys.factor(x[m + d] - 0.5 * (x[a + d] + x[b + d]), s.sigma_m, middle)
+        }
+        let (gx, gy) = (deriv * dx / length, deriv * dy / length)
+        let terms: [(u64, f64); 7] = [(m + 2, 1.0), (a + 2, -0.5), (b + 2, -0.5), (a, -gx), (b, gx), (a + 1, -gy), (b + 1, gy)]
+        sys.factor(x[m + 2] - 0.5 * (x[a + 2] + x[b + 2]) + sag, s.sigma_m, terms)
+    }
+    true
+}
+
+priv fn Capture.shadow_residuals(c: Capture, x: [f64], mut sys: System) -> bool {
+    for s in c.shadows {
+        let a = c.base(s.tracks[0], s.knot)
+        let b = c.base(s.tracks[1], s.knot)
+        let v = sight.geom.sub(xyz(x, b), xyz(x, a))
+        let sun = sight.geom.unit(s.sun_direction)
+        if sight.geom.dot(v, sun) <= 0.0 { return false }
+        let other: [f64; 3] = if sun[2] > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] }
+        let u = sight.geom.unit(sight.geom.cross(sun, other))
+        let axes: [[f64; 3]; 2] = [u, sight.geom.cross(sun, u)]
+        for axis in axes {
+            let jac: Vec<(u64, f64)> = []
+            for d in 0..3u64 {
+                jac.push((a + d, -axis[d]))
+                jac.push((b + d, axis[d]))
+            }
+            sys.factor(sight.geom.dot(axis, v), s.sigma_m, jac)
+        }
+    }
+    true
+}
+
+priv fn Capture.physics(c: Capture, x: [f64], mut sys: System) -> bool {
+    c.links_residuals(x, mut sys) && c.span_residuals(x, mut sys) && c.shadow_residuals(x, mut sys)
+}
+
+priv fn unavailable(reason: str) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("status", "unavailable")
+    m.put("reason", reason)
+    .Object(move m)
+}
+
+pub fn run(input: sight.json.Value) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let request: Capture = sight.json.Decode.decode(input)?
+    solve_request(move request)?
+}
+
+/// Levenberg-Marquardt from `x`; `false` when it does not converge.
+priv fn Capture.descend(c: Capture, mut x: Vec<f64>, mut sys: System) -> bool needs { sight.Par } {
+    let lambda: f64 = 1e-4
+    for _ in 0..80 {
+        let .Some(f) = sys.factorize(lambda) else { return false }
+        let still = true
+        for i in 0..sys.rhs.len() {
+            if !((sys.rhs[i] * f.scale[i]).abs() < 1e-7) { still = false }
+        }
+        if still { return true }
+        let step = f.solve(sys.rhs)
+        let trial: Vec<f64> = Vec.with_capacity(x.len())
+        for i in 0..x.len() { trial.push(x[i] + step[i]) }
+        let next = c.assemble(trial, false)
+        let better = match next { .Some(n) => n.cost < sys.cost, .None => false }
+        if !better {
+            lambda *= 10.0
+            continue
+        }
+        let .Some(n) = move next else { return false }
+        let gain = sys.cost - n.cost
+        x = move trial
+        sys = move n
+        if gain < 1e-12 * (1.0 + sys.cost) && lambda < 1e-3 { return true }
+        lambda = std.f64.max(lambda * 0.25, 1e-12)
+    }
+    false
+}
+
+pub fn solve_request(move request: Capture) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let data = move request
+    let x = data.prepare()?
+    let .Some(seed) = data.assemble(x, true) else { return unavailable("check time coverage and calibration") }
+    let .Some(f) = seed.factorize(0.0) else {
+        return unavailable("rank deficient ray bundle, add independent views across the trajectory")
+    }
+    let start = f.solve(seed.rhs)
+    for i in 0..start.len() { x[i] = start[i] }
+    let .Some(sys) = data.assemble(x, false) else {
+        return unavailable("invalid initial depth, distortion or physical configuration")
+    }
+    if !data.descend(mut x, mut sys) { return unavailable("joint motion and timing fit did not converge") }
+    data.report(x, sys)
+}
+
+priv fn witness(sys: System, chi: f64, dof: u64) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("reducedChiSquared", chi)
+    m.put("degreesOfFreedom", dof)
+    m.put("maxAbsSigma", sys.worst.0)
+    m.put("worstFactorRow", sys.worst.1)
+    .Object(move m)
+}
+
+/// The covariance columns and the factor that inflates them.
+struct Spread { cov: Vec<Vec<f64>>, inflate: f64 }
+
+priv fn Spread.sigma(s: Spread, i: u64) -> f64 { (s.cov[i][i] * s.inflate).sqrt() }
+
+priv fn Capture.report(c: Capture, x: [f64], sys: System) -> sight.json.Value needs { sight.Par } {
+    let .Some(f) = sys.factorize(0.0) else {
+        return unavailable("unobservable motion or timing, fix clocks or add diverse rows and motion")
+    }
+    let dof = sys.count.saturating_sub(x.len())
+    if dof == 0 { return unavailable("no residual degrees of freedom, add independent observations") }
+    let chi = sys.cost / dof.to_f64()
+    if chi > 4.0 || sys.worst.0 > 5.0 {
+        let m = sight.json.Map.new()
+        m.put("status", "unavailable")
+        m.put("reason", "residual conflict")
+        m.set("fit", witness(sys, chi, dof))
+        return .Object(move m)
+    }
+    let cov: Vec<Vec<f64>> = Vec.with_capacity(x.len())
+    for j in 0..x.len() { cov.push(f.solve(sight.linalg.unit(x.len(), j))) }
+    for column in cov {
+        if !sight.linalg.all_finite(column) { return unavailable("nonfinite covariance") }
+    }
+    let spread = Spread { cov: move cov, inflate: std.f64.max(chi, 1.0) }
+    // Unit normalization alone can turn roundoff in a stationary track into a formally
+    // independent clock column. Timing uncertainty on the scale of the entire recording is
+    // refused, even for an invertible normal matrix.
+    let duration = c.times_s[c.times_s.len() - 1] - c.times_s[0]
+    for s in c.cameras {
+        let clocks: [Option<u64>; 2] = [s.offset, s.readout]
+        for clock in clocks {
+            let .Some(i) = clock else { continue }
+            let sigma = spread.sigma(i)
+            if !sigma.is_finite() || sigma >= duration {
+                return unavailable("timing unresolved over recording duration")
+            }
+        }
+    }
+    let m = sight.json.Map.new()
+    m.put("status", "ok")
+    m.set("fit", witness(sys, chi, dof))
+    m.set("tracks", c.tracks_json(x, spread))
+    m.set("cameras", c.sensors_json(x, spread))
+    m.put("uncertainty", "local 1 sigma conditional on fixed cameras, input noise and motion model")
+    .Object(move m)
+}
+
+priv fn Capture.sensors_json(c: Capture, x: [f64], spread: Spread) -> sight.json.Value {
+    let out: Vec<sight.json.Value> = []
+    for s in c.cameras {
+        let m = sight.json.Map.new()
+        let offset: f64 = match s.offset { .Some(i) => x[i], .None => s.offset_s }
+        let readout: f64 = match s.readout { .Some(i) => x[i], .None => s.readout_s }
+        let offset_sigma: Option<f64> = match s.offset { .Some(i) => .Some(spread.sigma(i)), .None => .None }
+        let readout_sigma: Option<f64> = match s.readout { .Some(i) => .Some(spread.sigma(i)), .None => .None }
+        m.put("offsetS", offset)
+        m.put("offsetSigmaS", offset_sigma)
+        m.put("readoutS", readout)
+        m.put("readoutSigmaS", readout_sigma)
+        out.push(.Object(move m))
+    }
+    .Array(move out)
+}
+
+priv fn Capture.segment_json(c: Capture, x: [f64], spread: Spread, track: u64, k: u64) -> sight.json.Value {
+    let a = c.base(track, k)
+    let b = a + 3
+    let dt = c.times_s[k + 1] - c.times_s[k]
+    let delta = sight.geom.sub(xyz(x, b), xyz(x, a))
+    let diff_cov: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for d in 0..3u64 {
+        for e in 0..3u64 {
+            let cov = spread.cov[a + d][a + e] + spread.cov[b + d][b + e] - spread.cov[a + d][b + e]
+                - spread.cov[b + d][a + e]
+            diff_cov[d][e] = cov * spread.inflate
+        }
+    }
+    let sd: [f64; 3] = [
+        std.f64.max(diff_cov[0][0], 0.0).sqrt(),
+        std.f64.max(diff_cov[1][1], 0.0).sqrt(),
+        std.f64.max(diff_cov[2][2], 0.0).sqrt(),
+    ]
+    let u = sight.geom.unit(delta)
+    let v: f64 = 0.0
+    for d in 0..3u64 {
+        for e in 0..3u64 { v += u[d] * u[e] * diff_cov[d][e] }
+    }
+    let speed_sigma: Option<f64> = if sight.geom.norm(delta) > 2.0 * sight.geom.norm(sd) {
+        .Some(std.f64.max(v, 0.0).sqrt() / dt)
+    } else {
+        .None
+    }
+    let m = sight.json.Map.new()
+    m.put("deltaM", delta)
+    m.put("deltaSigmaM", sd)
+    m.put("speedMps", sight.geom.norm(delta) / dt)
+    m.put("speedSigmaMps", speed_sigma)
+    .Object(move m)
+}
+
+priv fn Capture.tracks_json(c: Capture, x: [f64], spread: Spread) -> sight.json.Value {
+    let out: Vec<sight.json.Value> = []
+    for i in 0..c.tracks.len() {
+        let knots: Vec<sight.json.Value> = []
+        for k in 0..c.times_s.len() {
+            let a = c.base(i, k)
+            let sigma: [f64; 3] = [spread.sigma(a), spread.sigma(a + 1), spread.sigma(a + 2)]
+            let m = sight.json.Map.new()
+            m.put("timeS", c.times_s[k])
+            m.put("positionM", xyz(x, a))
+            m.put("sigmaM", sigma)
+            knots.push(.Object(move m))
+        }
+        let segments: Vec<sight.json.Value> = []
+        for k in 0..c.times_s.len() - 1 { segments.push(c.segment_json(x, spread, i, k)) }
+        let m = sight.json.Map.new()
+        m.put("id", c.tracks[i].id)
+        m.set("knots", .Array(move knots))
+        m.set("segments", .Array(move segments))
+        out.push(.Object(move m))
+    }
+    .Array(move out)
+}
