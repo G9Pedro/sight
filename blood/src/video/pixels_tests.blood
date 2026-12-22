@@ -1,15 +1,15 @@
 /// The sample operations against digests from `oracle/video_pixels.rs`.
 namespace sight.video
 
-priv struct Rng { s: u64 }
+struct Rng { s: u64 }
 
-priv fn Rng.next(mut r: Rng, n: u64) -> u64 {
+pub fn Rng.next(mut r: Rng, n: u64) -> u64 {
     r.s ^= r.s << 13
     r.s ^= r.s >> 7
     r.s ^= r.s << 17
     (r.s >> 16) % n
 }
-priv fn Rng.signed(mut r: Rng, span: i64) -> i32 {
+pub fn Rng.signed(mut r: Rng, span: i64) -> i32 {
     (r.next(2 * span.to_u64() + 1).to_i64() - span).to_i32()
 }
 
