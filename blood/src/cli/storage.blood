@@ -176,7 +176,7 @@ priv fn is_scaled(sc: sight.scene.Scene) -> bool {
 }
 
 /// What to do with this scene now, as one line.
-pub fn next_step(ctx: Ctx, sc: sight.scene.Scene, path: str, sizes: Option<std.OrderedMap<str, [f64; 2]>>) -> str {
+pub fn next_step(ctx: Ctx, sc: sight.scene.Scene, path: str, sizes: Option<std.OrderedMap<str, [f64; 2]>>) -> str needs { sight.Par } {
     let .Some(first) = sc.views.key_view_at(0) else { return "add a frame: sight view $path a --frame <png|jpg>" }
     let v0 = first.to_owned()
     if picked_points(sc) == 0 { return "see the frame with a pixel grid, then pick: sight look $path $v0" }
