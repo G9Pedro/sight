@@ -1,0 +1,72 @@
+/// Every expected line below was printed by `oracle/kernel.rs` against the Rust release.
+namespace sight.kernel
+
+const MOTION_REQUEST: str = "{\"timesS\":[0,1],\"cameras\":[{\"camera\":{\"f\":800,\"cx\":640,\"cy\":360,\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[0,0,0]},\"height\":720},{\"camera\":{\"f\":800,\"cx\":640,\"cy\":360,\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[-1,0,0]},\"height\":720}],\"tracks\":[{\"id\":\"mark\",\"observations\":[{\"camera\":0,\"timeS\":0,\"px\":[640,360],\"sigmaPx\":0.25},{\"camera\":1,\"timeS\":0,\"px\":[480,360],\"sigmaPx\":0.25},{\"camera\":0,\"timeS\":1,\"px\":[720,360],\"sigmaPx\":0.25},{\"camera\":1,\"timeS\":1,\"px\":[560,360],\"sigmaPx\":0.25}]}]}"
+const MOTION_ANSWER: str = "{\"status\":\"ok\",\"fit\":{\"reducedChiSquared\":0.0,\"degreesOfFreedom\":2,\"maxAbsSigma\":0.0,\"worstFactorRow\":0},\"tracks\":[{\"id\":\"mark\",\"knots\":[{\"timeS\":0.0,\"positionM\":[1.5700924586837752e-16,0.0,4.999999999999998],\"sigmaM\":[0.0015624999999999999,0.0011048543456039803,0.0110485434560398]},{\"timeS\":1.0,\"positionM\":[0.5000000000000001,0.0,5.0],\"sigmaM\":[0.0011048543456039805,0.0011048543456039805,0.011048543456039806]}],\"segments\":[{\"deltaM\":[0.49999999999999994,0.0,1.7763568394002505e-15],\"deltaSigmaM\":[0.0019136638615493578,0.0015624999999999999,0.015624999999999998],\"speedMps\":0.49999999999999994,\"speedSigmaMps\":0.0019136638615493353}]}],\"cameras\":[{\"offsetS\":0.0,\"offsetSigmaS\":null,\"readoutS\":0.0,\"readoutSigmaS\":null},{\"offsetS\":0.0,\"offsetSigmaS\":null,\"readoutS\":0.0,\"readoutSigmaS\":null}],\"uncertainty\":\"local 1 sigma conditional on fixed cameras, input noise and motion model\"}"
+
+priv fn answer(command: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } {
+    try { dispatch(command, sight.json.parse(input)?)?.compact()? } catch { e => "error: ${e.message()}" }
+}
+
+priv fn refused(command: str, input: str) -> str fails { sight.Error } {
+    let parsed = sight.json.parse(input)?
+    try {
+        let _job = Job.decode(command, parsed)?
+        "ok"
+    } catch {
+        e => e.message(),
+    }
+}
+
+/// Numbers within 1e-9 of the Rust ones (the solver goes through the math library), all else equal.
+priv fn near(got: sight.json.Value, want: sight.json.Value) -> bool {
+    match want {
+        .Float(w) => {
+            let .Some(g) = got.as_f64() else { return false }
+            (g - w).abs() <= 1e-9 * std.f64.max(w.abs(), 1.0)
+        }
+        .Array(items) => {
+            let .Some(others) = got.as_array() else { return false }
+            if others.len() != items.len() { return false }
+            for i in 0..items.len() { if !near(others[i], items[i]) { return false } }
+            true
+        }
+        .Object(map) => {
+            let .Some(other) = got.as_object() else { return false }
+            if other.len() != map.len() { return false }
+            for i in 0..map.len() {
+                if other.key_at(i) != map.key_at(i) || !near(other.value_at(i), map.value_at(i)) { return false }
+            }
+            true
+        }
+        _ => try { got.compact()? == want.compact()? } catch { _ => false },
+    }
+}
+
+test "commands are answered and refused as the Rust release does" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
+        let motion = answer("motion", MOTION_REQUEST)
+        assert near(sight.json.parse(motion)?, sight.json.parse(MOTION_ANSWER)?)
+        assert answer("missing", "{}") == "error: unsupported kernel command missing"
+        let extra = sight.json.parse(MOTION_REQUEST)?
+        extra.set("extra", sight.json.Value.Unsigned(1))
+        assert answer("motion", extra.compact()?) == "error: invalid request: unknown field `extra`"
+        let still = sight.json.parse(MOTION_REQUEST)?
+        still.set("timesS", sight.json.parse("[0,0]")?)
+        assert answer("motion", still.compact()?) == "error: motion: need increasing timesS, 2..32 cameras and 1..64 total track knots"
+        assert answer("edge-cad", "{\"centerM\":[0,0,0],\"sizeM\":[1,1,1],\"views\":[],\"sigmaPx\":1}") == "error: edge-cad: expected positive extrusion, interior bore, 2..32 views and sigmaPx in [0.1,2]"
+    }
+}
+
+test "kernel errors distinguish schema from solver refusal" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
+        assert refused("nope", "{}")? == "unsupported kernel command nope"
+        assert refused("motion", "{\"extra\":1}")? == "invalid request: unknown field `extra`"
+        let still = sight.json.parse(MOTION_REQUEST)?
+        still.set("timesS", sight.json.parse("[0,0]")?)
+        let job = (try Job.decode("motion", still)).ok()
+        let .Some(decoded) = move job else { assert false; return }
+        let message = try { let _v = decoded.execute()?; "ok" } catch { e => e.message() }
+        assert message == "motion: need increasing timesS, 2..32 cameras and 1..64 total track knots"
+    }
+}

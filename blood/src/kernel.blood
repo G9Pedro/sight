@@ -1,0 +1,96 @@
+/// The transport boundary shared by the command line, MCP and the browser worker.
+/// Insufficient evidence is a valid solver response, not a decoding failure.
+///
+/// The `prove` and `capture` commands are refused as unsupported until `sight.proof` and
+/// `sight.guide` exist.
+namespace sight.kernel
+
+pub enum KernelError {
+    Unsupported { name: str }
+    InvalidRequest { source: sight.Error }
+    Rejected { command: str, reason: sight.Error }
+}
+
+pub fn KernelError.message(e: KernelError) -> str {
+    match e {
+        .Unsupported(name) => "unsupported kernel command $name",
+        .InvalidRequest(source) => "invalid request: ${source.message()}",
+        .Rejected { command, reason } => "$command: ${reason.message()}",
+    }
+}
+
+/// A decoded request, ready to solve.
+pub enum Job {
+    Motion { request: sight.motion.Capture }
+    EdgeCad { request: sight.edge_cad.Request }
+}
+
+priv fn decode_motion(input: sight.json.Value) -> Job fails { KernelError } {
+    try {
+        let request: sight.motion.Capture = sight.json.Decode.decode(input)?
+        return .Motion(move request)
+    } catch {
+        source => fail KernelError.InvalidRequest { source: source },
+    }
+}
+
+priv fn decode_edge_cad(input: sight.json.Value) -> Job fails { KernelError } {
+    try {
+        let request: sight.edge_cad.Request = sight.json.Decode.decode(input)?
+        return .EdgeCad(move request)
+    } catch {
+        source => fail KernelError.InvalidRequest { source: source },
+    }
+}
+
+pub fn Job.decode(command: str, input: sight.json.Value) -> Job fails { KernelError } {
+    match command {
+        "motion" => decode_motion(input)?,
+        "edge-cad" => decode_edge_cad(input)?,
+        _ => fail KernelError.Unsupported { name: command.clone() },
+    }
+}
+
+priv fn run_motion(move request: sight.motion.Capture) -> sight.json.Value needs { sight.Par } fails { KernelError } {
+    try {
+        return sight.motion.solve_request(move request)?
+    } catch {
+        reason => fail KernelError.Rejected { command: "motion", reason: reason },
+    }
+}
+
+priv fn run_edge_cad(move request: sight.edge_cad.Request) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { KernelError } {
+    try {
+        return sight.edge_cad.solve_request(move request)?
+    } catch {
+        reason => fail KernelError.Rejected { command: "edge-cad", reason: reason },
+    }
+}
+
+pub fn Job.execute(move job: Job) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { KernelError } {
+    match move job {
+        .Motion(request) => run_motion(move request)?,
+        .EdgeCad(request) => run_edge_cad(move request)?,
+    }
+}
+
+priv fn solve_command(command: str, input: sight.json.Value) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { KernelError } {
+    let job = Job.decode(command, input)?
+    job.execute()?
+}
+
+priv fn as_error(e: KernelError) -> sight.Error {
+    match e {
+        .Rejected { command, reason } => reason.clone().context(command),
+        .InvalidRequest(source) => source.clone().context("invalid request"),
+        .Unsupported(name) => sight.invalid("unsupported kernel command $name"),
+    }
+}
+
+pub fn dispatch(command: str, input: sight.json.Value) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    try {
+        return solve_command(command, input)?
+    } catch {
+        e => fail as_error(e),
+    }
+}
