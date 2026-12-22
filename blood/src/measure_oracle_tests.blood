@@ -1,0 +1,192 @@
+namespace sight.measure
+
+// Replays `oracle/measure.rs`. Tolerance 1e-9 relative: the fits go through `hypot`, `atan2`,
+// `ln` and `sin_cos`.
+
+priv fn agrees(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !((a[i] - b[i]).abs() <= 1e-9 * std.f64.max(b[i].abs(), 1.0)) { return false }
+    }
+    true
+}
+
+priv fn expect_element(els: [sight.auto_types.AutoElement], i: u64, id: str, kind: str, center: [f64; 3]) {
+    assert els[i].id == id && els[i].kind == kind
+    assert agrees(els[i].center_m, center)
+}
+
+priv fn expect_dimension(dims: [sight.auto_types.AutoDimension], i: u64, id: str, value: f64, error: f64) {
+    assert dims[i].id == id
+    assert agrees([dims[i].value_m, dims[i].error_m ?? std.f64.NAN], [value, error])
+}
+
+priv fn tilted() -> [f64; 9] {
+    let n = (0.18 * 0.18 + -0.11 * -0.11 + 0.27 * 0.27 + 1.0 * 1.0f64).sqrt()
+    sight.geom.tr3(sight.auto_types.qxyzw_to_rot_c2w([0.18 / n, -0.11 / n, 0.27 / n, 1.0 / n]))
+}
+
+priv fn noisy(mut rng: sight.geom.Rng, p: [f64; 3]) -> [f64; 3] {
+    let a = rng.range(-0.0004, 0.0004)
+    let b = rng.range(-0.0004, 0.0004)
+    let c = rng.range(-0.0004, 0.0004)
+    [p[0] + a, p[1] + b, p[2] + c]
+}
+
+priv fn noisy_walls(mut rng: sight.geom.Rng, ring: [[f64; 2]], along: u64, levels: u64, height: f64) -> Vec<[f64; 3]> {
+    let pts: Vec<[f64; 3]> = []
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        for j in 0..along + 1 {
+            let t = j.to_f64() / along.to_f64()
+            for k in 0..levels + 1 {
+                pts.push(noisy(mut rng, [
+                    a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, height * k.to_f64() / levels.to_f64(),
+                ]))
+            }
+        }
+    }
+    pts
+}
+
+/// A noisy closed box beside a post.
+priv fn scene(mut rng: sight.geom.Rng) -> Vec<[f64; 3]> {
+    let ring: [[f64; 2]; 4] = [[0.0, 0.0], [0.4, 0.0], [0.4, 0.2], [0.0, 0.2]]
+    let pts = noisy_walls(mut rng, ring, 24, 20, 0.3)
+    let caps: [f64; 2] = [0.0, 0.3]
+    for i in 0u64..21 {
+        for j in 0u64..21 {
+            for z in caps { pts.push(noisy(mut rng, [i.to_f64() * 0.02, j.to_f64() * 0.01, z])) }
+        }
+    }
+    for k in 0u64..31 {
+        for j in 0u64..90 {
+            let s = (j % 45).to_f64() / 45.0 * 2.0 - 1.0
+            let sign: f64 = if j < 45 { 1.0 } else { -1.0 }
+            let c = sign * (1.0 - s * s) / (1.0 + s * s)
+            let d = sign * 2.0 * s / (1.0 + s * s)
+            pts.push(noisy(mut rng, [0.8 + 0.07 * c, 0.1 + 0.07 * d, 0.4 * k.to_f64() / 30.0]))
+        }
+    }
+    pts
+}
+
+priv fn requests() -> Vec<sight.auto_types.MeasurementRequest> {
+    let out: Vec<sight.auto_types.MeasurementRequest> = []
+    let ids: [str; 5] = [
+        "longest-horizontal-span", "minimum-horizontal-width", "envelope-height", "section-35-minimum-width",
+        "diameter",
+    ]
+    for id in ids { out.push(sight.auto_types.MeasurementRequest { id: id.clone() }) }
+    out
+}
+
+priv fn dense(points: [[f64; 3]]) -> sight.auto_types.DenseCloud {
+    let out: Vec<sight.auto_types.DensePoint> = []
+    for p in points {
+        out.push(sight.auto_types.DensePoint { xyz: [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()], sigma_m: 0.0003 })
+    }
+    sight.auto_types.DenseCloud { points: out, kind: "dense MVS" }
+}
+
+priv const HORIZONTAL: [f64; 9] = [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0]
+
+test "measurements and fused scale agree with Rust" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(97)
+        let pts = scene(mut rng)
+        let rot = tilted()
+        let pose = sight.auto_types.CameraPose {
+            r_w2c: rot, t_w2c: [0.1, -0.2, 3.0], focal: 900.0, cx: 480.0, cy: 300.0,
+            cov_center: [1e-7, 0.0, 0.0, 0.0, 2e-7, 0.0, 0.0, 0.0, 3e-7], registered: true,
+        }
+        let packet = sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(), requests: requests(),
+        }
+        let model = sight.auto_types.SparseModel { frame: .Local, poses: [pose.clone()] }
+        let (els, dims) = measure_model(packet, model, dense(pts))
+        assert els.len() == 8 && dims.len() == 4
+        expect_element(els, 0, "wall-1", "wall", [0.19998727768092264, 0.20000350383574755, 0.14997905231944772])
+        expect_element(els, 1, "wall-2", "wall", [0.19994563316868688, 1.9734216120508055e-6, 0.14997194397550112])
+        expect_element(els, 2, "wall-3", "wall", [-5.233789817093473e-6, 0.10001755334903173, 0.14989718937367194])
+        expect_element(els, 3, "wall-4", "wall", [0.39998187023573456, 0.0999903561769473, 0.1499759593533566])
+        expect_element(els, 4, "plane-5", "plane", [0.19999096447161333, 0.10001853439523412, 0.2999537620740951])
+        expect_element(els, 5, "ground-6", "ground", [0.4344031284136449, 0.09999610721499305, -5.593695340478955e-5])
+        expect_element(els, 6, "cylinder-7", "cylinder", [0.8000046585107805, 0.09999604783527766, 0.19999395602097847])
+        expect_element(els, 7, "box-8", "box", [0.1999882968582207, 0.10000250022140779, 0.14997462566833564])
+        expect_dimension(dims, 0, "longest-horizontal-span", 0.8770535239901774, 0.001822363196466872)
+        expect_dimension(dims, 1, "minimum-horizontal-width", 0.20079802911421524, 0.0018756009456547768)
+        expect_dimension(dims, 2, "envelope-height", 0.40070759874445505, 0.000883176096313234)
+        expect_dimension(dims, 3, "diameter", 0.8770535239901774, 0.001822363196466872)
+
+        let turned: Vec<[f64; 3]> = []
+        for p in pts { turned.push(sight.geom.add([0.3, -0.2, 0.5], sight.geom.mv3(rot, p), 0.5)) }
+        let cov: [f64; 9] = [1e-6, 0.0, 0.0, 0.0, 3e-6, 0.0, 0.0, 0.0, 2e-6]
+        let level = pose.clone()
+        level.r_w2c = sight.geom.mul3(HORIZONTAL, sight.geom.tr3(rot))
+        let tracks: Vec<sight.auto_types.Track3D> = []
+        for i in 0..turned.len() {
+            if i % 3 == 0 { tracks.push(sight.auto_types.Track3D { xyz: turned[i], cov }) }
+        }
+        let model = sight.auto_types.SparseModel { poses: [move level], tracks }
+        let names: [str; 5] = ["Meters per_unit", "scale-bar-0-500", "height", "longest-horizontal-span", "unknown"]
+        let values: [f64; 5] = [2.0, 1.0, 0.4, 0.89, 1.0]
+        let sigmas: [f64; 5] = [0.01, 0.01, 0.004, 0.01, 0.01]
+        for i in 0..5 {
+            packet.scale_hints.push(sight.auto_types.ScaleHint {
+                kind: names[i].clone(), value_m: values[i], sigma_m: sigmas[i],
+            })
+        }
+        sight.fusion.fuse_multimodal(packet, mut model)
+        assert agrees(model.tracks[0].xyz, [0.3357761923430115, -0.6648051492353544, 9.02941574263405e-5])
+        assert agrees(model.tracks[700].xyz, [0.33582232446481186, -0.6646600397275373, -2.5554886962098067e-5])
+        assert agrees(model.tracks[0].cov, [4.3598882433226766e-6, -3.0469113128423174e-7, -1.1749279051118105e-6, -3.0469113128423195e-7, 1.1725986162649182e-5, 1.0318137262481538e-6, -1.1749279051118108e-6, 1.0318137262481534e-6, 7.99174144532105e-6])
+        assert agrees(model.poses[0].r_w2c, [-0.46739245378254224, -0.8840486254065526, 0.0015238319851128002, -0.0006952088258034839, -0.0013561413050971471, -0.9999988387820503, 0.8840496653649175, -0.4673929704194805, 1.9251805443085135e-5])
+        assert agrees(model.poses[0].t_w2c, [0.20182440807293978, -1.3858388765589191, 6.009713116791157])
+        assert agrees(model.poses[0].cov_center, [4.6315698466676506e-7, 3.046911312842316e-8, -2.0949573339925255e-7, 3.046911312842317e-8, 8.338693713428241e-7, -1.0318137262481528e-7, -2.0949573339925255e-7, -1.0318137262481528e-7, 1.1107352291197014e-6])
+        assert model.notes.len() == 2
+        assert model.notes[0] == "Metric local Z-up frame from packet scale hints; horizontal heading is arbitrary; scale 2.003231383 m/unit, 8 fitted planes, vertical origin at fitted grade plane."
+        assert agrees([sight.fusion.relative_scale_sigma(model) ?? 0.0], [0.004155160877774414])
+        let (els, dims) = measure_model(packet, model, dense(turned))
+        assert els.len() == 7 && dims.len() == 5
+        expect_element(els, 0, "plane-1", "plane", [0.44944294987932654, -0.14989025677674558, 0.5202167968501238])
+        expect_element(els, 1, "plane-2", "plane", [0.4060561518792275, -0.23202710776372398, 0.5572894551109469])
+        expect_element(els, 2, "wall-3", "wall", [0.5116642281485653, -0.24562995030903473, 0.5285664061660521])
+        expect_element(els, 3, "wall-4", "wall", [0.3433036012428387, -0.13977179101220996, 0.5498398622936711])
+        expect_element(els, 4, "plane-5", "plane", [0.4484159297563872, -0.17077354257578092, 0.6086357711725534])
+        expect_element(els, 5, "plane-6", "plane", [0.4973780257450027, -0.25924364179458637, 0.4564082452863425])
+        expect_element(els, 6, "cylinder-7", "cylinder", [0.6899232645761801, -0.3400072068736416, 0.529306804613529])
+        expect_dimension(dims, 0, "longest-horizontal-span", 0.46753328337386213, 0.0027999363998404605)
+        expect_dimension(dims, 1, "minimum-horizontal-width", 0.15166500753301582, 0.002245511470575489)
+        expect_dimension(dims, 2, "envelope-height", 0.21239027640223507, 0.0017833408409269234)
+        expect_dimension(dims, 3, "section-35-minimum-width", 0.10931348437766901, 0.001878700938291407)
+        expect_dimension(dims, 4, "diameter", 0.46753328337386213, 0.0027999363998404605)
+
+        let ring: [[f64; 2]; 5] = [[7.0, -2.0], [12.0, -2.0], [13.0, 1.0], [10.0, 3.0], [7.0, 1.0]]
+        let wall = noisy_walls(mut rng, ring, 30, 16, 4.0)
+        let rt = sight.geom.tr3(rot)
+        let lng_lat: Vec<[f64; 2]> = []
+        for q in ring { lng_lat.push([14.0 + q[0] * 1.45e-5, 52.0 + q[1] * 0.9e-5]) }
+        let site = sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(),
+            location: .Some(sight.auto_types.GeoLocation { lng_lat: .Some([14.0, 52.0]) }),
+            footprints: [sight.auto_types.FootprintPolygon { rings: [lng_lat] }],
+        }
+        let level = sight.auto_types.CameraPose { registered: true, r_w2c: sight.geom.mul3(HORIZONTAL, rot) }
+        let tracks: Vec<sight.auto_types.Track3D> = []
+        for q in wall {
+            let m = sight.geom.mv3(rt, q)
+            tracks.push(sight.auto_types.Track3D { xyz: [m[0] / 2.75, m[1] / 2.75, m[2] / 2.75], cov })
+        }
+        let model = sight.auto_types.SparseModel { poses: [move level], tracks }
+        sight.fusion.fuse_multimodal(site, mut model)
+        assert agrees(model.tracks[0].xyz, [6.966165046838496, -2.0013820673794447, 0.0007708800913762364])
+        assert agrees(model.tracks[1000].xyz, [12.85312962262931, 0.7028576003325919, 3.4945916993511306])
+        assert agrees(model.poses[0].r_w2c, [0.0013899539834948405, -0.9999990340009438, 5.010289021445402e-6, 2.1224000453234915e-6, -5.007343820057075e-6, -0.9999999999852109, 0.999999034011243, 0.0013899539941081562, 2.1154380175358867e-6])
+        assert agrees(model.poses[0].t_w2c, [-0.01421799832340488, 0.0003500727997098635, 0.025258753605326433])
+        assert model.notes.len() == 2
+        assert model.notes[0] == "Metric local Z-up frame from footprint edges in the local tangent plane; repeated outlines can leave yaw ambiguous; scale 2.745633164 m/unit, 5 fitted planes, vertical origin at lower observed height."
+        assert agrees([sight.fusion.relative_scale_sigma(model) ?? 0.0], [0.0008069355845963189])
+    }
+}

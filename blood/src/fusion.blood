@@ -1,0 +1,541 @@
+/// Metric scale and pose of a sparse model, from the packet's scale hints and building footprints.
+namespace sight.fusion
+
+/// The height of the ground along `up`, and the index of the plane that shows it.
+priv fn grade(fitted: [sight.measure.Plane], up: [f64; 3], points: [[f64; 3]]) -> (f64, Option<u64>) {
+    let z = heights(points, up)
+    let low = sight.measure.quantile(z, 0.01)
+    let range = sight.measure.quantile(z, 0.99) - low
+    let found: Option<u64> = .None
+    let lowest: f64 = 0.0
+    for i in 0..fitted.len() {
+        let height = sight.geom.dot(fitted[i].center, up)
+        if sight.geom.dot(fitted[i].normal, up).abs() > 0.96 && height <= low + 0.12 * range {
+            if found.is_none() || sight.linalg.total_order(height, lowest) == .Less {
+                found = .Some(i)
+                lowest = height
+            }
+        }
+    }
+    match found {
+        .Some(i) => (lowest, .Some(i)),
+        .None => (sight.measure.quantile(z, 0.001), .None),
+    }
+}
+
+/// The sorted heights of the points along `up`.
+priv fn heights(points: [[f64; 3]], up: [f64; 3]) -> Vec<f64> {
+    let z: Vec<f64> = Vec.with_capacity(points.len())
+    for p in points { z.push(sight.geom.dot(p, up)) }
+    z.sort_by { a, b => sight.linalg.total_order(a, b) }
+    z
+}
+
+/// A metres-per-unit estimate and its standard deviation.
+@derive(Copy)
+priv struct Factor { scale: f64, sigma: f64 }
+
+priv fn distance(meters: f64, units: f64, sigma_m: f64) -> Option<Factor> {
+    let scale = meters / units
+    let sigma = sigma_m / units.abs()
+    if units.abs() > 1e-12 && scale.is_finite() && scale > 0.0 && sigma.is_finite() && sigma >= 0.0 {
+        .Some(Factor { scale, sigma })
+    } else {
+        .None
+    }
+}
+
+/// The inverse-variance mean of the factors that agree with their median.
+priv fn combine(factors: [Factor]) -> Option<Factor> {
+    if factors.len() == 0 { return .None }
+    let scales: Vec<f64> = Vec.with_capacity(factors.len())
+    for f in factors { scales.push(f.scale) }
+    let center = sight.measure.median(move scales)
+    let sum: f64 = 0.0
+    let total: f64 = 0.0
+    let sources: u64 = 0
+    for f in factors {
+        let uncertainty = std.f64.max(f.sigma, center * 1e-7)
+        if (f.scale - center).abs() > 4.0 * uncertainty + 0.08 * center { continue }
+        let w = 1.0 / (uncertainty * uncertainty)
+        sum += w * f.scale
+        total += w
+        sources += 1
+    }
+    if total == 0.0 { return .None }
+    let scale = sum / total
+    let chi: f64 = -0.0
+    for f in factors {
+        if (f.scale - center).abs() <= 4.0 * std.f64.max(f.sigma, center * 1e-7) + 0.08 * center {
+            let z = (f.scale - scale) / std.f64.max(f.sigma, center * 1e-7)
+            chi += z * z
+        }
+    }
+    let freedom = std.f64.max(sources.to_f64() - 1.0, 1.0)
+    .Some(Factor { scale, sigma: std.f64.max(chi / freedom, 1.0).sqrt() / total.sqrt() })
+}
+
+/// The numbers in a hint kind, such as the two frames of `baseline-0-3`.
+priv fn indices(kind: str) -> Vec<u64> {
+    let bytes: [u8] = kind
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 { continue }
+        if i > start {
+            if (try std.num.parse_u64(kind[start..i].clone())).ok() is .Some(n) { out.push(n) }
+        }
+        start = i + 1
+    }
+    out
+}
+
+priv fn registered_frame(model: sight.auto_types.SparseModel, frame: u64) -> Option<u64> {
+    for i in 0..model.poses.len() {
+        if model.poses[i].registered && model.poses[i].frame_idx == frame { return .Some(i) }
+    }
+    .None
+}
+
+/// The distance between the two cameras a baseline hint names, or the only two there are.
+priv fn baseline(model: sight.auto_types.SparseModel, ids: [u64]) -> Option<f64> {
+    let first: u64 = 0
+    let second: u64 = 0
+    if ids.len() == 2 {
+        let .Some(a) = registered_frame(model, ids[0]) else { return .None }
+        let .Some(b) = registered_frame(model, ids[1]) else { return .None }
+        first = a
+        second = b
+    } else if ids.len() == 0 {
+        let registered: Vec<u64> = []
+        for i in 0..model.poses.len() { if model.poses[i].registered { registered.push(i) } }
+        if registered.len() != 2 { return .None }
+        first = registered[0]
+        second = registered[1]
+    } else {
+        return .None
+    }
+    .Some(sight.geom.norm(sight.geom.sub(model.poses[first].center(), model.poses[second].center())))
+}
+
+priv fn hint_factors(
+    packet: sight.auto_types.IngestedPacket,
+    model: sight.auto_types.SparseModel,
+    pts: [[f64; 3]],
+    up: [f64; 3],
+    fitted: [sight.measure.Plane],
+) -> Vec<Factor> {
+    let factors: Vec<Factor> = []
+    let (u, v) = sight.measure.basis(up)
+    // The span and width of the cloud's horizontal outline, computed on first use.
+    let envelope: Option<Option<(f64, f64)>> = .None
+    let elevation: Option<(f64, Option<u64>)> = .None
+    for hint in packet.scale_hints {
+        let lower = std.text.ascii_lower_str(std.text.trim(hint.kind))
+        let kind = std.text.replace(std.text.replace(lower, "_", "-"), " ", "-")
+        let ids = indices(kind)
+        let units: Option<f64> = .None
+        if kind == "scale" || kind == "meters-per-unit" || kind == "metres-per-unit" || kind == "m-per-unit"
+            || std.text.ends_with(kind, "-meters-per-unit") || std.text.ends_with(kind, "-metres-per-unit")
+        {
+            units = .Some(1.0)
+        } else if kind.contains("baseline") {
+            units = baseline(model, ids)
+        } else if (kind.contains("distance") || kind.contains("scale-bar") || kind.contains("lidar")
+            || kind.contains("ortho")) && ids.len() == 2
+        {
+            if ids[0] < model.tracks.len() && ids[1] < model.tracks.len() {
+                let delta = sight.geom.sub(model.tracks[ids[0]].xyz, model.tracks[ids[1]].xyz)
+                units = if kind.contains("ortho") {
+                    .Some(sight.geom.norm(sight.geom.add(delta, up, -sight.geom.dot(delta, up))))
+                } else {
+                    .Some(sight.geom.norm(delta))
+                }
+            }
+        } else if (kind.contains("elevation") || kind.contains("above-grade")) && ids.len() == 1 {
+            if elevation.is_none() { elevation = .Some(grade(fitted, up, pts)) }
+            if elevation is .Some(found) && ids[0] < model.tracks.len() {
+                let level = found.0
+                if found.1 is .Some(i) {
+                    let offset = sight.geom.sub(model.tracks[ids[0]].xyz, fitted[i].center)
+                    let h = sight.geom.dot(offset, fitted[i].normal) / sight.geom.dot(up, fitted[i].normal)
+                    if h.abs() > 1e-10 && level.is_finite() { units = .Some(h) }
+                }
+            }
+        } else if kind == "height" || kind == "envelope-height" {
+            let z = heights(pts, up)
+            units = .Some(sight.measure.quantile(z, 0.999) - sight.measure.quantile(z, 0.001))
+        } else if kind == "longest-horizontal-span" || kind == "minimum-horizontal-width" || kind == "diameter" {
+            if envelope.is_none() {
+                let flat: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
+                for p in pts { flat.push([sight.geom.dot(p, u), sight.geom.dot(p, v)]) }
+                envelope = .Some(sight.measure.calipers(sight.measure.convex_hull(move flat)))
+            }
+            if envelope is .Some(bounds) && bounds is .Some(extent) {
+                units = .Some(if kind == "minimum-horizontal-width" { extent.1 } else { extent.0 })
+            }
+        }
+        if units is .Some(d) && distance(hint.value_m, d, hint.sigma_m) is .Some(f) { factors.push(f) }
+    }
+    factors
+}
+
+/// The fused scale of the packet's hints and its relative standard deviation.
+pub fn hint_factor(
+    packet: sight.auto_types.IngestedPacket,
+    model: sight.auto_types.SparseModel,
+    pts: [[f64; 3]],
+    up: [f64; 3],
+    fitted: [sight.measure.Plane],
+) -> Option<(f64, f64)> {
+    let factors = hint_factors(packet, model, pts, up, fitted)
+    let .Some(f) = combine(factors) else { return .None }
+    .Some((f.scale, f.sigma / f.scale))
+}
+
+priv const DEGREE: f64 = std.f64.PI / 180.0
+
+priv fn ecef(coordinate: [f64; 2], eccentricity_squared: f64) -> [f64; 3] {
+    let (slat, clat) = (coordinate[1] * DEGREE).sin_cos()
+    let (slon, clon) = (coordinate[0] * DEGREE).sin_cos()
+    let radius = 6378137.0 / (1.0 - eccentricity_squared * slat * slat).sqrt()
+    [radius * clat * clon, radius * clat * slon, radius * (1.0 - eccentricity_squared) * slat]
+}
+
+/// Longitude and latitude as metres east and north of `origin`.
+priv fn enu(point: [f64; 2], origin: [f64; 2]) -> [f64; 2] {
+    let eccentricity_squared: f64 = 6.6943799901413165e-3
+    let delta = sight.geom.sub(ecef(point, eccentricity_squared), ecef(origin, eccentricity_squared))
+    let (slat, clat) = (origin[1] * DEGREE).sin_cos()
+    let (slon, clon) = (origin[0] * DEGREE).sin_cos()
+    [sight.geom.dot(delta, [-slon, clon, 0.0]), sight.geom.dot(delta, [-slat * clon, -slat * slon, clat])]
+}
+
+@derive(Copy)
+priv struct Segment { from: [f64; 2], to: [f64; 2] }
+
+priv fn Segment.at(s: Segment, t: f64) -> [f64; 2] {
+    [s.from[0] + (s.to[0] - s.from[0]) * t, s.from[1] + (s.to[1] - s.from[1]) * t]
+}
+
+priv fn Segment.length(s: Segment) -> f64 { sight.geom.dist2(s.from, s.to) }
+
+priv fn Segment.squared_distance(s: Segment, p: [f64; 2]) -> f64 {
+    let x = s.to[0] - s.from[0]
+    let y = s.to[1] - s.from[1]
+    let t = ((p[0] - s.from[0]) * x + (p[1] - s.from[1]) * y) / (x * x + y * y)
+    if t < 0.0 { t = 0.0 } else if t > 1.0 { t = 1.0 }
+    let q = s.at(t)
+    let dx = p[0] - q[0]
+    let dy = p[1] - q[1]
+    dx * dx + dy * dy
+}
+
+/// A plane similarity: multiply by `a + ib`, then add `t`.
+@derive(Copy)
+priv struct Similarity { a: f64, b: f64, t: [f64; 2] }
+
+priv fn Similarity.scale(m: Similarity) -> f64 { m.a.hypot(m.b) }
+
+priv fn Similarity.point(m: Similarity, p: [f64; 2]) -> [f64; 2] {
+    [m.a * p[0] - m.b * p[1] + m.t[0], m.b * p[0] + m.a * p[1] + m.t[1]]
+}
+
+priv fn Similarity.inverse_point(m: Similarity, p: [f64; 2]) -> [f64; 2] {
+    let x = p[0] - m.t[0]
+    let y = p[1] - m.t[1]
+    let d = m.a * m.a + m.b * m.b
+    [(m.a * x + m.b * y) / d, (-m.b * x + m.a * y) / d]
+}
+
+/// The similarity that takes segment `s` onto segment `t`.
+priv fn Similarity.pair(s: Segment, t: Segment) -> Similarity {
+    let x = s.to[0] - s.from[0]
+    let y = s.to[1] - s.from[1]
+    let d = x * x + y * y
+    let ex = t.to[0] - t.from[0]
+    let ey = t.to[1] - t.from[1]
+    let m = Similarity { a: (x * ex + y * ey) / d, b: (x * ey - y * ex) / d, t: [0.0; 2] }
+    let p = m.point(s.from)
+    m.t = [t.from[0] - p[0], t.from[1] - p[1]]
+    m
+}
+
+/// Each vertical plane as a segment of the ground plan.
+priv fn wall_segments(fitted: [sight.measure.Plane], up: [f64; 3], u: [f64; 3], v: [f64; 3]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for i in 0..fitted.len() {
+        if !(sight.geom.dot(fitted[i].normal, up).abs() < 0.1) { continue }
+        let center = fitted[i].center
+        let direction = sight.geom.unit(sight.geom.cross(up, fitted[i].normal))
+        let distances: Vec<f64> = []
+        for p in fitted[i].points { distances.push(sight.geom.dot(sight.geom.sub(p, center), direction)) }
+        distances.sort_by { a, b => sight.linalg.total_order(a, b) }
+        let start = sight.geom.add(center, direction, sight.measure.quantile(distances, 0.02))
+        let end = sight.geom.add(center, direction, sight.measure.quantile(distances, 0.98))
+        let segment = Segment {
+            from: [sight.geom.dot(start, u), sight.geom.dot(start, v)],
+            to: [sight.geom.dot(end, u), sight.geom.dot(end, v)],
+        }
+        if segment.length() > 1e-9 { out.push(segment) }
+    }
+    out
+}
+
+/// The first edge closest to `p`, with the squared distance.
+priv fn nearest(p: [f64; 2], edges: [Segment]) -> Option<(Segment, f64)> {
+    if edges.len() == 0 { return .None }
+    let best: u64 = 0
+    let least = edges[0].squared_distance(p)
+    for i in 1..edges.len() {
+        let d = edges[i].squared_distance(p)
+        if sight.linalg.total_order(d, least) == .Less {
+            best = i
+            least = d
+        }
+    }
+    .Some((edges[best], least))
+}
+
+priv fn squared_to(p: [f64; 2], edges: [Segment]) -> f64 {
+    match nearest(p, edges) {
+        .Some(found) => found.1,
+        .None => std.f64.INFINITY,
+    }
+}
+
+/// The two-way distance between the mapped walls and the footprint, relative to its size.
+priv fn score(map: Similarity, walls: [Segment], edges: [Segment], size: f64) -> f64 {
+    let forward: f64 = 0.0
+    let reverse: f64 = 0.0
+    let near_walls: [f64; 3] = [0.08, 0.5, 0.92]
+    for s in walls {
+        for t in near_walls { forward += squared_to(map.point(s.at(t)), edges) * s.length() }
+    }
+    let near_edges: [f64; 3] = [0.15, 0.5, 0.85]
+    for s in edges {
+        for t in near_edges { reverse += squared_to(map.inverse_point(s.at(t)), walls) * s.length() }
+    }
+    let source_length: f64 = -0.0
+    for s in walls { source_length += s.length() }
+    let target_length: f64 = -0.0
+    for s in edges { target_length += s.length() }
+    let k = map.scale()
+    ((forward / source_length + reverse / target_length * (k * k)) / 6.0).sqrt() / size
+}
+
+/// Point-to-line iterations from an initial alignment.
+priv fn refine(initial: Similarity, walls: [Segment], edges: [Segment]) -> Similarity {
+    let map = initial
+    let stations: [f64; 4] = [0.12, 0.35, 0.65, 0.88]
+    for _ in 0..12 {
+        let m: [[f64; 4]; 4] = [[0.0; 4]; 4]
+        let rhs: [f64; 4] = [0.0; 4]
+        for wall in walls {
+            for t in stations {
+                let p = wall.at(t)
+                let .Some(found) = nearest(map.point(p), edges) else { return map }
+                let e = found.0
+                let l = e.length()
+                let n: [f64; 2] = [(e.to[1] - e.from[1]) / l, (e.from[0] - e.to[0]) / l]
+                let j: [f64; 4] = [n[0] * p[0] + n[1] * p[1], n[1] * p[0] - n[0] * p[1], n[0], n[1]]
+                let d = n[0] * e.from[0] + n[1] * e.from[1]
+                for i in 0..4 {
+                    rhs[i] += j[i] * d * l
+                    for k in 0..4 { m[i][k] += j[i] * j[k] * l }
+                }
+            }
+        }
+        let h: Vec<Vec<f64>> = Vec.with_capacity(4)
+        for i in 0..4 { h.push([m[i][0], m[i][1], m[i][2], m[i][3]]) }
+        let .Some(x) = sight.linalg.solve_small(h, rhs) else { break }
+        let next = Similarity { a: x[0], b: x[1], t: [x[2], x[3]] }
+        let ratio = next.scale() / map.scale()
+        if !(ratio >= 0.75 && ratio < 1.25) { break }
+        let step = (map.a - next.a).hypot(map.b - next.b) + sight.geom.dist2(map.t, next.t)
+        map = next
+        if step < 1e-10 { break }
+    }
+    map
+}
+
+/// An alignment of the walls with a footprint and its residual.
+@derive(Copy)
+priv struct Candidate { loss: f64, map: Similarity }
+
+priv fn sort_by_loss(mut v: Vec<Candidate>) { v.sort_by { a, b => sight.linalg.total_order(a.loss, b.loss) } }
+
+priv fn match_footprint(
+    packet: sight.auto_types.IngestedPacket,
+    walls: [Segment],
+    hint: Option<Factor>,
+) -> Option<Candidate> {
+    if walls.len() < 3 { return .None }
+    let .Some(location) = packet.location else { return .None }
+    let .Some(origin) = location.lng_lat else { return .None }
+    if !origin[0].is_finite() || !origin[1].is_finite() { return .None }
+    let matches: Vec<Candidate> = []
+    for footprint in packet.footprints {
+        if footprint.rings.len() == 0 { continue }
+        let ring: Vec<[f64; 2]> = []
+        for p in footprint.rings[0] { ring.push(enu(p, origin)) }
+        if ring.len() < 3 || ring.len() > 256 { continue }
+        let finite = true
+        for p in ring { if !p[0].is_finite() || !p[1].is_finite() { finite = false } }
+        if !finite { continue }
+        let edges: Vec<Segment> = []
+        for i in 0..ring.len() {
+            let s = Segment { from: ring[i], to: ring[(i + 1) % ring.len()] }
+            if s.length() > 0.01 { edges.push(s) }
+        }
+        if edges.len() < 3 { continue }
+        let .Some(extents) = sight.measure.calipers(sight.measure.convex_hull(move ring)) else { continue }
+        let size = extents.0
+        if size <= 0.0 { continue }
+        let candidates: Vec<Candidate> = []
+        let anchors: Vec<Segment> = edges.clone()
+        anchors.sort_by { a, b => sight.linalg.total_order(b.length(), a.length()) }
+        for s in walls {
+            for i in 0..std.num.min(anchors.len(), 24) {
+                let e = anchors[i]
+                let targets: [Segment; 2] = [e, Segment { from: e.to, to: e.from }]
+                for target in targets {
+                    let map = Similarity.pair(s, target)
+                    if hint is .Some(f) && (map.scale() - f.scale).abs() > 0.12 * f.scale + 4.0 * f.sigma {
+                        continue
+                    }
+                    let loss = score(map, walls, edges, size)
+                    if loss < 0.1 { candidates.push(Candidate { loss, map }) }
+                }
+            }
+        }
+        sort_by_loss(mut candidates)
+        for i in 0..std.num.min(candidates.len(), 4) {
+            let map = refine(candidates[i].map, walls, edges)
+            let loss = score(map, walls, edges, size)
+            let agrees = match hint {
+                .Some(f) => (map.scale() - f.scale).abs() <= 0.04 * f.scale + 3.0 * f.sigma,
+                .None => true,
+            }
+            if loss < 0.018 && agrees { matches.push(Candidate { loss, map }) }
+        }
+    }
+    sort_by_loss(mut matches)
+    if matches.len() == 0 { return .None }
+    let best = matches[0]
+    for i in 1..matches.len() {
+        if !(matches[i].loss <= best.loss + 0.003) { break }
+        if (matches[i].map.scale() / best.map.scale() - 1.0).abs() > 0.05 { return .None }
+    }
+    .Some(best)
+}
+
+priv const SCALE_SIGMA_NOTE: str = "Relative standard deviation of the fused metric scale = "
+
+/// The scale uncertainty an earlier fusion recorded in the model's notes.
+pub fn relative_scale_sigma(model: sight.auto_types.SparseModel) -> Option<f64> {
+    for i in 0..model.notes.len() {
+        let note: view str = model.notes[model.notes.len() - 1 - i]
+        if !std.text.starts_with(note, SCALE_SIGMA_NOTE) { continue }
+        let rest = note[SCALE_SIGMA_NOTE.len()..note.len()].clone()
+        if (try std.num.parse_f64(rest)).ok() is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+priv fn transform(rot: [f64; 9], offset: [f64; 3], scale: f64, p: [f64; 3]) -> [f64; 3] {
+    sight.geom.add(offset, sight.geom.mv3(rot, p), scale)
+}
+
+priv fn rotated_covariance(rot: [f64; 9], rt: [f64; 9], scale: f64, cov: [f64; 9]) -> [f64; 9] {
+    let out = sight.geom.mul3(sight.geom.mul3(rot, cov), rt)
+    for i in 0..9 { out[i] = out[i] * scale * scale }
+    out
+}
+
+/// Moves a model into a metric local Z-up frame when the packet gives enough to do so.
+pub fn fuse_multimodal(packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel) {
+    if model.frame == .Reference || relative_scale_sigma(model).is_some()
+        || (packet.footprints.len() == 0 && (model.frame == .Local || packet.scale_hints.len() == 0))
+    {
+        return
+    }
+    let all: Vec<[f64; 3]> = Vec.with_capacity(model.tracks.len())
+    let deviations: Vec<f64> = Vec.with_capacity(model.tracks.len())
+    for t in model.tracks {
+        if t.xyz[0].is_finite() && t.xyz[1].is_finite() && t.xyz[2].is_finite() { all.push(t.xyz) }
+        deviations.push(std.f64.max((t.cov[0] + t.cov[4] + t.cov[8]) / 3.0, 0.0).sqrt())
+    }
+    let pts = sight.measure.sample(all, 3072)
+    let sigma = sight.measure.median(move deviations)
+    let fitted = sight.measure.planes(pts, sight.measure.tolerance(pts, sigma))
+    let metric = model.frame == .Local
+    let found: Option<[f64; 3]> = if metric {
+        .Some(sight.measure.UP)
+    } else {
+        sight.measure.architectural_up(fitted, sight.measure.rig_up(model))
+    }
+    let .Some(up) = found else { return }
+    let (u, v) = sight.measure.basis(up)
+    let factors = hint_factors(packet, model, all, up, fitted)
+    let walls = wall_segments(fitted, up, u, v)
+    let metric_constraint = Factor { scale: 1.0, sigma: 0.0 }
+    let prior: Option<Factor> = if metric { .Some(metric_constraint) } else { combine(factors) }
+    let outline = match_footprint(packet, walls, prior)
+    if metric && outline.is_none() { return }
+    if outline is .Some(fit) {
+        factors.push(Factor { scale: fit.map.scale(), sigma: fit.map.scale() * std.f64.max(fit.loss, 1e-7) })
+    }
+    let fused: Option<Factor> = if metric { .Some(metric_constraint) } else { combine(factors) }
+    let .Some(factor) = fused else { return }
+    let scale = factor.scale
+    let c: f64 = 1.0
+    let s: f64 = 0.0
+    let offset: [f64; 3] = [0.0; 3]
+    if outline is .Some(fit) {
+        let map = fit.map
+        let center: [f64; 2] = [0.0; 2]
+        for e in walls {
+            let p = e.at(0.5)
+            center = [center[0] + p[0] / walls.len().to_f64(), center[1] + p[1] / walls.len().to_f64()]
+        }
+        let anchor = map.point(center)
+        c = map.a / map.scale()
+        s = map.b / map.scale()
+        offset = [
+            anchor[0] - scale * (c * center[0] - s * center[1]),
+            anchor[1] - scale * (s * center[0] + c * center[1]),
+            0.0,
+        ]
+    }
+    let (level, ground) = grade(fitted, up, pts)
+    offset[2] = -scale * level
+    let east = sight.geom.add([c * u[0], c * u[1], c * u[2]], v, -s)
+    let north = sight.geom.add([s * u[0], s * u[1], s * u[2]], v, c)
+    let rot: [f64; 9] = [east[0], east[1], east[2], north[0], north[1], north[2], up[0], up[1], up[2]]
+    let rt = sight.geom.tr3(rot)
+    for i in 0..model.poses.len() {
+        let pose = model.poses[i].clone()
+        let center = transform(rot, offset, scale, pose.center())
+        pose.r_w2c = sight.geom.mul3(pose.r_w2c, rt)
+        let t = sight.geom.mv3(pose.r_w2c, center)
+        pose.t_w2c = [-t[0], -t[1], -t[2]]
+        pose.cov_center = rotated_covariance(rot, rt, scale, pose.cov_center)
+        model.poses[i] = move pose
+    }
+    for i in 0..model.tracks.len() {
+        model.tracks[i].xyz = transform(rot, offset, scale, model.tracks[i].xyz)
+        model.tracks[i].cov = rotated_covariance(rot, rt, scale, model.tracks[i].cov)
+    }
+    model.frame = .Local
+    let source = if outline.is_some() {
+        "footprint edges in the local tangent plane; repeated outlines can leave yaw ambiguous"
+    } else {
+        "packet scale hints; horizontal heading is arbitrary"
+    }
+    let datum = if ground.is_some() { "fitted grade plane" } else { "lower observed height" }
+    let metres = sight.fmt.fixed(scale, 9)
+    model.notes.push("Metric local Z-up frame from ${source}; scale ${metres} m/unit, ${fitted.len()} fitted planes, vertical origin at ${datum}.")
+    let relative = sight.fmt.display(factor.sigma / scale)
+    model.notes.push("${SCALE_SIGMA_NOTE}${relative}")
+}

@@ -1,0 +1,825 @@
+/// Robust planes, cylinders and boxes in a cloud, and the dimensions a packet asks for.
+namespace sight.measure
+
+/// The vertical of a metric local frame.
+pub const UP: [f64; 3] = [0.0, 0.0, 1.0]
+
+priv const RADIANS_PER_TURN: f64 = 6.283185307179586
+
+priv fn finite3(p: [f64; 3]) -> bool { p[0].is_finite() && p[1].is_finite() && p[2].is_finite() }
+
+priv fn sort_total(mut v: Vec<f64>) { v.sort_by { a, b => sight.linalg.total_order(a, b) } }
+
+priv fn scaled(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+
+/// A uniform sample of at most `limit` finite points, reproducible across runs.
+pub fn sample(points: [[f64; 3]], limit: u64) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(std.num.min(points.len(), limit))
+    let rng = sight.geom.Rng.new(37)
+    let i: u64 = 0
+    for p in points {
+        if !finite3(p) { continue }
+        if i < limit {
+            out.push(p)
+        } else {
+            let j = (rng.next_f64() * (i + 1).to_f64()).to_u64()
+            if j < limit { out[j] = p }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The linearly interpolated `q` quantile of sorted values; 0 for none.
+pub fn quantile(sorted: [f64], q: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let index = (sorted.len() - 1).to_f64() * q
+    let lo = index.to_u64()
+    let hi = index.ceil().to_u64()
+    sorted[lo] + (index - index.trunc()) * (sorted[hi] - sorted[lo])
+}
+
+/// The median of the finite values.
+pub fn median(move values: Vec<f64>) -> f64 {
+    values.retain { v => v.is_finite() }
+    sort_total(mut values)
+    quantile(values, 0.5)
+}
+
+/// Two horizontal directions completing `up` to a right-handed frame.
+pub fn basis(up: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let axis: [f64; 3] = if up[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let first = sight.geom.unit(sight.geom.add(axis, up, -sight.geom.dot(up, axis)))
+    (first, sight.geom.cross(up, first))
+}
+
+/// The centre, principal axes and variances (rising) of a point set.
+pub fn principal(points: [[f64; 3]]) -> ([f64; 3], [[f64; 3]; 3], [f64; 3]) {
+    let center: [f64; 3] = [0.0; 3]
+    let n: u64 = 0
+    for p in points {
+        n += 1
+        center = sight.geom.add(center, sight.geom.sub(p, center), 1.0 / n.to_f64())
+    }
+    let m: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for p in points {
+        let d = sight.geom.sub(p, center)
+        for i in 0..3 {
+            for j in 0..3 { m[i][j] += d[i] * d[j] }
+        }
+    }
+    let cov: Vec<Vec<f64>> = [[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]]
+    let (vals, vecs) = sight.linalg.sym_eig(cov)
+    let axes: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..3 { axes[i] = [vecs[i][0], vecs[i][1], vecs[i][2]] }
+    (center, axes, [vals[0], vals[1], vals[2]])
+}
+
+/// The inlier distance for surface fits, from the extent of the cloud and its noise.
+pub fn tolerance(points: [[f64; 3]], sigma: f64) -> f64 {
+    let extent: f64 = 0.0
+    for k in 0..3 {
+        let axis: Vec<f64> = Vec.with_capacity(points.len())
+        for p in points { axis.push(p[k]) }
+        sort_total(mut axis)
+        extent = std.f64.max(extent, quantile(axis, 0.98) - quantile(axis, 0.02))
+    }
+    std.f64.max(std.f64.max(extent * 0.001, std.f64.min(2.8 * sigma, extent * 0.015)), 1e-10)
+}
+
+pub struct Plane {
+    normal: [f64; 3],
+    center: [f64; 3],
+    points: Vec<[f64; 3]>,
+    residual: f64,
+}
+
+priv fn draw(points: [[f64; 3]], mut rng: sight.geom.Rng) -> [f64; 3] {
+    points[(rng.next_f64() * points.len().to_f64()).to_u64()]
+}
+
+/// Up to twelve planes, taken greedily by truncated-quadratic consensus.
+pub fn planes(points: [[f64; 3]], tol: f64) -> Vec<Plane> {
+    let remaining: Vec<[f64; 3]> = points.to_vec()
+    let fitted: Vec<Plane> = []
+    let rng = sight.geom.Rng.new(71)
+    let minimum = std.num.max(points.len() / 36, 9)
+    for _ in 0..12 {
+        if remaining.len() < minimum { break }
+        let best: Option<([f64; 3], f64)> = .None
+        let best_score = minimum.to_f64() * 0.75
+        for _ in 0..240 {
+            let a = draw(remaining, mut rng)
+            let b = draw(remaining, mut rng)
+            let c = draw(remaining, mut rng)
+            let n = sight.geom.unit(sight.geom.cross(sight.geom.sub(b, a), sight.geom.sub(c, a)))
+            if sight.geom.norm(n) < 0.99 { continue }
+            let d = sight.geom.dot(a, n)
+            let score: f64 = -0.0
+            for p in remaining {
+                let r = (sight.geom.dot(p, n) - d) / tol
+                score += std.f64.max(1.0 - r * r, 0.0)
+            }
+            if score > best_score {
+                best_score = score
+                best = .Some((n, d))
+            }
+        }
+        let .Some(found) = best else { break }
+        let n = found.0
+        let d = found.1
+        let inliers: Vec<[f64; 3]> = []
+        let spread: [f64; 3] = [0.0; 3]
+        let tangent: [[f64; 3]; 2] = [[0.0; 3]; 2]
+        let center: [f64; 3] = [0.0; 3]
+        for _ in 0..3 {
+            inliers.clear()
+            for p in remaining { if (sight.geom.dot(p, n) - d).abs() <= tol { inliers.push(p) } }
+            if inliers.len() < minimum { break }
+            let (c, axes, values) = principal(inliers)
+            center = c
+            spread = values
+            tangent = [axes[1], axes[2]]
+            n = axes[0]
+            d = sight.geom.dot(n, center)
+        }
+        if inliers.len() < minimum { break }
+        remaining.retain { p => (sight.geom.dot(p, n) - d).abs() > tol }
+        let count = inliers.len().to_f64()
+        if spread[1] < count * ((2.0 * tol) * (2.0 * tol)) || spread[0] > 0.02 * spread[1] { continue }
+        let inner: u64 = 0
+        for p in inliers {
+            let offset = sight.geom.sub(p, center)
+            let inside = true
+            for k in 0..2 {
+                let along = sight.geom.dot(offset, tangent[k])
+                if !(along * along * count < 0.75 * spread[k + 1]) { inside = false }
+            }
+            if inside { inner += 1 }
+        }
+        if inner < std.num.max(inliers.len() / 30, 1) { continue }
+        let squares: f64 = -0.0
+        for p in inliers {
+            let e = sight.geom.dot(n, p) - d
+            squares += e * e
+        }
+        let residual = (squares / count).sqrt()
+        fitted.push(Plane { normal: n, center, points: inliers, residual })
+    }
+    fitted
+}
+
+priv fn turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// The counter-clockwise hull, without collinear points.
+pub fn convex_hull(move pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    pts.sort_by { a, b =>
+        let first = sight.linalg.total_order(a[0], b[0])
+        if first == .Equal { sight.linalg.total_order(a[1], b[1]) } else { first }
+    }
+    let unique: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let n = unique.len()
+        if n == 0 || !(unique[n - 1][0] == p[0] && unique[n - 1][1] == p[1]) { unique.push(p) }
+    }
+    if unique.len() < 3 { return unique }
+    let hull: Vec<[f64; 2]> = []
+    for sequence in 0..2 {
+        let start = hull.len()
+        for i in 0..unique.len() {
+            let p = unique[if sequence == 1 { unique.len() - 1 - i } else { i }]
+            while hull.len() >= start + 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                hull.truncate(hull.len() - 1)
+            }
+            hull.push(p)
+        }
+        hull.truncate(hull.len() - 1)
+    }
+    hull
+}
+
+@derive(Copy)
+priv struct Extent { length: f64, axis: [f64; 2] }
+
+/// The longest span and the narrowest width of a hull, by rotating calipers.
+priv fn horizontal_extents(hull: [[f64; 2]]) -> Option<(Extent, Extent)> {
+    if hull.len() < 3 { return .None }
+    let n = hull.len()
+    let opposite: u64 = 1
+    let span = Extent { length: 0.0, axis: [1.0, 0.0] }
+    let width = Extent { length: std.f64.INFINITY, axis: [0.0, 1.0] }
+    for i in 0..n {
+        let a = hull[i]
+        let b = hull[(i + 1) % n]
+        while opposite + 1 < i + n && turn(a, b, hull[(opposite + 1) % n]) > turn(a, b, hull[opposite % n]) {
+            opposite += 1
+        }
+        let edge = sight.geom.dist2(a, b)
+        let separation = turn(a, b, hull[opposite % n]) / edge
+        if separation < width.length {
+            width = Extent { length: separation, axis: [(a[1] - b[1]) / edge, (b[0] - a[0]) / edge] }
+        }
+        for k in opposite..opposite + 2 {
+            let p = hull[k % n]
+            let ends: [[f64; 2]; 2] = [a, b]
+            for q in ends {
+                let d = sight.geom.dist2(p, q)
+                if d > span.length { span = Extent { length: d, axis: [(p[0] - q[0]) / d, (p[1] - q[1]) / d] } }
+            }
+        }
+    }
+    .Some((span, width))
+}
+
+/// The longest span and the narrowest width of a hull.
+pub fn calipers(hull: [[f64; 2]]) -> Option<(f64, f64)> {
+    let .Some(extents) = horizontal_extents(hull) else { return .None }
+    .Some((extents.0.length, extents.1.length))
+}
+
+/// The up direction that the registered cameras agree on.
+pub fn rig_up(model: sight.auto_types.SparseModel) -> Option<[f64; 3]> {
+    let up: [f64; 3] = [0.0; 3]
+    let horizon: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let cameras: u64 = 0
+    for p in model.poses {
+        if !(p.registered && sight.geom.norm(sight.geom.row(p.r_w2c, 1)) > 0.9) { continue }
+        cameras += 1
+        up = sight.geom.add(up, sight.geom.row(p.r_w2c, 1), -1.0)
+        let right = sight.geom.row(p.r_w2c, 0)
+        for i in 0..3 {
+            for j in 0..3 { horizon[i][j] += right[i] * right[j] }
+        }
+    }
+    if sight.geom.norm(up) < cameras.to_f64() * 0.15 || cameras == 0 { return .None }
+    let mean = sight.geom.unit(up)
+    let h: Vec<Vec<f64>> = [
+        [horizon[0][0], horizon[0][1], horizon[0][2]],
+        [horizon[1][0], horizon[1][1], horizon[1][2]],
+        [horizon[2][0], horizon[2][1], horizon[2][2]],
+    ]
+    let (values, axes) = sight.linalg.sym_eig(h)
+    let vertical: [f64; 3] = [axes[0][0], axes[0][1], axes[0][2]]
+    if sight.geom.dot(vertical, mean) < 0.0 { vertical = [-vertical[0], -vertical[1], -vertical[2]] }
+    if values[1] > 0.03 * values[2] && values[0] < 0.03 * values[1] && sight.geom.dot(vertical, mean) > 0.8 {
+        .Some(vertical)
+    } else {
+        .Some(mean)
+    }
+}
+
+/// The up direction that most walls of the fitted planes agree on.
+pub fn architectural_up(fits: [Plane], prior: Option<[f64; 3]>) -> Option<[f64; 3]> {
+    let has_prior = prior.is_some()
+    // The axis, and how many plane families support it.
+    let candidates: Vec<([f64; 3], u8)> = []
+    for i in 0..fits.len() {
+        let a = fits[i].normal
+        if has_prior { candidates.push((a, 1)) }
+        for j in 0..i {
+            let axis = sight.geom.cross(a, fits[j].normal)
+            if sight.geom.norm(axis) > 0.45 { candidates.push((sight.geom.unit(axis), 2)) }
+        }
+    }
+    let best: Option<[f64; 3]> = .None
+    let high: f64 = 0.0
+    let sign_ref = prior ?? UP
+    for candidate in candidates {
+        let axis = candidate.0
+        let families = candidate.1
+        if sight.geom.dot(axis, sign_ref) < 0.0 { axis = [-axis[0], -axis[1], -axis[2]] }
+        let align = sight.geom.dot(axis, sign_ref)
+        if has_prior && align < 0.74 { continue }
+        let wall_weight: f64 = 0.0
+        let level_weight: f64 = 0.0
+        for plane in fits {
+            let cosine = sight.geom.dot(axis, plane.normal).abs()
+            if cosine < 0.06 {
+                let q = cosine / 0.06
+                wall_weight += plane.points.len().to_f64() * (1.0 - q * q)
+            }
+            if cosine > 0.998 { level_weight += plane.points.len().to_f64() }
+        }
+        let score = if has_prior {
+            let a2 = align * align
+            let a4 = a2 * a2
+            (wall_weight + level_weight) * (a2 * a4)
+        } else {
+            wall_weight * (1.0 + 0.05 * align)
+        }
+        if score > high && (families == 2 || has_prior) {
+            high = score
+            best = .Some(axis)
+        }
+    }
+    match best {
+        .Some(axis) => .Some(axis),
+        .None => prior,
+    }
+}
+
+@derive(Copy)
+priv struct Cylinder { axis: [f64; 3], center: [f64; 3], radius: f64, support: u64, residual: f64 }
+
+/// The centre and radius of the circle through three points.
+priv fn circle_three(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<([f64; 2], f64)> {
+    let x: [f64; 2] = [b[0] - a[0], b[1] - a[1]]
+    let y: [f64; 2] = [c[0] - a[0], c[1] - a[1]]
+    let det = 2.0 * (x[0] * y[1] - x[1] * y[0])
+    let xx = x[0] * x[0] + x[1] * x[1]
+    let yy = y[0] * y[0] + y[1] * y[1]
+    if det.abs() < 1e-8 * (xx + yy) { return .None }
+    let center: [f64; 2] = [a[0] + (xx * y[1] - yy * x[1]) / det, a[1] + (yy * x[0] - xx * y[0]) / det]
+    .Some((center, sight.geom.dist2(a, center)))
+}
+
+priv fn projected(points: [[f64; 3]], u: [f64; 3], v: [f64; 3]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(points.len())
+    for p in points { out.push([sight.geom.dot(p, u), sight.geom.dot(p, v)]) }
+    out
+}
+
+priv fn draw2(points: [[f64; 2]], mut rng: sight.geom.Rng) -> [f64; 2] {
+    points[(rng.next_f64() * points.len().to_f64()).to_u64()]
+}
+
+priv fn cylinder(points: [[f64; 3]], up: [f64; 3], tol: f64) -> Option<Cylinder> {
+    if points.len() < 24 { return .None }
+    let (centroid, axes, _) = principal(points)
+    let best: Option<Cylinder> = .None
+    let rng = sight.geom.Rng.new(103)
+    let seeds: [[f64; 3]; 4] = [up, axes[0], axes[1], axes[2]]
+    for seed_axis in seeds {
+        let (u, v) = basis(seed_axis)
+        let proj = projected(points, u, v)
+        let min_support = std.num.max(points.len() / 5, 20)
+        let count = min_support
+        let fit: Option<([f64; 2], f64)> = .None
+        for _ in 0..110 {
+            let a = draw2(proj, mut rng)
+            let b = draw2(proj, mut rng)
+            let c = draw2(proj, mut rng)
+            let .Some(circle) = circle_three(a, b, c) else { continue }
+            let r = circle.1
+            if r < 8.0 * tol { continue }
+            let n: u64 = 0
+            for p in proj { if (sight.geom.dist2(p, circle.0) - r).abs() <= 5.0 * tol { n += 1 } }
+            if n > count {
+                fit = .Some(circle)
+                count = n
+            }
+        }
+        let .Some(seed) = fit else { continue }
+        let r = seed.1
+        let axis = seed_axis
+        let along = scaled(axis, sight.geom.dot(centroid, axis))
+        let center = sight.geom.add(sight.geom.add(along, u, seed.0[0]), v, seed.0[1])
+        let gates: [f64; 5] = [6.0, 4.0, 2.0, 1.0, 1.0]
+        for gate in gates {
+            let (u, v) = basis(axis)
+            let m: [[f64; 5]; 5] = [[0.0; 5]; 5]
+            let rhs: [f64; 5] = [0.0; 5]
+            for p in points {
+                let delta = sight.geom.sub(p, center)
+                let z = sight.geom.dot(delta, axis)
+                let x = sight.geom.dot(delta, u)
+                let y = sight.geom.dot(delta, v)
+                let d = x.hypot(y)
+                if (d - r).abs() > gate * tol || d <= 0.0 { continue }
+                let j: [f64; 5] = [x / d, y / d, z * x / d, z * y / d, 1.0]
+                for i in 0..5 {
+                    rhs[i] += j[i] * (d - r)
+                    for k in 0..5 { m[i][k] += j[i] * j[k] }
+                }
+            }
+            let h: Vec<Vec<f64>> = Vec.with_capacity(5)
+            for i in 0..5 { h.push([m[i][0], m[i][1], m[i][2], m[i][3], m[i][4]]) }
+            let .Some(delta) = sight.linalg.solve_small(h, rhs) else { break }
+            if delta[2].hypot(delta[3]) > 0.25 || delta[4].abs() > 0.5 * r { break }
+            center = sight.geom.add(sight.geom.add(center, u, delta[0]), v, delta[1])
+            axis = sight.geom.unit(sight.geom.add(sight.geom.add(axis, u, delta[2]), v, delta[3]))
+            r += delta[4]
+        }
+        let (u, v) = basis(axis)
+        let c: [f64; 2] = [sight.geom.dot(center, u), sight.geom.dot(center, v)]
+        let proj = projected(points, u, v)
+        let inliers: Vec<u64> = []
+        for i in 0..proj.len() { if (sight.geom.dist2(proj[i], c) - r).abs() <= tol { inliers.push(i) } }
+        if inliers.len() < min_support { continue }
+        let heights: Vec<f64> = Vec.with_capacity(inliers.len())
+        for i in inliers { heights.push(sight.geom.dot(points[i], axis)) }
+        sort_total(mut heights)
+        let lo = quantile(heights, 0.001)
+        let hi = quantile(heights, 0.999)
+        if hi - lo < 8.0 * tol { continue }
+        let coverage: [[bool; 20]; 3] = [[false; 20]; 3]
+        for i in inliers {
+            let p = proj[i]
+            let az = (p[1] - c[1]).atan2(p[0] - c[0]) % RADIANS_PER_TURN
+            if az < 0.0 { az += RADIANS_PER_TURN }
+            let z = std.f64.min(std.f64.max((sight.geom.dot(points[i], axis) - lo) / (hi - lo) * 3.0, 0.0), 2.0).to_u64()
+            coverage[z][(20.0 * az / RADIANS_PER_TURN).to_u64() % 20] = true
+        }
+        let gap = false
+        for bins in coverage {
+            let filled: u64 = 0
+            for seen in bins { if seen { filled += 1 } }
+            if filled < 14 { gap = true }
+        }
+        if gap { continue }
+        let squares: f64 = -0.0
+        for i in inliers {
+            let e = sight.geom.dist2(proj[i], c) - r
+            squares += e * e
+        }
+        let residual = (squares / inliers.len().to_f64()).sqrt()
+        let better = match best {
+            .Some(old) => inliers.len() > old.support || (inliers.len() == old.support && residual < old.residual),
+            .None => true,
+        }
+        if better {
+            let middle: [f64; 3] = [axis[0] * (lo + hi) * 0.5, axis[1] * (lo + hi) * 0.5, axis[2] * (lo + hi) * 0.5]
+            let on_axis = sight.geom.add(sight.geom.add(middle, u, c[0]), v, c[1])
+            best = .Some(Cylinder { axis, center: on_axis, radius: r, support: inliers.len(), residual })
+        }
+    }
+    best
+}
+
+priv fn radial(p: [f64; 3], fit: Cylinder) -> f64 {
+    let d = sight.geom.sub(p, fit.center)
+    sight.geom.norm(sight.geom.add(d, fit.axis, -sight.geom.dot(d, fit.axis)))
+}
+
+/// Two opposite walls: their indices, normal, mid offset and half distance.
+@derive(Copy)
+priv struct Pair { first: u64, second: u64, axis: [f64; 3], mid: f64, half: f64 }
+
+/// Whether both sides of `pair` reach across the whole gap between the sides of `across`.
+priv fn supported(fits: [Plane], pair: Pair, across: Pair) -> bool {
+    let sides: [u64; 2] = [pair.first, pair.second]
+    for side in sides {
+        let extent: Vec<f64> = Vec.with_capacity(fits[side].points.len())
+        for p in fits[side].points { extent.push(sight.geom.dot(p, across.axis) - across.mid) }
+        sort_total(mut extent)
+        if !(quantile(extent, 0.02) < -0.65 * across.half && quantile(extent, 0.98) > 0.65 * across.half) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn box_center(fits: [Plane], up: [f64; 3]) -> Option<[f64; 3]> {
+    let walls: Vec<u64> = []
+    for i in 0..fits.len() { if sight.geom.dot(fits[i].normal, up).abs() < 0.08 { walls.push(i) } }
+    let pairs: Vec<Pair> = []
+    for i in 0..walls.len() {
+        let a = walls[i]
+        for j in 0..i {
+            let b = walls[j]
+            if sight.geom.dot(fits[a].normal, fits[b].normal).abs() > 0.998 {
+                let normal = fits[a].normal
+                let axis = sight.geom.unit(sight.geom.add(normal, up, -sight.geom.dot(normal, up)))
+                let x = sight.geom.dot(axis, fits[a].center)
+                let y = sight.geom.dot(axis, fits[b].center)
+                pairs.push(Pair { first: a, second: b, axis, mid: 0.5 * (x + y), half: 0.5 * (x - y).abs() })
+            }
+        }
+    }
+    for i in 0..pairs.len() {
+        let a = pairs[i]
+        for j in 0..i {
+            let b = pairs[j]
+            let angle = sight.geom.dot(a.axis, b.axis)
+            if angle.abs() > 0.03 || !supported(fits, a, b) || !supported(fits, b, a) { continue }
+            let centers: Vec<f64> = []
+            let lower: f64 = std.f64.NEG_INFINITY
+            let upper: f64 = std.f64.INFINITY
+            let faces: [u64; 4] = [a.first, a.second, b.first, b.second]
+            for face in faces {
+                let heights: Vec<f64> = Vec.with_capacity(fits[face].points.len())
+                for p in fits[face].points { heights.push(sight.geom.dot(up, p)) }
+                sort_total(mut heights)
+                let z0 = quantile(heights, 0.001)
+                let z1 = quantile(heights, 0.999)
+                lower = std.f64.max(lower, z0)
+                upper = std.f64.min(upper, z1)
+                centers.push(0.5 * (z0 + z1))
+            }
+            if lower >= upper { continue }
+            let z = median(move centers)
+            let mid = sight.geom.add(scaled(up, z), a.axis, a.mid)
+            return .Some(sight.geom.add(
+                mid,
+                sight.geom.add(b.axis, a.axis, -angle),
+                (b.mid - a.mid * angle) / (1.0 - angle * angle),
+            ))
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum Quantity { Height, Span, Width, Diameter }
+
+priv fn quantity_of(s: str) -> Option<Quantity> {
+    if s.contains("width") || s.contains("parallel tangents") {
+        .Some(.Width)
+    } else if s.contains("diameter") {
+        .Some(.Diameter)
+    } else if s.contains("longest") || s.contains("maximum separation") || s.contains("horizontal span") {
+        .Some(.Span)
+    } else if s.contains("height") || s.contains("rise") || s.contains("vertical span") {
+        .Some(.Height)
+    } else if s.contains("span") {
+        .Some(.Span)
+    } else {
+        .None
+    }
+}
+
+priv fn parsed(s: str) -> Option<f64> { (try std.num.parse_f64(s)).ok() }
+
+/// The quantity a request asks for and its section height in thousandths of a percent.
+priv fn request_type(request: sight.auto_types.MeasurementRequest) -> Option<(Quantity, Option<u64>)> {
+    let id = std.text.ascii_lower_str(request.id.clone())
+    let def = std.text.ascii_lower_str(request.definition.clone())
+    let section: Option<f64> = .None
+    if std.text.starts_with(id, "section-") {
+        let rest = id["section-".len()..id.len()].clone()
+        let bytes: [u8] = rest
+        let end: u64 = 0
+        while end < bytes.len() && bytes[end] != 45 { end += 1 }
+        let .Some(value) = parsed(rest[0..end].clone()) else { return .None }
+        section = .Some(value)
+    } else if std.text.contains(def, "%") {
+        let at = (try std.text.find(def, "%")).ok().unwrap_or(0)
+        let before = std.text.trim_end(def[0..at].clone())
+        let bytes: [u8] = before
+        let start = bytes.len()
+        while start > 0 && ((bytes[start - 1] >= 48 && bytes[start - 1] <= 57) || bytes[start - 1] == 46) {
+            start -= 1
+        }
+        let .Some(value) = parsed(before[start..before.len()].clone()) else { return .None }
+        section = .Some(value)
+    }
+    if section is .Some(s) && !(s >= 0.0 && s <= 100.0) { return .None }
+    let quantity: Quantity = match quantity_of(id) {
+        .Some(q) => q,
+        .None => match quantity_of(def) {
+            .Some(q) => q,
+            .None => return .None,
+        },
+    }
+    let thousandths: Option<u64> = match section {
+        .Some(s) => .Some((s * 1000.0).round().to_u64()),
+        .None => .None,
+    }
+    .Some((quantity, thousandths))
+}
+
+/// The heights at both ends of the cloud along `up`, ignoring outliers.
+priv fn vertical_bounds(points: [[f64; 3]], up: [f64; 3]) -> (f64, f64) {
+    let heights: Vec<f64> = Vec.with_capacity(points.len())
+    for p in points { heights.push(sight.geom.dot(p, up)) }
+    sort_total(mut heights)
+    (quantile(heights, 0.001), quantile(heights, 0.999))
+}
+
+priv fn emit(mut elements: Vec<sight.auto_types.AutoElement>, kind: str, center: [f64; 3]) {
+    let n = elements.len() + 1
+    elements.push(sight.auto_types.AutoElement { id: "${kind}-${n}", kind: kind.clone(), center_m: center })
+}
+
+/// The centre of the plane's patch: the middle of its supporting points along two in-plane axes.
+priv fn patch_center(fit: Plane, kind: str, sampled: [[f64; 3]], up: [f64; 3], tol: f64) -> [f64; 3] {
+    let first: [f64; 3] = [0.0; 3]
+    let second: [f64; 3] = [0.0; 3]
+    if kind == "wall" {
+        first = sight.geom.unit(sight.geom.cross(up, fit.normal))
+        second = sight.geom.cross(fit.normal, first)
+    } else {
+        let (a, b) = basis(fit.normal)
+        first = a
+        second = b
+    }
+    let trim: f64 = if kind == "wall" { 0.02 } else { 0.001 }
+    let mid = fit.center
+    let axes: [[f64; 3]; 2] = [first, second]
+    for axis in axes {
+        let values: Vec<f64> = []
+        for p in sampled {
+            if sight.geom.dot(fit.normal, sight.geom.sub(p, fit.center)).abs() <= tol {
+                values.push(sight.geom.dot(axis, p))
+            }
+        }
+        sort_total(mut values)
+        mid = sight.geom.add(
+            mid,
+            axis,
+            (quantile(values, trim) + quantile(values, 1.0 - trim)) * 0.5 - sight.geom.dot(axis, mid),
+        )
+    }
+    mid
+}
+
+priv fn pose_variance(model: sight.auto_types.SparseModel, direction: [f64; 3]) -> f64 {
+    let values: Vec<f64> = []
+    for p in model.poses {
+        if p.registered {
+            values.push(std.f64.max(sight.geom.dot(direction, sight.geom.mv3(p.cov_center, direction)), 0.0))
+        }
+    }
+    median(move values)
+}
+
+/// The horizontal extents of one section (or of the whole cloud) and its point count.
+@derive(Copy)
+priv struct SectionExtents { span: Extent, width: Extent, count: u64 }
+
+priv fn section_extents(
+    surface: [[f64; 3]],
+    level: Option<f64>,
+    band: f64,
+    up: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+) -> Option<SectionExtents> {
+    let xy: Vec<[f64; 2]> = []
+    for p in surface {
+        if level is .Some(h) && !((sight.geom.dot(p, up) - h).abs() <= band) { continue }
+        xy.push([sight.geom.dot(p, u), sight.geom.dot(p, v)])
+    }
+    if level.is_some() && xy.len() < 8 { return .None }
+    let count = xy.len()
+    let hull = convex_hull(move xy)
+    let .Some(extents) = horizontal_extents(hull) else { return .None }
+    .Some(SectionExtents { span: extents.0, width: extents.1, count })
+}
+
+/// The elements of a cloud and the dimensions the packet requests, with their errors.
+pub fn measure_model(
+    packet: sight.auto_types.IngestedPacket,
+    model: sight.auto_types.SparseModel,
+    cloud: sight.auto_types.DenseCloud,
+) -> (Vec<sight.auto_types.AutoElement>, Vec<sight.auto_types.AutoDimension>) needs { sight.Par } {
+    let elements: Vec<sight.auto_types.AutoElement> = []
+    let dimensions: Vec<sight.auto_types.AutoDimension> = []
+    let points: Vec<[f64; 3]> = Vec.with_capacity(cloud.points.len())
+    let sigmas: Vec<f64> = Vec.with_capacity(cloud.points.len())
+    for p in cloud.points {
+        let q: [f64; 3] = [p.xyz[0].to_f64(), p.xyz[1].to_f64(), p.xyz[2].to_f64()]
+        if finite3(q) { points.push(q) }
+        let s = p.sigma_m.to_f64()
+        if s >= 0.0 { sigmas.push(s) }
+    }
+    let sampled = sample(points, 3072)
+    if sampled.len() < 3 { return (move elements, move dimensions) }
+    let sigma = median(move sigmas)
+    let tol = tolerance(sampled, sigma)
+    let original = planes(sampled, tol)
+    let metric = model.frame != .ArbitraryScale
+    let up = if metric {
+        UP
+    } else {
+        match architectural_up(original, rig_up(model)) {
+            .Some(axis) => axis,
+            .None => principal(sampled).1[0],
+        }
+    }
+    let (u, v) = basis(up)
+    let (lo, hi) = vertical_bounds(points, up)
+    let tube = cylinder(sampled, up, tol)
+    let fits = match tube {
+        .Some(c) => {
+            let rest: Vec<[f64; 3]> = []
+            for p in sampled { if (radial(p, c) - c.radius).abs() > tol { rest.push(p) } }
+            planes(rest, tol)
+        },
+        .None => original,
+    }
+    let ground: Option<u64> = .None
+    let lowest: f64 = 0.0
+    for i in 0..fits.len() {
+        let height = sight.geom.dot(fits[i].center, up)
+        if sight.geom.dot(fits[i].normal, up).abs() > 0.97 && height <= lo + 0.1 * (hi - lo) + 2.0 * tol {
+            if ground.is_none() || sight.linalg.total_order(height, lowest) == .Less {
+                ground = .Some(i)
+                lowest = height
+            }
+        }
+    }
+    for i in 0..fits.len() {
+        let kind: str = if ground is .Some(g) && g == i {
+            "ground"
+        } else if sight.geom.dot(fits[i].normal, up).abs() < 0.12 {
+            "wall"
+        } else {
+            "plane"
+        }
+        emit(mut elements, kind, patch_center(fits[i], kind, sampled, up, tol))
+    }
+    if tube is .Some(c) { emit(mut elements, "cylinder", c.center) }
+    let box_mid = box_center(fits, up)
+    if box_mid is .Some(center) { emit(mut elements, "box", center) }
+
+    let factor: Option<(f64, f64)> = if metric {
+        .Some((1.0, sight.fusion.relative_scale_sigma(model) ?? 0.0))
+    } else {
+        sight.fusion.hint_factor(packet, model, points, up, fits)
+    }
+    let .Some(found) = factor else { return (move elements, move dimensions) }
+    let scale = found.0
+    let relative_sigma = found.1
+    let residuals: Vec<f64> = []
+    for p in fits { residuals.push(p.residual) }
+    if tube is .Some(c) { residuals.push(c.residual) }
+    let residual = median(move residuals)
+    let point_sigma = std.f64.max(sigma, residual)
+    let level_faces: u64 = 0
+    let supporting: u64 = 0
+    let fewest: Option<u64> = .None
+    for p in fits {
+        if sight.geom.dot(p.normal, up).abs() > 0.995 { level_faces += 1 }
+        supporting += p.points.len()
+        fewest = .Some(std.num.min(fewest ?? p.points.len(), p.points.len()))
+    }
+    let closed_box = box_mid.is_some() && fits.len() == 6 && level_faces == 2 && supporting >= sampled.len() * 9 / 10
+    let surface: Vec<[f64; 3]> = points
+    if closed_box && sigma > 0.0 {
+        for i in 0..surface.len() {
+            let p = surface[i]
+            let q = p
+            for plane in fits {
+                let d = sight.geom.dot(plane.normal, sight.geom.sub(p, plane.center))
+                if d.abs() < 4.5 * sigma { q = sight.geom.add(q, plane.normal, -d) }
+            }
+            surface[i] = q
+        }
+    }
+    let (lo, hi) = vertical_bounds(surface, up)
+    let support_leverage: Option<f64> = if closed_box && sigma > 0.0 {
+        .Some((7.0 / (fewest ?? 1).to_f64()).sqrt())
+    } else {
+        .None
+    }
+    let gsd = std.f64.max(packet.gsd_floor_m ?? 0.0, 0.0)
+    let seen: Map<str, bool> = Map.new()
+    // Section extents by thousandths of a percent; the whole cloud is keyed `u64.MAX`.
+    let sections: Vec<(u64, Option<SectionExtents>)> = []
+    for request in packet.requests {
+        let .Some(wanted) = request_type(request) else { continue }
+        let quantity = wanted.0
+        let section = wanted.1
+        if std.text.trim(request.id).len() == 0 || (try seen.get(request.id)).ok().is_some() { continue }
+        seen.insert(request.id.clone(), true)
+        if quantity == .Diameter && section.is_none() {
+            if tube is .Some(c) && c.support > sampled.len() / 2 {
+                let value_m = 2.0 * c.radius * scale
+                let (a, b) = basis(c.axis)
+                let spread = pose_variance(model, a) + pose_variance(model, b)
+                    + 4.0 * (point_sigma * point_sigma) / c.support.to_f64()
+                let error = std.f64.max((scale * spread.sqrt()).hypot(value_m * relative_sigma), gsd)
+                dimensions.push(sight.auto_types.AutoDimension {
+                    id: request.id.clone(), value_m, error_m: .Some(error),
+                })
+                continue
+            }
+        }
+        let leverage: f64 = 1.0
+        let value: f64 = 0.0
+        let direction: [f64; 3] = [0.0; 3]
+        if quantity == .Height && section.is_none() {
+            value = hi - lo
+            direction = up
+        } else {
+            let key = section ?? std.u64.MAX
+            let at = sections.len()
+            for i in 0..sections.len() { if sections[i].0 == key { at = i } }
+            if at == sections.len() {
+                let level: Option<f64> = match section {
+                    .Some(s) => .Some(lo + (hi - lo) * s.to_f64() / 100000.0),
+                    .None => .None,
+                }
+                let thickness: f64 = if cloud.kind == "sparse SfM" { 0.005 } else { 0.002 }
+                sections.push((key, section_extents(surface, level, thickness / scale, up, u, v)))
+            }
+            let .Some(bounds) = sections[at].1 else { continue }
+            leverage = std.f64.max((2.0 * bounds.count.to_f64().ln()).sqrt(), 1.0)
+            if quantity == .Height { continue }
+            let e = if quantity == .Width { bounds.width } else { bounds.span }
+            value = e.length
+            direction = sight.geom.add(scaled(u, e.axis[0]), v, e.axis[1])
+        }
+        let value_m = value * scale
+        let sampling_error = point_sigma * (support_leverage ?? leverage)
+        let spread = 2.0 * (pose_variance(model, direction) + sampling_error * sampling_error)
+        let error = std.f64.max((scale * spread.sqrt()).hypot(value_m * relative_sigma), gsd)
+        if value_m.is_finite() && value_m >= 0.0 && error.is_finite() {
+            dimensions.push(sight.auto_types.AutoDimension { id: request.id.clone(), value_m, error_m: .Some(error) })
+        }
+    }
+    (move elements, move dimensions)
+}

@@ -1,0 +1,438 @@
+namespace sight.measure
+
+priv fn packet(ids: [str]) -> sight.auto_types.IngestedPacket {
+    let requests: Vec<sight.auto_types.MeasurementRequest> = []
+    for id in ids { requests.push(sight.auto_types.MeasurementRequest { id: id.clone() }) }
+    sight.auto_types.IngestedPacket { feature_cache: sight.features.FeatureCache.new(), requests }
+}
+
+priv fn empty_packet() -> sight.auto_types.IngestedPacket {
+    sight.auto_types.IngestedPacket { feature_cache: sight.features.FeatureCache.new() }
+}
+
+priv fn cloud(points: [[f64; 3]], sigma: f64) -> sight.auto_types.DenseCloud {
+    let out: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(points.len())
+    for p in points {
+        out.push(sight.auto_types.DensePoint {
+            xyz: [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()], sigma_m: sigma.to_f32(),
+        })
+    }
+    sight.auto_types.DenseCloud { points: out, kind: "dense MVS" }
+}
+
+priv fn walls(ring: [[f64; 2]], height: f64, along: u64, levels: u64) -> Vec<[f64; 3]> {
+    let points: Vec<[f64; 3]> = []
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        for j in 0..along + 1 {
+            let t = j.to_f64() / along.to_f64()
+            for k in 0..levels + 1 {
+                points.push([
+                    a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, height * k.to_f64() / levels.to_f64(),
+                ])
+            }
+        }
+    }
+    points
+}
+
+priv fn box_points() -> Vec<[f64; 3]> {
+    let ring: [[f64; 2]; 4] = [[0.0, 0.0], [0.4, 0.0], [0.4, 0.2], [0.0, 0.2]]
+    let pts = walls(ring, 0.3, 24, 20)
+    let caps: [f64; 2] = [0.0, 0.3]
+    for i in 0u64..21 {
+        for j in 0u64..21 {
+            for z in caps { pts.push([i.to_f64() * 0.02, j.to_f64() * 0.01, z]) }
+        }
+    }
+    pts
+}
+
+priv fn value(dims: [sight.auto_types.AutoDimension], id: str) -> f64 {
+    for d in dims { if d.id == id { return d.value_m } }
+    std.f64.NAN
+}
+
+priv fn metric() -> sight.auto_types.SparseModel { sight.auto_types.SparseModel { frame: .Local } }
+
+priv fn moved(points: [[f64; 3]], rot: [f64; 9], shift: [f64; 3]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    for p in points { out.push(sight.geom.add(shift, sight.geom.mv3(rot, p), 1.0)) }
+    out
+}
+
+priv fn off(a: [f64; 3], b: [f64; 3]) -> f64 { sight.geom.norm(sight.geom.sub(a, b)) }
+
+priv fn has_element(els: [sight.auto_types.AutoElement], kind: str, center: [f64; 3], tol: f64) -> bool {
+    for e in els { if e.kind == kind && off(center, e.center_m) < tol { return true } }
+    false
+}
+
+test "a closed box yields its primitives and exact horizontal calipers" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rot = sight.geom.rodrigues([0.0, 0.0, 0.427])
+        let shift: [f64; 3] = [0.3, -0.7, 1.2]
+        let points = moved(box_points(), rot, shift)
+        let p = packet([
+            "longest-horizontal-span", "minimum-horizontal-width", "envelope-height", "section-35-minimum-width",
+        ])
+        let (els, dims) = measure_model(p, metric(), cloud(points, 0.0))
+        assert (value(dims, "longest-horizontal-span") - 0.4f64.hypot(0.2)).abs() < 1e-5
+        assert (value(dims, "minimum-horizontal-width") - 0.2).abs() < 1e-5
+        assert (value(dims, "envelope-height") - 0.3).abs() < 1e-5
+        assert (value(dims, "section-35-minimum-width") - 0.2).abs() < 1e-5
+        let kinds: [str; 7] = ["ground", "plane", "box", "wall", "wall", "wall", "wall"]
+        let centers: [[f64; 3]; 7] = [
+            [0.2, 0.1, 0.0], [0.2, 0.1, 0.3], [0.2, 0.1, 0.15], [0.0, 0.1, 0.15], [0.4, 0.1, 0.15],
+            [0.2, 0.0, 0.15], [0.2, 0.2, 0.15],
+        ]
+        for i in 0..7 {
+            assert has_element(els, kinds[i], sight.geom.add(shift, sight.geom.mv3(rot, centers[i]), 1.0), 0.0005)
+        }
+    }
+}
+
+priv fn lathe(levels: u64, base: f64, flare: f64) -> Vec<[f64; 3]> {
+    let pts: Vec<[f64; 3]> = []
+    for k in 0..levels + 1 {
+        let t = k.to_f64() / levels.to_f64()
+        let radius = base + flare * (t * t)
+        for j in 0u64..180 {
+            let a = j.to_f64() * (2.0 * std.f64.PI) / 180.0
+            pts.push([0.31 + radius * a.cos(), -0.17 + radius * a.sin(), 0.2 + 0.42 * t])
+        }
+    }
+    pts
+}
+
+priv fn find_kind(els: [sight.auto_types.AutoElement], kind: str) -> [f64; 3] {
+    for e in els { if e.kind == kind { return e.center_m } }
+    [std.f64.NAN; 3]
+}
+
+test "a cylinder fit recovers an offset axis and its diameter" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let pts = lathe(20, 0.09, 0.0)
+        let (els, dims) = measure_model(packet(["diameter", "rise"]), metric(), cloud(pts, 0.0))
+        assert off(find_kind(els, "cylinder"), [0.31, -0.17, 0.41]) < 0.0005
+        assert (value(dims, "diameter") - 0.18).abs() < 0.0005
+        assert (value(dims, "rise") - 0.42).abs() < 0.0005
+    }
+}
+
+test "varying sections use the requested band and keep their ids" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let pts = lathe(20, 0.04, 0.06)
+        let p = packet([
+            "envelope-height", "section-15-longest-span", "section-35-minimum-width", "section-60-minimum-width",
+            "section-85-longest-span",
+        ])
+        p.requests.push(sight.auto_types.MeasurementRequest {
+            id: "custom", definition: "Minimum width of the surface cut at 60% of envelope height",
+        })
+        p.requests.push(sight.auto_types.MeasurementRequest { id: "ignored", definition: "mass" })
+        let (_, dims) = measure_model(p, metric(), cloud(pts, 0.0))
+        assert dims.len() == 6
+        assert (value(dims, "envelope-height") - 0.42).abs() < 0.0005
+        let ids: [str; 5] = [
+            "section-15-longest-span", "section-35-minimum-width", "section-60-minimum-width",
+            "section-85-longest-span", "custom",
+        ]
+        let at: [f64; 5] = [0.15, 0.35, 0.60, 0.85, 0.60]
+        for i in 0..5 {
+            assert (value(dims, ids[i]) - 2.0 * (0.04 + 0.06 * (at[i] * at[i]))).abs() < 0.0005
+        }
+    }
+}
+
+/// A registered camera at `eye` looking at `target`, with z up.
+priv fn camera(eye: [f64; 3], target: [f64; 3]) -> sight.auto_types.CameraPose {
+    let fwd = sight.geom.unit(sight.geom.sub(target, eye))
+    let up_ref: [f64; 3] = if fwd[2].abs() > 0.999 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let right = sight.geom.unit(sight.geom.cross(fwd, up_ref))
+    let down = sight.geom.cross(fwd, right)
+    let r: [f64; 9] = [right[0], right[1], right[2], down[0], down[1], down[2], fwd[0], fwd[1], fwd[2]]
+    let t = sight.geom.mv3(r, eye)
+    sight.auto_types.CameraPose {
+        registered: true, r_w2c: r, t_w2c: [-t[0], -t[1], -t[2]], focal: 400.0, cx: 320.0, cy: 240.0,
+    }
+}
+
+priv fn gauss3(mut rng: sight.geom.Rng, sigma: f64) -> [f64; 3] {
+    let a = sigma * rng.gauss()
+    let b = sigma * rng.gauss()
+    let c = sigma * rng.gauss()
+    [a, b, c]
+}
+
+test "noisy dimensions report physical uncertainty and a resolution floor" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sigma: f64 = 0.00018
+        let rng = sight.geom.Rng.new(1504)
+        let covered: u64 = 0
+        let total: u64 = 0
+        for _ in 0..16 {
+            let extents: [f64; 3] = [0.4, 0.2, 0.3]
+            let first = gauss3(mut rng, sigma)
+            let opposite = gauss3(mut rng, sigma)
+            let points: Vec<[f64; 3]> = []
+            for p in box_points() {
+                let q: [f64; 3] = [0.0; 3]
+                for i in 0..3 {
+                    q[i] = p[i] + first[i] + (opposite[i] - first[i]) * p[i] / extents[i] + sigma * rng.gauss()
+                }
+                points.push(q)
+            }
+            let model = metric()
+            let cam = camera([1.0, 0.3, 0.2], [0.0; 3])
+            cam.cov_center = [sigma * sigma, 0.0, 0.0, 0.0, sigma * sigma, 0.0, 0.0, 0.0, sigma * sigma]
+            model.poses.push(move cam)
+            let p = packet(["longest-horizontal-span", "minimum-horizontal-width", "envelope-height"])
+            p.gsd_floor_m = .Some(0.0001)
+            let (_, dims) = measure_model(p, model, cloud(points, sigma))
+            let truth: [f64; 3] = [0.4f64.hypot(0.2), 0.2, 0.3]
+            for i in 0..dims.len() {
+                let error = (dims[i].value_m - truth[i]).abs()
+                let bound = dims[i].error_m ?? std.f64.NAN
+                assert bound >= 0.0001 && bound < 0.002
+                if error <= bound { covered += 1 }
+                total += 1
+            }
+        }
+        assert total == 48
+        let rate = covered.to_f64() / total.to_f64()
+        assert rate >= 0.55 && rate <= 0.88
+    }
+}
+
+priv fn tracks(points: [[f64; 3]]) -> Vec<sight.auto_types.Track3D> {
+    let out: Vec<sight.auto_types.Track3D> = []
+    for p in points { out.push(sight.auto_types.Track3D { xyz: p }) }
+    out
+}
+
+priv fn hint(kind: str, value_m: f64, sigma_m: f64) -> sight.auto_types.ScaleHint {
+    sight.auto_types.ScaleHint { kind: kind.clone(), value_m, sigma_m }
+}
+
+test "a missing or unmatched scale never creates metric values" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let pts = box_points()
+        let p = packet(["diameter"])
+        p.gsd_floor_m = .Some(0.03)
+        p.location = .Some(sight.auto_types.GeoLocation { lng_lat: .Some([0.0, 30.0]) })
+        p.scale_hints.push(hint("scale-bar", 3.0, 0.01))
+        let m = sight.auto_types.SparseModel { poses: [camera([2.0, 3.0, 2.0], [0.0; 3])], tracks: tracks(pts) }
+        sight.fusion.fuse_multimodal(p, mut m)
+        assert m.frame == .ArbitraryScale && m.notes.len() == 0 && off(m.tracks[5].xyz, pts[5]) == 0.0
+        let (els, dims) = measure_model(p, m, cloud(pts, 0.0))
+        assert els.len() != 0 && dims.len() == 0
+        p.scale_hints = [hint("ortho-meters-per-unit", 3.0, 0.03)]
+        let (_, scaled_dims) = measure_model(p, m, cloud(pts, 0.0))
+        assert (value(scaled_dims, "diameter") - 3.0 * 0.4f64.hypot(0.2)).abs() < 0.001
+    }
+}
+
+priv fn close9(a: [f64; 9], b: [f64; 9], tol: f64) -> bool {
+    for i in 0..9 { if !((a[i] - b[i]).abs() < tol) { return false } }
+    true
+}
+
+test "a footprint recovers a similarity with a gravity datum and pose covariance" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let ring: [[f64; 2]; 5] = [[7.0, -2.0], [12.0, -2.0], [13.0, 1.0], [10.0, 3.0], [7.0, 1.0]]
+        let ground = walls(ring, 4.0, 30, 16)
+        let scale: f64 = 2.75
+        let rot = sight.geom.rodrigues([0.21, -0.36, 0.94])
+        let rt = sight.geom.tr3(rot)
+        let shift: [f64; 3] = [4.0, -5.0, 2.0]
+        let raw: Vec<[f64; 3]> = []
+        for p in ground {
+            let q = sight.geom.mv3(rt, sight.geom.sub(p, shift))
+            raw.push([q[0] / scale, q[1] / scale, q[2] / scale])
+        }
+        let cov: [f64; 9] = [0.000001, 0.0, 0.0, 0.0, 0.000003, 0.0, 0.0, 0.0, 0.000002]
+        let model = sight.auto_types.SparseModel { tracks: tracks(raw) }
+        for i in 0..model.tracks.len() { model.tracks[i].cov = cov }
+        let center: [f64; 3] = [19.0, -6.0, 3.0]
+        let cam = camera(center, [10.0, 0.0, 0.0])
+        let roll = sight.geom.rodrigues([0.0, 0.0, 0.14])
+        cam.r_w2c = sight.geom.mul3(sight.geom.mul3(roll, cam.r_w2c), rot)
+        let seen_from = sight.geom.mv3(rt, sight.geom.sub(center, shift))
+        let t = sight.geom.mv3(cam.r_w2c, [seen_from[0] / scale, seen_from[1] / scale, seen_from[2] / scale])
+        cam.t_w2c = [-t[0], -t[1], -t[2]]
+        cam.cov_center = cov
+        let before = cam.project(raw[0]) ?? [std.f64.NAN; 2]
+        model.poses.push(move cam)
+        let origin: [f64; 2] = [14.0, 52.0]
+        let radians = std.f64.PI / 180.0
+        let lat = 52.0f64 * radians
+        let e2: f64 = 0.0066943799901413165
+        let s = lat.sin()
+        let w = (1.0 - e2 * (s * s)).sqrt()
+        let ring_ll: Vec<[f64; 2]> = []
+        for p in ring {
+            ring_ll.push([
+                origin[0] + (p[0] * w / (6378137.0 * lat.cos())) * (180.0 / std.f64.PI),
+                origin[1] + (p[1] * (w * w * w) / (6378137.0 * (1.0 - e2))) * (180.0 / std.f64.PI),
+            ])
+        }
+        let p = empty_packet()
+        p.location = .Some(sight.auto_types.GeoLocation { lng_lat: .Some(origin) })
+        p.footprints = [sight.auto_types.FootprintPolygon { rings: [ring_ll] }]
+        sight.fusion.fuse_multimodal(p, mut model)
+        assert model.frame == .Local
+        let worst: f64 = 0.0
+        for i in 0..ground.len() { worst = std.f64.max(worst, off(model.tracks[i].xyz, ground[i])) }
+        assert worst < 0.001
+        assert off(model.poses[0].center(), center) < 0.001
+        let turned = sight.geom.mul3(sight.geom.mul3(rot, cov), rt)
+        for i in 0..9 { turned[i] = turned[i] * scale * scale }
+        assert close9(model.poses[0].cov_center, turned, 1e-8)
+        assert close9(model.tracks[0].cov, model.poses[0].cov_center, 1e-300)
+        let r = model.poses[0].r_w2c
+        let handed = sight.geom.dot(sight.geom.cross(sight.geom.row(r, 0), sight.geom.row(r, 1)), sight.geom.row(r, 2))
+        assert (handed - 1.0).abs() < 1e-10
+        let after = model.poses[0].project(model.tracks[0].xyz) ?? [std.f64.NAN; 2]
+        assert (before[0] - after[0]).hypot(before[1] - after[1]) < 1e-8
+        let fused = model.tracks[7].xyz
+        let notes = model.notes.len()
+        sight.fusion.fuse_multimodal(p, mut model)
+        assert off(model.tracks[7].xyz, fused) == 0.0 && model.notes.len() == notes
+    }
+}
+
+test "an elevated control uses the fitted grade and keeps its height" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let pts = box_points()
+        let i = pts.len()
+        pts.push([0.17, 0.09, 0.185])
+        for k in 0..pts.len() { pts[k] = sight.geom.add(pts[k], [0.0, 0.0, 6.0], 1.0) }
+        let m = sight.auto_types.SparseModel {
+            poses: [camera([2.0, 0.1, 6.3], [0.0, 0.0, 6.0])], tracks: tracks(pts),
+        }
+        let p = empty_packet()
+        p.scale_hints = [hint("track-elevation-${i}", 0.37, 0.001)]
+        sight.fusion.fuse_multimodal(p, mut m)
+        assert m.frame == .Local
+        assert (m.tracks[i].xyz[2] - 0.37).abs() < 1e-5
+        assert m.notes[0].contains("fitted grade plane")
+    }
+}
+
+test "a tilted cylinder diameter is measured across its axis" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let r = sight.geom.rodrigues([0.76, -0.38, 0.26])
+        let pts = moved(lathe(20, 0.09, 0.0), r, [0.0; 3])
+        let (els, dims) = measure_model(packet(["diameter"]), metric(), cloud(pts, 0.0))
+        assert off(find_kind(els, "cylinder"), sight.geom.mv3(r, [0.31, -0.17, 0.41])) < 0.0005
+        assert (value(dims, "diameter") - 0.18).abs() < 0.0005
+    }
+}
+
+test "physical factors use the corresponding model distances" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let pts: Vec<[f64; 3]> = [[2.0, 3.0, 0.0], [5.0, 7.0, 12.0]]
+        let kinds: [str; 3] = ["ortho-distance-0-1", "lidar-distance-0-1", "scale-bar-0-1"]
+        let lengths: [f64; 3] = [5.0, 13.0, 13.0]
+        for k in 0..3 {
+            let model = sight.auto_types.SparseModel {
+                poses: [camera([20.0, 10.0, 0.0], [0.0; 3])], tracks: tracks(pts),
+            }
+            let p = packet(["envelope-height"])
+            p.scale_hints = [hint(kinds[k], 2.0 * lengths[k], 0.02 * lengths[k])]
+            sight.fusion.fuse_multimodal(p, mut model)
+            assert model.frame == .Local
+            assert (off(model.tracks[0].xyz, model.tracks[1].xyz) - 26.0).abs() < 1e-10
+            let (_, dims) = measure_model(p, model, cloud(box_points(), 0.0))
+            let error = dims[0].error_m ?? std.f64.NAN
+            assert (error - 0.01 * dims[0].value_m).abs() < 1e-5
+        }
+    }
+}
+
+test "polygon calipers agree with exhaustive support lines" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(783)
+        let counts: [u64; 5] = [5, 7, 12, 33, 72]
+        for n in counts {
+            let angles: Vec<f64> = []
+            for _ in 0..n { angles.push(rng.range(0.0, 2.0 * std.f64.PI)) }
+            angles.sort_by { a, b => sight.linalg.total_order(a, b) }
+            let ring: Vec<[f64; 2]> = []
+            for a in angles { ring.push([a.cos() * 0.56, a.sin() * 0.29]) }
+            let pts: Vec<[f64; 3]> = []
+            for p in ring { pts.push([p[0], p[1], 0.1]) }
+            let (_, dims) = measure_model(
+                packet(["longest-horizontal-span", "minimum-horizontal-width"]), metric(), cloud(pts, 0.0),
+            )
+            let span: f64 = 0.0
+            for a in ring { for b in ring { span = std.f64.max(span, (a[0] - b[0]).hypot(a[1] - b[1])) } }
+            let width: f64 = std.f64.INFINITY
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let b = ring[(i + 1) % ring.len()]
+                let dx = b[0] - a[0]
+                let dy = b[1] - a[1]
+                let across: f64 = 0.0
+                for p in ring {
+                    across = std.f64.max(across, ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx).abs() / dx.hypot(dy))
+                }
+                width = std.f64.min(width, across)
+            }
+            assert (value(dims, "longest-horizontal-span") - span).abs() < 1e-6
+            assert (value(dims, "minimum-horizontal-width") - width).abs() < 1e-6
+        }
+    }
+}
+
+test "intersecting wall families recover the vertical without camera attitudes" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let ring: [[f64; 2]; 4] = [[0.0, 0.0], [0.47, 0.0], [0.47, 0.24], [0.0, 0.24]]
+        let pts = walls(ring, 0.9, 20, 12)
+        let r = sight.geom.rodrigues([0.42, -0.35, 0.77])
+        let m = sight.auto_types.SparseModel { tracks: tracks(moved(pts, r, [0.0; 3])) }
+        let p = empty_packet()
+        p.scale_hints = [hint("meters-per-unit", 1.3, 0.001)]
+        sight.fusion.fuse_multimodal(p, mut m)
+        assert m.frame == .Local
+        let vertical = sight.geom.sub(m.tracks[12].xyz, m.tracks[0].xyz)
+        let tilt = vertical[0].hypot(vertical[1]).atan2(vertical[2]) * (180.0 / std.f64.PI)
+        assert tilt < 0.001 && (vertical[2] - 1.17).abs() < 1e-6
+    }
+}
+
+test "dimensions project the directional pose covariance" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let m = metric()
+        let cam = camera([3.0, 2.0, 1.0], [0.0; 3])
+        cam.cov_center = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0001]
+        m.poses.push(move cam)
+        let p = packet(["envelope-height", "minimum-horizontal-width"])
+        p.gsd_floor_m = .Some(0.00007)
+        let (_, dims) = measure_model(p, m, cloud(box_points(), 0.0))
+        assert ((dims[0].error_m ?? 0.0) - 0.01 * 2.0f64.sqrt()).abs() < 1e-6
+        assert ((dims[1].error_m ?? 0.0) - 0.00007).abs() < 1e-9
+    }
+}
+
+test "ransac finds walls among unrelated tracks" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let ring: [[f64; 2]; 4] = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]]
+        let pts = walls(ring, 1.5, 20, 18)
+        let rng = sight.geom.Rng.new(791)
+        for _ in 0..230 {
+            let x = rng.range(-1.0, 3.0)
+            let y = rng.range(-1.0, 2.0)
+            let z = rng.range(-0.3, 1.8)
+            pts.push([x, y, z])
+        }
+        let (els, _) = measure_model(packet([]), metric(), cloud(pts, 0.0))
+        let count: u64 = 0
+        for e in els { if e.kind == "wall" { count += 1 } }
+        assert count == 4
+        let centers: [[f64; 3]; 4] = [[1.0, 0.0, 0.75], [0.0, 0.5, 0.75], [1.0, 1.0, 0.75], [2.0, 0.5, 0.75]]
+        for c in centers { assert has_element(els, "wall", c, 0.025) }
+    }
+}
