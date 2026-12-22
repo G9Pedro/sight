@@ -1,0 +1,108 @@
+/// The same two directional top-two searches on the device and on one processor thread.
+namespace sight.gpu
+
+pub fn reference(a: [f32], b: [f32]) -> Vec<(f32, f32, u32)> {
+    let out: Vec<(f32, f32, u32)> = Vec.with_capacity(a.len() / 128)
+    for i in 0..a.len() / 128 {
+        let first: f32 = -2.0
+        let second: f32 = -2.0
+        let index: u32 = 0
+        for j in 0..b.len() / 128 {
+            let score = sight.features.dot128(a[i * 128..i * 128 + 128], b[j * 128..j * 128 + 128])
+            if score > first {
+                second = first
+                first = score
+                index = j.to_u32()
+            } else if score > second {
+                second = score
+            }
+        }
+        out.push((first, second, index))
+    }
+    out
+}
+
+/// The largest score error of a device table, refusing one that is incomplete or picks a
+/// different unique best.
+pub fn compare(actual: [(f32, f32, u32)], expected: [(f32, f32, u32)]) -> f32 fails { sight.Error } {
+    if actual.len() != expected.len() { fail sight.Error.InvalidInput { text: "incomplete GPU match table" } }
+    let max_err: f32 = 0.0
+    for i in 0..actual.len() {
+        let (first, second, index) = actual[i]
+        let (best, next, winner) = expected[i]
+        if !first.is_finite() || !second.is_finite() || index.to_u64() >= expected.len() {
+            fail sight.Error.InvalidInput { text: "invalid GPU match" }
+        }
+        // These synthetic descriptors repeat. Equivalent maxima can differ in their index.
+        if best - next > 2e-4 && winner != index {
+            fail sight.Error.InvalidInput { text: "GPU selected a different unique match" }
+        }
+        max_err = std.f32.max(std.f32.max(max_err, std.f32.abs(first - best)), std.f32.abs(second - next))
+    }
+    max_err
+}
+
+/// `n` synthetic unit descriptors for each side of the benchmark.
+priv fn synthetic(n: u64) -> (Vec<f32>, Vec<f32>) {
+    let a: Vec<f32> = Vec.filled(n * 128, 0.0)
+    let b: Vec<f32> = Vec.filled(n * 128, 0.0)
+    for i in 0..n {
+        let s1: f32 = 0.0
+        let s2: f32 = 0.0
+        for k in 0..128 {
+            let va = ((i * 31 + k * 17) % 97).to_f32() * 0.01
+            let vb = (((i + 3) * 29 + k * 13) % 89).to_f32() * 0.01
+            a[i * 128 + k] = va
+            b[i * 128 + k] = vb
+            s1 += va * va
+            s2 += vb * vb
+        }
+        let ia = std.f32.max(std.f32.sqrt(s1), 1e-6)
+        let ib = std.f32.max(std.f32.sqrt(s2), 1e-6)
+        for k in 0..128 {
+            a[i * 128 + k] = a[i * 128 + k] / ia
+            b[i * 128 + k] = b[i * 128 + k] / ib
+        }
+    }
+    (a, b)
+}
+
+priv fn hundredths(x: f64) -> f64 { std.f64.round(x * 100.0) / 100.0 }
+
+priv fn tenths(x: f64) -> f64 { std.f64.round(x * 10.0) / 10.0 }
+
+/// Matcher timing of the device against one processor thread, for `sight doctor` and
+/// `sight gpu-bench`.
+pub fn GpuContext.benchmark_matcher(gpu: GpuContext, n: u64) -> sight.json.Value needs { Os, std.sys.Clock } fails { sight.Error } {
+    if n < 1 || n > 8192 {
+        fail sight.Error.InvalidInput { text: "GPU benchmark requires 1 to 8192 descriptors" }
+    }
+    let (a, b) = synthetic(n)
+    // Warmup.
+    let head = 128 * std.num.min(64, n)
+    let _ = gpu.match_descriptors_128(a[0..head], b[0..head])?
+    let t_gpu = std.sys.Clock.now()
+    let found = gpu.match_descriptors_128(a, b)?
+    let gpu_ms = (std.sys.Clock.now() - t_gpu).to_f64() / 1000000.0
+
+    let t_cpu = std.sys.Clock.now()
+    let rows_c = reference(a, b)
+    let cols_c = reference(b, a)
+    let cpu_ms = (std.sys.Clock.now() - t_cpu).to_f64() / 1000000.0
+    let rows_err = compare(found.rows, rows_c)?
+    let cols_err = compare(found.cols, cols_c)?
+    let max_err = std.f32.max(rows_err, cols_err)
+    let ops = 2.0 * n.to_f64() * n.to_f64() * 128.0 * 2.0
+    let gflops = ops / std.f64.max(gpu_ms * 1000000.0, 1e-9)
+
+    let m = sight.json.Map.new()
+    m.put("ok", max_err < 1e-4)
+    m.put("device", gpu.info.name.clone())
+    m.put("descriptorsPerView", n)
+    m.put("gpuMs", hundredths(gpu_ms))
+    m.put("cpuSingleThreadMs", hundredths(cpu_ms))
+    m.put("speedupVsCpuSingle", tenths(cpu_ms / std.f64.max(gpu_ms, 1e-6)))
+    m.put("effectiveGflops", tenths(gflops))
+    m.put("maxAbsError", max_err)
+    .Object(move m)
+}

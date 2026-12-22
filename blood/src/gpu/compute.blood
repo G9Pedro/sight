@@ -1,0 +1,269 @@
+/// Matching, PatchMatch and Gaussian splatting on device buffers.
+namespace sight.gpu
+
+/// For each row and each column: the two best dot products and the index of the best.
+pub struct DescriptorMatches {
+    pub rows: Vec<(f32, f32, u32)>
+    pub cols: Vec<(f32, f32, u32)>
+}
+
+/// The depth plane and cost of every pixel.
+pub struct PlaneCostMap {
+    pub planes: Vec<[f32; 4]>
+    pub costs: Vec<f32>
+}
+
+/// Parameters for solving one view inside a batch of one pyramid level.
+pub struct PmViewJob {
+    pub ref_off: u64
+    pub rw: u64
+    pub rh: u64
+    pub rfocal: f32
+    pub rcx: f32
+    pub rcy: f32
+    pub src_params: Vec<f32>
+    pub n_src: u64
+    pub d_min: f32
+    pub d_max: f32
+    pub init_steps: i32
+    pub iters: i32
+    pub dil: i32
+    pub seed: u32
+    pub init_planes: Option<Vec<[f32; 4]>>
+}
+
+priv fn invalid(move text: str) -> sight.Error { .InvalidInput { text } }
+
+/// Whether a `w` by `h` image at `offset` lies within `pixels`.
+priv fn image_fits(offset: u64, w: u64, h: u64, pixels: u64) -> bool {
+    w != 0 && h != 0 && offset <= pixels && w <= (pixels - offset) / h
+}
+
+priv fn whole_extent(v: f32) -> bool {
+    v >= 0.0 && std.f32.trunc(v) == v && v < 2147483648.0
+}
+
+/// Refuses a job the kernels could index out of bounds with. `texels` is the length of the packed
+/// six-channel images; the kernels use signed 32-bit indices into them.
+pub fn PmViewJob.validate(job: PmViewJob, texels: u64) -> () fails { sight.Error } {
+    let pixels = texels / 6
+    let planes_fit = match job.init_planes {
+        .Some(p) => image_fits(job.ref_off, job.rw, job.rh, pixels) && p.len() == job.rw * job.rh,
+        .None => true,
+    }
+    if texels > std.i32.MAX.to_u64() || texels % 6 != 0 || !image_fits(job.ref_off, job.rw, job.rh, pixels)
+        || !planes_fit
+    {
+        fail invalid("invalid reference image or plane extent")
+    }
+    let _ = buffer_bytes(job.rw * job.rh, 16)?
+    // The device samples +/- 2*dil from any reference coordinate.
+    let search = "invalid PatchMatch camera or search parameters"
+    if job.dil <= 0 { fail invalid(search.clone()) }
+    if job.dil > (std.i32.MAX - kernel_int(std.num.max(job.rw, job.rh))?) / 2 || job.init_steps < 0 || job.iters < 0
+        || job.rfocal <= 0.0 || !job.rfocal.is_finite() || !job.rcx.is_finite() || !job.rcy.is_finite()
+        || !job.d_min.is_finite() || !job.d_max.is_finite()
+    {
+        fail invalid(search.clone())
+    }
+    if job.n_src > 8 || job.n_src * 18 != job.src_params.len() {
+        fail invalid("expected 18 parameters per source image")
+    }
+    for s in 0..job.n_src {
+        let at = s * 18
+        let good = true
+        for k in 0..18 {
+            if !job.src_params[at + k].is_finite() { good = false }
+        }
+        for k in 15..18 {
+            if good && !whole_extent(job.src_params[at + k]) { good = false }
+        }
+        if !good || job.src_params[at + 15] < 1.0 || job.src_params[at + 16] < 1.0
+            || !image_fits(job.src_params[at + 17].to_u64(), job.src_params[at + 15].to_u64(),
+                job.src_params[at + 16].to_u64(), pixels)
+        {
+            fail invalid("invalid source image extent")
+        }
+    }
+}
+
+priv fn descriptor_count(data: [f32]) -> u64 fails { sight.Error } {
+    if data.len() % 128 != 0 || data.len() > std.i32.MAX.to_u64() {
+        fail invalid("invalid 128-D descriptor buffer length")
+    }
+    data.len() / 128
+}
+
+priv fn table(s1: Vec<f32>, s2: Vec<f32>, j: Vec<u32>, from: u64, n: u64) -> Vec<(f32, f32, u32)> {
+    let out: Vec<(f32, f32, u32)> = Vec.with_capacity(n)
+    for u in from..from + n { out.push((s1[u], s2[u], j[u])) }
+    out
+}
+
+/// One direction of the matcher: each of `na` descriptors of `a` against all of `b`, written at
+/// `offset` of the three result buffers, which are bound already.
+priv fn GpuContext.match_pass(
+    gpu: GpuContext, k: Kernel, a: GpuBuffer, b: GpuBuffer, na: i32, nb: i32, offset: i32,
+) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.set_arg_buf(k, 0, a)?
+    gpu.set_arg_buf(k, 1, b)?
+    gpu.set_arg_i32(k, 2, na)?
+    gpu.set_arg_i32(k, 3, nb)?
+    gpu.set_arg_i32(k, 4, offset)?
+}
+
+priv fn GpuContext.bind_results(
+    gpu: GpuContext, k: Kernel, s1: GpuBuffer, s2: GpuBuffer, j: GpuBuffer,
+) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.set_arg_buf(k, 5, s1)?
+    gpu.set_arg_buf(k, 6, s2)?
+    gpu.set_arg_buf(k, 7, j)?
+}
+
+/// Exhaustive matching of two sets of 128-element descriptors, both ways.
+pub fn GpuContext.match_descriptors_128(gpu: GpuContext, a: [f32], b: [f32]) -> DescriptorMatches needs { Os } fails { sight.Error } {
+    let na = descriptor_count(a)?
+    let nb = descriptor_count(b)?
+    if na == 0 || nb == 0 { return DescriptorMatches { rows: [], cols: [] } }
+    let buf_a = gpu.alloc_copy_f32(a, MEM_READ_ONLY)?
+    defer gpu.release_buffer(buf_a)
+    let buf_b = gpu.alloc_copy_f32(b, MEM_READ_ONLY)?
+    defer gpu.release_buffer(buf_b)
+    let r_s1 = gpu.alloc_empty(na * 4, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(r_s1)
+    let r_s2 = gpu.alloc_empty(na * 4, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(r_s2)
+    let r_j = gpu.alloc_empty(na * 4, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(r_j)
+    let c_s1 = gpu.alloc_empty(nb * 4, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(c_s1)
+    let c_s2 = gpu.alloc_empty(nb * 4, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(c_s2)
+    let c_i = gpu.alloc_empty(nb * 4, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(c_i)
+
+    let k = gpu.create_kernel(c"match_128_rows")?
+    defer gpu.release_kernel(k)
+    let na_i = kernel_int(na)?
+    let nb_i = kernel_int(nb)?
+    // Pass 1: A -> B (rows)
+    gpu.match_pass(k, buf_a, buf_b, na_i, nb_i, 0)?
+    gpu.bind_results(k, r_s1, r_s2, r_j)?
+    gpu.run_1d(k, na)?
+    // Pass 2: B -> A (cols)
+    gpu.match_pass(k, buf_b, buf_a, nb_i, na_i, 0)?
+    gpu.bind_results(k, c_s1, c_s2, c_i)?
+    gpu.run_1d(k, nb)?
+
+    let rs1: Vec<f32> = Vec.filled(na, 0.0)
+    let rs2: Vec<f32> = Vec.filled(na, 0.0)
+    let rj: Vec<u32> = Vec.filled(na, 0)
+    let cs1: Vec<f32> = Vec.filled(nb, 0.0)
+    let cs2: Vec<f32> = Vec.filled(nb, 0.0)
+    let ci: Vec<u32> = Vec.filled(nb, 0)
+    gpu.read_f32(r_s1, mut rs1)?
+    gpu.read_f32(r_s2, mut rs2)?
+    gpu.read_u32(r_j, mut rj)?
+    gpu.read_f32(c_s1, mut cs1)?
+    gpu.read_f32(c_s2, mut cs2)?
+    gpu.read_u32(c_i, mut ci)?
+    DescriptorMatches { rows: table(rs1, rs2, rj, 0, na), cols: table(cs1, cs2, ci, 0, nb) }
+}
+
+/// Where one pair's rows and columns sit in the batch's result buffers.
+@derive(Copy)
+priv struct PairRange { roff: u64, na: u64, coff: u64, nb: u64 }
+
+priv fn GpuContext.release_views(gpu: GpuContext, move bufs: Vec<Option<GpuBuffer>>) needs { Os } {
+    for i in 0..bufs.len() {
+        if bufs[bufs.len() - 1 - i] is .Some(b) { gpu.release_buffer(b) }
+    }
+}
+
+/// Uploads each view once and queues every pair before reading the three result arrays.
+pub fn GpuContext.match_pairs_batch_128(
+    gpu: GpuContext, descs: Vec<Vec<f32>>, pairs: [(u64, u64)],
+) -> Vec<DescriptorMatches> needs { Os } fails { sight.Error } {
+    let counts: Vec<u64> = Vec.with_capacity(descs.len())
+    for i in 0..descs.len() { counts.push(descriptor_count(descs[i])?) }
+    // Each pair occupies two consecutive ranges in the output buffers.
+    let offsets: Vec<PairRange> = Vec.with_capacity(pairs.len())
+    let total: u64 = 0
+    for p in 0..pairs.len() {
+        let (i, j) = pairs[p]
+        if i >= counts.len() || j >= counts.len() { fail invalid("invalid descriptor pair index") }
+        let na = counts[i]
+        let nb = counts[j]
+        if na == 0 || nb == 0 {
+            offsets.push(PairRange { roff: 0, na: 0, coff: 0, nb: 0 })
+        } else {
+            let roff = total
+            if na + nb > std.i32.MAX.to_u64() - total { fail invalid("descriptor batch exceeds kernel offsets") }
+            total += na + nb
+            offsets.push(PairRange { roff, na, coff: roff + na, nb })
+        }
+    }
+    let out: Vec<DescriptorMatches> = Vec.with_capacity(pairs.len())
+    if total == 0 {
+        for _p in 0..pairs.len() { out.push(DescriptorMatches { rows: [], cols: [] }) }
+        return out
+    }
+
+    let bytes = buffer_bytes(total, 4)?
+    let _ = buffer_bytes(total, 12)?
+    let bufs: Vec<Option<GpuBuffer>> = Vec.with_capacity(descs.len())
+    defer gpu.release_views(move bufs)
+    for i in 0..descs.len() {
+        let d = descs[i]
+        if d.is_empty() {
+            bufs.push(.None)
+        } else {
+            bufs.push(.Some(gpu.alloc_copy_f32(d, MEM_READ_ONLY)?))
+        }
+    }
+    let b_s1 = gpu.alloc_empty(bytes, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(b_s1)
+    let b_s2 = gpu.alloc_empty(bytes, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(b_s2)
+    let b_j = gpu.alloc_empty(bytes, MEM_WRITE_ONLY)?
+    defer gpu.release_buffer(b_j)
+    let k = gpu.create_kernel(c"match_128_rows")?
+    defer gpu.release_kernel(k)
+    gpu.bind_results(k, b_s1, b_s2, b_j)?
+
+    for p in 0..pairs.len() {
+        let (i, j) = pairs[p]
+        let range = offsets[p]
+        if range.na == 0 || range.nb == 0 { continue }
+        let .Some(ba) = bufs[i] else { fail invalid("missing first descriptor buffer") }
+        let .Some(bb) = bufs[j] else { fail invalid("missing second descriptor buffer") }
+        let na_i = kernel_int(range.na)?
+        let nb_i = kernel_int(range.nb)?
+        let roff_i = kernel_int(range.roff)?
+        let coff_i = kernel_int(range.coff)?
+        gpu.match_pass(k, ba, bb, na_i, nb_i, roff_i)?
+        gpu.run_1d(k, range.na)?
+        gpu.match_pass(k, bb, ba, nb_i, na_i, coff_i)?
+        gpu.run_1d(k, range.nb)?
+    }
+
+    let all_s1: Vec<f32> = Vec.filled(total, 0.0)
+    let all_s2: Vec<f32> = Vec.filled(total, 0.0)
+    let all_j: Vec<u32> = Vec.filled(total, 0)
+    gpu.read_f32(b_s1, mut all_s1)?
+    gpu.read_f32(b_s2, mut all_s2)?
+    gpu.read_u32(b_j, mut all_j)?
+
+    for p in 0..offsets.len() {
+        let range = offsets[p]
+        if range.na == 0 || range.nb == 0 {
+            out.push(DescriptorMatches { rows: [], cols: [] })
+        } else {
+            out.push(DescriptorMatches {
+                rows: table(all_s1, all_s2, all_j, range.roff, range.na),
+                cols: table(all_s1, all_s2, all_j, range.coff, range.nb),
+            })
+        }
+    }
+    out
+}

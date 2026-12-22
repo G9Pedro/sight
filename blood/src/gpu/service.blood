@@ -1,0 +1,188 @@
+/// The one device the program uses: opened when first wanted, closed with the `provide` block.
+///
+/// Every operation answers `None` when there is no usable device, so callers fall back to the
+/// processor. A root provides it with the system bindings:
+/// `provide { opencl.Sys, sight.gpu.Gpu.OpenCl(sight.gpu.DEVICE_GPU, std.sys.Env.var("SIGHT_DEVICE") ?? "auto") } { .. }`.
+/// `Gpu.Cpu` is a program without a device.
+namespace sight.gpu
+
+pub shareable service Gpu {
+    /// `auto`, `gpu` or `cpu`: what `set_preference` last chose, else `SIGHT_DEVICE`.
+    fn preference() -> str;
+    fn set_preference(mode: str) fails { sight.Error };
+    /// The device's name, `None` without one.
+    fn device_name() -> Option<str>;
+    /// The device as `sight doctor` reports it, or why there is none.
+    fn probe_status() -> sight.json.Value;
+    fn match_descriptors_128(a: [f32], b: [f32]) -> Option<DescriptorMatches> fails { sight.Error };
+    fn match_pairs_batch_128(descs: Vec<Vec<f32>>, pairs: [(u64, u64)]) -> Option<Vec<DescriptorMatches>> fails { sight.Error };
+    fn solve_patchmatch_level(texels_all: [f32], jobs: [PmViewJob], do_planar_fill: bool) -> Option<Vec<PlaneCostMap>> fails { sight.Error };
+    fn splat_render_and_optionally_step(mut cloud: SplatCloud, view: SplatView, target_rgb: Option<Vec<f32>>, step_idx: u64, lr: f32) -> Option<Vec<[f32; 4]>> fails { sight.Error };
+    fn benchmark_matcher(n: u64) -> Option<sight.json.Value> fails { sight.Error };
+}
+
+/// The lowercased mode, refusing an unknown one.
+pub fn parse_preference(mode: str) -> str fails { sight.Error } {
+    let low = std.text.lower(mode)
+    if low == "auto" || low == "gpu" || low == "cpu" { return low }
+    fail sight.Error.Backend { text: "--device \"$mode\": use auto, gpu, or cpu" }
+}
+
+priv fn disabled_status() -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("available", false)
+    m.put("disabledBy", "SIGHT_DEVICE=cpu")
+    .Object(move m)
+}
+
+priv fn unavailable_status(reason: str) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("available", false)
+    m.put("reason", reason.clone())
+    .Object(move m)
+}
+
+/// Whether the context has been tried, and what came of it.
+priv enum Slot {
+    Untried
+    Ready { gpu: GpuContext }
+    Failed { reason: str }
+}
+
+priv struct State {
+    mode: Option<str>
+    from_env: str
+    slot: Slot
+}
+
+priv fn mode_of(s: State) -> str {
+    match s.mode {
+        .Some(m) => m.clone(),
+        .None => std.text.lower(s.from_env),
+    }
+}
+
+/// Tries to open the device once. False when the processor was asked for or there is none.
+priv fn ready(mut s: State, kind: u64) -> bool needs { Os, std.sys.Clock } {
+    if mode_of(s) == "cpu" { return false }
+    if s.slot is .Untried {
+        s.slot = try { Slot.Ready { gpu: GpuContext.open(kind)? } } catch {
+            e => Slot.Failed { reason: e.message() },
+        }
+    }
+    s.slot is .Ready { .. }
+}
+
+priv fn new_state(from_env: str) -> std.sync.Mutex<State> {
+    std.sync.Mutex.new<State>(State { mode: .None, from_env: from_env.clone(), slot: .Untried })
+}
+
+priv fn preference_of(state: std.sync.Mutex<State>) -> str {
+    state.with() { s => mode_of(s) }
+}
+
+priv fn shutdown(state: std.sync.Mutex<State>) needs { Os } {
+    state.with() { s =>
+        if std.mem.replace(mut s.slot, Slot.Untried) is .Ready { gpu } { gpu.close() }
+    }
+}
+
+/// The system's OpenCL device of `kind`, `DEVICE_GPU` for the program. `from_env` is the
+/// `SIGHT_DEVICE` variable, which the root reads (a worker cannot reach the environment).
+pub layer Gpu.OpenCl(kind: u64, from_env: str): Gpu needs { opencl.Sys, std.sys.Stdio, std.sys.Clock } {
+    let state: std.sync.Mutex<State> = new_state(from_env)
+    defer shutdown(state)
+
+    fn preference() -> str { preference_of(state) }
+
+    fn set_preference(mode: str) fails { sight.Error } {
+        let low = parse_preference(mode)?
+        state.with() { s => s.mode = .Some(low.clone()) }
+    }
+
+    fn device_name() -> Option<str> {
+        state.with() { s =>
+            if ready(mut s, kind) && s.slot is .Ready { gpu } { .Some(gpu.info.name.clone()) } else { .None }
+        }
+    }
+
+    fn probe_status() -> sight.json.Value {
+        state.with() { s =>
+            if mode_of(s) == "cpu" {
+                disabled_status()
+            } else {
+                let _ = ready(mut s, kind)
+                match s.slot {
+                    .Ready { gpu } => gpu.info.to_json(),
+                    .Failed { reason } => unavailable_status(reason),
+                    .Untried => unavailable_status("not probed"),
+                }
+            }
+        }
+    }
+
+    fn match_descriptors_128(a: [f32], b: [f32]) -> Option<DescriptorMatches> fails { sight.Error } {
+        state.with() { s =>
+            if ready(mut s, kind) && s.slot is .Ready { gpu } {
+                .Some(gpu.match_descriptors_128(a, b)?)
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn match_pairs_batch_128(descs: Vec<Vec<f32>>, pairs: [(u64, u64)]) -> Option<Vec<DescriptorMatches>> fails { sight.Error } {
+        state.with() { s =>
+            if ready(mut s, kind) && s.slot is .Ready { gpu } {
+                .Some(gpu.match_pairs_batch_128(descs, pairs)?)
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn solve_patchmatch_level(texels_all: [f32], jobs: [PmViewJob], do_planar_fill: bool) -> Option<Vec<PlaneCostMap>> fails { sight.Error } {
+        state.with() { s =>
+            if ready(mut s, kind) && s.slot is .Ready { gpu } {
+                .Some(gpu.solve_patchmatch_level(texels_all, jobs, do_planar_fill)?)
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn splat_render_and_optionally_step(mut cloud: SplatCloud, view: SplatView, target_rgb: Option<Vec<f32>>, step_idx: u64, lr: f32) -> Option<Vec<[f32; 4]>> fails { sight.Error } {
+        state.with() { s =>
+            if ready(mut s, kind) && s.slot is .Ready { gpu } {
+                .Some(gpu.splat_render_and_optionally_step(mut cloud, view, target_rgb, step_idx, lr)?)
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn benchmark_matcher(n: u64) -> Option<sight.json.Value> fails { sight.Error } {
+        state.with() { s =>
+            if ready(mut s, kind) && s.slot is .Ready { gpu } {
+                .Some(gpu.benchmark_matcher(n)?)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// No device: everything computes on the processor.
+pub layer Gpu.Cpu: Gpu {
+    fn preference() -> str { "cpu" }
+    fn set_preference(mode: str) fails { sight.Error } {
+        let _ = parse_preference(mode)?
+    }
+    fn device_name() -> Option<str> { .None }
+    fn probe_status() -> sight.json.Value { disabled_status() }
+    fn match_descriptors_128(_a: [f32], _b: [f32]) -> Option<DescriptorMatches> { .None }
+    fn match_pairs_batch_128(_descs: Vec<Vec<f32>>, _pairs: [(u64, u64)]) -> Option<Vec<DescriptorMatches>> { .None }
+    fn solve_patchmatch_level(_texels_all: [f32], _jobs: [PmViewJob], _do_planar_fill: bool) -> Option<Vec<PlaneCostMap>> { .None }
+    fn splat_render_and_optionally_step(mut cloud: SplatCloud, view: SplatView, target_rgb: Option<Vec<f32>>, step_idx: u64, lr: f32) -> Option<Vec<[f32; 4]>> { .None }
+    fn benchmark_matcher(_n: u64) -> Option<sight.json.Value> { .None }
+}

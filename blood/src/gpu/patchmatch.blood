@@ -1,0 +1,143 @@
+/// The PatchMatch multi-view stereo solver: parallel initialization, red-black checkerboard
+/// propagation and a planar-prior fill of low-texture pixels.
+namespace sight.gpu
+
+/// The three kernels of one level.
+@derive(Copy)
+priv struct PmKernels { init: Kernel, cb: Kernel, fill: Kernel }
+
+/// The sizes of one job as the kernels take them.
+@derive(Copy)
+priv struct PmSizes { sources: i32, ref_off: i32, rw: i32, rh: i32 }
+
+/// The arguments `pm_init` and `pm_checkerboard` share: images, sources, view and depth range.
+priv fn GpuContext.bind_view(
+    gpu: GpuContext, k: Kernel, job: PmViewJob, texels: GpuBuffer, sources: GpuBuffer, sizes: PmSizes,
+) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.set_arg_buf(k, 0, texels)?
+    gpu.set_arg_buf(k, 1, sources)?
+    gpu.set_arg_i32(k, 2, sizes.sources)?
+    gpu.set_arg_i32(k, 3, sizes.ref_off)?
+    gpu.set_arg_i32(k, 4, sizes.rw)?
+    gpu.set_arg_i32(k, 5, sizes.rh)?
+    gpu.set_arg_f32(k, 6, job.rfocal)?
+    gpu.set_arg_f32(k, 7, job.rcx)?
+    gpu.set_arg_f32(k, 8, job.rcy)?
+    gpu.set_arg_f32(k, 9, job.d_min)?
+    gpu.set_arg_f32(k, 10, job.d_max)?
+}
+
+priv fn GpuContext.solve_view(
+    gpu: GpuContext, ks: PmKernels, texels: GpuBuffer, job: PmViewJob, do_planar_fill: bool,
+) -> PlaneCostMap needs { Os } fails { sight.Error } {
+    let n_pix = job.rw * job.rh
+    if job.n_src == 0 || !(job.d_max > job.d_min) {
+        return PlaneCostMap { planes: Vec.filled(n_pix, [0.0, 0.0, 0.0, 1.0]), costs: Vec.filled(n_pix, 2.0) }
+    }
+    let b_src = gpu.alloc_copy_f32(job.src_params, MEM_READ_ONLY)?
+    defer gpu.release_buffer(b_src)
+    let init_p: Vec<[f32; 4]> = match job.init_planes {
+        .Some(s) => s.clone(),
+        .None => Vec.filled(n_pix, [0.0, 0.0, 0.0, 1.0]),
+    }
+    let init_c: Vec<f32> = Vec.filled(n_pix, 2.0)
+    let b_planes = gpu.alloc_copy_planes(init_p, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_planes)
+    let b_costs = gpu.alloc_copy_f32(init_c, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_costs)
+
+    let sizes = PmSizes {
+        sources: kernel_int(job.n_src)?,
+        ref_off: kernel_int(job.ref_off)?,
+        rw: kernel_int(job.rw)?,
+        rh: kernel_int(job.rh)?,
+    }
+    gpu.bind_view(ks.init, job, texels, b_src, sizes)?
+    gpu.set_arg_i32(ks.init, 11, job.init_steps)?
+    gpu.set_arg_i32(ks.init, 12, job.dil)?
+    gpu.set_arg_u32(ks.init, 13, job.seed)?
+    gpu.set_arg_buf(ks.init, 14, b_planes)?
+    gpu.set_arg_buf(ks.init, 15, b_costs)?
+    gpu.run_2d(ks.init, job.rw, job.rh)?
+
+    gpu.bind_view(ks.cb, job, texels, b_src, sizes)?
+    gpu.set_arg_i32(ks.cb, 13, job.dil)?
+    gpu.set_arg_u32(ks.cb, 14, job.seed)?
+    gpu.set_arg_buf(ks.cb, 15, b_planes)?
+    gpu.set_arg_buf(ks.cb, 16, b_costs)?
+    for it in 0..job.iters {
+        let parities: [i32; 2] = [0, 1]
+        for parity in parities {
+            gpu.set_arg_i32(ks.cb, 11, parity)?
+            gpu.set_arg_i32(ks.cb, 12, it)?
+            gpu.run_2d(ks.cb, job.rw, job.rh)?
+        }
+    }
+
+    let out_p: Vec<[f32; 4]> = Vec.filled(n_pix, [0.0, 0.0, 0.0, 0.0])
+    let out_c: Vec<f32> = Vec.filled(n_pix, 2.0)
+    if do_planar_fill {
+        let b_planes2 = gpu.alloc_empty(n_pix * 16, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_planes2)
+        let b_costs2 = gpu.alloc_empty(n_pix * 4, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_costs2)
+        let fill_rad: i32 = std.num.clamp(std.num.max(sizes.rw, sizes.rh) / 14, 16, 48)
+        gpu.set_arg_buf(ks.fill, 0, texels)?
+        gpu.set_arg_i32(ks.fill, 1, sizes.ref_off)?
+        gpu.set_arg_i32(ks.fill, 2, sizes.rw)?
+        gpu.set_arg_i32(ks.fill, 3, sizes.rh)?
+        gpu.set_arg_f32(ks.fill, 4, job.rfocal)?
+        gpu.set_arg_f32(ks.fill, 5, job.rcx)?
+        gpu.set_arg_f32(ks.fill, 6, job.rcy)?
+        gpu.set_arg_f32(ks.fill, 7, job.d_min)?
+        gpu.set_arg_f32(ks.fill, 8, job.d_max)?
+        gpu.set_arg_i32(ks.fill, 9, fill_rad)?
+        gpu.set_arg_buf(ks.fill, 10, b_planes)?
+        gpu.set_arg_buf(ks.fill, 11, b_costs)?
+        gpu.set_arg_buf(ks.fill, 12, b_planes2)?
+        gpu.set_arg_buf(ks.fill, 13, b_costs2)?
+        gpu.run_2d(ks.fill, job.rw, job.rh)?
+        gpu.read_planes(b_planes2, mut out_p)?
+        gpu.read_f32(b_costs2, mut out_c)?
+    } else {
+        gpu.read_planes(b_planes, mut out_p)?
+        gpu.read_f32(b_costs, mut out_c)?
+    }
+    PlaneCostMap { planes: out_p, costs: out_c }
+}
+
+/// Solves every view of one pyramid level over a single upload of `texels_all`.
+pub fn GpuContext.solve_patchmatch_level(
+    gpu: GpuContext, texels_all: [f32], jobs: [PmViewJob], do_planar_fill: bool,
+) -> Vec<PlaneCostMap> needs { Os } fails { sight.Error } {
+    for i in 0..jobs.len() { jobs[i].validate(texels_all.len())? }
+    let b_tex = gpu.alloc_copy_f32(texels_all, MEM_READ_ONLY)?
+    defer gpu.release_buffer(b_tex)
+    let k_init = gpu.create_kernel(c"pm_init")?
+    defer gpu.release_kernel(k_init)
+    let k_cb = gpu.create_kernel(c"pm_checkerboard")?
+    defer gpu.release_kernel(k_cb)
+    let k_fill = gpu.create_kernel(c"pm_planar_prior_fill")?
+    defer gpu.release_kernel(k_fill)
+    let ks = PmKernels { init: k_init, cb: k_cb, fill: k_fill }
+
+    let results: Vec<PlaneCostMap> = Vec.with_capacity(jobs.len())
+    for i in 0..jobs.len() {
+        results.push(gpu.solve_view(ks, b_tex, jobs[i], do_planar_fill)?)
+    }
+    results
+}
+
+/// The plane and cost of every pixel of one view; `job.src_params` holds up to eight sources.
+pub fn GpuContext.solve_patchmatch_view(
+    gpu: GpuContext, texels_all: [f32], move job: PmViewJob,
+) -> PlaneCostMap needs { Os } fails { sight.Error } {
+    if job.n_src > 8 || job.src_params.len() != job.n_src * 18 {
+        fail sight.Error.InvalidInput { text: "expected up to eight sources of 18 parameters each" }
+    }
+    let jobs: [PmViewJob; 1] = [move job]
+    let results = gpu.solve_patchmatch_level(texels_all, jobs, true)?
+    try { results.pop()? } catch {
+        std.NotFound { .. } => fail sight.Error.InvalidInput { text: "missing PatchMatch result" },
+    }
+}

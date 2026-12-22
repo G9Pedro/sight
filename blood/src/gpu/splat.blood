@@ -1,0 +1,291 @@
+/// 3D Gaussian splatting: the device projects the Gaussians, the host bins them into screen tiles
+/// by depth, the device renders them and, against a target image, takes one Adam step.
+namespace sight.gpu
+
+/// The pinhole camera and image of one render: the world-to-camera rotation by rows and the
+/// translation, the focal lengths and principal point in pixels.
+pub struct SplatView {
+    pub r_w2c: [f32; 9]
+    pub t_w2c: [f32; 3]
+    pub fx: f32
+    pub fy: f32
+    pub cx: f32
+    pub cy: f32
+    pub w: u64
+    pub h: u64
+}
+
+/// The Gaussians and the optimizer's moments. Positions, colors and color moments hold three
+/// values per Gaussian, the rest one. The moments are only read when stepping.
+pub struct SplatCloud {
+    pub pos_xyz: Vec<f32>
+    pub scales: Vec<f32>
+    pub opacities: Vec<f32>
+    pub colors: Vec<f32>
+    pub m_col: Vec<f32>
+    pub v_col: Vec<f32>
+    pub m_opa: Vec<f32>
+    pub v_opa: Vec<f32>
+    pub m_scl: Vec<f32>
+    pub v_scl: Vec<f32>
+}
+
+priv fn refuse(move text: str) -> sight.Error { .InvalidInput { text } }
+
+/// `base` to the power `n` by repeated squaring, the order of the products Rust's `powi` takes.
+priv fn powi(base: f32, n: i32) -> f32 {
+    let a = base
+    let b = n
+    let r: f32 = 1.0
+    loop {
+        if b & 1 != 0 { r *= a }
+        b = b / 2
+        if b == 0 { break }
+        a *= a
+    }
+    r
+}
+
+priv fn tile_of(v: f32, tiles: u64) -> u64 {
+    std.num.clamp(std.f32.floor(v / 16.0).to_i64(), 0, tiles.to_i64() - 1).to_u64()
+}
+
+/// The Gaussians of every 16x16 tile, front to back, as offsets into one list of indices.
+priv fn bin_tiles(pg: Vec<[f32; 4]>, tiles_x: u64, tiles_y: u64) -> (Vec<u32>, Vec<u32>) fails { sight.Error } {
+    let n_tiles = tiles_x * tiles_y
+    let _ = buffer_bytes(n_tiles, 24)?
+    let bins: Vec<Vec<(f32, u32)>> = Vec.with_capacity(n_tiles)
+    for _t in 0..n_tiles {
+        let bin: Vec<(f32, u32)> = []
+        bins.push(move bin)
+    }
+    for i in 0..pg.len() {
+        let g = pg[i]
+        if g[2] <= 0.0 || g[3] <= 0.0 || !g[0].is_finite() || !g[1].is_finite() || !g[2].is_finite()
+            || !g[3].is_finite()
+        {
+            continue
+        }
+        let rad = std.f32.sqrt(1.0 / g[3]) * 2.5
+        let tx0 = tile_of(g[0] - rad, tiles_x)
+        let tx1 = tile_of(g[0] + rad, tiles_x)
+        let ty0 = tile_of(g[1] - rad, tiles_y)
+        let ty1 = tile_of(g[1] + rad, tiles_y)
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                bins[ty * tiles_x + tx].push((g[2], i.to_u32()))
+            }
+        }
+    }
+    let tile_offsets: Vec<u32> = Vec.with_capacity(n_tiles + 1)
+    let sorted_ids: Vec<u32> = []
+    tile_offsets.push(0)
+    for t in 0..n_tiles {
+        // Depths are positive and finite, so the order is total.
+        bins[t].sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal })
+        // At most 640 depth layers a tile.
+        let kept = std.num.min(bins[t].len(), 640)
+        let end = sorted_ids.len() + kept
+        let _ = buffer_bytes(end, 4)?
+        if end > std.u32.MAX.to_u64() { fail refuse("tile index exceeds OpenCL uint") }
+        tile_offsets.push(end.to_u32())
+        for k in 0..kept { sorted_ids.push(bins[t][k].1) }
+    }
+    (sorted_ids, tile_offsets)
+}
+
+priv fn GpuContext.adam_group(
+    gpu: GpuContext, k: Kernel, params: GpuBuffer, grads: GpuBuffer, m: GpuBuffer, v: GpuBuffer,
+) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.set_arg_buf(k, 0, params)?
+    gpu.set_arg_buf(k, 1, grads)?
+    gpu.set_arg_buf(k, 2, m)?
+    gpu.set_arg_buf(k, 3, v)?
+}
+
+/// Renders `cloud` as seen by `view`: color and remaining transmittance of every pixel. With a
+/// `target` of three channels a pixel, also updates the colors, opacities, scales and moments by
+/// Adam step `step_idx` with learning rate `lr`.
+pub fn GpuContext.splat_render_and_optionally_step(
+    gpu: GpuContext, mut cloud: SplatCloud, view: SplatView, target_rgb: Option<Vec<f32>>,
+    step_idx: u64, lr: f32,
+) -> Vec<[f32; 4]> needs { Os } fails { sight.Error } {
+    let n = cloud.scales.len()
+    let w = view.w
+    let h = view.h
+    let limit = std.i32.MAX.to_u64()
+    if w == 0 || h == 0 || w > limit / 3 / h { fail refuse("invalid render dimensions") }
+    let pixel_channels = w * h * 3
+    if n == 0 || n > limit / 3 || cloud.pos_xyz.len() != 3 * n || cloud.colors.len() != 3 * n
+        || cloud.opacities.len() != n
+    {
+        fail refuse("invalid Gaussian attribute lengths")
+    }
+    let t_pow: i32 = 0
+    if target_rgb is .Some(target) {
+        if target.len() != pixel_channels || cloud.m_col.len() != 3 * n || cloud.v_col.len() != 3 * n
+            || cloud.m_opa.len() != n || cloud.v_opa.len() != n || cloud.m_scl.len() != n
+            || cloud.v_scl.len() != n
+        {
+            fail refuse("invalid target image or optimizer lengths")
+        }
+        let step = kernel_int(step_idx)?
+        if step == std.i32.MAX { fail refuse("optimizer step overflow") }
+        t_pow = step + 1
+    }
+    // 3*n and 3*w*h fit signed kernel indices above.
+    let geom_bytes = buffer_bytes(n, 16)?
+    let image_bytes = buffer_bytes(w * h, 16)?
+    let b_pos = gpu.alloc_copy_f32(cloud.pos_xyz, MEM_READ_ONLY)?
+    defer gpu.release_buffer(b_pos)
+    let b_scl = gpu.alloc_copy_f32(cloud.scales, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_scl)
+    let b_opa = gpu.alloc_copy_f32(cloud.opacities, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_opa)
+    let b_col = gpu.alloc_copy_f32(cloud.colors, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_col)
+    let b_pg = gpu.alloc_empty(geom_bytes, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_pg)
+    let b_pc = gpu.alloc_empty(geom_bytes, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_pc)
+
+    let n_i = kernel_int(n)?
+    let w_i = kernel_int(w)?
+    let h_i = kernel_int(h)?
+    let k_proj = gpu.create_kernel(c"gs_project")?
+    defer gpu.release_kernel(k_proj)
+    gpu.set_arg_buf(k_proj, 0, b_pos)?
+    gpu.set_arg_buf(k_proj, 1, b_scl)?
+    gpu.set_arg_buf(k_proj, 2, b_opa)?
+    gpu.set_arg_buf(k_proj, 3, b_col)?
+    gpu.set_arg_i32(k_proj, 4, n_i)?
+    for j in 0..9 { gpu.set_arg_f32(k_proj, 5 + j.to_u32(), view.r_w2c[j])? }
+    gpu.set_arg_f32(k_proj, 14, view.t_w2c[0])?
+    gpu.set_arg_f32(k_proj, 15, view.t_w2c[1])?
+    gpu.set_arg_f32(k_proj, 16, view.t_w2c[2])?
+    gpu.set_arg_f32(k_proj, 17, view.fx)?
+    gpu.set_arg_f32(k_proj, 18, view.fy)?
+    gpu.set_arg_f32(k_proj, 19, view.cx)?
+    gpu.set_arg_f32(k_proj, 20, view.cy)?
+    gpu.set_arg_i32(k_proj, 21, w_i)?
+    gpu.set_arg_i32(k_proj, 22, h_i)?
+    gpu.set_arg_buf(k_proj, 23, b_pg)?
+    gpu.set_arg_buf(k_proj, 24, b_pc)?
+    gpu.run_1d(k_proj, n)?
+
+    let pg: Vec<[f32; 4]> = Vec.filled(n, [0.0, 0.0, 0.0, 0.0])
+    gpu.read_planes(b_pg, mut pg)?
+
+    let tiles_x = (w + 15) / 16
+    let tiles_y = (h + 15) / 16
+    let (sorted_ids, tile_offsets) = bin_tiles(pg, tiles_x, tiles_y)?
+
+    let b_ids = gpu.alloc_copy_u32(sorted_ids, MEM_READ_ONLY)?
+    defer gpu.release_buffer(b_ids)
+    let b_off = gpu.alloc_copy_u32(tile_offsets, MEM_READ_ONLY)?
+    defer gpu.release_buffer(b_off)
+    let b_img = gpu.alloc_empty(image_bytes, MEM_READ_WRITE)?
+    defer gpu.release_buffer(b_img)
+
+    let k_ren = gpu.create_kernel(c"gs_render_tiles")?
+    defer gpu.release_kernel(k_ren)
+    let tx_i = kernel_int(tiles_x)?
+    gpu.set_arg_buf(k_ren, 0, b_pg)?
+    gpu.set_arg_buf(k_ren, 1, b_pc)?
+    gpu.set_arg_buf(k_ren, 2, b_ids)?
+    gpu.set_arg_buf(k_ren, 3, b_off)?
+    gpu.set_arg_i32(k_ren, 4, w_i)?
+    gpu.set_arg_i32(k_ren, 5, h_i)?
+    gpu.set_arg_i32(k_ren, 6, tx_i)?
+    gpu.set_arg_buf(k_ren, 7, b_img)?
+    gpu.run_2d(k_ren, w, h)?
+
+    let img_out: Vec<[f32; 4]> = Vec.filled(w * h, [0.0, 0.0, 0.0, 0.0])
+    gpu.read_planes(b_img, mut img_out)?
+
+    if target_rgb is .Some(tgt) {
+        let b_tgt = gpu.alloc_copy_f32(tgt, MEM_READ_ONLY)?
+        defer gpu.release_buffer(b_tgt)
+        let b_gcol = gpu.alloc_empty(n * 12, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_gcol)
+        let b_gopa = gpu.alloc_empty(n * 4, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_gopa)
+        let b_gscl = gpu.alloc_empty(n * 4, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_gscl)
+
+        let k_bw = gpu.create_kernel(c"gs_backward_gauss")?
+        defer gpu.release_kernel(k_bw)
+        gpu.set_arg_buf(k_bw, 0, b_pg)?
+        gpu.set_arg_buf(k_bw, 1, b_pc)?
+        gpu.set_arg_buf(k_bw, 2, b_img)?
+        gpu.set_arg_buf(k_bw, 3, b_tgt)?
+        gpu.set_arg_i32(k_bw, 4, n_i)?
+        gpu.set_arg_i32(k_bw, 5, w_i)?
+        gpu.set_arg_i32(k_bw, 6, h_i)?
+        gpu.set_arg_buf(k_bw, 7, b_gcol)?
+        gpu.set_arg_buf(k_bw, 8, b_gopa)?
+        gpu.set_arg_buf(k_bw, 9, b_gscl)?
+        gpu.run_1d(k_bw, n)?
+
+        let beta1: f32 = 0.9
+        let beta2: f32 = 0.999
+        let bc1 = 1.0 - powi(beta1, t_pow)
+        let bc2 = 1.0 - powi(beta2, t_pow)
+        let k_adam = gpu.create_kernel(c"gs_adam_step")?
+        defer gpu.release_kernel(k_adam)
+
+        // Colors (3*N).
+        let b_mc = gpu.alloc_copy_f32(cloud.m_col, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_mc)
+        let b_vc = gpu.alloc_copy_f32(cloud.v_col, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_vc)
+        let n3_i = kernel_int(n * 3)?
+        gpu.adam_group(k_adam, b_col, b_gcol, b_mc, b_vc)?
+        gpu.set_arg_i32(k_adam, 4, n3_i)?
+        gpu.set_arg_f32(k_adam, 5, lr * 1.4)?
+        gpu.set_arg_f32(k_adam, 6, beta1)?
+        gpu.set_arg_f32(k_adam, 7, beta2)?
+        gpu.set_arg_f32(k_adam, 8, bc1)?
+        gpu.set_arg_f32(k_adam, 9, bc2)?
+        gpu.set_arg_f32(k_adam, 10, -6.0)?
+        gpu.set_arg_f32(k_adam, 11, 6.0)?
+        gpu.run_1d(k_adam, n * 3)?
+
+        // Opacities (N).
+        let b_mo = gpu.alloc_copy_f32(cloud.m_opa, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_mo)
+        let b_vo = gpu.alloc_copy_f32(cloud.v_opa, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_vo)
+        gpu.adam_group(k_adam, b_opa, b_gopa, b_mo, b_vo)?
+        gpu.set_arg_i32(k_adam, 4, n_i)?
+        gpu.set_arg_f32(k_adam, 5, lr * 0.8)?
+        gpu.set_arg_f32(k_adam, 10, -4.5)?
+        gpu.set_arg_f32(k_adam, 11, 4.5)?
+        gpu.run_1d(k_adam, n)?
+
+        // Scales (N).
+        let b_ms = gpu.alloc_copy_f32(cloud.m_scl, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_ms)
+        let b_vs = gpu.alloc_copy_f32(cloud.v_scl, MEM_READ_WRITE)?
+        defer gpu.release_buffer(b_vs)
+        gpu.adam_group(k_adam, b_scl, b_gscl, b_ms, b_vs)?
+        gpu.set_arg_i32(k_adam, 4, n_i)?
+        gpu.set_arg_f32(k_adam, 5, lr * 0.25)?
+        gpu.set_arg_f32(k_adam, 10, -8.0)?
+        gpu.set_arg_f32(k_adam, 11, 1.5)?
+        gpu.run_1d(k_adam, n)?
+
+        gpu.finish()?
+
+        gpu.read_f32(b_col, mut cloud.colors)?
+        gpu.read_f32(b_opa, mut cloud.opacities)?
+        gpu.read_f32(b_scl, mut cloud.scales)?
+        gpu.read_f32(b_mc, mut cloud.m_col)?
+        gpu.read_f32(b_vc, mut cloud.v_col)?
+        gpu.read_f32(b_mo, mut cloud.m_opa)?
+        gpu.read_f32(b_vo, mut cloud.v_opa)?
+        gpu.read_f32(b_ms, mut cloud.m_scl)?
+        gpu.read_f32(b_vs, mut cloud.v_scl)?
+    }
+    img_out
+}

@@ -1,0 +1,546 @@
+/// GPU compute on any vendor through OpenCL, resolved at run time: a machine without OpenCL, or
+/// with `SIGHT_DEVICE=cpu`, computes on the processor instead.
+///
+/// A `GpuContext` is one opened device with its compiled kernels, and is closed by `close`. The
+/// rest of Sight reaches it through the `Gpu` service in `gpu/service.blood`, which opens one
+/// context when it is first wanted.
+namespace sight.gpu
+
+/// `clGetDeviceIDs` kind of the devices Sight uses.
+pub const DEVICE_GPU: u64 = 4
+/// Every kind of device, processors included: for running the kernels where there is no GPU.
+pub const DEVICE_ALL: u64 = 0xFFFFFFFF
+
+priv const DEVICE_NOT_FOUND: i32 = -1
+priv const PLATFORM_NOT_FOUND: i32 = -1001
+priv const MAX_PLATFORMS: u32 = 256
+priv const MAX_DEVICES: u32 = 1024
+priv const MAX_DIMENSIONS: u64 = 32
+
+priv const DEVICE_NAME: u32 = 0x102B
+priv const DEVICE_VENDOR: u32 = 0x102C
+priv const DRIVER_VERSION: u32 = 0x102D
+priv const DEVICE_VERSION: u32 = 0x102F
+priv const MAX_COMPUTE_UNITS: u32 = 0x1002
+priv const MAX_CLOCK_FREQUENCY: u32 = 0x100C
+priv const GLOBAL_MEM_SIZE: u32 = 0x101F
+priv const MAX_WORK_ITEM_DIMENSIONS: u32 = 0x1003
+priv const MAX_WORK_ITEM_SIZES: u32 = 0x1005
+priv const MAX_WORK_GROUP_SIZE: u32 = 0x1004
+priv const PROGRAM_BUILD_LOG: u32 = 0x1183
+
+/// Buffer flags of `alloc_copy_*` and `alloc_empty`.
+pub const MEM_READ_WRITE: u64 = 1
+pub const MEM_WRITE_ONLY: u64 = 2
+pub const MEM_READ_ONLY: u64 = 4
+priv const MEM_COPY_HOST_PTR: u64 = 32
+
+/// What the operating system provides to a context.
+pub bundle sight.gpu.Os = { opencl.Sys, std.sys.Stdio }
+
+/// The opened device.
+pub struct GpuInfo {
+    pub name: str
+    pub vendor: str
+    pub driver: str
+    pub opencl_version: str
+    pub compute_units: u32
+    pub max_clock_mhz: u32
+    pub vram_mb: u64
+    pub max_work_group: u64
+    pub compile_ms: f64
+}
+
+pub fn GpuInfo.to_json(info: GpuInfo) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("available", true)
+    m.put("backend", "opencl-native-ffi")
+    m.put("name", info.name.clone())
+    m.put("vendor", info.vendor.clone())
+    m.put("driver", info.driver.clone())
+    m.put("openclVersion", info.opencl_version.clone())
+    m.put("computeUnits", info.compute_units)
+    m.put("maxClockMhz", info.max_clock_mhz)
+    m.put("vramMb", info.vram_mb)
+    m.put("maxWorkGroup", info.max_work_group)
+    m.put("kernelCompileMs", std.f64.round(info.compile_ms * 100.0) / 100.0)
+    .Object(move m)
+}
+
+/// An OpenCL library, context, in-order queue and built program.
+pub struct GpuContext {
+    priv api: opencl.Api
+    priv library: u64
+    priv context: u64
+    priv queue: u64
+    priv program: u64
+    pub info: GpuInfo
+    priv item_limits: [u64; 2]
+}
+
+/// A device buffer and the size it was asked for.
+@derive(Copy)
+pub struct GpuBuffer {
+    priv handle: u64
+    priv bytes: u64
+    priv owner: u64
+}
+
+/// A kernel of one context. Each dispatch owns its kernels.
+@derive(Copy)
+pub struct Kernel { priv handle: u64 }
+
+priv fn backend(move text: str) -> sight.Error { .Backend { text } }
+
+pub fn check(rc: i32, operation: str) -> () fails { sight.Error } {
+    if rc != 0 { fail backend("$operation failed ($rc)") }
+}
+
+/// Releasing cannot fail the caller, so a refusal is only reported.
+priv fn release(entry: u64, handle: u64, what: str) needs { Os } {
+    let rc = opencl.release(entry, handle)
+    if rc != 0 { std.sys.Stdio.eprintln("OpenCL: failed to release $what ($rc)") }
+}
+
+/// A new handle from `name`, which must be neither null nor accompanied by an error. A handle
+/// that came with an error is released.
+priv fn created(raw: u64, rc: i32, entry: u64, name: str) -> u64 needs { Os } fails { sight.Error } {
+    if raw == 0 { fail backend("$name returned null ($rc)") }
+    if rc != 0 {
+        release(entry, raw, name)
+        check(rc, name)?
+    }
+    raw
+}
+
+/// The count an enumeration reported, or none to list when there is nothing.
+priv fn enumerated(rc: i32, what: str, count: u32, cap: u32) -> u32 fails { sight.Error } {
+    if rc == PLATFORM_NOT_FOUND { fail backend("no OpenCL platforms found (-1001)") }
+    if rc == DEVICE_NOT_FOUND && what == "clGetDeviceIDs" { return 0 }
+    check(rc, what)?
+    if count > cap { fail backend("invalid $what count $count") }
+    count
+}
+
+priv fn handles(rc: i32, what: str, move ids: Vec<u64>, count: u32, actual: u32) -> Vec<u64> fails { sight.Error } {
+    check(rc, what)?
+    if actual != count || ids.contains(0) { fail backend("invalid $what handles or count") }
+    ids
+}
+
+priv fn platform_ids(api: opencl.Api) -> Vec<u64> needs { opencl.Sys } fails { sight.Error } {
+    let count: u32 = 0
+    let rc = opencl.platform_count(api, mut count)
+    let n = enumerated(rc, "clGetPlatformIDs", count, MAX_PLATFORMS)?
+    if n == 0 { return [] }
+    let ids: Vec<u64> = Vec.filled(n.to_u64(), 0)
+    let actual: u32 = 0
+    let again = opencl.platforms(api, mut ids, mut actual)
+    handles(again, "clGetPlatformIDs", move ids, n, actual)?
+}
+
+priv fn device_ids(api: opencl.Api, platform: u64, kind: u64) -> Vec<u64> needs { opencl.Sys } fails { sight.Error } {
+    let count: u32 = 0
+    let rc = opencl.device_count(api, platform, kind, mut count)
+    let n = enumerated(rc, "clGetDeviceIDs", count, MAX_DEVICES)?
+    if n == 0 { return [] }
+    let ids: Vec<u64> = Vec.filled(n.to_u64(), 0)
+    let actual: u32 = 0
+    let again = opencl.devices(api, platform, kind, mut ids, mut actual)
+    handles(again, "clGetDeviceIDs", move ids, n, actual)?
+}
+
+priv fn hex(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    let shift: u32 = 28
+    let seen = false
+    loop {
+        let d = ((n >> shift) & 15).to_u64()
+        if d != 0 || seen || shift == 0 {
+            seen = true
+            out.push(digits[d..d + 1])
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    "0x$out"
+}
+
+priv fn info_size(rc: i32, actual: u64, want: u64, param: u32) -> () fails { sight.Error } {
+    check(rc, "clGetDeviceInfo")?
+    if actual != want { fail backend("invalid clGetDeviceInfo size $actual for ${hex(param)}") }
+}
+
+priv fn word32(api: opencl.Api, dev: u64, param: u32) -> u32 needs { opencl.Sys } fails { sight.Error } {
+    let out: Vec<u32> = [0]
+    let actual: u64 = 0
+    let rc = opencl.device_u32(api, dev, param, mut out, mut actual)
+    info_size(rc, actual, 4, param)?
+    out[0]
+}
+
+priv fn words64(api: opencl.Api, dev: u64, param: u32, n: u64) -> Vec<u64> needs { opencl.Sys } fails { sight.Error } {
+    let out: Vec<u64> = Vec.filled(n, 0)
+    let actual: u64 = 0
+    let rc = opencl.device_u64(api, dev, param, mut out, mut actual)
+    info_size(rc, actual, n * 8, param)?
+    out
+}
+
+/// A NUL-terminated string of `actual` bytes, without its surrounding space.
+priv fn info_text(buf: Vec<u8>, actual: u64, what: str) -> str fails { sight.Error } {
+    if actual > buf.len() { fail backend("oversized $what result $actual") }
+    let terminated = actual > 0 && buf[actual - 1] == 0
+    if terminated {
+        for i in 0..actual - 1 {
+            if buf[i] == 0 { terminated = false }
+        }
+    }
+    if !terminated { fail backend("invalid $what string") }
+    let text = std.text.from_utf8_lossy(buf[0..actual - 1])
+    text.trim().clone()
+}
+
+priv fn string_size(rc: i32, what: str, size: u64, limit: u64) -> u64 fails { sight.Error } {
+    check(rc, what)?
+    if size < 1 || size > limit { fail backend("invalid $what string size $size") }
+    size
+}
+
+priv fn device_text(api: opencl.Api, dev: u64, param: u32) -> str needs { opencl.Sys } fails { sight.Error } {
+    let size: u64 = 0
+    let rc = opencl.device_size(api, dev, param, mut size)
+    let n = string_size(rc, "clGetDeviceInfo", size, 64 * 1024)?
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    let actual: u64 = 0
+    let again = opencl.device_bytes(api, dev, param, mut buf, mut actual)
+    check(again, "clGetDeviceInfo")?
+    info_text(buf, actual, "clGetDeviceInfo")?
+}
+
+priv fn build_log(api: opencl.Api, program: u64, dev: u64) -> str needs { opencl.Sys } fails { sight.Error } {
+    let size: u64 = 0
+    let rc = opencl.build_size(api, program, dev, PROGRAM_BUILD_LOG, mut size)
+    let n = string_size(rc, "clGetProgramBuildInfo", size, 1024 * 1024)?
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    let actual: u64 = 0
+    let again = opencl.build_bytes(api, program, dev, PROGRAM_BUILD_LOG, mut buf, mut actual)
+    check(again, "clGetProgramBuildInfo")?
+    info_text(buf, actual, "clGetProgramBuildInfo")?
+}
+
+/// The runtime libraries of this system, in the order they are tried.
+pub fn candidates() -> u64 {
+    if std.os.target() is .Windows || std.os.target() is .MacOs { 1 } else { 2 }
+}
+
+priv fn open_candidate(i: u64) -> u64 needs { opencl.Sys } {
+    if std.os.target() is .Windows { return opencl.open(c"OpenCL.dll") }
+    if std.os.target() is .MacOs { return opencl.open(c"/System/Library/Frameworks/OpenCL.framework/OpenCL") }
+    if i == 0 { opencl.open(c"libOpenCL.so.1") } else { opencl.open(c"libOpenCL.so") }
+}
+
+priv fn close_library(library: u64) needs { Os } {
+    if library != 0 && !opencl.close(library) {
+        std.sys.Stdio.eprintln("OpenCL: failed to release OpenCL library (-1)")
+    }
+}
+
+/// The entry points of an open library, all of them or none. The library is closed on failure.
+pub fn bind(library: u64) -> opencl.Api needs { Os } fails { sight.Error } {
+    let entries = opencl.resolve(library)
+    for i in 0..opencl.SYMBOLS {
+        if entries[i] == 0 {
+            close_library(library)
+            fail backend("OpenCL symbol missing: ${opencl.symbol_name(i)}")
+        }
+    }
+    opencl.Api.of(entries)
+}
+
+/// The system's OpenCL, open and bound, with its library handle.
+priv fn load() -> (opencl.Api, u64) needs { Os } fails { sight.Error } {
+    for i in 0..candidates() {
+        let library = open_candidate(i)
+        if library != 0 {
+            let api = bind(library)?
+            return (api, library)
+        }
+    }
+    fail backend("OpenCL runtime library not found")
+}
+
+/// The device of `kind` with the most compute units times memory: id, units, memory in MiB.
+priv fn best_device(api: opencl.Api, kind: u64) -> (u64, u32, u64) needs { opencl.Sys } fails { sight.Error } {
+    let platforms = platform_ids(api)?
+    if platforms.is_empty() { fail backend("no OpenCL platforms found") }
+    let device: u64 = 0
+    let units: u32 = 0
+    let vram: u64 = 0
+    let score: u64 = 0
+    for platform in platforms {
+        for dev in device_ids(api, platform, kind)? {
+            let u = word32(api, dev, MAX_COMPUTE_UNITS)?
+            let memory = words64(api, dev, GLOBAL_MEM_SIZE, 1)?
+            let v = memory[0] / (1024 * 1024)
+            let s = std.num.max(u.to_u64(), 1).saturating_mul(std.num.max(v, 1))
+            if device == 0 || s > score {
+                device = dev
+                units = u
+                vram = v
+                score = s
+            }
+        }
+    }
+    if device == 0 { fail backend("no OpenCL GPU device found") }
+    (device, units, vram)
+}
+
+/// A context on the best device of `kind`, over entry points that a library or a test provides.
+/// `library` is closed with the context, and here if the context cannot be made; zero for none.
+pub fn GpuContext.with_api(api: opencl.Api, library: u64, kind: u64) -> GpuContext needs { Os, std.sys.Clock } fails { sight.Error } {
+    errdefer close_library(library)
+    let t0 = std.sys.Clock.now()
+    let (dev, compute_units, vram_mb) = best_device(api, kind)?
+    let dims = word32(api, dev, MAX_WORK_ITEM_DIMENSIONS)?.to_u64()
+    if dims < 2 || dims > MAX_DIMENSIONS { fail backend("invalid OpenCL work item dimension count") }
+    let limits = words64(api, dev, MAX_WORK_ITEM_SIZES, dims)?
+    let groups = words64(api, dev, MAX_WORK_GROUP_SIZE, 1)?
+    let max_work_group = groups[0]
+    if max_work_group == 0 || limits.contains(0) { fail backend("invalid OpenCL work group limits") }
+    let name = device_text(api, dev, DEVICE_NAME)?
+    let vendor = device_text(api, dev, DEVICE_VENDOR)?
+    let driver = device_text(api, dev, DRIVER_VERSION)?
+    let opencl_version = device_text(api, dev, DEVICE_VERSION)?
+    let max_clock_mhz = word32(api, dev, MAX_CLOCK_FREQUENCY)?
+
+    let err: i32 = 0
+    let raw_context = opencl.create_context(api, dev, mut err)
+    let context = created(raw_context, err, api.release_context, "clCreateContext")?
+    errdefer release(api.release_context, context, "clCreateContext")
+    let raw_queue = opencl.create_queue(api, context, dev, mut err)
+    let queue = created(raw_queue, err, api.release_queue, "clCreateCommandQueue")?
+    errdefer release(api.release_queue, queue, "clCreateCommandQueue")
+    let source = kernel_source()
+    let raw_program = provide { std.mem.Arena } {
+        let text = try { std.ffi.CStr.from_str(source)? } catch {
+            std.Malformed { .. } => fail backend("kernel source holds a NUL byte"),
+        }
+        opencl.create_program(api, context, text, source.len(), mut err)
+    }
+    let program = created(raw_program, err, api.release_program, "clCreateProgramWithSource")?
+    errdefer release(api.release_program, program, "clCreateProgramWithSource")
+    let rc = opencl.build_program(api, program, dev, c"-cl-fast-relaxed-math -cl-mad-enable")
+    if rc != 0 {
+        let log = try { build_log(api, program, dev)? } catch {
+            sight.Error.Backend { text } => "log unavailable: $text",
+            e => "log unavailable: ${e.message()}",
+        }
+        fail backend("OpenCL kernel build failed ($rc): $log")
+    }
+    let compile_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    GpuContext {
+        api,
+        library,
+        context,
+        queue,
+        program,
+        info: GpuInfo {
+            name, vendor, driver, opencl_version, compute_units, max_clock_mhz, vram_mb, max_work_group, compile_ms,
+        },
+        item_limits: [limits[0], limits[1]],
+    }
+}
+
+/// A context on the system's best device of `kind`.
+pub fn GpuContext.open(kind: u64) -> GpuContext needs { Os, std.sys.Clock } fails { sight.Error } {
+    let (api, library) = load()?
+    GpuContext.with_api(api, library, kind)?
+}
+
+/// Releases the program, queue, context and library, in that order.
+pub fn GpuContext.close(move gpu: GpuContext) needs { Os } {
+    release(gpu.api.release_program, gpu.program, "clCreateProgramWithSource")
+    release(gpu.api.release_queue, gpu.queue, "clCreateCommandQueue")
+    release(gpu.api.release_context, gpu.context, "clCreateContext")
+    close_library(gpu.library)
+}
+
+priv fn GpuContext.buffer(gpu: GpuContext, raw: u64, rc: i32, bytes: u64) -> GpuBuffer needs { Os } fails { sight.Error } {
+    let handle = created(raw, rc, gpu.api.release_mem, "clCreateBuffer")?
+    GpuBuffer { handle, bytes, owner: gpu.context }
+}
+
+/// Flags for a buffer of `bytes`: none or one access mode, never a borrowed host pointer.
+priv fn buffer_request(flags: u64, bytes: u64) -> () fails { sight.Error } {
+    if !(flags == 0 || flags == MEM_READ_WRITE || flags == MEM_WRITE_ONLY || flags == MEM_READ_ONLY)
+        || bytes > std.i64.MAX.to_u64()
+    {
+        fail backend("invalid OpenCL buffer flags or size")
+    }
+}
+
+/// A buffer of `bytes` with undefined contents. An empty request still allocates four bytes.
+pub fn GpuContext.alloc_empty(gpu: GpuContext, bytes: u64, flags: u64) -> GpuBuffer needs { Os } fails { sight.Error } {
+    buffer_request(flags, bytes)?
+    let err: i32 = 0
+    let size = if bytes == 0 { 4 } else { bytes }
+    let raw = opencl.create_buffer_empty(gpu.api, gpu.context, flags, size, mut err)
+    gpu.buffer(raw, err, bytes)?
+}
+
+/// A buffer holding a copy of `data`.
+pub fn GpuContext.alloc_copy_f32(gpu: GpuContext, data: [f32], flags: u64) -> GpuBuffer needs { Os } fails { sight.Error } {
+    if data.len() == 0 { return gpu.alloc_empty(0, flags)? }
+    buffer_request(flags, data.len() * 4)?
+    let err: i32 = 0
+    let raw = opencl.create_buffer_f32(gpu.api, gpu.context, flags | MEM_COPY_HOST_PTR, data, mut err)
+    gpu.buffer(raw, err, data.len() * 4)?
+}
+
+pub fn GpuContext.alloc_copy_u32(gpu: GpuContext, data: [u32], flags: u64) -> GpuBuffer needs { Os } fails { sight.Error } {
+    if data.len() == 0 { return gpu.alloc_empty(0, flags)? }
+    buffer_request(flags, data.len() * 4)?
+    let err: i32 = 0
+    let raw = opencl.create_buffer_u32(gpu.api, gpu.context, flags | MEM_COPY_HOST_PTR, data, mut err)
+    gpu.buffer(raw, err, data.len() * 4)?
+}
+
+pub fn GpuContext.alloc_copy_u8(gpu: GpuContext, data: [u8], flags: u64) -> GpuBuffer needs { Os } fails { sight.Error } {
+    if data.len() == 0 { return gpu.alloc_empty(0, flags)? }
+    buffer_request(flags, data.len())?
+    let err: i32 = 0
+    let raw = opencl.create_buffer_u8(gpu.api, gpu.context, flags | MEM_COPY_HOST_PTR, data, mut err)
+    gpu.buffer(raw, err, data.len())?
+}
+
+pub fn GpuContext.alloc_copy_planes(gpu: GpuContext, data: [[f32; 4]], flags: u64) -> GpuBuffer needs { Os } fails { sight.Error } {
+    if data.len() == 0 { return gpu.alloc_empty(0, flags)? }
+    buffer_request(flags, data.len() * 16)?
+    let err: i32 = 0
+    let raw = opencl.create_buffer_plane(gpu.api, gpu.context, flags | MEM_COPY_HOST_PTR, data, mut err)
+    gpu.buffer(raw, err, data.len() * 16)?
+}
+
+pub fn GpuContext.release_buffer(gpu: GpuContext, buf: GpuBuffer) needs { Os } {
+    release(gpu.api.release_mem, buf.handle, "clCreateBuffer")
+}
+
+/// A buffer may only be used with its own context and within its size.
+priv fn GpuContext.validate(gpu: GpuContext, buf: GpuBuffer, bytes: u64) -> () fails { sight.Error } {
+    if buf.owner != gpu.context || bytes > buf.bytes { fail backend("foreign or undersized OpenCL buffer") }
+}
+
+/// Copies `data` to the start of the buffer, returning when it has.
+pub fn GpuContext.write_f32(gpu: GpuContext, buf: GpuBuffer, data: [f32]) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.validate(buf, data.len() * 4)?
+    if data.len() == 0 { return }
+    check(opencl.write_f32(gpu.api, gpu.queue, buf.handle, data), "clEnqueueWriteBuffer")?
+}
+
+pub fn GpuContext.write_u32(gpu: GpuContext, buf: GpuBuffer, data: [u32]) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.validate(buf, data.len() * 4)?
+    if data.len() == 0 { return }
+    check(opencl.write_u32(gpu.api, gpu.queue, buf.handle, data), "clEnqueueWriteBuffer")?
+}
+
+/// Fills `out` from the start of the buffer, returning when the device has stopped writing.
+pub fn GpuContext.read_f32(gpu: GpuContext, buf: GpuBuffer, mut out: [f32]) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.validate(buf, out.len() * 4)?
+    if out.len() == 0 { return }
+    check(opencl.read_f32(gpu.api, gpu.queue, buf.handle, mut out), "clEnqueueReadBuffer")?
+}
+
+pub fn GpuContext.read_u32(gpu: GpuContext, buf: GpuBuffer, mut out: [u32]) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.validate(buf, out.len() * 4)?
+    if out.len() == 0 { return }
+    check(opencl.read_u32(gpu.api, gpu.queue, buf.handle, mut out), "clEnqueueReadBuffer")?
+}
+
+pub fn GpuContext.read_u8(gpu: GpuContext, buf: GpuBuffer, mut out: [u8]) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.validate(buf, out.len())?
+    if out.len() == 0 { return }
+    check(opencl.read_u8(gpu.api, gpu.queue, buf.handle, mut out), "clEnqueueReadBuffer")?
+}
+
+pub fn GpuContext.read_planes(gpu: GpuContext, buf: GpuBuffer, mut out: [[f32; 4]]) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.validate(buf, out.len() * 16)?
+    if out.len() == 0 { return }
+    check(opencl.read_plane(gpu.api, gpu.queue, buf.handle, mut out), "clEnqueueReadBuffer")?
+}
+
+pub fn GpuContext.create_kernel(gpu: GpuContext, name: std.ffi.CStr) -> Kernel needs { Os } fails { sight.Error } {
+    let err: i32 = 0
+    let raw = opencl.create_kernel(gpu.api, gpu.program, name, mut err)
+    Kernel { handle: created(raw, err, gpu.api.release_kernel, "clCreateKernel")? }
+}
+
+pub fn GpuContext.release_kernel(gpu: GpuContext, k: Kernel) needs { Os } {
+    release(gpu.api.release_kernel, k.handle, "clCreateKernel")
+}
+
+/// Binds a buffer to argument `index`. The buffer must outlive the dispatch.
+pub fn GpuContext.set_arg_buf(gpu: GpuContext, k: Kernel, index: u32, buf: GpuBuffer) -> () needs { opencl.Sys } fails { sight.Error } {
+    gpu.validate(buf, 0)?
+    let rc = opencl.set_arg_mem(gpu.api, k.handle, index, buf.handle)
+    if rc != 0 { fail backend("clSetKernelArg(buf $index) failed ($rc)") }
+}
+
+priv fn arg_status(rc: i32, index: u32) -> () fails { sight.Error } {
+    if rc != 0 { fail backend("clSetKernelArg(val $index) failed ($rc)") }
+}
+
+pub fn GpuContext.set_arg_i32(gpu: GpuContext, k: Kernel, index: u32, value: i32) -> () needs { opencl.Sys } fails { sight.Error } {
+    arg_status(opencl.set_arg_i32(gpu.api, k.handle, index, value), index)?
+}
+
+pub fn GpuContext.set_arg_u32(gpu: GpuContext, k: Kernel, index: u32, value: u32) -> () needs { opencl.Sys } fails { sight.Error } {
+    arg_status(opencl.set_arg_u32(gpu.api, k.handle, index, value), index)?
+}
+
+pub fn GpuContext.set_arg_f32(gpu: GpuContext, k: Kernel, index: u32, value: f32) -> () needs { opencl.Sys } fails { sight.Error } {
+    arg_status(opencl.set_arg_f32(gpu.api, k.handle, index, value), index)?
+}
+
+/// `global` rounded up to a multiple of `local`, within the signed index the kernels use.
+priv fn padded(global: u64, local: u64) -> u64 fails { sight.Error } {
+    if global == 0 || local == 0 { fail backend("empty OpenCL range or work group") }
+    let groups = global / local + if global % local != 0 { 1 } else { 0 }
+    if groups > std.i32.MAX.to_u64() / local { fail backend("OpenCL range exceeds kernel index width") }
+    groups * local
+}
+
+pub fn GpuContext.run_1d(gpu: GpuContext, k: Kernel, global: u64) -> () needs { opencl.Sys } fails { sight.Error } {
+    let local = std.num.min(std.num.min(128, gpu.info.max_work_group), gpu.item_limits[0])
+    let g: [u64; 1] = [padded(global, local)?]
+    let l: [u64; 1] = [local]
+    check(opencl.enqueue(gpu.api, gpu.queue, k.handle, g, l), "clEnqueueNDRangeKernel")?
+}
+
+pub fn GpuContext.run_2d(gpu: GpuContext, k: Kernel, gx: u64, gy: u64) -> () needs { opencl.Sys } fails { sight.Error } {
+    let limit = gpu.info.max_work_group
+    let x = std.num.min(std.num.min(16, gpu.item_limits[0]), limit)
+    let y = std.num.min(std.num.min(16, gpu.item_limits[1]), limit / std.num.max(x, 1))
+    let px = padded(gx, x)?
+    let py = padded(gy, y)?
+    let g: [u64; 2] = [px, py]
+    let l: [u64; 2] = [x, y]
+    check(opencl.enqueue(gpu.api, gpu.queue, k.handle, g, l), "clEnqueueNDRangeKernel")?
+}
+
+pub fn GpuContext.finish(gpu: GpuContext) -> () needs { opencl.Sys } fails { sight.Error } {
+    check(opencl.finish(gpu.api, gpu.queue), "clFinish")?
+}
+
+/// `value` as an OpenCL `int`.
+pub fn kernel_int(value: u64) -> i32 fails { sight.Error } {
+    if value > std.i32.MAX.to_u64() { fail backend("value exceeds OpenCL int range") }
+    value.to_i32()
+}
+
+/// The size of `count` items of `size` bytes, within an addressable buffer.
+pub fn buffer_bytes(count: u64, size: u64) -> u64 fails { sight.Error } {
+    if count > std.i64.MAX.to_u64() / size { fail backend("buffer exceeds addressable range") }
+    count * size
+}
