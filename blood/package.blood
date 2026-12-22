@@ -3,4 +3,5 @@ Package {
     version: "0.1.3"
     entry: "sight.main"
     deps: [Dep { name: "opencl", source: .Path { path: "pkg/opencl" }, allow_ffi: true }]
+    ffi: Ffi {}
 }
