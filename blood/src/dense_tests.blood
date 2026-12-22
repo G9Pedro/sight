@@ -1,0 +1,321 @@
+/// The ports of the unit tests in `src/dense/`, and parity against what `oracle/dense.rs` prints.
+namespace sight.dense
+
+priv const BALL_CENTER: [f64; 3] = [0.0, 0.0, 2.7]
+priv const BALL_RADIUS: f64 = 0.83
+
+priv fn tri(t: f64) -> f64 {
+    let t = t * 0.159
+    (t - t.floor() - 0.5).abs() * 4.0 - 1.0
+}
+
+priv fn byte(v: f64) -> u8 { std.f64.min(std.f64.max(v, 0.0), 255.0).to_u8() }
+
+priv fn paint(p: [f64; 3]) -> [u8; 3] {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let v = 125.0
+        + 24.0 * tri(51.0 * x + 12.0 * y + 48.0 * z)
+        + 30.0 * tri(17.0 * x - 34.0 * y + 32.0 * z)
+        + 23.0 * tri(38.0 * x - 56.0 * y + 28.0 * z)
+        + 22.0 * tri(19.0 * x + 11.0 * y - 13.0 * z)
+        + 14.0 * tri(124.0 * (x * x + 0.6 * y * y + 0.1 * z * z))
+    let g = v + 20.0 * tri(27.0 * x + 43.0 * y - 35.0 * z)
+    let b = v - 15.0 * tri(37.0 * x + 13.0 * y + 49.0 * z)
+    [byte(v), byte(g), byte(b)]
+}
+
+priv fn look(i: u64, center: [f64; 3], w: u64, h: u64) -> sight.auto_types.CameraPose {
+    let forward = sight.geom.unit(sight.geom.sub(BALL_CENTER, center))
+    let right = sight.geom.unit(sight.geom.cross([0.0, 1.0, 0.0], forward))
+    let down = sight.geom.cross(forward, right)
+    let r: [f64; 9] = [
+        right[0], right[1], right[2], down[0], down[1], down[2], forward[0], forward[1], forward[2],
+    ]
+    let m = sight.geom.mv3(r, center)
+    sight.auto_types.CameraPose {
+        frame_idx: i,
+        id: "$i",
+        r_w2c: r,
+        t_w2c: [-m[0], -m[1], -m[2]],
+        focal: 520.0 * ((w - 1).to_f64() / 479.0),
+        cx: (w - 1).to_f64() * 0.5,
+        cy: (h - 1).to_f64() * 0.5,
+        registered: true,
+    }
+}
+
+priv struct Scene { packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel }
+
+/// Seven views of a slanted plane (with sparse tracks) or of a masked ball (without).
+priv fn draw(sphere: bool, w: u64, h: u64) -> Scene needs { std.sys.Fs } {
+    let rig: [[f64; 2]; 7] = [
+        [-0.63, 0.09], [-0.41, -0.10], [-0.19, 0.07], [0.02, -0.13], [0.22, 0.11], [0.45, -0.08],
+        [0.66, 0.06],
+    ]
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+    let poses: Vec<sight.auto_types.CameraPose> = []
+    for i in 0..7u64 {
+        let center: [f64; 3] = [rig[i][0], rig[i][1], 0.0]
+        let camera = look(i, center, w, h)
+        let inverse = sight.geom.tr3(camera.r_w2c)
+        let image = sight.image.Img.new(w, h, [12, 54, 120])
+        let foreground: Vec<u8> = Vec.filled(w * h, 0u8)
+        for y in 0..h {
+            for x in 0..w {
+                let ray = sight.geom.mv3(inverse, [
+                    (x.to_f64() - camera.cx) / camera.focal, (y.to_f64() - camera.cy) / camera.focal, 1.0,
+                ])
+                let depth: f64 = 0.0
+                if sphere {
+                    let offset = sight.geom.sub(center, BALL_CENTER)
+                    let b = sight.geom.dot(offset, ray)
+                    let a = sight.geom.dot(ray, ray)
+                    let d = b * b - a * (sight.geom.dot(offset, offset) - BALL_RADIUS * BALL_RADIUS)
+                    if d <= 0.0 { continue }
+                    depth = (-b - d.sqrt()) / a
+                } else {
+                    depth = (2.7 + 0.23 * center[0] - 0.13 * center[1] - center[2])
+                        / (ray[2] - 0.23 * ray[0] + 0.13 * ray[1])
+                }
+                if depth > 0.0 {
+                    let p: [f64; 3] = [
+                        center[0] + depth * ray[0], center[1] + depth * ray[1], center[2] + depth * ray[2],
+                    ]
+                    image.set(x.to_i64(), y.to_i64(), paint(p))
+                    foreground[y * w + x] = 1
+                }
+            }
+        }
+        let path = "scratch/dense/$w-$i-$sphere.png"
+        try { sight.image.save_png(image, path)? } catch { _ => assert(false) }
+        frames.push(sight.auto_types.FrameEntry { id: "$i", path, width: w.to_u32(), height: h.to_u32() })
+        masks.push(if sphere {
+            .Some(sight.auto_types.MaskImage { width: w.to_u32(), height: h.to_u32(), foreground: move foreground })
+        } else {
+            .None
+        })
+        poses.push(camera)
+    }
+    let tracks: Vec<sight.auto_types.Track3D> = []
+    if !sphere {
+        let xs: [f64; 8] = [-0.76, -0.58, -0.31, -0.13, 0.14, 0.34, 0.58, 0.76]
+        for i in 0..8u64 {
+            let x = xs[i]
+            let y = 0.26 * (if i % 2 == 0 { 1.0 } else { -1.0 })
+            let obs: Vec<(u64, u64)> = []
+            for v in 0..poses.len() { obs.push((v, i)) }
+            tracks.push(sight.auto_types.Track3D { xyz: [x, y, 2.7 + 0.23 * x - 0.13 * y], obs: move obs })
+        }
+    }
+    Scene {
+        packet: sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(), frames: move frames, masks: move masks,
+            has_masks: sphere,
+        },
+        model: sight.auto_types.SparseModel { poses: move poses, tracks: move tracks },
+    }
+}
+
+/// A cube of `n` x `n` cells a face, pushed out to the ball.
+priv fn ball(n: u64) -> sight.auto_types.VisualHull {
+    let points: Vec<sight.auto_types.DensePoint> = []
+    let faces: Vec<[u32; 3]> = []
+    for face in 0..6u64 {
+        let axis = face / 2
+        let side: f64 = if face % 2 == 0 { -1.0 } else { 1.0 }
+        let base = points.len().to_u32()
+        for j in 0..n + 1 {
+            for i in 0..n + 1 {
+                let q: [f64; 3] = [0.0; 3]
+                q[axis] = side
+                q[(axis + 1) % 3] = 2.0 * i.to_f64() / n.to_f64() - 1.0
+                q[(axis + 2) % 3] = 2.0 * j.to_f64() / n.to_f64() - 1.0
+                let u = sight.geom.unit(q)
+                points.push(sight.auto_types.DensePoint {
+                    xyz: [
+                        (BALL_CENTER[0] + BALL_RADIUS * u[0]).to_f32(),
+                        (BALL_CENTER[1] + BALL_RADIUS * u[1]).to_f32(),
+                        (BALL_CENTER[2] + BALL_RADIUS * u[2]).to_f32(),
+                    ],
+                    normal: [u[0].to_f32(), u[1].to_f32(), u[2].to_f32()],
+                    rgb: [128, 128, 128],
+                    sigma_m: 0.01,
+                })
+            }
+        }
+        let side_len = n.to_u32()
+        for j in 0..side_len {
+            for i in 0..side_len {
+                let a = base + j * (side_len + 1) + i
+                let b = a + side_len + 1
+                faces.push([a, a + 1, b + 1])
+                faces.push([a, b + 1, b])
+            }
+        }
+    }
+    sight.auto_types.VisualHull {
+        cloud: sight.auto_types.DenseCloud { points: move points, faces: move faces, kind: "visual hull" },
+        silhouette_iou: 0.97,
+        voxel_size_m: 2.0 * BALL_RADIUS / n.to_f64(),
+    }
+}
+
+priv fn same(label: str, got: str, want: str) needs { std.test.Asserts } { std.test.assert_eq("$label: got [$got]", got, want) }
+
+priv fn eat(mut h: u64, w: u32) { h = (h ^ w.to_u64()).wrapping_mul(1099511628211) }
+
+/// Every bit of a cloud, as the oracle folds it.
+priv fn fingerprint(cloud: sight.auto_types.DenseCloud) -> str {
+    let h: u64 = 14695981039346656037
+    for i in 0..cloud.points.len() {
+        let p = cloud.points[i]
+        for k in 0..3 { eat(mut h, p.xyz[k].to_bits()) }
+        for k in 0..3 { eat(mut h, p.normal[k].to_bits()) }
+        for k in 0..3 { eat(mut h, p.rgb[k].to_u32()) }
+        eat(mut h, p.sigma_m.to_bits())
+    }
+    for i in 0..cloud.faces.len() {
+        for k in 0..3 { eat(mut h, cloud.faces[i][k]) }
+    }
+    "${cloud.points.len()} ${cloud.faces.len()} $h ${cloud.kind}"
+}
+
+test "a slanted plane gives Rust's cloud bit for bit" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let s = draw(false, 192, 160)
+        try {
+            let cloud = reconstruct_dense(s.packet, s.model, .Standard)?
+            same("plane", fingerprint(cloud), "35945 0 15505419169452615660 dense MVS")
+        } catch { e => same("plane", e.message(), "") }
+    }
+}
+
+test "a masked ball gives Rust's clouds bit for bit, with and without a hull" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let s = draw(true, 192, 160)
+        try {
+            let cloud = reconstruct_dense(s.packet, s.model, .Standard)?
+            same("ball", fingerprint(cloud), "18152 0 17623216289069458932 dense MVS")
+            let made = reconstruct_dense_with_hull(s.packet, s.model, ball(24), .Standard)?
+            same("hull", fingerprint(made.cloud), "13619 0 244902944748579008 dense MVS")
+            same("note", made.note,
+                "specimen dense: 11759 dense + 1860 hull fallback = 13619 points (carved 0, replaced 1890 hull vertices)")
+        } catch { e => same("ball", e.message(), "") }
+    }
+}
+
+priv fn flat_level(
+    width: u64, height: u64, move tex: Vec<Texel>, move valid: Vec<u8>, move bilinear: Vec<u8>,
+) -> Level {
+    Level {
+        width, height, focal: 1.0, cx: 0.0, cy: 0.0, tex: move tex, valid: move valid,
+        bilinear: move bilinear, edge_dist: [], unmasked_full: true, achromatic: false,
+    }
+}
+
+priv fn lanes(t: Texel) -> [f32; 5] { [t.y, t.gx, t.gy, t.c1, t.c2] }
+
+test "interior bilinear samples match the ordered scalar channels" {
+    let width: u64 = 17
+    let height: u64 = 13
+    let tex: Vec<Texel> = []
+    for i in 0..width * height {
+        let v: [f32; 5] = [0.0; 5]
+        for k in 0..5u64 { v[k] = ((i * 83 + k * 59) % 127).to_f32() / 63.0 - 1.0 }
+        tex.push(Texel { y: v[0], gx: v[1], gy: v[2], c1: v[3], c2: v[4] })
+    }
+    let no_valid: Vec<u8> = []
+    let no_bilinear: Vec<u8> = []
+    let l = flat_level(width, height, move tex, move no_valid, move no_bilinear)
+    for k in 0..4096u64 {
+        let x = (k * 79 % 4096).to_f32() / 256.0
+        let y = (k * 109 % 3072).to_f32() / 256.0
+        let i = y.to_u64() * width + x.to_u64()
+        let dx = x - x.floor()
+        let dy = y - y.floor()
+        let a = lanes(l.tex[i])
+        let b = lanes(l.tex[i + 1])
+        let c = lanes(l.tex[i + width])
+        let d = lanes(l.tex[i + width + 1])
+        let got = lanes(l.sample_texel_fast(x, y))
+        for j in 0..5 {
+            assert got[j] == (1.0 - dx) * (1.0 - dy) * a[j] + dx * (1.0 - dy) * b[j]
+                + (1.0 - dx) * dy * c[j] + dx * dy * d[j]
+        }
+    }
+}
+
+test "bilinear sampling holds at tiny and odd extents" {
+    let sizes: [u64; 13] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33]
+    for width in sizes {
+        for height in sizes {
+            let n = width * height
+            let tex: Vec<Texel> = []
+            for i in 0..n {
+                let x = (i % 29).to_f32() / 31.0
+                tex.push(Texel { y: x, gx: -x, gy: x * 0.3, c1: 1.0 - x, c2: x + 0.2 })
+            }
+            let ones: Vec<u8> = Vec.filled(n, 1u8)
+            let twos: Vec<u8> = Vec.filled(n, 2u8)
+            let image = flat_level(width, height, move tex, move ones, move twos)
+            let spots: [[f32; 2]; 3] = [
+                [0.0, 0.0], [width.to_f32() - 1.1, height.to_f32() - 1.7], [0.375, 0.125],
+            ]
+            for s in spots {
+                assert image.sample_texel(s[0], s[1]).is_some() == (width >= 2 && height >= 2)
+            }
+            let invalid: [f32; 5] = [-1.0, std.f32.NAN, std.f32.MAX, std.f32.INFINITY, width.to_f32()]
+            for bad in invalid {
+                assert !image.can_sample(bad, 0.0)
+                assert image.sample_texel(bad, 0.0).is_none()
+            }
+            let _ = image.tex.try_pop()
+            assert image.sample_texel(0.0, 0.0).is_none()
+            let zero = lanes(image.sample_texel_fast(0.0, 0.0))
+            for k in 0..5 { assert zero[k].to_bits() == 0u32 }
+        }
+    }
+}
+
+test "rejected tracks lose their seed and peer carving votes" {
+    let a = DepthVote { z: 2.0, owner: 0 }
+    let b = DepthVote { z: 3.0, owner: 1 }
+    let c = DepthVote { z: 4.0, owner: 2 }
+    let maps: Vec<Vec<DepthVote>> = [[a, b], [c, a], [b, c, a]]
+    let first: [bool; 3] = [false, true, true]
+    retain_depth_votes(mut maps, first[..])
+    assert maps[0][0].z == 0.0
+    assert maps[1][1].z == 0.0
+    assert maps[2][2].z == 0.0
+    assert maps[2][1].z == 4.0
+    let second: [bool; 3] = [false, true, false]
+    retain_depth_votes(mut maps, second[..])
+    assert maps[1][0].z == 0.0
+    assert maps[2][1].z == 0.0
+    assert maps[0][1].z == 3.0
+    assert maps[2][0].z == 3.0
+}
+
+test "sinf and cosf give the C library's bits" {
+    let h: u64 = 14695981039346656037
+    let rng = sight.geom.Rng.new(5)
+    for _ in 0..2_000_000 {
+        let a = (rng.next_f64() * std.f64.PI).to_f32()
+        eat(mut h, sinf(a).to_bits())
+        eat(mut h, cosf(a).to_bits())
+    }
+    assert h == 14652000174434081778
+    let at: [f32; 6] = [-118.0, -1.0, -3.0, 100.0, 17.0, -0.5]
+    let want: [(u32, u32); 6] = [
+        (1065050424, 1044491045), (3210177188, 1057640768), (3188752835, 3212668966),
+        (3204555054, 1063043310), (3212189221, 3196903990), (3203757892, 1063299392),
+    ]
+    for i in 0..6 {
+        let (s, c) = want[i]
+        assert sinf(at[i]).to_bits() == s
+        assert cosf(at[i]).to_bits() == c
+    }
+}

@@ -1,0 +1,332 @@
+/// Depth ranges, view overlap and source selection for matching and fusion.
+namespace sight.dense
+
+/// The inverse depth bracket to search and the value to start from.
+@derive(Copy)
+struct DepthRange { range: [f32; 2], seed: f32 }
+
+priv fn optical_axis(v: View) -> [f64; 3] {
+    let ray = v.levels[0].ray((v.levels[0].width - 1).to_f32() * 0.5, (v.levels[0].height - 1).to_f32() * 0.5)
+    sight.geom.mv3(v.inverse, [ray[0].to_f64(), ray[1].to_f64(), ray[2].to_f64()])
+}
+
+priv fn median_of(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by { a, b => sight.linalg.total_order(a, b) }
+    if values.len() == 0 { .None } else { .Some(values[values.len() / 2]) }
+}
+
+/// The depth at which the other optical axes pass nearest this one.
+priv fn foreground_depth(views: [View], index: u64) -> Option<f64> {
+    let a = optical_axis(views[index])
+    let aa = sight.geom.dot(a, a)
+    let depths: Vec<f64> = []
+    for k in 0..views.len() {
+        let b = optical_axis(views[k])
+        let bb = sight.geom.dot(b, b)
+        let ab = sight.geom.dot(a, b)
+        let determinant = aa * bb - ab * ab
+        if determinant < 0.015 * aa * bb { continue }
+        let delta = sight.geom.sub(views[k].center, views[index].center)
+        let ad = sight.geom.dot(a, delta)
+        let bd = sight.geom.dot(b, delta)
+        let depth = (ad * bb - bd * ab) / determinant
+        let other_depth = (ad * ab - bd * aa) / determinant
+        if depth > 0.0 && other_depth > 0.0 {
+            let gap: [f64; 3] = [
+                depth * a[0] - other_depth * b[0] - delta[0],
+                depth * a[1] - other_depth * b[1] - delta[1],
+                depth * a[2] - other_depth * b[2] - delta[2],
+            ]
+            if sight.geom.norm(gap) < 0.2 * std.f64.min(depth, other_depth) { depths.push(depth) }
+        }
+    }
+    median_of(mut depths)
+}
+
+fn depth_range(views: [View], index: u64, model: sight.auto_types.SparseModel, masked: bool) -> Option<DepthRange> {
+    let frame = views[index].pose.frame_idx
+    let seen: Vec<f64> = []
+    let visible: Vec<f64> = []
+    let level: view Level = views[index].levels[0]
+    for t in 0..model.tracks.len() {
+        let c = views[index].pose.to_camera(model.tracks[t].xyz)
+        if !(c[2] > 1e-8 && c[2].is_finite()) { continue }
+        let p = level.pixel([c[0].to_f32(), c[1].to_f32(), c[2].to_f32()])
+        let .Some(i) = level.index(std.f32.round(p[0]), std.f32.round(p[1])) else { continue }
+        if level.valid[i] == 0 { continue }
+        let mine = false
+        for o in 0..model.tracks[t].obs.len() {
+            if model.tracks[t].obs[o].0 == frame {
+                mine = true
+                break
+            }
+        }
+        if mine { seen.push(c[2]) } else { visible.push(c[2]) }
+    }
+    if seen.len() < 6 {
+        for i in 0..visible.len() { seen.push(visible[i]) }
+    }
+    seen.sort_by { a, b => sight.linalg.total_order(a, b) }
+    if seen.len() > 0 {
+        let last = seen.len() - 1
+        return .Some(DepthRange {
+            range: [
+                (1.0 / (1.35 * seen[last * 98 / 100])).to_f32(),
+                (1.0 / (0.7 * seen[last * 2 / 100])).to_f32(),
+            ],
+            seed: (1.0 / seen[seen.len() / 2]).to_f32(),
+        })
+    }
+    if masked {
+        if foreground_depth(views, index) is .Some(depth) {
+            let radius = std.f64.clamp(
+                0.85 * std.num.max(level.width, level.height).to_f64() / level.focal.to_f64(), 0.20, 0.69)
+            return .Some(DepthRange {
+                range: [(1.0 / (depth * (1.0 + radius))).to_f32(), (1.0 / (depth * (1.0 - radius))).to_f32()],
+                seed: (1.0 / depth).to_f32(),
+            })
+        }
+    }
+    let baseline = std.f64.INFINITY
+    let found = false
+    for k in 0..views.len() {
+        let b = sight.geom.norm(sight.geom.sub(views[k].center, views[index].center))
+        if b > 1e-8 {
+            found = true
+            if b < baseline { baseline = b }
+        }
+    }
+    if !found { return .None }
+    .Some(DepthRange {
+        range: [(0.008 / baseline).to_f32(), (0.85 / baseline).to_f32()],
+        seed: (0.16 / baseline).to_f32(),
+    })
+}
+
+/// The share of a 7 by 7 grid of `view` that lands in `other` at depth `z`, and the mean angle
+/// those points subtend.
+priv fn frustum_overlap(view: View, other: View, z: f64) -> [f64; 2] {
+    let level: view Level = view.levels[0]
+    let destination: view Level = other.levels[0]
+    let valid: u64 = 0
+    let common: u64 = 0
+    let angles: f64 = 0.0
+    for y in 0..7 {
+        for x in 0..7 {
+            let u = (level.width - 1) * (2 * x + 1) / 14
+            let v = (level.height - 1) * (2 * y + 1) / 14
+            if level.valid[v * level.width + u] == 0 { continue }
+            valid += 1
+            let target = world_point(view, level.ray(u.to_f32(), v.to_f32()), z)
+            let in_camera = other.pose.to_camera(target)
+            if in_camera[2] <= 0.0 { continue }
+            let p = destination.pixel([in_camera[0].to_f32(), in_camera[1].to_f32(), in_camera[2].to_f32()])
+            let .Some(i) = destination.index(std.f32.round(p[0]), std.f32.round(p[1])) else { continue }
+            if destination.valid[i] != 0 {
+                let a = sight.geom.unit(sight.geom.sub(target, view.center))
+                let b = sight.geom.unit(sight.geom.sub(target, other.center))
+                common += 1
+                angles += std.f64.acos(std.f64.clamp(sight.geom.dot(a, b), -1.0, 1.0))
+            }
+        }
+    }
+    if common > 0 {
+        [common.to_f64() / valid.to_f64(), angles / common.to_f64()]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+priv fn make_source(views: [View], index: u64, j: u64) -> Source {
+    let delta = sight.geom.sub(views[index].center, views[j].center)
+    let rotation = sight.geom.mul3(views[j].pose.r_w2c, views[index].inverse)
+    Source {
+        index: j,
+        rotation: narrow9(rotation),
+        inverse: narrow9(sight.geom.tr3(rotation)),
+        translation: narrow3(sight.geom.mv3(views[j].pose.r_w2c, delta)),
+    }
+}
+
+/// A possible source view: how good it is and the direction it lies in.
+@derive(Copy)
+struct Candidate { merit: f64, az: f64, j: u64 }
+
+priv fn azimuth(view: View, other: View) -> f64 {
+    let rel = sight.geom.mv3(view.pose.r_w2c, sight.geom.sub(other.center, view.center))
+    std.f64.atan2(rel[1], rel[0])
+}
+
+fn neighbours(views: [View], index: u64, inverse_depth: f32, shared: [Vec<u64>]) -> Vec<Source> {
+    let z = 1.0 / inverse_depth.to_f64()
+    let forward = sight.geom.row(views[index].pose.r_w2c, 2)
+    let center = views[index].center
+    let target: [f64; 3] = [center[0] + z * forward[0], center[1] + z * forward[1], center[2] + z * forward[2]]
+    let candidates: Vec<Candidate> = []
+    for j in 0..views.len() {
+        let baseline = sight.geom.norm(sight.geom.sub(center, views[j].center))
+        if index == j || baseline < z * 0.0005 { continue }
+        let seen = frustum_overlap(views[index], views[j], z)
+        let overlap = seen[0]
+        let angle = seen[1]
+        let tracks = shared[index][j]
+        if overlap == 0.0 {
+            if tracks == 0 { continue }
+            let toward = sight.geom.unit(sight.geom.sub(target, views[j].center))
+            angle = std.f64.acos(std.f64.clamp(sight.geom.dot(forward, toward), -1.0, 1.0))
+        }
+        let degrees = angle * sight.geom.RAD
+        let below = std.f64.max(5.0 - degrees, 0.0)
+        let above = std.f64.max(degrees - 40.0, 0.0)
+        let angle_weight = 1.0 / (1.0 + 0.05 * (degrees - 13.0).abs() + 0.24 * below + 0.18 * above)
+        let merit = angle_weight * (0.08 + overlap).sqrt() * (1.0 + 0.22 * std.f64.log1p(tracks.to_f64()))
+        candidates.push(Candidate { merit, az: azimuth(views[index], views[j]), j })
+    }
+    select_sources(views, index, mut candidates, 0.76, 0.24)
+}
+
+fn specimen_neighbours(views: [View], index: u64, hull_center: [f64; 3]) -> Vec<Source> {
+    let center = views[index].center
+    let v_dir = sight.geom.unit(sight.geom.sub(center, hull_center))
+    let z = std.f64.max(views[index].pose.to_camera(hull_center)[2], 1e-4)
+    let candidates: Vec<Candidate> = []
+    for j in 0..views.len() {
+        if index == j { continue }
+        let baseline = sight.geom.norm(sight.geom.sub(center, views[j].center))
+        if baseline < z * 0.02 { continue }
+        let o_dir = sight.geom.unit(sight.geom.sub(views[j].center, hull_center))
+        let deg = std.f64.acos(std.f64.clamp(sight.geom.dot(v_dir, o_dir), -1.0, 1.0)) * sight.geom.RAD
+        if !(deg >= 4.0 && deg <= 42.0) { continue }
+        let overlap = frustum_overlap(views[index], views[j], z)[0]
+        if overlap < 0.15 { continue }
+        let below = std.f64.max(7.0 - deg, 0.0)
+        let above = std.f64.max(deg - 28.0, 0.0)
+        let angle_w = 1.0 / (1.0 + 0.05 * (deg - 14.0).abs() + 0.24 * below + 0.14 * above)
+        let merit = angle_w * (0.1 + overlap).sqrt()
+        candidates.push(Candidate { merit, az: azimuth(views[index], views[j]), j })
+    }
+    select_sources(views, index, mut candidates, 0.55, 0.45)
+}
+
+/// Greedily balances photometric merit against angular coverage; ties go to the lower view index,
+/// which keeps the result independent of scheduling.
+priv fn select_sources(
+    views: [View], index: u64, mut candidates: Vec<Candidate>, base: f64, diversity: f64,
+) -> Vec<Source> {
+    let picked: Vec<Candidate> = []
+    while picked.len() < MAX_SOURCES && candidates.len() > 0 {
+        let best: u64 = 0
+        let best_score = candidate_score(candidates[0], picked, base, diversity)
+        for i in 1..candidates.len() {
+            let s = candidate_score(candidates[i], picked, base, diversity)
+            let better = match sight.linalg.total_order(s, best_score) {
+                .Greater => true,
+                .Equal => candidates[i].j < candidates[best].j,
+                .Less => false,
+            }
+            if better {
+                best = i
+                best_score = s
+            }
+        }
+        let taken = candidates[best]
+        let last = candidates.len() - 1
+        candidates[best] = candidates[last]
+        let _ = candidates.try_pop()
+        picked.push(taken)
+    }
+    let out: Vec<Source> = Vec.with_capacity(picked.len())
+    for i in 0..picked.len() { out.push(make_source(views, index, picked[i].j)) }
+    out
+}
+
+priv fn candidate_score(c: Candidate, picked: [Candidate], base: f64, diversity: f64) -> f64 {
+    if picked.len() == 0 { return c.merit }
+    let pi = std.f64.PI
+    let min_sep = pi
+    for i in 0..picked.len() {
+        let d = (c.az - picked[i].az).abs()
+        min_sep = std.f64.min(min_sep, std.f64.min(d, 2.0 * pi - d))
+    }
+    c.merit * (base + diversity * std.f64.min(min_sep / (pi / 3.0), 1.0))
+}
+
+/// A view by its angle from the reference as seen from the object.
+@derive(Copy)
+struct Ranked { deg: f64, j: u64 }
+
+priv fn ranked_order(a: Ranked, b: Ranked) -> std.Ordering {
+    match sight.linalg.total_order(a.deg, b.deg) {
+        .Equal => if a.j < b.j { .Less } else if a.j > b.j { .Greater } else { .Equal },
+        other => other,
+    }
+}
+
+/// Peers of a view for fusion: around the hull center when there is a hull, else every view that
+/// looks roughly the same way.
+fn fusion_peers(views: [View], index: u64, hull_center: Option<[f64; 3]>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let center = views[index].center
+    if hull_center is .Some(hc) {
+        let v_dir = sight.geom.unit(sight.geom.sub(center, hc))
+        let ranked: Vec<Ranked> = []
+        for j in 0..views.len() {
+            if j == index { continue }
+            let o_dir = sight.geom.unit(sight.geom.sub(views[j].center, hc))
+            let deg = std.f64.acos(std.f64.clamp(sight.geom.dot(v_dir, o_dir), -1.0, 1.0)) * sight.geom.RAD
+            if deg >= 3.0 && deg <= 56.0 { ranked.push(Ranked { deg, j }) }
+        }
+        ranked.sort_by(|a, b| ranked_order(a, b))
+        for i in 0..std.num.min(ranked.len(), 28) { out.push(make_source(views, index, ranked[i].j)) }
+    } else {
+        let v_fwd = sight.geom.row(views[index].pose.r_w2c, 2)
+        for j in 0..views.len() {
+            if j != index && sight.geom.dot(v_fwd, sight.geom.row(views[j].pose.r_w2c, 2)) > 0.25
+                && sight.geom.norm(sight.geom.sub(center, views[j].center)) > 1e-7 {
+                out.push(make_source(views, index, j))
+            }
+        }
+    }
+    out
+}
+
+/// How many sparse tracks each pair of views shares. The members of a track are held in 32 bits,
+/// so views 32 apart share a bit.
+@overflow(wrap)
+fn shared_tracks(views: [View], model: sight.auto_types.SparseModel) -> Vec<Vec<u64>> {
+    let by_frame: Map<u64, u64> = Map.new()
+    for i in 0..views.len() { by_frame.insert(views[i].pose.frame_idx, i) }
+    let counts: Vec<Vec<u64>> = []
+    for _ in 0..views.len() { counts.push(Vec.filled(views.len(), 0u64)) }
+    for t in 0..model.tracks.len() {
+        let members: u32 = 0
+        for o in 0..model.tracks[t].obs.len() {
+            if by_frame.get_cloned(model.tracks[t].obs[o].0) is .Some(i) {
+                members = members | (1u32 << (i % 32).to_u32())
+            }
+        }
+        let remaining = members
+        while remaining != 0 {
+            let i = lowest_bit(remaining)
+            remaining = remaining & (remaining - 1)
+            let others = remaining
+            while others != 0 {
+                let j = lowest_bit(others)
+                others = others & (others - 1)
+                counts[i][j] += 1
+                counts[j][i] += 1
+            }
+        }
+    }
+    counts
+}
+
+priv fn lowest_bit(v: u32) -> u64 {
+    let x = v
+    let n: u64 = 0
+    while x & 1 == 0 {
+        x = x >> 1
+        n += 1
+    }
+    n
+}

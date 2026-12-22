@@ -1,0 +1,232 @@
+/// Rasterizing a visual hull into per level inverse depth bounds.
+namespace sight.dense
+
+/// A hull vertex in one view: its pixel, its depth and the front normal it seeds.
+@derive(Copy)
+struct CamVertex { p: [f32; 3], n: [f32; 3] }
+
+/// The depth bracket of each pixel while triangles are being drawn.
+struct DepthRaster { z_min: Vec<f32>, z_max: Vec<f32>, front: Vec<[f32; 3]> }
+
+@inline
+priv fn DepthRaster.cover(mut r: DepthRaster, idx: u64, zlo: f32, zhi: f32, n: [f32; 3]) {
+    if zlo < r.z_min[idx] {
+        r.z_min[idx] = zlo
+        r.front[idx] = n
+    }
+    if zhi > r.z_max[idx] { r.z_max[idx] = zhi }
+}
+
+priv fn hull_vertex(fc: ProjCam, point: sight.auto_types.DensePoint) -> CamVertex {
+    let x = point.xyz[0]
+    let y = point.xyz[1]
+    let z = point.xyz[2]
+    let cz = fc.r[6] * x + fc.r[7] * y + fc.r[8] * z + fc.t[2]
+    let u: f32 = -1000000.0
+    let v: f32 = -1000000.0
+    if cz > 1e-4 {
+        let cx = fc.r[0] * x + fc.r[1] * y + fc.r[2] * z + fc.t[0]
+        let cy = fc.r[3] * x + fc.r[4] * y + fc.r[5] * z + fc.t[1]
+        let sc = fc.focal / cz
+        u = fc.cx + sc * cx
+        v = fc.cy + sc * cy
+    }
+    let nc = rotate(fc.r, point.normal)
+    let sign: f32 = if nc[2] <= 0.0 { -1.0 } else { 1.0 }
+    let nz = std.f32.max(sign * nc[2], 0.25)
+    CamVertex {
+        p: [u, v, cz],
+        n: [std.f32.clamp(sign * nc[0] / nz, -2.5, 2.5), std.f32.clamp(sign * nc[1] / nz, -2.5, 2.5), 1.0],
+    }
+}
+
+priv fn draw_triangle(mut r: DepthRaster, a: CamVertex, b: CamVertex, c: CamVertex, w: u64, h: u64) {
+    let p0 = a.p
+    let p1 = b.p
+    let p2 = c.p
+    if p0[2] <= 1e-4 || p1[2] <= 1e-4 || p2[2] <= 1e-4 { return }
+    let x_lo = std.f32.min(std.f32.min(p0[0], p1[0]), p2[0])
+    let x_hi = std.f32.max(std.f32.max(p0[0], p1[0]), p2[0])
+    let y_lo = std.f32.min(std.f32.min(p0[1], p1[1]), p2[1])
+    let y_hi = std.f32.max(std.f32.max(p0[1], p1[1]), p2[1])
+    if x_hi < 0.0 || y_hi < 0.0 || x_lo > (w - 1).to_f32() || y_lo > (h - 1).to_f32() { return }
+    let min_x = std.f32.max(x_lo.floor(), 0.0).to_u64()
+    let max_x = std.f32.min(x_hi.ceil(), (w - 1).to_f32()).to_u64()
+    let min_y = std.f32.max(y_lo.floor(), 0.0).to_u64()
+    let max_y = std.f32.min(y_hi.ceil(), (h - 1).to_f32()).to_u64()
+    let denom = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])
+    if (max_x - min_x <= 1 && max_y - min_y <= 1) || denom.abs() < 1e-5 {
+        let zlo = std.f32.min(std.f32.min(p0[2], p1[2]), p2[2])
+        let zhi = std.f32.max(std.f32.max(p0[2], p1[2]), p2[2])
+        for py in min_y..max_y + 1 {
+            for px in min_x..max_x + 1 { r.cover(py * w + px, zlo, zhi, a.n) }
+        }
+        return
+    }
+    let inv_d = 1.0 / denom
+    for py in min_y..max_y + 1 {
+        let yf = py.to_f32()
+        for px in min_x..max_x + 1 {
+            let xf = px.to_f32()
+            let w0 = ((p1[0] - xf) * (p2[1] - yf) - (p2[0] - xf) * (p1[1] - yf)) * inv_d
+            let w1 = ((p2[0] - xf) * (p0[1] - yf) - (p0[0] - xf) * (p2[1] - yf)) * inv_d
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -0.02 && w1 >= -0.02 && w2 >= -0.02 {
+                let z = std.f32.max(w0 * p0[2] + w1 * p1[2] + w2 * p2[2], 1e-4)
+                r.cover(py * w + px, z, z, a.n)
+            }
+        }
+    }
+}
+
+/// Splats each vertex over its 3 by 3 neighbourhood, for a hull without faces.
+priv fn draw_points(mut r: DepthRaster, verts: [CamVertex], w: u64, h: u64) {
+    for i in 0..verts.len() {
+        let p = verts[i].p
+        if p[2] <= 1e-4 { continue }
+        let cx = std.f32.round(p[0]).to_i32()
+        let cy = std.f32.round(p[1]).to_i32()
+        for dy in -1i64..2 {
+            for dx in -1i64..2 {
+                let px = cx.to_i64() + dx
+                let py = cy.to_i64() + dy
+                if px >= 0 && py >= 0 && px.to_u64() < w && py.to_u64() < h {
+                    r.cover(py.to_u64() * w + px.to_u64(), p[2], p[2], verts[i].n)
+                }
+            }
+        }
+    }
+}
+
+/// Grows the drawn brackets into untouched valid pixels by one.
+priv fn grow(mut r: DepthRaster, valid: [u8], w: u64, h: u64) {
+    let prev_min: Vec<f32> = Vec.with_capacity(w * h)
+    let prev_max: Vec<f32> = Vec.with_capacity(w * h)
+    let prev_n: Vec<[f32; 3]> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        prev_min.push(r.z_min[i])
+        prev_max.push(r.z_max[i])
+        prev_n.push(r.front[i])
+    }
+    for py in 0..h {
+        for px in 0..w {
+            let idx = py * w + px
+            if valid[idx] == 0 || prev_min[idx].is_finite() { continue }
+            let best_min = std.f32.INFINITY
+            let best_max = 0.0f32
+            let best_n: [f32; 3] = [0.0, 0.0, 1.0]
+            for ny in std.num.max(py, 1) - 1..std.num.min(py + 1, h - 1) + 1 {
+                for nx in std.num.max(px, 1) - 1..std.num.min(px + 1, w - 1) + 1 {
+                    let j = ny * w + nx
+                    if prev_min[j].is_finite() {
+                        if prev_min[j] < best_min {
+                            best_min = prev_min[j]
+                            best_n = prev_n[j]
+                        }
+                        if prev_max[j] > best_max { best_max = prev_max[j] }
+                    }
+                }
+            }
+            if best_min.is_finite() {
+                r.z_min[idx] = best_min
+                r.z_max[idx] = best_max
+                r.front[idx] = best_n
+            }
+        }
+    }
+}
+
+/// The finest bounds brought down to a coarser level.
+priv fn downsample(coarse: Level, fine: Level, bounds: HullBounds) -> HullBounds {
+    let w = fine.width
+    let h = fine.height
+    let m = coarse.width * coarse.height
+    let inv_min: Vec<f32> = Vec.filled(m, 0.0f32)
+    let inv_max: Vec<f32> = Vec.filled(m, 0.0f32)
+    let flat: [f32; 3] = [0.0, 0.0, 1.0]
+    let front_normal: Vec<[f32; 3]> = Vec.filled(m, flat)
+    let scale = fine.focal / coarse.focal
+    let r = std.f32.max((scale * 0.75).ceil(), 1.0).to_i64()
+    for py in 0..coarse.height {
+        for px in 0..coarse.width {
+            let idx = py * coarse.width + px
+            if coarse.valid[idx] == 0 { continue }
+            let at = fine.pixel(coarse.ray(px.to_f32(), py.to_f32()))
+            let cx = std.f32.round(at[0]).to_i32().to_i64()
+            let cy = std.f32.round(at[1]).to_i32().to_i64()
+            let lo = std.f32.INFINITY
+            let hi = 0.0f32
+            let best_n = flat
+            for dy in -r..r + 1 {
+                let ny = cy + dy
+                if ny < 0 || ny.to_u64() >= h { continue }
+                for dx in -r..r + 1 {
+                    let nx = cx + dx
+                    if nx < 0 || nx.to_u64() >= w { continue }
+                    let j = ny.to_u64() * w + nx.to_u64()
+                    let a = bounds.inv_min[j]
+                    let b = bounds.inv_max[j]
+                    if a > 0.0 && b >= a {
+                        if a < lo { lo = a }
+                        if b > hi {
+                            hi = b
+                            best_n = bounds.front_normal[j]
+                        }
+                    }
+                }
+            }
+            if lo.is_finite() && hi >= lo {
+                inv_min[idx] = lo
+                inv_max[idx] = hi
+                front_normal[idx] = best_n
+            }
+        }
+    }
+    HullBounds { inv_min, inv_max, front_normal }
+}
+
+/// The inverse depth brackets and front normals of the hull in every pyramid level, coarse first.
+fn rasterize_hull_bounds(view: View, hull: sight.auto_types.VisualHull) -> Vec<HullBounds> {
+    let fine: view Level = view.levels[LEVELS - 1]
+    let n = fine.width * fine.height
+    let w = fine.width
+    let h = fine.height
+    let flat: [f32; 3] = [0.0, 0.0, 1.0]
+    let raster = DepthRaster {
+        z_min: Vec.filled(n, std.f32.INFINITY),
+        z_max: Vec.filled(n, 0.0f32),
+        front: Vec.filled(n, flat),
+    }
+    let verts: Vec<CamVertex> = Vec.with_capacity(hull.cloud.points.len())
+    for i in 0..hull.cloud.points.len() {
+        verts.push(hull_vertex(view.fine_cam, hull.cloud.points[i]))
+    }
+    if hull.cloud.faces.len() > 0 {
+        for i in 0..hull.cloud.faces.len() {
+            let face = hull.cloud.faces[i]
+            let a = face[0].to_u64()
+            let b = face[1].to_u64()
+            let c = face[2].to_u64()
+            if a >= verts.len() || b >= verts.len() || c >= verts.len() { continue }
+            draw_triangle(mut raster, verts[a], verts[b], verts[c], w, h)
+        }
+    } else {
+        draw_points(mut raster, verts[..], w, h)
+    }
+    for _ in 0..3 { grow(mut raster, fine.valid[..], w, h) }
+    let pad = std.f64.max(hull.voxel_size_m * 2.5, 1e-4).to_f32()
+    let inv_min: Vec<f32> = Vec.filled(n, 0.0f32)
+    let inv_max: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        if raster.z_min[i].is_finite() && raster.z_max[i] > 0.0 {
+            let zlo = std.f32.max(raster.z_min[i] - pad, 1e-4)
+            let zhi = raster.z_max[i] + pad
+            inv_min[i] = 1.0 / zhi
+            inv_max[i] = 1.0 / zlo
+        }
+    }
+    let finest = HullBounds { inv_min, inv_max, front_normal: move raster.front }
+    let b0 = downsample(view.levels[0], fine, finest)
+    let b1 = downsample(view.levels[1], fine, finest)
+    [b0, b1, finest]
+}

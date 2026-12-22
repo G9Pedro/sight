@@ -1,0 +1,329 @@
+/// The standard and visual hull reconstruction passes.
+namespace sight.dense
+
+/// What one reconstruction with a hull gives back: the cloud and the line that says how it was made.
+pub struct HullReconstruction {
+    cloud: sight.auto_types.DenseCloud,
+    note: str,
+}
+
+/// Whether a pose can be matched: registered, with a usable focal length, a frame and, when the job
+/// has masks, a mask.
+priv fn usable(packet: sight.auto_types.IngestedPacket, p: sight.auto_types.CameraPose) -> bool {
+    p.registered && p.focal.is_finite() && p.focal > 0.0 && p.frame_idx < packet.frames.len()
+        && (!packet.has_masks
+            || (p.frame_idx < packet.masks.len() && packet.masks[p.frame_idx].is_some()))
+}
+
+priv fn usable_poses(
+    packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel,
+) -> Vec<sight.auto_types.CameraPose> {
+    let out: Vec<sight.auto_types.CameraPose> = []
+    for i in 0..model.poses.len() {
+        if usable(packet, model.poses[i]) { out.push(model.poses[i].clone()) }
+    }
+    out
+}
+
+/// The posed subset of `poses` that have a mask.
+priv fn masked_poses(
+    packet: sight.auto_types.IngestedPacket, poses: [sight.auto_types.CameraPose],
+) -> Vec<sight.auto_types.CameraPose> {
+    let out: Vec<sight.auto_types.CameraPose> = []
+    for i in 0..poses.len() {
+        let f = poses[i].frame_idx
+        if f < packet.masks.len() && packet.masks[f].is_some() { out.push(poses[i].clone()) }
+    }
+    out
+}
+
+/// Decodes a frame and builds its pyramid. `keep_coarse` preserves thin foreground below the
+/// finest level.
+priv fn load_view(
+    packet: sight.auto_types.IngestedPacket,
+    pose: sight.auto_types.CameraPose,
+    widths: [u64; 3],
+    keep_coarse: bool,
+) -> Option<View> needs { std.sys.Fs } {
+    let .Some(img) = packet.frame_rgb(pose.frame_idx) else { return .None }
+    let no_mask: Option<sight.auto_types.MaskImage> = .None
+    let at = pose.frame_idx
+    let posed = at < packet.masks.len()
+    let bounds = if posed {
+        image_bounds(img, packet.masks[at], pose)
+    } else {
+        image_bounds(img, no_mask, pose)
+    }
+    let .Some(b) = bounds else { return .None }
+    let levels: Vec<Level> = Vec.with_capacity(LEVELS)
+    for lv in 0..LEVELS {
+        let preserve = keep_coarse && lv < LEVELS - 1
+        levels.push(if posed {
+            Level.new(img, packet.masks[at], pose, b, widths[lv], preserve)
+        } else {
+            Level.new(img, no_mask, pose, b, widths[lv], preserve)
+        })
+    }
+    .Some(View.new(pose, move img, move levels))
+}
+
+priv fn load_views(
+    packet: sight.auto_types.IngestedPacket,
+    poses: [sight.auto_types.CameraPose],
+    picks: [u64],
+    widths: [u64; 3],
+    keep_coarse: bool,
+) -> Vec<View> needs { std.sys.Fs, sight.Par } {
+    let loaded: Vec<Option<View>> = sight.scheduler.map(picks.len(), |i| {
+        load_view(packet, poses[picks[i]], widths, keep_coarse)
+    })
+    let views: Vec<View> = Vec.with_capacity(loaded.len())
+    for v in move loaded {
+        if move v is .Some(view) { views.push(move view) }
+    }
+    views
+}
+
+priv fn invalid_map(level: Level) -> Vec<Plane> { Vec.filled(level.valid.len(), Plane.invalid()) }
+
+priv fn target_of(i: u64, sources: [Source], level: u64) -> LevelTarget {
+    let own: Vec<Source> = Vec.with_capacity(sources.len())
+    for k in 0..sources.len() { own.push(sources[k]) }
+    LevelTarget { index: i, sources: own, level }
+}
+
+priv fn filtered(views: [View], maps: [Vec<Plane>], config: MvsConfig) -> Vec<Vec<Plane>>
+    needs { sight.Par } {
+    sight.scheduler.map_dynamic(views.len(), 1, |i| {
+        filter_depth_map(views[i].levels[LEVELS - 1], maps[i][..], config)
+    })
+}
+
+/// Drops the tracks that sit in front of what several views saw, keeping their order.
+priv fn uncarved(views: [View], tracks: [FusedTrack], verified: [Vec<DepthVote>]) -> Vec<FusedTrack>
+    needs { sight.Par } {
+    let keep: Vec<bool> = sight.scheduler.map_min(tracks.len(), 64, |t| {
+        let tr = tracks[t]
+        let behind: u64 = 0
+        let limit = std.num.max(tr.support.to_u64(), 2)
+        for vi in 0..views.len() {
+            let fc: view ProjCam = views[vi].fine_cam
+            let .Some(at) = fc.project_fine(tr.point.xyz) else { continue }
+            let seen = vote_window(verified[vi][..], fc.w.to_u64(), at)
+            let margin = std.f32.max(0.04 * at.z, 5.0 * tr.pitch.to_f32())
+            if seen.valid >= 6 && at.z < seen.nearest - margin {
+                behind += 1
+                if behind > limit { return false }
+            }
+        }
+        true
+    })
+    let out: Vec<FusedTrack> = []
+    for t in 0..tracks.len() {
+        if keep[t] { out.push(tracks[t]) }
+    }
+    out
+}
+
+/// The hull run's carving, which also raises each survivor's pitch to half a voxel. Clears the
+/// flag of every track it drops.
+priv fn carve_ghosts(
+    views: [View],
+    tracks: [FusedTrack],
+    mut kept: Vec<bool>,
+    verified: [Vec<DepthVote>],
+    ghost_margin: f32,
+    voxel: f64,
+) -> Vec<FusedTrack> needs { sight.Par } {
+    let stride: u64 = if views.len() > 48 { 2 } else { 1 }
+    let survive: Vec<bool> = sight.scheduler.map_min(tracks.len(), 64, |t| {
+        if !kept[t] { return false }
+        let tr = tracks[t]
+        let behind: u64 = 0
+        let limit = (std.num.max(tr.support.to_u64(), 2) + stride - 1) / stride
+        let vi: u64 = 0
+        while vi < views.len() {
+            let here = vi
+            vi += stride
+            let fc: view ProjCam = views[here].fine_cam
+            let .Some(at) = fc.project_fine(tr.point.xyz) else { continue }
+            let seen = vote_window(verified[here][..], fc.w.to_u64(), at)
+            if seen.valid >= 5 && at.z < seen.nearest - ghost_margin {
+                behind += 1
+                if behind > limit { return false }
+            }
+        }
+        true
+    })
+    let out: Vec<FusedTrack> = []
+    for t in 0..tracks.len() {
+        kept[t] = survive[t]
+        if survive[t] {
+            let tr = tracks[t]
+            tr.pitch = std.f64.max(tr.pitch, voxel * 0.5)
+            out.push(tr)
+        }
+    }
+    out
+}
+
+/// Dense points and hull fallback for a specimen with silhouettes.
+pub fn reconstruct_dense_with_hull(
+    packet: sight.auto_types.IngestedPacket,
+    model: sight.auto_types.SparseModel,
+    hull: sight.auto_types.VisualHull,
+    quality: DenseQuality,
+) -> HullReconstruction needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let widths = quality.specimen_widths()
+    let last_level = LEVELS - 1
+    let config = MvsConfig.specimen_preset()
+    let registered = usable_poses(packet, model)
+    if registered.len() < 2 { fail sight.invalid("dense: need at least two usable registered views") }
+    if hull.cloud.points.len() == 0 { fail sight.invalid("dense: hull has no vertices") }
+    let lo: [f64; 3] = [std.f64.INFINITY; 3]
+    let hi: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    for i in 0..hull.cloud.points.len() {
+        let p = hull.cloud.points[i]
+        for k in 0..3 {
+            lo[k] = std.f64.min(lo[k], p.xyz[k].to_f64())
+            hi[k] = std.f64.max(hi[k], p.xyz[k].to_f64())
+        }
+    }
+    let hull_center: [f64; 3] = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
+    let posed = masked_poses(packet, registered[..])
+    let grown: Vec<Option<DilatedMask>> = sight.scheduler.map(posed.len(), |i| {
+        match packet.masks[posed[i].frame_idx] {
+            .Some(mask) => .Some(DilatedMask.new(posed[i], mask, 2)),
+            .None => .None,
+        }
+    })
+    let dilated: Vec<DilatedMask> = []
+    for m in move grown {
+        if move m is .Some(mask) { dilated.push(move mask) }
+    }
+    let picks = select_specimen_views(registered[..], hull_center, MAX_SPECIMEN_VIEWS)
+    let views = load_views(packet, registered[..], picks[..], widths, true)
+    if views.len() < 2 { fail sight.invalid("dense: fewer than two registered images could be decoded") }
+    let n = views.len()
+    let bounds: Vec<Vec<HullBounds>> = sight.scheduler.map_dynamic(n, 1, |i| rasterize_hull_bounds(views[i], hull))
+    let sources: Vec<Vec<Source>> = sight.scheduler.map(n, |i| specimen_neighbours(views, i, hull_center))
+    let pass1: Vec<Vec<Plane>> = []
+    for level in 0..LEVELS {
+        pass1 = sight.scheduler.map_dynamic(n, 1, |i| {
+            if sources[i].len() > 0 {
+                solve_level(views, target_of(i, sources[i][..], level), [0.0, 0.0], 0.0, pass1[..],
+                    bounds[i][level], config)
+            } else {
+                invalid_map(views[i].levels[level])
+            }
+        })
+    }
+    let gc_maps: Vec<Vec<Plane>> = sight.scheduler.map_dynamic(n, 1, |i| {
+        if sources[i].len() > 0 {
+            refine_gc_level(views, target_of(i, sources[i][..], last_level), [0.0, 0.0], pass1[..],
+                bounds[i][last_level], config)
+        } else {
+            invalid_map(views[i].levels[last_level])
+        }
+    })
+    let maps = filtered(views, gc_maps, config)
+    let peers: Vec<Vec<Source>> = sight.scheduler.map(n, |i| fusion_peers(views, i, .Some(hull_center)))
+    let no_poses: Vec<sight.auto_types.CameraPose> = []
+    let hull_tol = std.f64.max(hull.voxel_size_m * 2.6, 1e-4).to_f32()
+    let fused = stereo_fuse(views, peers, maps, last_level, no_poses[..], packet.masks, dilated[..], config)
+    let kept: Vec<bool> = sight.scheduler.map_min(fused.tracks.len(), 64, |t| {
+        let xyz = fused.tracks[t].point.xyz
+        dilated_silhouette_ok(xyz, dilated[..]) && hull_enclosure_ok(xyz, views, bounds, last_level, hull_tol)
+    })
+    let verified = move fused.verified_depths
+    retain_depth_votes(mut verified, kept[..])
+    let pitches: Vec<f64> = []
+    for t in 0..fused.tracks.len() {
+        if kept[t] { pitches.push(fused.tracks[t].pitch) }
+    }
+    pitches.sort_by { a, b => sight.linalg.total_order(a, b) }
+    let median = if pitches.len() == 0 { hull.voxel_size_m } else { pitches[pitches.len() / 2] }
+    let cell = std.f64.max(std.f64.max(median * 0.72, hull.voxel_size_m * 0.55), 1e-9)
+    let ghost_margin = std.f64.max(hull.voxel_size_m * 3.8, cell * 3.0).to_f32()
+    let survivors = carve_ghosts(views, fused.tracks[..], mut kept, verified, ghost_margin, hull.voxel_size_m)
+    retain_depth_votes(mut verified, kept[..])
+    let points = consolidate_surfels_adaptive(
+        mut survivors, 3.6, 3.3, 0.42, 1.65, no_poses[..], packet.masks, dilated[..])
+    let made = fuse_specimen_cloud(move points, verified, views, hull, cell)
+    HullReconstruction { cloud: move made.cloud, note: move made.note }
+}
+
+/// A dense cloud from the registered views of a sparse model.
+pub fn reconstruct_dense(
+    packet: sight.auto_types.IngestedPacket,
+    model: sight.auto_types.SparseModel,
+    quality: DenseQuality,
+) -> sight.auto_types.DenseCloud needs { std.sys.Fs, sight.Par, sight.gpu.Gpu } fails { sight.Error } {
+    let widths = quality.widths()
+    let last_level = LEVELS - 1
+    let config = MvsConfig.standard()
+    let registered = usable_poses(packet, model)
+    if registered.len() < 2 { fail sight.invalid("dense: need at least two usable registered views") }
+    let count = std.num.min(registered.len(), quality.max_views())
+    let posed = masked_poses(packet, registered[..])
+    let picks: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { picks.push(i * (registered.len() - 1) / (count - 1)) }
+    let views = load_views(packet, registered[..], picks[..], widths, false)
+    if views.len() < 2 { fail sight.invalid("dense: fewer than two registered images could be decoded") }
+    let n = views.len()
+    let ranges: Vec<Option<DepthRange>> = Vec.with_capacity(n)
+    for i in 0..n { ranges.push(depth_range(views, i, model, packet.has_masks)) }
+    let shared = shared_tracks(views, model)
+    let sources: Vec<Vec<Source>> = Vec.with_capacity(n)
+    for i in 0..n {
+        sources.push(match ranges[i] {
+            .Some(r) => neighbours(views, i, r.seed, shared),
+            .None => [],
+        })
+    }
+    let on_device: Option<Vec<Vec<Plane>>> = if packet.has_masks {
+        .None
+    } else {
+        solve_levels_gpu(views, sources, ranges)
+    }
+    let gc_maps: Vec<Vec<Plane>> = match move on_device {
+        .Some(maps) => maps,
+        .None => match_on_processor(views, sources, ranges, config),
+    }
+    let maps = filtered(views, gc_maps, config)
+    let peers: Vec<Vec<Source>> = sight.scheduler.map(n, |i| fusion_peers(views, i, .None))
+    let no_dilated: Vec<DilatedMask> = []
+    let fused = stereo_fuse(
+        views, peers, maps, last_level, posed[..], packet.masks, no_dilated[..], config)
+    let survivors = uncarved(views, fused.tracks[..], fused.verified_depths)
+    let points = consolidate_surfels_adaptive(
+        mut survivors, 4.0, 3.6, 0.65, 1.05, posed[..], packet.masks, no_dilated[..])
+    sight.auto_types.DenseCloud { points, faces: [], kind: "dense MVS" }
+}
+
+/// Coarse to fine matching of every view, then the geometric consistency pass.
+priv fn match_on_processor(
+    views: [View], sources: [Vec<Source>], ranges: [Option<DepthRange>], config: MvsConfig,
+) -> Vec<Vec<Plane>> needs { sight.Par } {
+    let n = views.len()
+    let no_bounds = HullBounds.none()
+    let pass1: Vec<Vec<Plane>> = []
+    for level in 0..LEVELS {
+        pass1 = sight.scheduler.map_dynamic(n, 1, |i| {
+            if ranges[i] is .Some(r) && sources[i].len() > 0 {
+                solve_level(views, target_of(i, sources[i][..], level), r.range, r.seed, pass1[..],
+                    no_bounds, config)
+            } else {
+                invalid_map(views[i].levels[level])
+            }
+        })
+    }
+    sight.scheduler.map_dynamic(n, 1, |i| {
+        if ranges[i] is .Some(r) && sources[i].len() > 0 {
+            refine_gc_level(views, target_of(i, sources[i][..], LEVELS - 1), r.range, pass1[..],
+                no_bounds, config)
+        } else {
+            invalid_map(views[i].levels[LEVELS - 1])
+        }
+    })
+}

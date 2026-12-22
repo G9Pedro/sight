@@ -1,0 +1,419 @@
+/// Image bounds, mask-aware resampling and texture pyramid access.
+namespace sight.dense
+
+const INV_SQRT3: f32 = 0.57735027
+const INV_SQRT2: f32 = 0.70710677
+const INV_SQRT6: f32 = 0.40824829
+
+/// The undistorted pinhole rectangle worth resampling: the whole picture, or the mask's.
+fn image_bounds(
+    img: sight.image.Img,
+    mask: Option<sight.auto_types.MaskImage>,
+    pose: sight.auto_types.CameraPose,
+) -> Option<[f64; 4]> {
+    let m: view sight.auto_types.MaskImage = match mask {
+        .Some(found) => found,
+        .None => {
+            let whole: [f64; 4] = [0.0, 0.0, (img.w - 1).to_f64(), (img.h - 1).to_f64()]
+            return .Some(whole)
+        },
+    }
+    let .Some(found) = foreground_bounds(m) else { return .None }
+    let left = found[0].to_f64()
+    let top = found[1].to_f64()
+    let right = found[2].to_f64()
+    let bottom = found[3].to_f64()
+    let lens: [f64; 7] = [pose.focal, pose.cx, pose.cy, pose.k1, pose.k2, pose.p1, pose.p2]
+    let aspect = if pose.focal > 0.0 { pose.fy() / pose.focal } else { 1.0 }
+    let bounds: [f64; 4] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for i in 0..33 {
+        let x = left + (right - left) * i.to_f64() / 32.0
+        let y = top + (bottom - top) * i.to_f64() / 32.0
+        let around: [[f64; 2]; 4] = [[x, top], [x, bottom], [left, y], [right, y]]
+        for k in 0..4 {
+            let und = sight.ba.undistort_aspect(lens, aspect, around[k])
+            let u = und[0] * pose.focal + pose.cx
+            let v = und[1] * pose.focal + pose.cy
+            bounds[0] = std.f64.min(bounds[0], u)
+            bounds[1] = std.f64.min(bounds[1], v)
+            bounds[2] = std.f64.max(bounds[2], u)
+            bounds[3] = std.f64.max(bounds[3], v)
+        }
+    }
+    let margin = 2.0 + 0.01 * std.f64.max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+    .Some([
+        (bounds[0] - margin).floor(),
+        (bounds[1] - margin).floor(),
+        (bounds[2] + margin).ceil(),
+        (bounds[3] + margin).ceil(),
+    ])
+}
+
+@inline
+priv fn sample_img_rgb(img: sight.image.Img, sx: f64, sy: f64) -> [f32; 3] {
+    let x = std.f64.clamp(sx, 0.0, (img.w - 1).to_f64())
+    let y = std.f64.clamp(sy, 0.0, (img.h - 1).to_f64())
+    let x0 = x.floor().to_u64()
+    let y0 = y.floor().to_u64()
+    let x1 = std.num.min(x0 + 1, img.w - 1)
+    let y1 = std.num.min(y0 + 1, img.h - 1)
+    let fx = (x - x0.to_f64()).to_f32()
+    let fy = (y - y0.to_f64()).to_f32()
+    let w00 = (1.0 - fx) * (1.0 - fy)
+    let w10 = fx * (1.0 - fy)
+    let w01 = (1.0 - fx) * fy
+    let w11 = fx * fy
+    let i00 = (y0 * img.w + x0) * 3
+    let i10 = (y0 * img.w + x1) * 3
+    let i01 = (y1 * img.w + x0) * 3
+    let i11 = (y1 * img.w + x1) * 3
+    let inv255: f32 = 1.0 / 255.0
+    let out: [f32; 3] = [0.0f32; 3]
+    for c in 0..3 {
+        out[c] = (w00 * img.px[i00 + c].to_f32() + w10 * img.px[i10 + c].to_f32()
+            + w01 * img.px[i01 + c].to_f32() + w11 * img.px[i11 + c].to_f32()) * inv255
+    }
+    out
+}
+
+@inline
+priv fn rgb_to_ortho(r: f32, g: f32, b: f32) -> Texel {
+    Texel {
+        y: (r + g + b) * INV_SQRT3,
+        c1: (r - b) * INV_SQRT2,
+        c2: (r - 2.0 * g + b) * INV_SQRT6,
+        gx: 0.0,
+        gy: 0.0,
+    }
+}
+
+priv fn masked_out(mask: Option<sight.auto_types.MaskImage>, x: f64, y: f64) -> bool {
+    match mask {
+        .Some(m) => !m.is_foreground(x.round().to_i64(), y.round().to_i64()),
+        .None => false,
+    }
+}
+
+/// Resamples `img` over `bounds` onto a pinhole grid at most `limit` pixels on its long side.
+fn Level.new(
+    img: sight.image.Img,
+    mask: Option<sight.auto_types.MaskImage>,
+    pose: sight.auto_types.CameraPose,
+    bounds: [f64; 4],
+    limit: u64,
+    allow_coarse_fg_preserve: bool,
+) -> Level {
+    let left = bounds[0]
+    let top = bounds[1]
+    let right = bounds[2]
+    let bottom = bounds[3]
+    let shrink = std.f64.max(std.f64.max(right - left, bottom - top) / (limit - 1).to_f64(), 1.0)
+    let width = ((right - left) / shrink).floor().to_u64() + 1
+    let height = ((bottom - top) / shrink).floor().to_u64() + 1
+    let n = width * height
+    let tex: Vec<Texel> = Vec.filled(n, Texel.zero())
+    let valid: Vec<u8> = Vec.filled(n, 0u8)
+    let use_aa = shrink > 1.05
+    let blur = (shrink - 1.0) * 0.35
+    let fy = pose.fy()
+    let taps_x: [f64; 9] = [-blur, 0.0, blur, -blur, 0.0, blur, -blur, 0.0, blur]
+    let taps_y: [f64; 9] = [-blur, -blur, -blur, 0.0, 0.0, 0.0, blur, blur, blur]
+    let taps_w: [f32; 9] = [1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0]
+    let img_w = img.w.to_f64()
+    let img_h = img.h.to_f64()
+    let has_mask = mask.is_some()
+    for y in 0..height {
+        let v = (top + y.to_f64() * shrink - pose.cy) / pose.focal
+        for x in 0..width {
+            let u = (left + x.to_f64() * shrink - pose.cx) / pose.focal
+            let d = pose.distort_normalized(u, v)
+            let px = pose.cx + pose.focal * d[0]
+            let py = pose.cy + fy * d[1]
+            if px < 0.0 || py < 0.0 || px >= img_w || py >= img_h { continue }
+            let center_fg = !masked_out(mask, px, py)
+            let idx = y * width + x
+            if !use_aa {
+                if !center_fg { continue }
+                let rgb = sample_img_rgb(img, px, py)
+                tex[idx] = rgb_to_ortho(rgb[0], rgb[1], rgb[2])
+                valid[idx] = 1
+            } else if center_fg || (allow_coarse_fg_preserve && shrink > 1.5 && has_mask) {
+                let acc: [f32; 3] = [0.0f32; 3]
+                let w_sum = 0.0f32
+                let fg_hits: u64 = 0
+                for t in 0..9 {
+                    let sx = px + taps_x[t]
+                    let sy = py + taps_y[t]
+                    if sx < 0.0 || sy < 0.0 || sx >= img_w || sy >= img_h { continue }
+                    if masked_out(mask, sx, sy) { continue }
+                    let rgb = sample_img_rgb(img, sx, sy)
+                    let wt = taps_w[t]
+                    acc[0] += wt * rgb[0]
+                    acc[1] += wt * rgb[1]
+                    acc[2] += wt * rgb[2]
+                    w_sum += wt
+                    fg_hits += 1
+                }
+                if w_sum > 0.0 && (center_fg || fg_hits >= 3) {
+                    let inv_w = 1.0 / w_sum
+                    tex[idx] = rgb_to_ortho(acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w)
+                    valid[idx] = 1
+                }
+            }
+        }
+    }
+    gradients(mut tex, valid, width, height)
+    let bilinear: Vec<u8> = Vec.filled(n, 0u8)
+    let all_bi = width > 1 && height > 1
+    if width > 1 && height > 1 {
+        for y in 0..height - 1 {
+            let row = y * width
+            for x in 0..width - 1 {
+                let i = row + x
+                let c = valid[i] + valid[i + 1] + valid[i + width] + valid[i + width + 1]
+                if c == 4 {
+                    bilinear[i] = 2
+                } else {
+                    all_bi = false
+                    bilinear[i] = if c >= 2 { 1 } else { 0 }
+                }
+            }
+        }
+    }
+    let edge_dist = edge_distances(valid, width, height)
+    let achromatic = true
+    for i in 0..n {
+        if tex[i].c1 != 0.0 || tex[i].c2 != 0.0 {
+            achromatic = false
+            break
+        }
+    }
+    Level {
+        width,
+        height,
+        focal: (pose.focal / shrink).to_f32(),
+        cx: ((pose.cx - left) / shrink).to_f32(),
+        cy: ((pose.cy - top) / shrink).to_f32(),
+        achromatic,
+        tex: move tex,
+        valid: move valid,
+        bilinear: move bilinear,
+        edge_dist: move edge_dist,
+        unmasked_full: !has_mask && all_bi,
+    }
+}
+
+priv fn gradients(mut tex: Vec<Texel>, valid: Vec<u8>, width: u64, height: u64) {
+    let g_scale: f32 = 0.125 * INV_SQRT3
+    for y in 0..height {
+        let row = y * width
+        for x in 0..width {
+            let i = row + x
+            if valid[i] == 0 { continue }
+            let inner = x > 0 && y > 0 && x + 1 < width && y + 1 < height
+                && valid[i - width - 1] != 0 && valid[i - width] != 0 && valid[i - width + 1] != 0
+                && valid[i - 1] != 0 && valid[i + 1] != 0
+                && valid[i + width - 1] != 0 && valid[i + width] != 0 && valid[i + width + 1] != 0
+            if inner {
+                let nw = tex[i - width - 1].y
+                let nn = tex[i - width].y
+                let ne = tex[i - width + 1].y
+                let ww = tex[i - 1].y
+                let ee = tex[i + 1].y
+                let sw = tex[i + width - 1].y
+                let ss = tex[i + width].y
+                let se = tex[i + width + 1].y
+                tex[i].gx = ((ne + 2.0 * ee + se) - (nw + 2.0 * ww + sw)) * g_scale
+                tex[i].gy = ((sw + 2.0 * ss + se) - (nw + 2.0 * nn + ne)) * g_scale
+            } else {
+                let yc = tex[i].y
+                let has_l = x > 0 && valid[i - 1] != 0
+                let has_r = x + 1 < width && valid[i + 1] != 0
+                let dx: f32 = if has_l && has_r {
+                    0.5 * (tex[i + 1].y - tex[i - 1].y)
+                } else if has_l {
+                    yc - tex[i - 1].y
+                } else if has_r {
+                    tex[i + 1].y - yc
+                } else {
+                    0.0
+                }
+                let has_u = y > 0 && valid[i - width] != 0
+                let has_d = y + 1 < height && valid[i + width] != 0
+                let dy: f32 = if has_u && has_d {
+                    0.5 * (tex[i + width].y - tex[i - width].y)
+                } else if has_u {
+                    yc - tex[i - width].y
+                } else if has_d {
+                    tex[i + width].y - yc
+                } else {
+                    0.0
+                }
+                tex[i].gx = INV_SQRT3 * dx
+                tex[i].gy = INV_SQRT3 * dy
+            }
+        }
+    }
+}
+
+/// City-block style distance to the nearest invalid pixel, saturating at 255.
+priv fn edge_distances(valid: Vec<u8>, width: u64, height: u64) -> Vec<u8> {
+    let edge: Vec<u8> = Vec.filled(width * height, 0u8)
+    for y in 0..height {
+        let row = y * width
+        for x in 0..width {
+            let i = row + x
+            if valid[i] == 0 { continue }
+            if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+                edge[i] = 1
+            } else {
+                edge[i] = bump(std.num.min(edge[i - 1], edge[i - width]))
+            }
+        }
+    }
+    for yr in 0..height {
+        let y = height - 1 - yr
+        let row = y * width
+        for xr in 0..width {
+            let x = width - 1 - xr
+            let i = row + x
+            if edge[i] == 0 { continue }
+            if x + 1 < width && y + 1 < height {
+                let d = bump(std.num.min(edge[i + 1], edge[i + width]))
+                if d < edge[i] { edge[i] = d }
+            }
+        }
+    }
+    edge
+}
+
+@inline
+priv fn bump(d: u8) -> u8 { if d == 255 { d } else { d + 1 } }
+
+@inline
+fn Level.ray(l: Level, x: f32, y: f32) -> [f32; 3] { [(x - l.cx) / l.focal, (y - l.cy) / l.focal, 1.0] }
+
+@inline
+fn Level.ray_at(l: Level, i: u64) -> [f32; 3] { l.ray((i % l.width).to_f32(), (i / l.width).to_f32()) }
+
+@inline
+fn Level.pixel(l: Level, ray: [f32; 3]) -> [f32; 2] {
+    let scale = l.focal / ray[2]
+    [l.cx + scale * ray[0], l.cy + scale * ray[1]]
+}
+
+@inline
+fn Level.index(l: Level, u: f32, v: f32) -> Option<u64> {
+    if u >= 0.0 && v >= 0.0 && u < l.width.to_f32() && v < l.height.to_f32() {
+        return .Some(v.to_u64() * l.width + u.to_u64())
+    }
+    .None
+}
+
+/// Whether the four texels around `(x0, y0)` exist.
+@inline
+priv fn Level.inside(l: Level, x0: u64, y0: u64) -> bool {
+    x0 + 1 < l.width && y0 + 1 < l.height && l.width * l.height == l.tex.len()
+}
+
+@inline
+fn Level.can_sample(l: Level, u: f32, v: f32) -> bool {
+    if !(u >= 0.0 && v >= 0.0) { return false }
+    let x0 = u.to_u64()
+    let y0 = v.to_u64()
+    if x0 >= l.width || y0 >= l.height || !l.inside(x0, y0) { return false }
+    let i = y0 * l.width + x0
+    i < l.bilinear.len() && l.bilinear[i] != 0
+}
+
+/// Bilinear sample where the four texels are known to be valid; all zero off the grid.
+@inline
+fn Level.sample_texel_fast(l: Level, u: f32, v: f32) -> Texel {
+    let x0 = u.to_u64()
+    let y0 = v.to_u64()
+    if x0 >= l.width || y0 >= l.height || !l.inside(x0, y0) { return Texel.zero() }
+    let fx = u - x0.to_f32()
+    let fy = v - y0.to_f32()
+    let w00 = (1.0 - fx) * (1.0 - fy)
+    let w10 = fx * (1.0 - fy)
+    let w01 = (1.0 - fx) * fy
+    let w11 = fx * fy
+    let i = y0 * l.width + x0
+    let j = i + l.width
+    let a = l.tex[i]
+    let b = l.tex[i + 1]
+    let c = l.tex[j]
+    let d = l.tex[j + 1]
+    Texel {
+        y: w00 * a.y + w10 * b.y + w01 * c.y + w11 * d.y,
+        gx: w00 * a.gx + w10 * b.gx + w01 * c.gx + w11 * d.gx,
+        gy: w00 * a.gy + w10 * b.gy + w01 * c.gy + w11 * d.gy,
+        c1: w00 * a.c1 + w10 * b.c1 + w01 * c.c1 + w11 * d.c1,
+        c2: w00 * a.c2 + w10 * b.c2 + w01 * c.c2 + w11 * d.c2,
+    }
+}
+
+/// Bilinear sample that renormalises over the valid corners, or nothing when too few are.
+@inline
+fn Level.sample_texel(l: Level, u: f32, v: f32) -> Option<Texel> {
+    if !(u >= 0.0 && v >= 0.0) { return .None }
+    let x0 = u.to_u64()
+    let y0 = v.to_u64()
+    if x0 >= l.width || y0 >= l.height || !l.inside(x0, y0) { return .None }
+    let i = y0 * l.width + x0
+    if i >= l.bilinear.len() { return .None }
+    let mode = l.bilinear[i]
+    if mode == 0 || (mode != 2 && l.valid.len() != l.tex.len()) { return .None }
+    if mode == 2 { return .Some(l.sample_texel_fast(u, v)) }
+    let fx = u - x0.to_f32()
+    let fy = v - y0.to_f32()
+    let weights: [f32; 4] = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy]
+    let j = i + l.width
+    let corners: [u64; 4] = [i, i + 1, j, j + 1]
+    let out = Texel.zero()
+    let ws = 0.0f32
+    for k in 0..4 {
+        let idx = corners[k]
+        if l.valid[idx] != 0 {
+            let t = l.tex[idx]
+            let w = weights[k]
+            out.y += w * t.y
+            out.c1 += w * t.c1
+            out.c2 += w * t.c2
+            out.gx += w * t.gx
+            out.gy += w * t.gy
+            ws += w
+        }
+    }
+    if ws < 0.45 { return .None }
+    let inv = 1.0 / ws
+    .Some(Texel { y: out.y * inv, c1: out.c1 * inv, c2: out.c2 * inv, gx: out.gx * inv, gy: out.gy * inv })
+}
+
+/// Inclusive foreground rectangle `[left, top, right, bottom]` in source pixels, before
+/// undistortion.
+fn foreground_bounds(mask: sight.auto_types.MaskImage) -> Option<[u64; 4]> {
+    let width = mask.width.to_u64()
+    let height = mask.height.to_u64()
+    if width == 0 || height == 0 || width * height != mask.foreground.len() { return .None }
+    let left = width
+    let top = height
+    let right: u64 = 0
+    let bottom: u64 = 0
+    for y in 0..height {
+        let row = y * width
+        for x in 0..width {
+            if mask.foreground[row + x] != 0 {
+                left = std.num.min(left, x)
+                top = std.num.min(top, y)
+                let last = width - 1
+                while mask.foreground[row + last] == 0 { last -= 1 }
+                right = std.num.max(right, last)
+                bottom = y
+                break
+            }
+        }
+    }
+    if left > right || top > bottom { return .None }
+    .Some([left, top, right, bottom])
+}

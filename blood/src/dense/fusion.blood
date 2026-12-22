@@ -1,0 +1,500 @@
+/// Silhouette checks, stereo track formation and carving votes.
+namespace sight.dense
+
+priv fn center_variance(pose: sight.auto_types.CameraPose, direction: [f64; 3]) -> f64 {
+    std.f64.max(sight.geom.dot(direction, sight.geom.mv3(pose.cov_center, direction)), 0.0)
+}
+
+/// Whether no posed mask that sees the point calls it background.
+fn foreground_visible(
+    xyz: [f64; 3], poses: [sight.auto_types.CameraPose], masks: [Option<sight.auto_types.MaskImage>],
+) -> bool {
+    for k in 0..poses.len() {
+        if poses[k].project(xyz) is .Some(at) {
+            let x = std.f64.round(at[0]).to_i64()
+            let y = std.f64.round(at[1]).to_i64()
+            if masks[poses[k].frame_idx] is .Some(mask) {
+                if !(x < 0 || y < 0 || x >= mask.width.to_i64() || y >= mask.height.to_i64()
+                    || mask.is_foreground(x, y)) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A grown silhouette cropped to its bounds, with the camera that projects into it.
+struct DilatedMask {
+    r: [f32; 9],
+    t: [f32; 3],
+    focal: f32,
+    cx: f32,
+    cy: f32,
+    k1: f32,
+    k2: f32,
+    p1: f32,
+    p2: f32,
+    full_w: i32,
+    full_h: i32,
+    off_x: i32,
+    off_y: i32,
+    bw: u64,
+    bh: u64,
+    fg: Vec<u8>,
+}
+
+fn DilatedMask.new(pose: sight.auto_types.CameraPose, mask: sight.auto_types.MaskImage, radius: u64) -> DilatedMask {
+    let w = mask.width.to_u64()
+    let h = mask.height.to_u64()
+    let off_x: u64 = 0
+    let off_y: u64 = 0
+    let bw: u64 = 0
+    let bh: u64 = 0
+    let fg: Vec<u8> = []
+    if foreground_bounds(mask) is .Some(b) {
+        let x0 = std.num.max(b[0], radius) - radius
+        let y0 = std.num.max(b[1], radius) - radius
+        let x1 = std.num.min(b[2] + radius, w - 1)
+        let y1 = std.num.min(b[3] + radius, h - 1)
+        off_x = x0
+        off_y = y0
+        bw = x1 - x0 + 1
+        bh = y1 - y0 + 1
+        let horiz: Vec<u8> = Vec.filled(bw * bh, 0u8)
+        for y in y0..y1 + 1 {
+            let src_row = y * w
+            let dst_row = (y - y0) * bw
+            for x in x0..x1 + 1 {
+                if mask.foreground[src_row + x] != 0 {
+                    let lx = x - x0
+                    let lo = std.num.max(lx, radius) - radius
+                    let hi = std.num.min(lx + radius, bw - 1)
+                    for k in dst_row + lo..dst_row + hi + 1 { horiz[k] = 1 }
+                }
+            }
+        }
+        fg = Vec.filled(bw * bh, 0u8)
+        for by in 0..bh {
+            let lo = std.num.max(by, radius) - radius
+            let hi = std.num.min(by + radius, bh - 1)
+            for yy in lo..hi + 1 {
+                for bx in 0..bw { fg[by * bw + bx] = fg[by * bw + bx] | horiz[yy * bw + bx] }
+            }
+        }
+    }
+    DilatedMask {
+        r: narrow9(pose.r_w2c),
+        t: narrow3(pose.t_w2c),
+        focal: pose.focal.to_f32(),
+        cx: pose.cx.to_f32(),
+        cy: pose.cy.to_f32(),
+        k1: pose.k1.to_f32(),
+        k2: pose.k2.to_f32(),
+        p1: pose.p1.to_f32(),
+        p2: pose.p2.to_f32(),
+        full_w: mask.width.to_i32(),
+        full_h: mask.height.to_i32(),
+        off_x: off_x.to_i32(),
+        off_y: off_y.to_i32(),
+        bw,
+        bh,
+        fg,
+    }
+}
+
+@inline
+priv fn DilatedMask.project(m: DilatedMask, p: [f32; 3]) -> Option<[f32; 2]> {
+    let cz = m.r[6] * p[0] + m.r[7] * p[1] + m.r[8] * p[2] + m.t[2]
+    if cz.is_nan() || cz <= 1e-6 { return .None }
+    let cx = m.r[0] * p[0] + m.r[1] * p[1] + m.r[2] * p[2] + m.t[0]
+    let cy = m.r[3] * p[0] + m.r[4] * p[1] + m.r[5] * p[2] + m.t[1]
+    let x = cx / cz
+    let y = cy / cz
+    let r2 = x * x + y * y
+    let rad = 1.0 + m.k1 * r2 + m.k2 * r2 * r2
+    let xd = x * rad + 2.0 * m.p1 * x * y + m.p2 * (r2 + 2.0 * x * x)
+    let yd = y * rad + m.p1 * (r2 + 2.0 * y * y) + 2.0 * m.p2 * x * y
+    .Some([m.cx + m.focal * xd, m.cy + m.focal * yd])
+}
+
+@inline
+priv fn DilatedMask.contains(m: DilatedMask, x: i32, y: i32) -> bool {
+    let bx = x - m.off_x
+    let by = y - m.off_y
+    if bx < 0 || by < 0 || bx.to_u64() >= m.bw || by.to_u64() >= m.bh { return false }
+    m.fg[by.to_u64() * m.bw + bx.to_u64()] != 0
+}
+
+priv fn dilated_silhouette_fast_check(xyz: [f32; 3], masks: [DilatedMask]) -> bool {
+    let stride = std.num.max(masks.len() / 12, 1)
+    let fails: u64 = 0
+    let i: u64 = 0
+    while i < masks.len() {
+        if masks[i].project(xyz) is .Some(at) {
+            let x = std.f32.round(at[0]).to_i32()
+            let y = std.f32.round(at[1]).to_i32()
+            if x >= 0 && y >= 0 && x < masks[i].full_w && y < masks[i].full_h && !masks[i].contains(x, y) {
+                fails += 1
+                if fails > 1 { return false }
+            }
+        }
+        i += stride
+    }
+    true
+}
+
+/// Whether nearly every mask that frames the point has it inside its grown silhouette.
+fn dilated_silhouette_ok(xyz: [f32; 3], masks: [DilatedMask]) -> bool {
+    let max_fail = masks.len() * 4 / 100
+    let in_frame: u64 = 0
+    let fails: u64 = 0
+    for i in 0..masks.len() {
+        if masks[i].project(xyz) is .Some(at) {
+            let x = std.f32.round(at[0]).to_i32()
+            let y = std.f32.round(at[1]).to_i32()
+            if x >= 0 && y >= 0 && x < masks[i].full_w && y < masks[i].full_h {
+                in_frame += 1
+                if !masks[i].contains(x, y) {
+                    fails += 1
+                    if fails > max_fail { return false }
+                }
+            }
+        }
+    }
+    in_frame > 0 && (in_frame - fails) * 100 >= in_frame * 96
+}
+
+/// Whether the point lies inside the hull's depth bracket in nearly every sampled view.
+fn hull_enclosure_ok(xyz: [f32; 3], views: [View], bounds: [Vec<HullBounds>], level: u64, hull_tol: f32) -> bool {
+    let stride = std.num.max(views.len() / 24, 1)
+    let checked: u64 = 0
+    let fails: u64 = 0
+    let total = (views.len() + stride - 1) / stride
+    let max_fail = std.num.max(total * 6 / 100, 1)
+    let vi: u64 = 0
+    while vi < views.len() {
+        let at = vi
+        vi += stride
+        let fc: view ProjCam = views[at].fine_cam
+        let cz = fc.r[6] * xyz[0] + fc.r[7] * xyz[1] + fc.r[8] * xyz[2] + fc.t[2]
+        if cz <= 1e-4 { continue }
+        let cx = fc.r[0] * xyz[0] + fc.r[1] * xyz[1] + fc.r[2] * xyz[2] + fc.t[0]
+        let cy = fc.r[3] * xyz[0] + fc.r[4] * xyz[1] + fc.r[5] * xyz[2] + fc.t[1]
+        let sc = fc.focal / cz
+        let ux = std.f32.round(fc.cx + sc * cx).to_i32()
+        let vy = std.f32.round(fc.cy + sc * cy).to_i32()
+        if ux < 0 || vy < 0 || ux >= fc.w || vy >= fc.h { continue }
+        checked += 1
+        let w = fc.w.to_u64()
+        let b: view HullBounds = bounds[at][level]
+        let idx = vy.to_u64() * w + ux.to_u64()
+        let ok = false
+        let inv_min = b.inv_min[idx]
+        let inv_max = b.inv_max[idx]
+        if inv_min > 0.0 && inv_max >= inv_min {
+            ok = cz >= 1.0 / inv_max - hull_tol && cz <= 1.0 / inv_min + hull_tol
+        } else {
+            let y0 = std.num.max(vy - 1, 0).to_u64()
+            let y1 = std.num.min(vy + 1, fc.h - 1).to_u64()
+            let x0 = std.num.max(ux - 1, 0).to_u64()
+            let x1 = std.num.min(ux + 1, fc.w - 1).to_u64()
+            for ny in y0..y1 + 1 {
+                for nx in x0..x1 + 1 {
+                    let j = ny * w + nx
+                    let a = b.inv_min[j]
+                    let bb = b.inv_max[j]
+                    if a > 0.0 && bb >= a && cz >= 1.0 / bb - hull_tol && cz <= 1.0 / a + hull_tol {
+                        ok = true
+                        break
+                    }
+                }
+                if ok { break }
+            }
+        }
+        if !ok {
+            fails += 1
+            if fails > max_fail { return false }
+        }
+    }
+    checked > 0 && (checked - fails) * 100 >= checked * 94
+}
+
+/// A surface point agreed on by several views, before consolidation.
+@derive(Copy)
+struct FusedTrack {
+    point: sight.auto_types.DensePoint,
+    pitch: f64,
+    conf: f64,
+    support: u32,
+}
+
+/// The depth a fused track was seen at in one view's pixel, and which track saw it.
+@derive(Copy)
+struct DepthVote { z: f32, owner: u32 }
+
+/// Zeroes the votes of rejected tracks so they no longer carve anything.
+fn retain_depth_votes(mut maps: Vec<Vec<DepthVote>>, keep: [bool]) {
+    for m in 0..maps.len() {
+        for i in 0..maps[m].len() {
+            let vote = maps[m][i]
+            if vote.z > 0.0 && !keep[vote.owner.to_u64()] {
+                maps[m][i] = DepthVote { z: 0.0, owner: vote.owner }
+            }
+        }
+    }
+}
+
+/// One peer's agreement with a reference pixel.
+@derive(Copy)
+struct Observation {
+    view: u64,
+    px: u64,
+    point: [f64; 3],
+    normal: [f64; 3],
+    pitch: f64,
+    weight: f64,
+}
+
+/// The fused tracks and, per view and pixel, the depth each accepted track was seen at.
+struct Fused {
+    tracks: Vec<FusedTrack>,
+    verified_depths: Vec<Vec<DepthVote>>,
+}
+
+/// The median footprint of a view's accepted planes, which orders fusion from sharpest to coarsest.
+@derive(Copy)
+struct Sharpness { median: f64, view: u64 }
+
+priv fn sharpness_order(a: Sharpness, b: Sharpness) -> std.Ordering {
+    match sight.linalg.total_order(a.median, b.median) {
+        .Equal => if a.view < b.view { .Less } else if a.view > b.view { .Greater } else { .Equal },
+        other => other,
+    }
+}
+
+priv fn widen(v: [f32; 3]) -> [f64; 3] { [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()] }
+
+priv fn sample_stride(n: u64) -> u64 {
+    let stride = n / 2048
+    if stride == 0 { return 1 }
+    stride
+}
+
+/// How many peers must agree on a pixel.
+priv fn required_support(peers: u64, config: MvsConfig) -> u64 {
+    if config.specimen {
+        if config.min_support < peers { return config.min_support }
+        return peers
+    }
+    if peers >= 4 { return 3 }
+    if peers < 2 { return peers }
+    2
+}
+
+/// Walks every accepted plane and merges it with the planes of peers that agree. `dilated` is empty
+/// unless a hull is present.
+fn stereo_fuse(
+    views: [View],
+    peers: [Vec<Source>],
+    maps: [Vec<Plane>],
+    level: u64,
+    poses: [sight.auto_types.CameraPose],
+    masks: [Option<sight.auto_types.MaskImage>],
+    dilated: [DilatedMask],
+    config: MvsConfig,
+) -> Fused {
+    let view_order: Vec<Sharpness> = []
+    for vi in 0..views.len() {
+        let focal = views[vi].levels[level].focal
+        let ds: Vec<f64> = []
+        let stride = sample_stride(maps[vi].len())
+        let i: u64 = 0
+        while i < maps[vi].len() {
+            let p = maps[vi][i]
+            if p.cost <= config.max_plane_cost && p.inverse_depth > 0.0 {
+                ds.push(1.0 / (p.inverse_depth.to_f64() * focal.to_f64()))
+            }
+            i += stride
+        }
+        ds.sort_by { a, b => sight.linalg.total_order(a, b) }
+        let median = if ds.len() == 0 { std.f64.INFINITY } else { ds[ds.len() / 2] }
+        view_order.push(Sharpness { median, view: vi })
+    }
+    view_order.sort_by(|a, b| sharpness_order(a, b))
+    let visited: Vec<Vec<u8>> = []
+    let verified_depths: Vec<Vec<DepthVote>> = []
+    for v in 0..views.len() {
+        let n = views[v].levels[level].valid.len()
+        visited.push(Vec.filled(n, 0u8))
+        verified_depths.push(Vec.filled(n, DepthVote { z: 0.0, owner: 0 }))
+    }
+    let tracks: Vec<FusedTrack> = []
+    let obs: Vec<Observation> = Vec.with_capacity(32)
+    for o in 0..view_order.len() {
+        let vi = view_order[o].view
+        let eye: view View = views[vi]
+        let image: view Level = eye.levels[level]
+        let n_peers = peers[vi].len()
+        if n_peers == 0 { continue }
+        let required = required_support(n_peers, config)
+        for i in 0..maps[vi].len() {
+            if visited[vi][i] != 0 { continue }
+            let plane = maps[vi][i]
+            if plane.cost > config.max_plane_cost || plane.inverse_depth <= 0.0 { continue }
+            let x = (i % image.width).to_f32()
+            let y = (i / image.width).to_f32()
+            let ray = image.ray(x, y)
+            let depth = 1.0 / plane.inverse_depth.to_f64()
+            let world = world_point(eye, ray, depth)
+            let ref_normal = sight.geom.mv3(eye.inverse, sight.geom.unit(widen(plane.normal)))
+            let dir0 = sight.geom.unit(sight.geom.sub(world, eye.center))
+            let ref_var = center_variance(eye.pose, dir0)
+            let pitch0 = depth / image.focal.to_f64()
+            obs.clear()
+            let w_sum: f64 = 0.0
+            let cost_sum = plane.cost.to_f64()
+            for s in 0..n_peers {
+                let source = peers[vi][s]
+                let other: view View = views[source.index]
+                let q = source.to_source(ray, plane.inverse_depth)
+                let .Some(seen) = evidence_subpixel(
+                    other.levels[level],
+                    maps[source.index][..],
+                    q,
+                    plane.inverse_depth,
+                    config.max_evidence_cost,
+                    config.max_depth_error,
+                ) else { continue }
+                let found = seen.found
+                if back_projection(image, source, found, x, y) >= config.max_back_proj_px { continue }
+                let other_normal = sight.geom.mv3(other.inverse, sight.geom.unit(widen(found.normal)))
+                if sight.geom.dot(ref_normal, other_normal) <= config.min_normal_cos { continue }
+                let other_depth = 1.0 / found.inverse_depth.to_f64()
+                let other_point = world_point(other, found.source_ray, other_depth)
+                let other_pitch = other_depth / other.levels[level].focal.to_f64()
+                let cosine = std.f64.clamp(
+                    sight.geom.dot(dir0, sight.geom.unit(sight.geom.sub(world, other.center))), -1.0, 1.0)
+                let sine_sq = std.f64.max(1.0 - cosine * cosine, 1e-5)
+                let spread_px = other_pitch * (0.12 + (plane.cost + found.cost).to_f64())
+                let variance = spread_px * spread_px / sine_sq + ref_var + center_variance(other.pose, dir0)
+                let weight = 1.0 / std.f64.max(variance, 1e-18)
+                w_sum += weight
+                cost_sum += found.cost.to_f64()
+                obs.push(Observation {
+                    view: source.index,
+                    px: seen.at,
+                    point: other_point,
+                    normal: other_normal,
+                    pitch: other_pitch,
+                    weight,
+                })
+            }
+            let support = obs.len()
+            let enough = if config.specimen {
+                support >= required || (support >= 2 && plane.cost <= config.strict_2view_cost)
+            } else {
+                support >= required
+            }
+            if !enough || w_sum.is_nan() || w_sum <= 0.0 { continue }
+            let ref_weight = w_sum / support.to_f64()
+            let total_w0 = w_sum + ref_weight
+            let mean_p: [f64; 3] = [ref_weight * world[0], ref_weight * world[1], ref_weight * world[2]]
+            let mean_n: [f64; 3] = [
+                ref_weight * ref_normal[0], ref_weight * ref_normal[1], ref_weight * ref_normal[2],
+            ]
+            for j in 0..obs.len() {
+                let ob = obs[j]
+                for k in 0..3 {
+                    mean_p[k] += ob.weight * ob.point[k]
+                    mean_n[k] += ob.weight * ob.normal[k]
+                }
+            }
+            let p1: [f64; 3] = [mean_p[0] / total_w0, mean_p[1] / total_w0, mean_p[2] / total_w0]
+            let p_final: [f64; 3] = [0.0; 3]
+            let n_final: [f64; 3] = [0.0; 3]
+            let spread = 0.0
+            let total_w = 0.0
+            if support >= 3 {
+                let h_side = 1.35 * pitch0
+                let h_scale2 = std.f64.max(h_side * h_side, 1e-18)
+                let d0 = sight.geom.sub(world, p1)
+                let hw0 = ref_weight / (1.0 + sight.geom.dot(d0, d0) / h_scale2)
+                let fp: [f64; 3] = [hw0 * world[0], hw0 * world[1], hw0 * world[2]]
+                let fnrm: [f64; 3] = [hw0 * ref_normal[0], hw0 * ref_normal[1], hw0 * ref_normal[2]]
+                let fw_sum = hw0
+                let var_acc = hw0 * sight.geom.dot(d0, d0)
+                for j in 0..obs.len() {
+                    let ob = obs[j]
+                    let dk = sight.geom.sub(ob.point, p1)
+                    let r2 = sight.geom.dot(dk, dk)
+                    let hwk = ob.weight / (1.0 + r2 / h_scale2)
+                    for k in 0..3 {
+                        fp[k] += hwk * ob.point[k]
+                        fnrm[k] += hwk * ob.normal[k]
+                    }
+                    fw_sum += hwk
+                    var_acc += hwk * r2
+                }
+                p_final = [fp[0] / fw_sum, fp[1] / fw_sum, fp[2] / fw_sum]
+                let dp = sight.geom.sub(p_final, p1)
+                spread = std.f64.max(var_acc / fw_sum - sight.geom.dot(dp, dp), 0.0)
+                n_final = sight.geom.unit(fnrm)
+                total_w = fw_sum
+            } else {
+                let d0 = sight.geom.sub(world, p1)
+                let var_acc = ref_weight * sight.geom.dot(d0, d0)
+                for j in 0..obs.len() {
+                    let dk = sight.geom.sub(obs[j].point, p1)
+                    var_acc += obs[j].weight * sight.geom.dot(dk, dk)
+                }
+                p_final = p1
+                n_final = sight.geom.unit(mean_n)
+                spread = std.f64.max(var_acc / total_w0, 0.0)
+                total_w = total_w0
+            }
+            let n_obs = (support + 1).to_f64()
+            let spread_cap = config.max_spread_mult * pitch0
+            let sem_cap = config.max_sem_mult * pitch0
+            if spread > spread_cap * spread_cap || spread / n_obs > sem_cap * sem_cap { continue }
+            if !config.specimen && !foreground_visible(p_final, poses, masks) { continue }
+            let xyz: [f32; 3] = [p_final[0].to_f32(), p_final[1].to_f32(), p_final[2].to_f32()]
+            if dilated.len() > 0 && !dilated_silhouette_fast_check(xyz, dilated) { continue }
+            let .Some(at) = eye.pose.project(p_final) else { continue }
+            let cov = support.to_f64() / std.f64.max(total_w, 1e-18)
+            let quarter = 0.25 * pitch0
+            let sigma_m = (spread + cov + quarter * quarter).sqrt().to_f32()
+            let fc0: view ProjCam = eye.fine_cam
+            let z0 = fc0.r[6] * xyz[0] + fc0.r[7] * xyz[1] + fc0.r[8] * xyz[2] + fc0.t[2]
+            visited[vi][i] = 1
+            let owner = tracks.len().to_u32()
+            if z0 > 0.0 && z0.is_finite() { verified_depths[vi][i] = DepthVote { z: z0, owner } }
+            let min_pitch = pitch0
+            for j in 0..obs.len() {
+                let ob = obs[j]
+                if ob.pitch < min_pitch { min_pitch = ob.pitch }
+                let fck: view ProjCam = views[ob.view].fine_cam
+                let zk = fck.r[6] * xyz[0] + fck.r[7] * xyz[1] + fck.r[8] * xyz[2] + fck.t[2]
+                if zk > 0.0 && zk.is_finite() && verified_depths[ob.view][ob.px].z == 0.0 {
+                    verified_depths[ob.view][ob.px] = DepthVote { z: zk, owner }
+                }
+                if ob.pitch >= 0.72 * pitch0 { visited[ob.view][ob.px] = 1 }
+            }
+            let mean_cost = cost_sum / n_obs
+            let size = min_pitch * (0.14 + mean_cost)
+            let conf = std.f64.pow(n_obs, 1.6) / std.f64.max(size * size, 1e-18)
+            tracks.push(FusedTrack {
+                point: sight.auto_types.DensePoint {
+                    xyz,
+                    normal: [-n_final[0].to_f32(), -n_final[1].to_f32(), -n_final[2].to_f32()],
+                    rgb: eye.img.sample(at[0], at[1]),
+                    sigma_m,
+                },
+                pitch: min_pitch,
+                conf,
+                support: (support + 1).to_u32(),
+            })
+        }
+    }
+    Fused { tracks, verified_depths }
+}

@@ -1,0 +1,57 @@
+/// The C library's `sinf` and `cosf` (glibc's, from ARM optimized routines), which Rust's `f32::sin`
+/// and `f32::cos` call. `std.f32.sin` rounds differently in rare cases, which is enough to change
+/// which plane a pixel keeps. The matcher only asks for `[0, pi]`, where this is bit for bit; past
+/// 17 radians the C library's fused multiplies differ from these in a few dozen inputs.
+namespace sight.dense
+
+/// Quadrant `n` of the reduced angle `x`: the sine polynomial when even, the cosine one when odd.
+/// `flip` negates the cosine, for the lower half turn.
+@inline
+priv fn sincos_poly(x: f64, x2: f64, flip: f64, n: i64) -> f32 {
+    if n % 2 == 0 {
+        let s1 = std.f64.from_bits(0xBFC5_5554_5995_A603)
+        let s2 = std.f64.from_bits(0x3F81_1076_0523_0BC4)
+        let s3 = std.f64.from_bits(0xBF29_94EB_3774_CF24)
+        let x3 = x * x2
+        let tail = s2 + x2 * s3
+        let x7 = x3 * x2
+        let s = x + x3 * s1
+        (s + x7 * tail).to_f32()
+    } else {
+        let c0 = flip
+        let c1 = flip * std.f64.from_bits(0xBFDF_FFFF_FD0C_621C)
+        let c2 = flip * std.f64.from_bits(0x3FA5_5553_E106_8F19)
+        let c3 = flip * std.f64.from_bits(0xBF56_C087_E89A_359D)
+        let c4 = flip * std.f64.from_bits(0x3EF9_9343_027B_F8C3)
+        let x4 = x2 * x2
+        let high = c3 + x2 * c4
+        let low = c0 + x2 * c1
+        let x6 = x4 * x2
+        let c = low + x4 * c2
+        (c + x6 * high).to_f32()
+    }
+}
+
+/// `sinf` for `turns == 0` and `cosf` for `turns == 1`, for `|y| < 120`.
+@inline
+priv fn sincos_quadrant(y: f32, turns: i64) -> f32 {
+    let top = (y.to_bits() >> 20) & 0x7ff
+    let x = y.to_f64()
+    if top < 0x3f4 {
+        if top < 0x398 { return if turns == 0 { y } else { 1.0 } }
+        return sincos_poly(x, x * x, 1.0, turns)
+    }
+    let r = x * std.f64.from_bits(0x4164_5F30_6DC9_C883)
+    let n = (r.to_i64() + 0x80_0000) >> 24
+    let reduced = x - n.to_f64() * std.f64.from_bits(0x3FF9_21FB_5444_2D18)
+    let quadrant = n & 3
+    let sign: f64 = if quadrant == 1 || quadrant == 2 { -1.0 } else { 1.0 }
+    let flip: f64 = if quadrant >= 2 { -1.0 } else { 1.0 }
+    sincos_poly(reduced * sign, reduced * reduced, flip, (quadrant + turns) & 3)
+}
+
+/// `sinf(y)` for `|y| < 120`.
+fn sinf(y: f32) -> f32 { sincos_quadrant(y, 0) }
+
+/// `cosf(y)` for `|y| < 120`.
+fn cosf(y: f32) -> f32 { sincos_quadrant(y, 1) }

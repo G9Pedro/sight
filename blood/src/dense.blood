@@ -1,0 +1,252 @@
+/// Multi-view stereo: the shared camera geometry, depth planes and matching configuration.
+/// `reconstruct_dense` and `reconstruct_dense_with_hull` (dense/pipeline.blood) are the entries.
+namespace sight.dense
+
+const LEVELS: u64 = 3
+const MAX_SOURCES: u64 = 8
+const MAX_COST: f32 = 2.0
+
+@inline
+priv fn fast_exp_neg(x: f32) -> f32 { 1.0 / (1.0 + x + 0.5 * x * x) }
+
+/// `x` to a small non-negative power, by the squarings `powi` compiles to.
+@inline
+priv fn powi32(x: f32, n: u64) -> f32 {
+    let a = x
+    let b = n
+    let r: f32 = 1.0
+    while b > 0 {
+        if b % 2 == 1 { r = r * a }
+        b = b / 2
+        if b > 0 { a = a * a }
+    }
+    r
+}
+
+/// The thresholds one reconstruction matches and fuses with.
+@derive(Copy)
+struct MvsConfig {
+    min_variance: f32,
+    max_plane_cost: f32,
+    max_evidence_cost: f32,
+    max_depth_error: f32,
+    max_back_proj_px: f32,
+    min_normal_cos: f64,
+    min_support: u64,
+    strict_2view_cost: f32,
+    fine_sources: u64,
+    init_steps_l0: u64,
+    filter_cost_cap: f32,
+    max_sem_mult: f64,
+    max_spread_mult: f64,
+    specimen: bool,
+}
+
+fn MvsConfig.standard() -> MvsConfig {
+    MvsConfig {
+        min_variance: 0.00014,
+        max_plane_cost: 0.33,
+        max_evidence_cost: 0.41,
+        max_depth_error: 0.0058,
+        max_back_proj_px: 0.76,
+        min_normal_cos: 0.68,
+        min_support: 3,
+        strict_2view_cost: -1.0,
+        fine_sources: 3,
+        init_steps_l0: 5,
+        filter_cost_cap: 0.41,
+        max_sem_mult: 1.15,
+        max_spread_mult: 2.5,
+        specimen: false,
+    }
+}
+
+fn MvsConfig.specimen_preset() -> MvsConfig {
+    MvsConfig {
+        min_variance: 0.000014,
+        max_plane_cost: 0.40,
+        max_evidence_cost: 0.48,
+        max_depth_error: 0.011,
+        max_back_proj_px: 1.50,
+        min_normal_cos: 0.60,
+        min_support: 3,
+        strict_2view_cost: 0.30,
+        fine_sources: 3,
+        init_steps_l0: 9,
+        filter_cost_cap: 0.48,
+        max_sem_mult: 2.5,
+        max_spread_mult: 8.5,
+        specimen: true,
+    }
+}
+
+/// Per pixel inverse depth brackets and front normals rasterized from a visual hull. All three are
+/// empty when there is no hull.
+struct HullBounds {
+    inv_min: Vec<f32>,
+    inv_max: Vec<f32>,
+    front_normal: Vec<[f32; 3]>,
+}
+
+fn HullBounds.none() -> HullBounds { HullBounds { inv_min: [], inv_max: [], front_normal: [] } }
+
+@derive(Copy)
+struct Texel { y: f32, gx: f32, gy: f32, c1: f32, c2: f32 }
+
+@inline
+fn Texel.zero() -> Texel { Texel { y: 0.0, gx: 0.0, gy: 0.0, c1: 0.0, c2: 0.0 } }
+
+/// One pyramid level of an undistorted view.
+struct Level {
+    width: u64,
+    height: u64,
+    focal: f32,
+    cx: f32,
+    cy: f32,
+    tex: Vec<Texel>,
+    valid: Vec<u8>,
+    bilinear: Vec<u8>,
+    edge_dist: Vec<u8>,
+    unmasked_full: bool,
+    /// True only when every stored chroma component is exactly zero.
+    achromatic: bool,
+}
+
+/// The single precision pinhole of a view's finest level.
+struct ProjCam {
+    r: [f32; 9],
+    t: [f32; 3],
+    center: [f32; 3],
+    focal: f32,
+    cx: f32,
+    cy: f32,
+    w: i32,
+    h: i32,
+}
+
+/// The pixel a point lands on and its depth.
+@derive(Copy)
+struct Footprint { u: i32, v: i32, z: f32 }
+
+@inline
+fn ProjCam.project_fine(c: ProjCam, p: [f32; 3]) -> Option<Footprint> {
+    let cz = c.r[6] * p[0] + c.r[7] * p[1] + c.r[8] * p[2] + c.t[2]
+    if cz <= 1e-4 { return .None }
+    let cx = c.r[0] * p[0] + c.r[1] * p[1] + c.r[2] * p[2] + c.t[0]
+    let cy = c.r[3] * p[0] + c.r[4] * p[1] + c.r[5] * p[2] + c.t[1]
+    let sc = c.focal / cz
+    let ux = std.f32.round(c.cx + sc * cx).to_i32()
+    let vy = std.f32.round(c.cy + sc * cy).to_i32()
+    if ux < 1 || vy < 1 || ux >= c.w - 1 || vy >= c.h - 1 { return .None }
+    .Some(Footprint { u: ux, v: vy, z: cz })
+}
+
+/// A registered camera with its decoded picture and pyramid.
+struct View {
+    pose: sight.auto_types.CameraPose,
+    img: sight.image.Img,
+    levels: Vec<Level>,
+    center: [f64; 3],
+    inverse: [f64; 9],
+    fine_cam: ProjCam,
+}
+
+priv fn narrow3(v: [f64; 3]) -> [f32; 3] { [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()] }
+
+priv fn narrow9(m: [f64; 9]) -> [f32; 9] {
+    let out: [f32; 9] = [0.0f32; 9]
+    for k in 0..9 { out[k] = m[k].to_f32() }
+    out
+}
+
+fn View.new(pose: sight.auto_types.CameraPose, move img: sight.image.Img, move levels: Vec<Level>) -> View {
+    let center = pose.center()
+    let fine_cam = ProjCam {
+        r: narrow9(pose.r_w2c),
+        t: narrow3(pose.t_w2c),
+        center: narrow3(center),
+        focal: levels[LEVELS - 1].focal,
+        cx: levels[LEVELS - 1].cx,
+        cy: levels[LEVELS - 1].cy,
+        w: levels[LEVELS - 1].width.to_i32(),
+        h: levels[LEVELS - 1].height.to_i32(),
+    }
+    View { pose: pose.clone(), img: move img, levels: move levels, center, inverse: sight.geom.tr3(pose.r_w2c), fine_cam }
+}
+
+/// A neighbour of a reference view with the transform from the reference camera into it.
+@derive(Copy)
+struct Source {
+    index: u64,
+    rotation: [f32; 9],
+    inverse: [f32; 9],
+    translation: [f32; 3],
+}
+
+/// The ray turned into the source camera, and the point at that inverse depth.
+@derive(Copy)
+struct Moved { rotated: [f32; 3], q: [f32; 3] }
+
+@inline
+fn Source.to_source_with_rot(s: Source, ray: [f32; 3], inverse_depth: f32) -> Moved {
+    let rotated = rotate(s.rotation, ray)
+    let q: [f32; 3] = [
+        rotated[0] + s.translation[0] * inverse_depth,
+        rotated[1] + s.translation[1] * inverse_depth,
+        rotated[2] + s.translation[2] * inverse_depth,
+    ]
+    Moved { rotated, q }
+}
+
+@inline
+fn Source.to_source(s: Source, ray: [f32; 3], inverse_depth: f32) -> [f32; 3] {
+    s.to_source_with_rot(ray, inverse_depth).q
+}
+
+/// A depth plane seen from one pixel: inverse depth, unnormalised normal and matching cost.
+@derive(Copy)
+struct Plane {
+    inverse_depth: f32,
+    normal: [f32; 3],
+    cost: f32,
+}
+
+@inline
+fn Plane.invalid() -> Plane { Plane { inverse_depth: 0.0, normal: [0.0, 0.0, 1.0], cost: MAX_COST } }
+
+/// The inverse depth this plane has along `to`, when it was fitted along `from`.
+@inline
+fn Plane.at(p: Plane, from: [f32; 3], to: [f32; 3]) -> f32 {
+    let denom = dot32(p.normal, from)
+    if denom < 0.15 { return 0.0 }
+    p.inverse_depth * dot32(p.normal, to) / denom
+}
+
+@inline
+priv fn dot32(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn unit32(v: [f32; 3]) -> [f32; 3] {
+    let n = std.f32.max(dot32(v, v).sqrt(), 1e-12)
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+@inline
+priv fn normal_cos(a: [f32; 3], b: [f32; 3]) -> f32 {
+    dot32(a, b) / std.f32.max((dot32(a, a) * dot32(b, b)).sqrt(), 1e-12)
+}
+
+@inline
+priv fn rotate(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+priv fn world_point(view: View, ray: [f32; 3], depth: f64) -> [f64; 3] {
+    let scaled: [f64; 3] = [ray[0].to_f64() * depth, ray[1].to_f64() * depth, ray[2].to_f64() * depth]
+    let delta = sight.geom.mv3(view.inverse, scaled)
+    [view.center[0] + delta[0], view.center[1] + delta[1], view.center[2] + delta[2]]
+}

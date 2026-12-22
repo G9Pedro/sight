@@ -1,0 +1,288 @@
+/// The two container orders the Rust reference fixes by construction and whose effects reach the
+/// output: how its unstable sort arranges equal keys (which orders float sums over a grid cell) and
+/// the order its hash map hands back surfel buckets (which orders the points).
+namespace sight.dense
+
+/// A grid cell and one point in it.
+@derive(Copy)
+struct CellPoint { x: i64, y: i64, z: i64, idx: u32 }
+
+@inline
+priv fn cell_less(a: CellPoint, b: CellPoint) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.y != b.y { return a.y < b.y }
+    a.z < b.z
+}
+
+priv fn swap_cells(mut v: [CellPoint], a: u64, b: u64) {
+    let t = v[a]
+    v[a] = v[b]
+    v[b] = t
+}
+
+/// Sorts by cell, leaving equal cells in the order Rust's `sort_unstable_by_key` leaves them.
+fn sort_cells(mut v: [CellPoint]) {
+    let len = v.len()
+    if len < 2 { return }
+    if len <= 20 {
+        for i in 1..len { insert_tail(mut v, 0, i) }
+        return
+    }
+    let run: u64 = 2
+    let descending = cell_less(v[1], v[0])
+    if descending {
+        while run < len && cell_less(v[run], v[run - 1]) { run += 1 }
+    } else {
+        while run < len && !cell_less(v[run], v[run - 1]) { run += 1 }
+    }
+    if run == len {
+        if descending {
+            for i in 0..len / 2 { swap_cells(mut v, i, len - 1 - i) }
+        }
+        return
+    }
+    let log: u32 = 0
+    let n = len | 1
+    while n > 1 {
+        n = n >> 1
+        log += 1
+    }
+    quicksort(mut v, 0, len, .None, 2 * log)
+}
+
+/// Sorts `v[lo..hi]`. `ancestor` is the pivot just left of the range, when there is one.
+priv fn quicksort(mut v: [CellPoint], lo: u64, hi: u64, ancestor: Option<CellPoint>, limit: u32) {
+    let start = lo
+    let above = ancestor
+    let left = limit
+    loop {
+        let len = hi - start
+        if len <= 32 {
+            small_sort(mut v, start, len)
+            return
+        }
+        if left == 0 {
+            heapsort(mut v, start, len)
+            return
+        }
+        left -= 1
+        let pivot = choose_pivot(v, start, len)
+        if above is .Some(a) {
+            if !cell_less(a, v[pivot]) {
+                let n = partition(mut v, start, len, pivot, true)
+                start += n + 1
+                above = .None
+                continue
+            }
+        }
+        let n = partition(mut v, start, len, pivot, false)
+        quicksort(mut v, start, start + n, above, left)
+        above = .Some(v[start + n])
+        start += n + 1
+    }
+}
+
+/// Lomuto's cyclic partition. With `or_equal`, elements not above the pivot go left.
+priv fn partition(mut v: [CellPoint], start: u64, len: u64, at: u64, or_equal: bool) -> u64 {
+    swap_cells(mut v, start, at)
+    let pivot = v[start]
+    let base = start + 1
+    let n = len - 1
+    let gap_value = v[base]
+    let gap: u64 = 0
+    let below: u64 = 0
+    for right in 1..n {
+        let item = v[base + right]
+        let goes = if or_equal { !cell_less(pivot, item) } else { cell_less(item, pivot) }
+        v[base + gap] = v[base + below]
+        v[base + below] = item
+        gap = right
+        if goes { below += 1 }
+    }
+    let goes = if or_equal { !cell_less(pivot, gap_value) } else { cell_less(gap_value, pivot) }
+    v[base + gap] = v[base + below]
+    v[base + below] = gap_value
+    if goes { below += 1 }
+    swap_cells(mut v, start, start + below)
+    below
+}
+
+priv fn choose_pivot(v: [CellPoint], start: u64, len: u64) -> u64 {
+    let eighth = len / 8
+    let a = start
+    let b = start + eighth * 4
+    let c = start + eighth * 7
+    if len < 64 { median3(v, a, b, c) } else { median3_rec(v, a, b, c, eighth) }
+}
+
+priv fn median3_rec(v: [CellPoint], a: u64, b: u64, c: u64, n: u64) -> u64 {
+    let x = a
+    let y = b
+    let z = c
+    if n * 8 >= 64 {
+        let e = n / 8
+        x = median3_rec(v, a, a + e * 4, a + e * 7, e)
+        y = median3_rec(v, b, b + e * 4, b + e * 7, e)
+        z = median3_rec(v, c, c + e * 4, c + e * 7, e)
+    }
+    median3(v, x, y, z)
+}
+
+priv fn median3(v: [CellPoint], a: u64, b: u64, c: u64) -> u64 {
+    let x = cell_less(v[a], v[b])
+    let y = cell_less(v[a], v[c])
+    if x == y {
+        let z = cell_less(v[b], v[c])
+        if z != x { c } else { b }
+    } else {
+        a
+    }
+}
+
+/// Moves `v[start + i]` left until the range is ordered.
+priv fn insert_tail(mut v: [CellPoint], start: u64, i: u64) {
+    let item = v[start + i]
+    let at = i
+    while at > 0 && cell_less(item, v[start + at - 1]) {
+        v[start + at] = v[start + at - 1]
+        at -= 1
+    }
+    v[start + at] = item
+}
+
+priv fn sort4(v: [CellPoint], from: u64, mut out: [CellPoint], to: u64) {
+    let c1 = cell_less(v[from + 1], v[from])
+    let c2 = cell_less(v[from + 3], v[from + 2])
+    let a = from + if c1 { 1 } else { 0 }
+    let b = from + if c1 { 0 } else { 1 }
+    let c = from + if c2 { 3 } else { 2 }
+    let d = from + if c2 { 2 } else { 3 }
+    let c3 = cell_less(v[c], v[a])
+    let c4 = cell_less(v[d], v[b])
+    let min = if c3 { c } else { a }
+    let max = if c4 { b } else { d }
+    let unknown_left = if c3 { a } else if c4 { c } else { b }
+    let unknown_right = if c4 { d } else if c3 { b } else { c }
+    let c5 = cell_less(v[unknown_right], v[unknown_left])
+    out[to] = v[min]
+    out[to + 1] = v[if c5 { unknown_right } else { unknown_left }]
+    out[to + 2] = v[if c5 { unknown_left } else { unknown_right }]
+    out[to + 3] = v[max]
+}
+
+priv fn small_sort(mut v: [CellPoint], start: u64, len: u64) {
+    if len < 2 { return }
+    let scratch: Vec<CellPoint> = Vec.filled(len, v[start])
+    let half = len / 2
+    let presorted: u64 = 1
+    if len >= 8 {
+        sort4(v, start, mut scratch[..], 0)
+        sort4(v, start + half, mut scratch[..], half)
+        presorted = 4
+    } else {
+        scratch[0] = v[start]
+        scratch[half] = v[start + half]
+    }
+    for offset in [0u64, half] {
+        let desired = if offset == 0 { half } else { len - half }
+        for i in presorted..desired {
+            scratch[offset + i] = v[start + offset + i]
+            insert_tail(mut scratch[..], offset, i)
+        }
+    }
+    let left: u64 = 0
+    let right = half
+    let dst: u64 = 0
+    // One past the unmerged ends, so they can reach zero.
+    let left_end = half
+    let right_end = len
+    let dst_end = len
+    for _ in 0..half {
+        if !cell_less(scratch[right], scratch[left]) {
+            v[start + dst] = scratch[left]
+            left += 1
+        } else {
+            v[start + dst] = scratch[right]
+            right += 1
+        }
+        dst += 1
+        dst_end -= 1
+        if !cell_less(scratch[right_end - 1], scratch[left_end - 1]) {
+            v[start + dst_end] = scratch[right_end - 1]
+            right_end -= 1
+        } else {
+            v[start + dst_end] = scratch[left_end - 1]
+            left_end -= 1
+        }
+    }
+    if len % 2 != 0 {
+        v[start + dst] = if left < left_end { scratch[left] } else { scratch[right] }
+    }
+}
+
+priv fn heapsort(mut v: [CellPoint], start: u64, len: u64) {
+    let i = len + len / 2
+    while i > 0 {
+        i -= 1
+        let node: u64 = 0
+        if i >= len {
+            node = i - len
+        } else {
+            swap_cells(mut v, start, start + i)
+        }
+        let size = std.num.min(i, len)
+        loop {
+            let child = 2 * node + 1
+            if child >= size { break }
+            if child + 1 < size && cell_less(v[start + child], v[start + child + 1]) { child += 1 }
+            if !cell_less(v[start + node], v[start + child]) { break }
+            swap_cells(mut v, start + node, start + child)
+            node = child
+        }
+    }
+}
+
+@inline
+priv fn fx_step(h: u64, word: u64) -> u64 { (h.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95) }
+
+/// The reference's hash of a surfel bucket key `(octave, cell)`.
+fn bucket_hash(oct: i32, x: i64, y: i64, z: i64) -> u64 {
+    let h = fx_step(0, oct.to_i64().to_u64())
+    h = fx_step(h, 3)
+    h = fx_step(h, x.to_u64())
+    h = fx_step(h, y.to_u64())
+    fx_step(h, z.to_u64())
+}
+
+/// The ids `0..hashes.len()`, inserted in that order into a table reserved for `reserved` entries,
+/// in the order the table iterates.
+fn table_order(hashes: [u64], reserved: u64) -> Vec<u64> {
+    let slots: u64 = 1
+    while slots < reserved * 8 / 7 { slots *= 2 }
+    let mask = slots - 1
+    let empty = hashes.len()
+    let table: Vec<u64> = Vec.filled(slots, empty)
+    for id in 0..hashes.len() {
+        let pos = hashes[id] & mask
+        let stride: u64 = 0
+        loop {
+            let found = false
+            for k in 0..16 {
+                let at = (pos + k) & mask
+                if table[at] == empty {
+                    table[at] = id
+                    found = true
+                    break
+                }
+            }
+            if found { break }
+            stride += 16
+            pos = (pos + stride) & mask
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(hashes.len())
+    for i in 0..slots {
+        if table[i] != empty { out.push(table[i]) }
+    }
+    out
+}

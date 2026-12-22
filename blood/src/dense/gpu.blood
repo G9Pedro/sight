@@ -1,0 +1,130 @@
+/// Packing pyramid levels and source transforms for batched GPU PatchMatch.
+namespace sight.dense
+
+/// Every view's texels back to back as six floats each: y, c1, c2, gx, gy and validity.
+priv fn pack_texels(views: [View], level: u64, total_px: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(total_px * 6)
+    for v in 0..views.len() {
+        let lv: view Level = views[v].levels[level]
+        for i in 0..lv.tex.len() {
+            let t = lv.tex[i]
+            out.push(t.y)
+            out.push(t.c1)
+            out.push(t.c2)
+            out.push(t.gx)
+            out.push(t.gy)
+            out.push(if lv.valid[i] != 0 { 1.0 } else { 0.0 })
+        }
+    }
+    out
+}
+
+/// The coarser level's planes, nearest neighbour, as the next level's starting guess.
+priv fn seeded_planes(cur: Level, prev: Level, previous: [Plane]) -> Vec<[f32; 4]> {
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    let seeded: Vec<[f32; 4]> = Vec.filled(cur.width * cur.height, none)
+    for y in 0..cur.height {
+        let py = std.f32.clamp(
+            (y.to_f32() + 0.5) * prev.height.to_f32() / cur.height.to_f32() - 0.5,
+            0.0, (prev.height - 1).to_f32()).to_u64()
+        for x in 0..cur.width {
+            let px = std.f32.clamp(
+                (x.to_f32() + 0.5) * prev.width.to_f32() / cur.width.to_f32() - 0.5,
+                0.0, (prev.width - 1).to_f32()).to_u64()
+            let p = previous[py * prev.width + px]
+            if p.inverse_depth > 0.0 && p.cost < 1.5 {
+                seeded[y * cur.width + x] = [p.inverse_depth, p.normal[0], p.normal[1], p.normal[2]]
+            }
+        }
+    }
+    seeded
+}
+
+/// The finest level planes of every view, or `.None` when there is no device, it fails, or the
+/// image offsets no longer fit the kernel's floats. The caller then matches on the processor.
+fn solve_levels_gpu(
+    views: [View], sources: [Vec<Source>], ranges: [Option<DepthRange>],
+) -> Option<Vec<Vec<Plane>>> needs { sight.gpu.Gpu } {
+    let prev_maps: Vec<Vec<Plane>> = []
+    for level in 0..LEVELS {
+        let offsets: Vec<u64> = Vec.with_capacity(views.len())
+        let total_px: u64 = 0
+        for v in 0..views.len() {
+            offsets.push(total_px)
+            total_px += views[v].levels[level].tex.len()
+        }
+        let texels = pack_texels(views, level, total_px)
+        let widest = std.num.max(views[0].levels[level].width, views[0].levels[level].height)
+        let dil: i32 = if level > 0 && widest >= 220 { 2 } else { 1 }
+        let init_steps: i32 = if level == 0 { 12 } else if level == 1 { 4 } else { 3 }
+        let iters: i32 = if level == 0 { 4 } else { 3 }
+        let jobs: Vec<sight.gpu.PmViewJob> = Vec.with_capacity(views.len())
+        for i in 0..views.len() {
+            let lv: view Level = views[i].levels[level]
+            let range: [f32; 2] = match ranges[i] {
+                .Some(r) => r.range,
+                .None => [0.0, 0.0],
+            }
+            let n_src = std.num.min(sources[i].len(), MAX_SOURCES)
+            let src_params: Vec<f32> = Vec.with_capacity(n_src * 18)
+            for s in 0..n_src {
+                let source = sources[i][s]
+                let slv: view Level = views[source.index].levels[level]
+                for k in 0..9 { src_params.push(source.rotation[k]) }
+                for k in 0..3 { src_params.push(source.translation[k]) }
+                src_params.push(slv.focal)
+                src_params.push(slv.cx)
+                src_params.push(slv.cy)
+                src_params.push(slv.width.to_f32())
+                src_params.push(slv.height.to_f32())
+                // An inexact cast would silently shift the source image.
+                let offset = offsets[source.index]
+                if offset.to_f32().to_u64() != offset { return .None }
+                src_params.push(offset.to_f32())
+            }
+            let init_planes: Option<Vec<[f32; 4]>> = if level > 0 {
+                .Some(seeded_planes(lv, views[i].levels[level - 1], prev_maps[i][..]))
+            } else {
+                .None
+            }
+            jobs.push(sight.gpu.PmViewJob {
+                ref_off: offsets[i],
+                rw: lv.width,
+                rh: lv.height,
+                rfocal: lv.focal,
+                rcx: lv.cx,
+                rcy: lv.cy,
+                src_params,
+                n_src,
+                d_min: range[0],
+                d_max: range[1],
+                init_steps,
+                iters,
+                dil,
+                seed: (i * 17 + level * 131 + 1).to_u32(),
+                init_planes,
+            })
+        }
+        let answer = try {
+            sight.gpu.Gpu.solve_patchmatch_level(texels[..], jobs[..], level == LEVELS - 1)?
+        } catch { _ => .None }
+        let .Some(solved) = answer else { return .None }
+        let maps: Vec<Vec<Plane>> = Vec.with_capacity(solved.len())
+        for v in 0..solved.len() {
+            let n = std.num.min(solved[v].planes.len(), solved[v].costs.len())
+            let map: Vec<Plane> = Vec.with_capacity(n)
+            for i in 0..n {
+                let p = solved[v].planes[i]
+                let c = solved[v].costs[i]
+                map.push(if p[0] > 0.0 && c < MAX_COST {
+                    Plane { inverse_depth: p[0], normal: [p[1], p[2], p[3]], cost: c }
+                } else {
+                    Plane.invalid()
+                })
+            }
+            maps.push(map)
+        }
+        prev_maps = maps
+    }
+    .Some(move prev_maps)
+}

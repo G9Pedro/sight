@@ -1,0 +1,445 @@
+/// Patch construction, photometric cost and source ranking.
+namespace sight.dense
+
+const PATCH_LEN: u64 = 13
+const PATCH_DX: [i32; 13] = [0, -1, 1, 0, 0, -1, 1, -1, 1, -2, 2, 0, 0]
+const PATCH_DY: [i32; 13] = [0, 0, 0, -1, 1, -1, -1, 1, 1, 0, 0, -2, 2]
+
+@derive(Copy)
+struct PatchSample {
+    dx: f32,
+    dy: f32,
+    y: f32,
+    c1: f32,
+    c2: f32,
+    gx: f32,
+    gy: f32,
+    sr: f32,
+    weight: f32,
+}
+
+/// The reference side of one pixel's patch, shared by every plane tried there.
+struct PatchData {
+    samples: [PatchSample; 13],
+    count: u64,
+    max_r: f32,
+    w_sum: f32,
+    ay: f32,
+    ac1: f32,
+    ac2: f32,
+    va: f32,
+    gaa: f32,
+}
+
+priv fn PatchSample.zero() -> PatchSample {
+    PatchSample { dx: 0.0, dy: 0.0, y: 0.0, c1: 0.0, c2: 0.0, gx: 0.0, gy: 0.0, sr: 0.0, weight: 0.0 }
+}
+
+fn build_patch(level: Level, x: u64, y: u64, prefer_dilation: i32) -> PatchData {
+    let samples: [PatchSample; 13] = [PatchSample.zero(); 13]
+    let count: u64 = 0
+    let center_idx = y * level.width + x
+    let c = level.tex[center_idx]
+    let dilation: i32 = if prefer_dilation >= 2 && level.edge_dist[center_idx] >= 4 { 2 } else { 1 }
+    let w_sum = 0.0f32
+    let ay = 0.0f32
+    let ac1 = 0.0f32
+    let ac2 = 0.0f32
+    let aa = 0.0f32
+    let gaa = 0.0f32
+    let width = level.width.to_i32()
+    let height = level.height.to_i32()
+    let xi = x.to_i32()
+    let yi = y.to_i32()
+    for k in 0..PATCH_LEN {
+        let dx = PATCH_DX[k]
+        let dy = PATCH_DY[k]
+        let u = xi + dx * dilation
+        let v = yi + dy * dilation
+        if u < 0 || v < 0 || u >= width || v >= height { continue }
+        let i = v.to_u64() * level.width + u.to_u64()
+        if level.valid[i] == 0 { continue }
+        let t = level.tex[i]
+        let dy_o = t.y - c.y
+        let dc1 = t.c1 - c.c1
+        let dc2 = t.c2 - c.c2
+        let cd2 = dy_o * dy_o + dc1 * dc1 + dc2 * dc2
+        let sr = std.f32.clamp(dy_o * 11.55, -1.0, 1.0)
+        let sw = 1.0 / (1.0 + (dx * dx + dy * dy).to_f32() * 0.14 + cd2 * 12.0)
+        w_sum += sw
+        ay += sw * t.y
+        ac1 += sw * t.c1
+        ac2 += sw * t.c2
+        aa += sw * (t.y * t.y + t.c1 * t.c1 + t.c2 * t.c2)
+        gaa += sw * (t.gx * t.gx + t.gy * t.gy)
+        samples[count] = PatchSample {
+            dx: (dx * dilation).to_f32(),
+            dy: (dy * dilation).to_f32(),
+            y: t.y,
+            c1: t.c1,
+            c2: t.c2,
+            gx: t.gx,
+            gy: t.gy,
+            sr,
+            weight: sw,
+        }
+        count += 1
+    }
+    let va: f32 = if w_sum > 0.0 { aa - (ay * ay + ac1 * ac1 + ac2 * ac2) / w_sum } else { 0.0 }
+    PatchData { samples, count, max_r: (2 * dilation).to_f32(), w_sum, ay, ac1, ac2, va, gaa }
+}
+
+@inline
+priv fn view_geom_weight(rotated_ray: [f32; 3], q: [f32; 3], n_src: [f32; 3]) -> f32 {
+    let r2 = dot32(rotated_ray, rotated_ray)
+    let q2 = dot32(q, q)
+    let rq_inv = 1.0 / std.f32.max((r2 * q2).sqrt(), 1e-12)
+    let cos_par = std.f32.clamp(dot32(rotated_ray, q) * rq_inv, -1.0, 1.0)
+    if cos_par <= 0.0 { return 0.0 }
+    let n2 = dot32(n_src, n_src)
+    let cos_inc = dot32(n_src, q) / std.f32.max((n2 * q2).sqrt(), 1e-12)
+    if cos_inc <= 0.12 { return 0.0 }
+    let sin_par = std.f32.max(1.0 - cos_par * cos_par, 0.0).sqrt()
+    let w_lo = 0.16 + 0.84 * std.f32.clamp(sin_par / 0.16, 0.0, 1.0)
+    let w_hi = std.f32.clamp((0.88 - sin_par) / 0.30, 0.15, 1.0)
+    let w_fore = std.f32.clamp((cos_inc - 0.12) / 0.38, 0.25, 1.0)
+    w_lo * w_hi * w_fore
+}
+
+/// The pixel a patch is centred on in the source and the affine map of its offsets.
+@derive(Copy)
+struct Warp { u0: f32, v0: f32, j00: f32, j01: f32, j10: f32, j11: f32 }
+
+/// The cost of a patch whose taps all fall inside the source. For an achromatic source the chroma
+/// cross terms vanish even if the reference is coloured; its variance and summation order stay.
+@inline
+fn interior_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> f32 {
+    let mono = image.achromatic
+    let t0 = image.sample_texel_fast(warp.u0, warp.v0)
+    if mono {
+        t0.c1 = 0.0
+        t0.c2 = 0.0
+    }
+    let s0 = pd.samples[0]
+    let w0 = s0.weight
+    let by = w0 * t0.y
+    let bc1 = w0 * t0.c1
+    let bc2 = w0 * t0.c2
+    let bb = w0 * (t0.y * t0.y + t0.c1 * t0.c1 + t0.c2 * t0.c2)
+    let ab = w0 * (s0.y * t0.y + s0.c1 * t0.c1 + s0.c2 * t0.c2)
+    let gsx0 = warp.j00 * t0.gx + warp.j10 * t0.gy
+    let gsy0 = warp.j01 * t0.gx + warp.j11 * t0.gy
+    let gbb = w0 * (gsx0 * gsx0 + gsy0 * gsy0)
+    let gab = w0 * (s0.gx * gsx0 + s0.gy * gsy0)
+    let census_acc = 0.0f32
+    for k in 1..pd.count {
+        let sample = pd.samples[k]
+        let u = warp.u0 + warp.j00 * sample.dx + warp.j01 * sample.dy
+        let v = warp.v0 + warp.j10 * sample.dx + warp.j11 * sample.dy
+        let t = image.sample_texel_fast(u, v)
+        if mono {
+            t.c1 = 0.0
+            t.c2 = 0.0
+        }
+        let sw = sample.weight
+        by += sw * t.y
+        bc1 += sw * t.c1
+        bc2 += sw * t.c2
+        bb += sw * (t.y * t.y + t.c1 * t.c1 + t.c2 * t.c2)
+        ab += sw * (sample.y * t.y + sample.c1 * t.c1 + sample.c2 * t.c2)
+        let gsx = warp.j00 * t.gx + warp.j10 * t.gy
+        let gsy = warp.j01 * t.gx + warp.j11 * t.gy
+        gbb += sw * (gsx * gsx + gsy * gsy)
+        gab += sw * (sample.gx * gsx + sample.gy * gsy)
+        let ss = std.f32.clamp((t.y - t0.y) * 11.55, -1.0, 1.0)
+        let dc = sample.sr - ss
+        census_acc += sw * dc * dc
+    }
+    finish_cost(pd, min_variance, [by, bc1, bc2, bb, ab, gbb, gab, census_acc])
+}
+
+/// The cost from the source sums `[by, bc1, bc2, bb, ab, gbb, gab, census]`.
+@inline
+fn finish_cost(pd: PatchData, min_variance: f32, sums: [f32; 8]) -> f32 {
+    let by = sums[0]
+    let bc1 = sums[1]
+    let bc2 = sums[2]
+    let gbb = sums[5]
+    let gab = sums[6]
+    let inv_w = 1.0 / pd.w_sum
+    let vb = sums[3] - (by * by + bc1 * bc1 + bc2 * bc2) * inv_w
+    if vb < 3.0 * min_variance * pd.w_sum { return MAX_COST }
+    let zncc = std.f32.clamp((sums[4] - (pd.ay * by + pd.ac1 * bc1 + pd.ac2 * bc2) * inv_w) / (pd.va * vb).sqrt(), -1.0, 1.0)
+    let zncc_cost = 1.0 - zncc
+    let grad_denom = (pd.gaa * gbb).sqrt()
+    let grad_raw: f32 = if grad_denom > 1e-8 { 1.0 - std.f32.clamp(gab / grad_denom, -1.0, 1.0) } else { zncc_cost }
+    let g_conf = grad_denom / (grad_denom + 0.0003 * pd.w_sum)
+    let grad_cost = g_conf * grad_raw + (1.0 - g_conf) * zncc_cost
+    let census_cost = std.f32.clamp(0.5 * sums[7] * inv_w, 0.0, 2.0)
+    0.66 * zncc_cost + 0.22 * grad_cost + 0.12 * census_cost
+}
+
+/// The photometric cost of `plane` through `source`, the point at its centre being `center`.
+@inline
+fn photo_cost(
+    image: Level,
+    ref_focal: f32,
+    source: Source,
+    center: [f32; 3],
+    plane: Plane,
+    plane_scale: f32,
+    pd: PatchData,
+    min_variance: f32,
+) -> f32 {
+    if center[2] <= 0.0 { return MAX_COST }
+    let inv_z = 1.0 / center[2]
+    let sc0 = image.focal * inv_z
+    let u0 = image.cx + sc0 * center[0]
+    let v0 = image.cy + sc0 * center[1]
+    let scale_x = plane.normal[0] * plane_scale
+    let scale_y = plane.normal[1] * plane_scale
+    let dx0 = source.rotation[0] + source.translation[0] * scale_x
+    let dx1 = source.rotation[3] + source.translation[1] * scale_x
+    let dx2 = source.rotation[6] + source.translation[2] * scale_x
+    let dy0 = source.rotation[1] + source.translation[0] * scale_y
+    let dy1 = source.rotation[4] + source.translation[1] * scale_y
+    let dy2 = source.rotation[7] + source.translation[2] * scale_y
+    let jf = (sc0 * inv_z) / ref_focal
+    let j00 = jf * (dx0 * center[2] - center[0] * dx2)
+    let j10 = jf * (dx1 * center[2] - center[1] * dx2)
+    let j01 = jf * (dy0 * center[2] - center[0] * dy2)
+    let j11 = jf * (dy1 * center[2] - center[1] * dy2)
+    let det_j = (j00 * j11 - j01 * j10).abs()
+    if !(det_j >= 0.06 && det_j <= 16.0) { return MAX_COST }
+    let du_max = pd.max_r * (j00.abs() + j01.abs())
+    let dv_max = pd.max_r * (j10.abs() + j11.abs())
+    let fast_box = u0 - du_max >= 0.0 && v0 - dv_max >= 0.0
+        && u0 + du_max < (image.width - 1).to_f32()
+        && v0 + dv_max < (image.height - 1).to_f32()
+    let can_fast = fast_box && (image.unmasked_full || {
+        let l1_reach = pd.max_r * std.f32.max(j00.abs() + j10.abs(), j01.abs() + j11.abs())
+        let need = l1_reach.ceil().to_u64() + 2
+        let ci = v0.to_u64() * image.width + u0.to_u64()
+        image.edge_dist[ci].to_u64() >= need
+    })
+    let warp = Warp { u0, v0, j00, j01, j10, j11 }
+    if can_fast { return interior_cost(image, pd, min_variance, warp) }
+    masked_cost(image, pd, min_variance, warp)
+}
+
+/// `interior_cost` where some taps may be missing: the reference sums follow the taps that land.
+priv fn masked_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> f32 {
+    let .Some(t0) = image.sample_texel(warp.u0, warp.v0) else { return MAX_COST }
+    let s0 = pd.samples[0]
+    let w = s0.weight
+    let ay = w * s0.y
+    let ac1 = w * s0.c1
+    let ac2 = w * s0.c2
+    let by = w * t0.y
+    let bc1 = w * t0.c1
+    let bc2 = w * t0.c2
+    let aa = w * (s0.y * s0.y + s0.c1 * s0.c1 + s0.c2 * s0.c2)
+    let bb = w * (t0.y * t0.y + t0.c1 * t0.c1 + t0.c2 * t0.c2)
+    let ab = w * (s0.y * t0.y + s0.c1 * t0.c1 + s0.c2 * t0.c2)
+    let gsx0 = warp.j00 * t0.gx + warp.j10 * t0.gy
+    let gsy0 = warp.j01 * t0.gx + warp.j11 * t0.gy
+    let gaa = w * (s0.gx * s0.gx + s0.gy * s0.gy)
+    let gbb = w * (gsx0 * gsx0 + gsy0 * gsy0)
+    let gab = w * (s0.gx * gsx0 + s0.gy * gsy0)
+    let census_acc = 0.0f32
+    let support: u64 = 1
+    for k in 1..pd.count {
+        let sample = pd.samples[k]
+        let u = warp.u0 + warp.j00 * sample.dx + warp.j01 * sample.dy
+        let v = warp.v0 + warp.j10 * sample.dx + warp.j11 * sample.dy
+        let .Some(t) = image.sample_texel(u, v) else { continue }
+        let sw = sample.weight
+        w += sw
+        ay += sw * sample.y
+        ac1 += sw * sample.c1
+        ac2 += sw * sample.c2
+        by += sw * t.y
+        bc1 += sw * t.c1
+        bc2 += sw * t.c2
+        aa += sw * (sample.y * sample.y + sample.c1 * sample.c1 + sample.c2 * sample.c2)
+        bb += sw * (t.y * t.y + t.c1 * t.c1 + t.c2 * t.c2)
+        ab += sw * (sample.y * t.y + sample.c1 * t.c1 + sample.c2 * t.c2)
+        let gsx = warp.j00 * t.gx + warp.j10 * t.gy
+        let gsy = warp.j01 * t.gx + warp.j11 * t.gy
+        gaa += sw * (sample.gx * sample.gx + sample.gy * sample.gy)
+        gbb += sw * (gsx * gsx + gsy * gsy)
+        gab += sw * (sample.gx * gsx + sample.gy * gsy)
+        let ss = std.f32.clamp((t.y - t0.y) * 11.55, -1.0, 1.0)
+        let dc = sample.sr - ss
+        census_acc += sw * dc * dc
+        support += 1
+    }
+    let min_sup: u64 = if pd.count < 10 { 5 } else { 7 }
+    if support < min_sup || support * 3 < pd.count * 2 { return MAX_COST }
+    let inv_w = 1.0 / w
+    let va = aa - (ay * ay + ac1 * ac1 + ac2 * ac2) * inv_w
+    let vb = bb - (by * by + bc1 * bc1 + bc2 * bc2) * inv_w
+    if std.f32.min(va, vb) < 3.0 * min_variance * w { return MAX_COST }
+    let zncc = std.f32.clamp((ab - (ay * by + ac1 * bc1 + ac2 * bc2) * inv_w) / (va * vb).sqrt(), -1.0, 1.0)
+    let zncc_cost = 1.0 - zncc
+    let grad_denom = (gaa * gbb).sqrt()
+    let grad_raw: f32 = if grad_denom > 1e-8 { 1.0 - std.f32.clamp(gab / grad_denom, -1.0, 1.0) } else { zncc_cost }
+    let g_conf = grad_denom / (grad_denom + 0.0003 * w)
+    let grad_cost = g_conf * grad_raw + (1.0 - g_conf) * zncc_cost
+    let census_cost = std.f32.clamp(0.5 * census_acc * inv_w, 0.0, 2.0)
+    0.66 * zncc_cost
+        + 0.22 * grad_cost
+        + 0.12 * census_cost
+        + 0.14 * (1.0 - support.to_f32() / pd.count.to_f32())
+}
+
+/// How one level of one reference view matches. `prior_level` indexes the pyramid level the prior
+/// depth maps were made at; it is ignored when there are none.
+@derive(Copy)
+struct Matcher {
+    reference: u64,
+    level: u64,
+    prior_level: u64,
+    gc_weight: f32,
+    config: MvsConfig,
+}
+
+/// The source views chosen for one pixel, best first.
+@derive(Copy)
+struct Chosen { index: [u64; 8], count: u64 }
+
+/// The pixel being matched.
+@derive(Copy)
+struct Pixel { x: u64, y: u64, ray: [f32; 3], sources: Chosen }
+
+/// Ranks the sources for `ray` by geometry, or by agreement with the prior maps when given.
+fn Matcher.select(m: Matcher, views: [View], sources: [Source], prior: [Vec<Plane>], ray: [f32; 3], seed: Plane) -> Chosen {
+    let cost: [f32; 8] = [std.f32.INFINITY; 8]
+    let order: [u64; 8] = [0u64; 8]
+    let count = sources.len()
+    for i in 0..count {
+        let source = sources[i]
+        let moved = source.to_source_with_rot(ray, seed.inverse_depth)
+        let p = views[source.index].levels[m.level].pixel(moved.q)
+        let valid = moved.q[2] > 0.0 && views[source.index].levels[m.level].can_sample(p[0], p[1])
+        let c: f32 = if valid { 0.45 } else { 1.5 }
+        if valid {
+            let n_src = rotate(source.rotation, seed.normal)
+            let gw = view_geom_weight(moved.rotated, moved.q, n_src)
+            if gw <= 0.0 {
+                c = 1.25
+            } else {
+                c = 0.55 - 0.35 * gw
+                if prior.len() > 0 {
+                    if evidence(
+                        views[source.index].levels[m.prior_level], prior[source.index],
+                        moved.q, seed.inverse_depth, m.config.max_evidence_cost,
+                    ) is .Some(found) {
+                        c = std.f32.min(found.depth_error * 9.0, 0.65) + 0.22 * found.cost + 0.18 * (1.0 - gw)
+                    }
+                }
+            }
+        }
+        // Insertion keeps the ranking by cost, then by index.
+        let at = i
+        while at > 0 && before(c, cost[at - 1]) {
+            cost[at] = cost[at - 1]
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        cost[at] = c
+        order[at] = i
+    }
+    let used = if m.level == 0 { std.num.min(count, 4) } else { std.num.min(count, m.config.fine_sources) }
+    Chosen { index: order, count: used }
+}
+
+/// `a` sorts strictly before `b` in IEEE total order.
+@inline
+priv fn before(a: f32, b: f32) -> bool { total_key(a) < total_key(b) }
+
+@inline @overflow(wrap)
+priv fn total_key(v: f32) -> i32 {
+    let bits = v.to_bits().to_i32()
+    bits ^ ((bits >> 31).to_u32() >> 1).to_i32()
+}
+
+/// The cost of `plane` at `pixel`: the best three sources, weighted by their geometry.
+fn Matcher.score(
+    m: Matcher,
+    views: [View],
+    sources: [Source],
+    prior: [Vec<Plane>],
+    plane: Plane,
+    pixel: Pixel,
+    pd: PatchData,
+) -> f32 {
+    let denominator = dot32(plane.normal, pixel.ray)
+    if denominator < 0.15 { return MAX_COST }
+    let plane_scale = plane.inverse_depth / denominator
+    let best: [f32; 3] = [MAX_COST; 3]
+    let weight: [f32; 3] = [0.0f32; 3]
+    for k in 0..pixel.sources.count {
+        let source = sources[pixel.sources.index[k]]
+        let moved = source.to_source_with_rot(pixel.ray, plane.inverse_depth)
+        if moved.q[2] <= 0.0 { continue }
+        let n_src = rotate(source.rotation, plane.normal)
+        let gw = view_geom_weight(moved.rotated, moved.q, n_src)
+        if gw <= 0.0 { continue }
+        let cost = photo_cost(
+            views[source.index].levels[m.level],
+            views[m.reference].levels[m.level].focal,
+            source, moved.q, plane, plane_scale, pd, m.config.min_variance,
+        )
+        if cost >= MAX_COST { continue }
+        if prior.len() > 0 {
+            let gc: f32 = if evidence(
+                views[source.index].levels[m.prior_level], prior[source.index],
+                moved.q, plane.inverse_depth, m.config.max_evidence_cost,
+            ) is .Some(found) {
+                let angle = normal_cos(n_src, found.normal)
+                let back = back_projection(
+                    views[m.reference].levels[m.level], source, found, pixel.x.to_f32(), pixel.y.to_f32())
+                0.13 * std.f32.min(found.depth_error / 0.014, 1.0)
+                    + 0.07 * std.f32.min(back / 1.8, 1.0)
+                    + 0.05 * (1.0 - std.f32.clamp(angle, 0.0, 1.0))
+            } else {
+                0.09
+            }
+            cost += m.gc_weight * gc
+        }
+        if cost < best[2] {
+            best[2] = cost
+            weight[2] = gw
+            if best[2] < best[1] {
+                let c = best[1]
+                let w = weight[1]
+                best[1] = best[2]
+                weight[1] = weight[2]
+                best[2] = c
+                weight[2] = w
+            }
+            if best[1] < best[0] {
+                let c = best[0]
+                let w = weight[0]
+                best[0] = best[1]
+                weight[0] = weight[1]
+                best[1] = c
+                weight[1] = w
+            }
+        }
+    }
+    if best[0] >= MAX_COST { return MAX_COST }
+    if best[2] < MAX_COST {
+        let w0 = 0.50 * weight[0]
+        let w1 = 0.33 * weight[1]
+        let w2 = 0.17 * weight[2]
+        (w0 * best[0] + w1 * best[1] + w2 * best[2]) / (w0 + w1 + w2)
+    } else if best[1] < MAX_COST {
+        let w0 = 0.62 * weight[0]
+        let w1 = 0.38 * weight[1]
+        (w0 * best[0] + w1 * best[1]) / (w0 + w1) + 0.012
+    } else {
+        best[0] + if sources.len() > 1 { 0.10 } else { 0.0 }
+    }
+}

@@ -1,0 +1,575 @@
+/// Spatial indexing, point normal refinement and adaptive surfel consolidation.
+namespace sight.dense
+
+/// One smoothing pass: how far it reaches, how far off the plane it listens and how alike the
+/// normals must be.
+@derive(Copy)
+struct SmoothingPass {
+    radius_mult: f64,
+    normal_gate_mult: f64,
+    min_cn: f32,
+    self_scale: f32,
+}
+
+@derive(Copy)
+struct ConsolPt {
+    xyz: [f32; 3],
+    normal: [f32; 3],
+    conf: f32,
+}
+
+@derive(Copy, Eq, Hash)
+struct Cell { x: i64, y: i64, z: i64 }
+
+@derive(Copy)
+struct Run { start: u32, end: u32 }
+
+/// Points bucketed by cell of side `step`.
+struct FlatGrid {
+    map: Map<Cell, Run>,
+    indices: Vec<u32>,
+    step: f64,
+}
+
+@inline
+priv fn cell_of(xyz: [f32; 3], inv: f64) -> Cell {
+    Cell {
+        x: (xyz[0].to_f64() * inv).floor().to_i64(),
+        y: (xyz[1].to_f64() * inv).floor().to_i64(),
+        z: (xyz[2].to_f64() * inv).floor().to_i64(),
+    }
+}
+
+priv fn FlatGrid.build(pts: [ConsolPt], subset: [u64], step: f64) -> FlatGrid {
+    let pairs: Vec<CellPoint> = Vec.with_capacity(subset.len())
+    let inv = 1.0 / step
+    for i in 0..subset.len() {
+        let idx = subset[i]
+        let c = cell_of(pts[idx].xyz, inv)
+        pairs.push(CellPoint { x: c.x, y: c.y, z: c.z, idx: idx.to_u32() })
+    }
+    sort_cells(mut pairs[..])
+    let map: Map<Cell, Run> = Map.new()
+    let indices: Vec<u32> = Vec.with_capacity(pairs.len())
+    let s: u64 = 0
+    while s < pairs.len() {
+        let k = pairs[s]
+        let start = indices.len().to_u32()
+        while s < pairs.len() && pairs[s].x == k.x && pairs[s].y == k.y && pairs[s].z == k.z {
+            indices.push(pairs[s].idx)
+            s += 1
+        }
+        map.insert(Cell { x: k.x, y: k.y, z: k.z }, Run { start, end: indices.len().to_u32() })
+    }
+    FlatGrid { map, indices, step }
+}
+
+@inline
+priv fn FlatGrid.cell(g: FlatGrid, x: i64, y: i64, z: i64) -> Run {
+    g.map.get_cloned(Cell { x, y, z }) ?? Run { start: 0, end: 0 }
+}
+
+/// The running sums one point gathers from its neighbours.
+@derive(Copy)
+struct Gather {
+    w_sum: f32,
+    delta_sum: f32,
+    n_sum: [f32; 3],
+    cnt: u64,
+}
+
+@derive(Copy)
+struct Reach {
+    h_rad2: f32,
+    normal_gate: f32,
+    inv_2st2: f32,
+    inv_2sn2: f32,
+    min_cn: f32,
+    self_scale: f32,
+}
+
+priv fn reach_of(h_rad: f32, pitch: f64, pass: SmoothingPass) -> Reach {
+    let normal_gate = std.f64.max(pitch * pass.normal_gate_mult, 1e-9).to_f32()
+    let st = 0.48 * h_rad
+    let sn = 0.50 * normal_gate
+    Reach {
+        h_rad2: h_rad * h_rad,
+        normal_gate,
+        inv_2st2: 1.0 / (2.0 * st * st),
+        inv_2sn2: 1.0 / (2.0 * sn * sn),
+        min_cn: pass.min_cn,
+        self_scale: pass.self_scale,
+    }
+}
+
+priv fn gather(
+    mut g: Gather, pts: [ConsolPt], grid: FlatGrid, run: Run, i: u64, pi: ConsolPt, reach: Reach,
+) {
+    let at = run.start.to_u64()
+    let end = run.end.to_u64()
+    while at < end {
+        let j = grid.indices[at].to_u64()
+        at += 1
+        let pj = pts[j]
+        let cn = dot32(pi.normal, pj.normal)
+        if cn < reach.min_cn { continue }
+        let dv: [f32; 3] = [pj.xyz[0] - pi.xyz[0], pj.xyz[1] - pi.xyz[1], pj.xyz[2] - pi.xyz[2]]
+        let d2 = dot32(dv, dv)
+        if d2 > reach.h_rad2 { continue }
+        let n_avg: [f32; 3] = [
+            pi.normal[0] + pj.normal[0],
+            pi.normal[1] + pj.normal[1],
+            pi.normal[2] + pj.normal[2],
+        ]
+        let delta = dot32(dv, n_avg) / (1.0 + cn)
+        if delta.abs() > reach.normal_gate { continue }
+        let t2 = std.f32.max(d2 - delta * delta, 0.0)
+        let cn2 = cn * cn
+        let wa = cn2 * cn2 * cn2
+        let wt = fast_exp_neg(t2 * reach.inv_2st2 + delta * delta * reach.inv_2sn2) * wa
+        let wj = wt * pj.conf * if j == i { reach.self_scale } else { 1.0 }
+        g.w_sum += wj
+        g.delta_sum += wj * delta
+        g.n_sum[0] += wj * pj.normal[0]
+        g.n_sum[1] += wj * pj.normal[1]
+        g.n_sum[2] += wj * pj.normal[2]
+        g.cnt += 1
+    }
+}
+
+@inline
+priv fn Gather.empty() -> Gather { Gather { w_sum: 0.0, delta_sum: 0.0, n_sum: [0.0f32; 3], cnt: 0 } }
+
+priv fn settle(g: Gather, pi: ConsolPt, reach: Reach) -> ConsolPt {
+    if g.cnt < 3 || g.w_sum.is_nan() || g.w_sum <= 0.0 { return pi }
+    let limit = reach.normal_gate * 0.72
+    let shift = std.f32.clamp(g.delta_sum / g.w_sum, -limit, limit)
+    let xyz: [f32; 3] = [
+        pi.xyz[0] + shift * pi.normal[0],
+        pi.xyz[1] + shift * pi.normal[1],
+        pi.xyz[2] + shift * pi.normal[2],
+    ]
+    let nl = dot32(g.n_sum, g.n_sum).sqrt()
+    let normal: [f32; 3] = if nl > 1e-12 {
+        [g.n_sum[0] / nl, g.n_sum[1] / nl, g.n_sum[2] / nl]
+    } else {
+        pi.normal
+    }
+    ConsolPt { xyz, normal, conf: pi.conf }
+}
+
+priv fn pn_uniform(
+    pts: [ConsolPt], grid: FlatGrid, i: u64, pitch: f64, pass: SmoothingPass,
+) -> ConsolPt {
+    let pi = pts[i]
+    let inv_step = 1.0 / grid.step
+    let inv_step_f = inv_step.to_f32()
+    let h_rad = std.f64.max(pitch * pass.radius_mult, 1e-9).to_f32()
+    let r_ratio2 = (h_rad * inv_step_f) * (h_rad * inv_step_f)
+    let reach = reach_of(h_rad, pitch, pass)
+    let ux = pi.xyz[0].to_f64() * inv_step
+    let uy = pi.xyz[1].to_f64() * inv_step
+    let uz = pi.xyz[2].to_f64() * inv_step
+    let kx = ux.floor().to_i64()
+    let ky = uy.floor().to_i64()
+    let kz = uz.floor().to_i64()
+    let fx = (ux - kx.to_f64()).to_f32()
+    let fy = (uy - ky.to_f64()).to_f32()
+    let fz = (uz - kz.to_f64()).to_f32()
+    let g = Gather.empty()
+    for dz in -1i64..2 {
+        let ez = if dz < 0 { fz } else if dz > 0 { 1.0 - fz } else { 0.0 }
+        let ez2 = ez * ez
+        if ez2 > r_ratio2 { continue }
+        for dy in -1i64..2 {
+            let ey = if dy < 0 { fy } else if dy > 0 { 1.0 - fy } else { 0.0 }
+            let eyz2 = ez2 + ey * ey
+            if eyz2 > r_ratio2 { continue }
+            for dx in -1i64..2 {
+                let ex = if dx < 0 { fx } else if dx > 0 { 1.0 - fx } else { 0.0 }
+                if eyz2 + ex * ex > r_ratio2 { continue }
+                gather(mut g, pts, grid, grid.cell(kx + dx, ky + dy, kz + dz), i, pi, reach)
+            }
+        }
+    }
+    settle(g, pi, reach)
+}
+
+/// The grids of the points whose reach falls in each octave.
+struct OctaveGrids {
+    of_point: Vec<i32>,
+    octaves: Vec<i32>,
+    grids: Vec<FlatGrid>,
+}
+
+priv fn find_octave(octaves: [i32], oct: i32) -> Option<u64> {
+    for k in 0..octaves.len() {
+        if octaves[k] == oct { return .Some(k) }
+    }
+    .None
+}
+
+@inline
+priv fn octave_of(x: f64) -> i32 { std.f64.log2(x).floor().to_i32() }
+
+/// `2.0` to an integer power.
+priv fn pow2(n: i32) -> f64 {
+    let r: f64 = 1.0
+    let k: i32 = if n < 0 { -n } else { n }
+    for _ in 0..k { r *= 2.0 }
+    if n < 0 { 1.0 / r } else { r }
+}
+
+priv fn OctaveGrids.build(pts: [ConsolPt], reaches: [f64]) -> OctaveGrids {
+    let of_point: Vec<i32> = Vec.with_capacity(pts.len())
+    let octaves: Vec<i32> = []
+    let subsets: Vec<Vec<u64>> = []
+    for idx in 0..reaches.len() {
+        let oct = octave_of(reaches[idx])
+        of_point.push(oct)
+        if find_octave(octaves, oct) is .Some(k) {
+            subsets[k].push(idx)
+        } else {
+            octaves.push(oct)
+            subsets.push([idx])
+        }
+    }
+    let grids: Vec<FlatGrid> = []
+    for k in 0..octaves.len() {
+        grids.push(FlatGrid.build(pts, subsets[k][..], pow2(octaves[k] + 1)))
+    }
+    OctaveGrids { of_point, octaves, grids }
+}
+
+priv fn pn_octaves(
+    pts: [ConsolPt], grids: OctaveGrids, i: u64, pitch: f64, pass: SmoothingPass,
+) -> ConsolPt {
+    let pi = pts[i]
+    let h_rad = std.f64.max(pitch * pass.radius_mult, 1e-9).to_f32()
+    let reach = reach_of(h_rad, pitch, pass)
+    let oct_i = grids.of_point[i]
+    let g = Gather.empty()
+    for d_oct in -1i32..2 {
+        let .Some(at) = find_octave(grids.octaves, oct_i + d_oct) else { continue }
+        let grid: view FlatGrid = grids.grids[at]
+        let key = cell_of(pi.xyz, 1.0 / grid.step)
+        let r: i64 = if d_oct < 0 { 2 } else { 1 }
+        for dz in -r..r + 1 {
+            for dy in -r..r + 1 {
+                for dx in -r..r + 1 {
+                    gather(mut g, pts, grid, grid.cell(key.x + dx, key.y + dy, key.z + dz), i, pi, reach)
+                }
+            }
+        }
+    }
+    settle(g, pi, reach)
+}
+
+priv fn all_indexes(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+priv fn run_pn_pass(
+    pts: [ConsolPt], pitches: [f64], uniform: bool, p90: f64, pass: SmoothingPass,
+) -> Vec<ConsolPt> needs { sight.Par } {
+    if uniform {
+        let max_h = std.f64.max(p90 * pass.radius_mult * 1.12, 1e-9)
+        let grid = FlatGrid.build(pts, all_indexes(pts.len()), max_h)
+        sight.scheduler.map_min(pts.len(), 256, |i| pn_uniform(pts, grid, i, pitches[i], pass))
+    } else {
+        let reaches: Vec<f64> = Vec.with_capacity(pitches.len())
+        for i in 0..pitches.len() { reaches.push(std.f64.max(pitches[i] * pass.radius_mult, 1e-9)) }
+        let grids = OctaveGrids.build(pts, reaches)
+        sight.scheduler.map_min(pts.len(), 256, |i| pn_octaves(pts, grids, i, pitches[i], pass))
+    }
+}
+
+@derive(Copy)
+struct SurfelAcc {
+    xyz: [f64; 3],
+    normal: [f64; 3],
+    rgb: [f64; 3],
+    ref_normal: [f32; 3],
+    best_normal: [f32; 3],
+    best_sigma: f32,
+    w_sum: f64,
+    sigma_w_sum: f64,
+    pitch: f64,
+}
+
+@derive(Copy, Eq, Hash)
+struct BucketKey { oct: i32, x: i64, y: i64, z: i64 }
+
+
+priv fn widen3(v: [f32; 3]) -> [f64; 3] { [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()] }
+
+/// Whether an isolated or off-plane point should go: fewer than two neighbours, or many and fewer
+/// than two on its plane.
+@derive(Copy)
+struct Support { total: u64, plane: u64 }
+
+priv fn count_support(
+    mut s: Support, pts: [ConsolPt], grid: FlatGrid, run: Run, i: u64, p: ConsolPt, r2: f32, p_tol: f32,
+) {
+    let at = run.start.to_u64()
+    let end = run.end.to_u64()
+    while at < end {
+        let j = grid.indices[at].to_u64()
+        at += 1
+        if j == i { continue }
+        let pj = pts[j]
+        let dv: [f32; 3] = [pj.xyz[0] - p.xyz[0], pj.xyz[1] - p.xyz[1], pj.xyz[2] - p.xyz[2]]
+        if dot32(dv, dv) <= r2 {
+            s.total += 1
+            let cn = dot32(p.normal, pj.normal)
+            if cn >= 0.72 {
+                let n_avg: [f32; 3] = [
+                    p.normal[0] + pj.normal[0],
+                    p.normal[1] + pj.normal[1],
+                    p.normal[2] + pj.normal[2],
+                ]
+                if (dot32(dv, n_avg) / (1.0 + cn)).abs() <= p_tol { s.plane += 1 }
+            }
+        }
+    }
+}
+
+@inline
+priv fn supported(s: Support) -> bool { !(s.total < 2 || (s.total >= 6 && s.plane < 2)) }
+
+/// Removes the points their neighbourhood does not support.
+priv fn prune(
+    out: Vec<sight.auto_types.DensePoint>, pitches: [f64], uniform: bool, p90: f64, plane_prune_mult: f32,
+) -> Vec<sight.auto_types.DensePoint> needs { sight.Par } {
+    let pts: Vec<ConsolPt> = Vec.with_capacity(out.len())
+    for i in 0..out.len() { pts.push(ConsolPt { xyz: out[i].xyz, normal: out[i].normal, conf: 1.0 }) }
+    let keep: Vec<bool> = if uniform {
+        let step = std.f64.max(p90 * 3.1, 1e-9)
+        let grid = FlatGrid.build(pts, all_indexes(pts.len()), step)
+        sight.scheduler.map_min(pts.len(), 256, |i| {
+            let p = pts[i]
+            let r = std.f64.max(pitches[i] * 3.0, 1e-9).to_f32()
+            let p_tol = pitches[i].to_f32() * plane_prune_mult
+            let key = cell_of(p.xyz, 1.0 / grid.step)
+            let s = Support { total: 0, plane: 0 }
+            for dz in -1i64..2 {
+                for dy in -1i64..2 {
+                    for dx in -1i64..2 {
+                        let run = grid.cell(key.x + dx, key.y + dy, key.z + dz)
+                        count_support(mut s, pts, grid, run, i, p, r * r, p_tol)
+                    }
+                }
+            }
+            supported(s)
+        })
+    } else {
+        let reaches: Vec<f64> = Vec.with_capacity(pitches.len())
+        for i in 0..pitches.len() { reaches.push(std.f64.max(pitches[i] * 3.0, 1e-9)) }
+        let grids = OctaveGrids.build(pts, reaches)
+        sight.scheduler.map_min(pts.len(), 256, |i| {
+            let p = pts[i]
+            let r = std.f64.max(pitches[i] * 3.0, 1e-9).to_f32()
+            let p_tol = pitches[i].to_f32() * plane_prune_mult
+            let oct_i = grids.of_point[i]
+            let s = Support { total: 0, plane: 0 }
+            for d_oct in -1i32..2 {
+                let .Some(at) = find_octave(grids.octaves, oct_i + d_oct) else { continue }
+                let grid: view FlatGrid = grids.grids[at]
+                let key = cell_of(p.xyz, 1.0 / grid.step)
+                let rc: i64 = if d_oct < 0 { 2 } else { 1 }
+                for dz in -rc..rc + 1 {
+                    for dy in -rc..rc + 1 {
+                        for dx in -rc..rc + 1 {
+                            let run = grid.cell(key.x + dx, key.y + dy, key.z + dz)
+                            count_support(mut s, pts, grid, run, i, p, r * r, p_tol)
+                        }
+                    }
+                }
+            }
+            supported(s)
+        })
+    }
+    let kept: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..out.len() {
+        if keep[i] { kept.push(out[i]) }
+    }
+    kept
+}
+
+priv fn to_u8_clamped(v: f64) -> u8 { std.f64.clamp(std.f64.round(v), 0.0, 255.0).to_i64().to_u8() }
+
+/// Pulls fused tracks onto a common surface and merges those that share a cell and a side.
+/// `poses` and `masks` carve the strict silhouettes; `dilated` is used only when `poses` is empty.
+fn consolidate_surfels_adaptive(
+    mut tracks: Vec<FusedTrack>,
+    coarse_radius: f64,
+    coarse_gate: f64,
+    dedup_mult: f64,
+    plane_prune_mult: f32,
+    poses: [sight.auto_types.CameraPose],
+    masks: [Option<sight.auto_types.MaskImage>],
+    dilated: [DilatedMask],
+) -> Vec<sight.auto_types.DensePoint> needs { sight.Par } {
+    let n = tracks.len()
+    if n < 32 {
+        let out: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(n)
+        for i in 0..n { out.push(tracks[i].point) }
+        return out
+    }
+    let orig_xyz: Vec<[f32; 3]> = Vec.with_capacity(n)
+    let pitches: Vec<f64> = Vec.with_capacity(n)
+    let ps: Vec<f64> = Vec.with_capacity(n)
+    let confs: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        orig_xyz.push(tracks[i].point.xyz)
+        pitches.push(tracks[i].pitch)
+        ps.push(tracks[i].pitch)
+        confs.push(tracks[i].conf)
+    }
+    ps.sort_by { a, b => sight.linalg.total_order(a, b) }
+    let p10 = std.f64.max(ps[n / 10], 1e-9)
+    let p50 = std.f64.max(ps[n / 2], p10)
+    let p90 = std.f64.max(ps[n * 9 / 10], p10)
+    let uniform = p90 / p10 < 3.2
+    confs.sort_by { a, b => sight.linalg.total_order(a, b) }
+    let c_scale = std.f64.max(confs[n / 2], 1e-18)
+    let cpts: Vec<ConsolPt> = Vec.with_capacity(n)
+    for i in 0..n {
+        cpts.push(ConsolPt {
+            xyz: tracks[i].point.xyz,
+            normal: tracks[i].point.normal,
+            conf: std.f64.clamp(tracks[i].conf / c_scale, 0.05, 50.0).to_f32(),
+        })
+    }
+    let passes: [SmoothingPass; 5] = [
+        SmoothingPass { radius_mult: coarse_radius, normal_gate_mult: coarse_gate, min_cn: 0.76, self_scale: 0.14 },
+        SmoothingPass {
+            radius_mult: coarse_radius * 0.88,
+            normal_gate_mult: coarse_gate * 0.84,
+            min_cn: 0.79,
+            self_scale: 0.14,
+        },
+        SmoothingPass {
+            radius_mult: coarse_radius * 0.75,
+            normal_gate_mult: coarse_gate * 0.68,
+            min_cn: 0.81,
+            self_scale: 0.16,
+        },
+        SmoothingPass { radius_mult: 2.3, normal_gate_mult: 1.7, min_cn: 0.83, self_scale: 0.18 },
+        SmoothingPass { radius_mult: 2.0, normal_gate_mult: 1.4, min_cn: 0.85, self_scale: 0.20 },
+    ]
+    for k in 0..5 {
+        cpts = run_pn_pass(cpts, pitches, uniform, p90, passes[k])
+    }
+    let strict = poses.len() > 0
+    for i in 0..n {
+        let t = tracks[i]
+        let xyz = cpts[i].xyz
+        if strict || dilated.len() > 0 {
+            let d: [f32; 3] = [xyz[0] - orig_xyz[i][0], xyz[1] - orig_xyz[i][1], xyz[2] - orig_xyz[i][2]]
+            let allowed = 0.25 * t.pitch.to_f32()
+            if !(dot32(d, d) <= allowed * allowed) {
+                let ok = if strict {
+                    foreground_visible(widen3(xyz), poses, masks)
+                } else {
+                    dilated_silhouette_ok(xyz, dilated)
+                }
+                if !ok { xyz = orig_xyz[i] }
+            }
+        }
+        tracks[i].point.xyz = xyz
+        tracks[i].point.normal = cpts[i].normal
+    }
+    let uniform_dedup = std.f64.max(p50 * dedup_mult, 1e-9)
+    let ids: Map<BucketKey, u64> = Map.with_capacity(n)
+    let hashes: Vec<u64> = []
+    let buckets: Vec<Vec<SurfelAcc>> = []
+    for i in 0..n {
+        let t = tracks[i]
+        let p = t.point
+        let oct: i32 = 0
+        let step = uniform_dedup
+        if !uniform {
+            oct = octave_of(std.f64.max(t.pitch * dedup_mult, 1e-9))
+            step = pow2(oct)
+        }
+        let kx = (p.xyz[0].to_f64() / step).floor().to_i64()
+        let ky = (p.xyz[1].to_f64() / step).floor().to_i64()
+        let kz = (p.xyz[2].to_f64() / step).floor().to_i64()
+        let w = t.conf
+        let sw = 1.0 / std.f64.max(p.sigma_m.to_f64() * p.sigma_m.to_f64(), 1e-14)
+        let key = BucketKey { oct, x: kx, y: ky, z: kz }
+        let id = buckets.len()
+        if ids.get_cloned(key) is .Some(found) {
+            id = found
+        } else {
+            ids.insert(key, id)
+            hashes.push(bucket_hash(oct, kx, ky, kz))
+            buckets.push([])
+        }
+        let slot = buckets[id].len()
+        for s in 0..buckets[id].len() {
+            if dot32(buckets[id][s].ref_normal, p.normal) > 0.70 {
+                slot = s
+                break
+            }
+        }
+        if slot == buckets[id].len() {
+            buckets[id].push(SurfelAcc {
+                xyz: [0.0; 3],
+                normal: [0.0; 3],
+                rgb: [0.0; 3],
+                ref_normal: p.normal,
+                best_normal: p.normal,
+                best_sigma: std.f32.INFINITY,
+                w_sum: 0.0,
+                sigma_w_sum: 0.0,
+                pitch: t.pitch,
+            })
+        }
+        let entry = buckets[id][slot]
+        if t.pitch < entry.pitch { entry.pitch = t.pitch }
+        for k in 0..3 {
+            entry.xyz[k] += w * p.xyz[k].to_f64()
+            entry.normal[k] += w * p.normal[k].to_f64()
+            entry.rgb[k] += w * p.rgb[k].to_f64()
+        }
+        if p.sigma_m < entry.best_sigma {
+            entry.best_sigma = p.sigma_m
+            entry.best_normal = p.normal
+        }
+        entry.w_sum += w
+        entry.sigma_w_sum += sw
+        buckets[id][slot] = entry
+    }
+    let out: Vec<sight.auto_types.DensePoint> = []
+    let out_pitches: Vec<f64> = []
+    let order = table_order(hashes, n)
+    for o in 0..order.len() {
+        let b = order[o]
+        for s in 0..buckets[b].len() {
+            let acc = buckets[b][s]
+            let inv_w = 1.0 / acc.w_sum
+            let xyz: [f32; 3] = [
+                (acc.xyz[0] * inv_w).to_f32(), (acc.xyz[1] * inv_w).to_f32(), (acc.xyz[2] * inv_w).to_f32(),
+            ]
+            if strict && !foreground_visible(widen3(xyz), poses, masks) { continue }
+            let normal = acc.best_normal
+            if sight.geom.norm(acc.normal) > 0.3 * acc.w_sum {
+                let u = sight.geom.unit(acc.normal)
+                normal = [u[0].to_f32(), u[1].to_f32(), u[2].to_f32()]
+            }
+            let rgb: [u8; 3] = [
+                to_u8_clamped(acc.rgb[0] * inv_w), to_u8_clamped(acc.rgb[1] * inv_w),
+                to_u8_clamped(acc.rgb[2] * inv_w),
+            ]
+            let sigma_m = (1.0 / std.f64.max(acc.sigma_w_sum, 1e-14)).sqrt().to_f32()
+            out.push(sight.auto_types.DensePoint { xyz, normal, rgb, sigma_m })
+            out_pitches.push(acc.pitch)
+        }
+    }
+    if out.len() > 2000 { return prune(out, out_pitches, uniform, p90, plane_prune_mult) }
+    out
+}

@@ -1,0 +1,185 @@
+/// Specimen camera selection and hull guided cloud fusion.
+namespace sight.dense
+
+const MAX_SPECIMEN_VIEWS: u64 = 84
+
+/// Which of `registered` to match: all when they fit `limit`, else a farthest point sampling of
+/// their directions from the hull center, in the order given.
+fn select_specimen_views(
+    registered: [sight.auto_types.CameraPose], hull_center: [f64; 3], limit: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if limit == 0 { return out }
+    let n = registered.len()
+    if n <= limit {
+        for i in 0..n { out.push(i) }
+        return out
+    }
+    let dirs: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for i in 0..n { dirs.push(sight.geom.unit(sight.geom.sub(registered[i].center(), hull_center))) }
+    let min_dist: Vec<f64> = Vec.filled(n, std.f64.INFINITY)
+    let last: u64 = 0
+    out.push(last)
+    for _ in 1..limit {
+        let best_i: u64 = 0
+        let best_d = -1.0
+        for i in 0..n {
+            let sep = 1.0 - sight.geom.dot(dirs[i], dirs[last])
+            if sep < min_dist[i] { min_dist[i] = sep }
+            if min_dist[i] > best_d {
+                best_d = min_dist[i]
+                best_i = i
+            }
+        }
+        last = best_i
+        out.push(last)
+    }
+    out.sort()
+    out
+}
+
+/// The cloud of a specimen run and the line that says how it was made up.
+struct SpecimenCloud {
+    cloud: sight.auto_types.DenseCloud,
+    note: str,
+}
+
+priv fn cover_cell(xyz: [f32; 3], inv: f64) -> Cell {
+    Cell {
+        x: (xyz[0].to_f64() * inv).floor().to_i64(),
+        y: (xyz[1].to_f64() * inv).floor().to_i64(),
+        z: (xyz[2].to_f64() * inv).floor().to_i64(),
+    }
+}
+
+/// Stereo points bucketed by cell, to ask whether a hull vertex already has one near it.
+struct Cover {
+    map: Map<Cell, u64>,
+    cells: Vec<Vec<[f32; 3]>>,
+    inv: f64,
+    radius2: f32,
+}
+
+priv fn Cover.near(c: Cover, p: [f32; 3]) -> bool {
+    let key = cover_cell(p, c.inv)
+    for dz in -1i64..2 {
+        for dy in -1i64..2 {
+            for dx in -1i64..2 {
+                let at = Cell { x: key.x + dx, y: key.y + dy, z: key.z + dz }
+                let .Some(id) = c.map.get_cloned(at) else { continue }
+                for i in 0..c.cells[id].len() {
+                    let q = c.cells[id][i]
+                    let d0 = p[0] - q[0]
+                    let d1 = p[1] - q[1]
+                    let d2 = p[2] - q[2]
+                    if d0 * d0 + d1 * d1 + d2 * d2 <= c.radius2 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The number of the 3 by 3 votes around `(u, v)` and the nearest of them.
+@derive(Copy)
+struct Window { valid: u64, nearest: f32 }
+
+@inline
+priv fn vote_window(votes: [DepthVote], w: u64, at: Footprint) -> Window {
+    let out = Window { valid: 0, nearest: std.f32.INFINITY }
+    for dy in -1i32..2 {
+        let row = (at.v + dy).to_u64() * w
+        for dx in -1i32..2 {
+            let zd = votes[row + (at.u + dx).to_u64()].z
+            if zd > 0.0 {
+                out.valid += 1
+                if zd < out.nearest { out.nearest = zd }
+            }
+        }
+    }
+    out
+}
+
+/// What became of a hull vertex.
+@derive(Copy, Eq)
+enum Vertex { Kept, Replaced, Carved }
+
+priv fn classify(
+    h: sight.auto_types.DensePoint,
+    views: [View],
+    verified_depths: [Vec<DepthVote>],
+    cover: Cover,
+    carve_margin: f32,
+) -> Vertex {
+    let carve_votes: u64 = 0
+    for vi in 0..views.len() {
+        let fc: view ProjCam = views[vi].fine_cam
+        let to_cam: [f32; 3] = [fc.center[0] - h.xyz[0], fc.center[1] - h.xyz[1], fc.center[2] - h.xyz[2]]
+        let d_tc = std.f32.max(dot32(to_cam, to_cam).sqrt(), 1e-12)
+        if dot32(h.normal, to_cam) < 0.25 * d_tc { continue }
+        let .Some(at) = fc.project_fine(h.xyz) else { continue }
+        let seen = vote_window(verified_depths[vi][..], fc.w.to_u64(), at)
+        if seen.valid >= 4 && at.z < seen.nearest - carve_margin {
+            carve_votes += 1
+            if carve_votes >= 2 { return .Carved }
+        }
+    }
+    if cover.near(h.xyz) { .Replaced } else { .Kept }
+}
+
+/// Keeps the hull where stereo saw nothing and saw nothing through it.
+fn fuse_specimen_cloud(
+    move dense_points: Vec<sight.auto_types.DensePoint>,
+    verified_depths: [Vec<DepthVote>],
+    views: [View],
+    hull: sight.auto_types.VisualHull,
+    cell: f64,
+) -> SpecimenCloud needs { sight.Par } {
+    let dense_count = dense_points.len()
+    let hull_count = hull.cloud.points.len()
+    if dense_count < 200 {
+        let points: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(hull_count)
+        for i in 0..hull_count { points.push(hull.cloud.points[i]) }
+        let faces: Vec<[u32; 3]> = Vec.with_capacity(hull.cloud.faces.len())
+        for i in 0..hull.cloud.faces.len() { faces.push(hull.cloud.faces[i]) }
+        return SpecimenCloud {
+            cloud: sight.auto_types.DenseCloud { points, faces, kind: "visual hull" },
+            note: "specimen dense: 0 dense + $hull_count hull fallback (only $dense_count stereo points, kept visual hull)",
+        }
+    }
+    let cover_radius = std.f64.max(hull.voxel_size_m * 4.2, cell * 3.2)
+    let inv_cov = 1.0 / cover_radius
+    let map: Map<Cell, u64> = Map.new()
+    let cells: Vec<Vec<[f32; 3]>> = []
+    for i in 0..dense_count {
+        let key = cover_cell(dense_points[i].xyz, inv_cov)
+        if map.get_cloned(key) is .Some(id) {
+            cells[id].push(dense_points[i].xyz)
+        } else {
+            map.insert(key, cells.len())
+            cells.push([dense_points[i].xyz])
+        }
+    }
+    let cover = Cover { map: move map, cells: move cells, inv: inv_cov, radius2: (cover_radius * cover_radius).to_f32() }
+    let carve_margin = std.f64.max(hull.voxel_size_m * 2.6, cell * 2.2).to_f32()
+    let status: Vec<Vertex> = sight.scheduler.map_min(hull_count, 64, |i| {
+        classify(hull.cloud.points[i], views, verified_depths, cover, carve_margin)
+    })
+    let carved: u64 = 0
+    let replaced: u64 = 0
+    let fallback: u64 = 0
+    let points = move dense_points
+    for i in 0..hull_count {
+        match status[i] {
+            .Carved => { carved += 1 },
+            .Replaced => { replaced += 1 },
+            .Kept => {
+                fallback += 1
+                points.push(hull.cloud.points[i])
+            },
+        }
+    }
+    let total = points.len()
+    let note = "specimen dense: $dense_count dense + $fallback hull fallback = $total points (carved $carved, replaced $replaced hull vertices)"
+    SpecimenCloud { cloud: sight.auto_types.DenseCloud { points, faces: [], kind: "dense MVS" }, note }
+}

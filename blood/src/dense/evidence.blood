@@ -1,0 +1,250 @@
+/// Cross-view depth agreement, reprojection and local depth map filtering.
+namespace sight.dense
+
+/// What another view's depth map says about a point projected into it.
+@derive(Copy)
+struct Evidence {
+    inverse_depth: f32,
+    source_ray: [f32; 3],
+    normal: [f32; 3],
+    cost: f32,
+    depth_error: f32,
+}
+
+@inline
+fn evidence(level: Level, map: [Plane], q: [f32; 3], inverse_depth: f32, max_cost: f32) -> Option<Evidence> {
+    if q[2] <= 0.0 { return .None }
+    let p = level.pixel(q)
+    let .Some(at) = level.index(std.f32.round(p[0]), std.f32.round(p[1])) else { return .None }
+    let observed = map[at]
+    if observed.cost > max_cost { return .None }
+    let source_ray = level.ray(p[0], p[1])
+    let depth = observed.at(level.ray_at(at), source_ray)
+    if depth <= 0.0 { return .None }
+    .Some(Evidence {
+        inverse_depth: depth,
+        source_ray,
+        normal: observed.normal,
+        cost: observed.cost,
+        depth_error: ((inverse_depth / q[2]) / depth - 1.0).abs(),
+    })
+}
+
+/// `Evidence` and the texel it came from.
+@derive(Copy)
+struct Subpixel { found: Evidence, at: u64 }
+
+/// Evidence blended from the agreeing corners around the projection.
+fn evidence_subpixel(
+    level: Level,
+    map: [Plane],
+    q: [f32; 3],
+    inverse_depth: f32,
+    max_cost: f32,
+    max_depth_error: f32,
+) -> Option<Subpixel> {
+    if q[2] <= 0.0 { return .None }
+    let p = level.pixel(q)
+    let u = p[0]
+    let v = p[1]
+    if u < 0.0 || v < 0.0 || u > (level.width - 1).to_f32() || v > (level.height - 1).to_f32() {
+        return .None
+    }
+    let x0 = u.floor().to_u64()
+    let y0 = v.floor().to_u64()
+    let x1 = std.num.min(x0 + 1, level.width - 1)
+    let y1 = std.num.min(y0 + 1, level.height - 1)
+    let fx = u - x0.to_f32()
+    let fy = v - y0.to_f32()
+    let source_ray = level.ray(u, v)
+    let expected = inverse_depth / q[2]
+    let corners: [u64; 4] = [
+        y0 * level.width + x0,
+        y0 * level.width + x1,
+        y1 * level.width + x0,
+        y1 * level.width + x1,
+    ]
+    let weights: [f32; 4] = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy]
+    let w_sum = 0.0f32
+    let d_sum = 0.0f32
+    let c_sum = 0.0f32
+    let n_sum: [f32; 3] = [0.0f32; 3]
+    for k in 0..4 {
+        let idx = corners[k]
+        let bw = weights[k]
+        if bw <= 1e-4 { continue }
+        let obs = map[idx]
+        if obs.cost > max_cost { continue }
+        let d = obs.at(level.ray_at(idx), source_ray)
+        if d <= 0.0 { continue }
+        let err = (expected / d - 1.0).abs()
+        if err >= max_depth_error { continue }
+        let n_u = unit32(obs.normal)
+        let wt = bw / (obs.cost + 0.05)
+        w_sum += wt
+        d_sum += wt * d
+        c_sum += wt * obs.cost
+        n_sum[0] += wt * n_u[0]
+        n_sum[1] += wt * n_u[1]
+        n_sum[2] += wt * n_u[2]
+    }
+    if w_sum <= 0.0 { return .None }
+    let depth = d_sum / w_sum
+    let n_u = unit32(n_sum)
+    let normal: [f32; 3] = if n_u[2] > 0.15 { slanted(n_u) } else { [0.0, 0.0, 1.0] }
+    let nearest = std.num.min(std.f32.round(v).to_u64(), level.height - 1) * level.width
+        + std.num.min(std.f32.round(u).to_u64(), level.width - 1)
+    let found = Evidence {
+        inverse_depth: depth,
+        source_ray,
+        normal,
+        cost: c_sum / w_sum,
+        depth_error: (expected / depth - 1.0).abs(),
+    }
+    .Some(Subpixel { found, at: nearest })
+}
+
+/// A unit normal rescaled so its z is one, with bounded slopes.
+@inline
+priv fn slanted(n: [f32; 3]) -> [f32; 3] {
+    [std.f32.clamp(n[0] / n[2], -2.5, 2.5), std.f32.clamp(n[1] / n[2], -2.5, 2.5), 1.0]
+}
+
+/// How far in pixels the observed point lands from `(x, y)` when carried back to the reference.
+@inline
+fn back_projection(reference: Level, source: Source, observed: Evidence, x: f32, y: f32) -> f32 {
+    let shifted: [f32; 3] = [
+        observed.source_ray[0] - source.translation[0] * observed.inverse_depth,
+        observed.source_ray[1] - source.translation[1] * observed.inverse_depth,
+        observed.source_ray[2] - source.translation[2] * observed.inverse_depth,
+    ]
+    let back = rotate(source.inverse, shifted)
+    if back[2] <= 0.0 { return std.f32.INFINITY }
+    let p = reference.pixel(back)
+    std.f32.hypot(p[0] - x, p[1] - y)
+}
+
+/// Drops depths their neighbourhood does not support, then smooths the survivors.
+fn filter_depth_map(image: Level, map: [Plane], config: MvsConfig) -> Vec<Plane> {
+    let cost_cap = config.filter_cost_cap
+    let w = image.width
+    let h = image.height
+    let cur: Vec<Plane> = Vec.filled(map.len(), Plane.invalid())
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let i = row + x
+            let p = map[i]
+            if p.cost > cost_cap || p.inverse_depth <= 0.0 { continue }
+            let ray = image.ray(x.to_f32(), y.to_f32())
+            let local: [f32; 9] = [0.0f32; 9]
+            let l_cnt: u64 = 0
+            let agree: u64 = 0
+            for v in std.num.max(y, 1) - 1..std.num.min(y + 2, h) {
+                let r_off = v * w
+                for u in std.num.max(x, 1) - 1..std.num.min(x + 2, w) {
+                    let q = map[r_off + u]
+                    if q.cost <= cost_cap && q.inverse_depth > 0.0 {
+                        let d = q.at(image.ray(u.to_f32(), v.to_f32()), ray)
+                        if d > 0.0 {
+                            local[l_cnt] = d
+                            l_cnt += 1
+                            if (d - p.inverse_depth).abs() <= 0.024 * p.inverse_depth
+                                && normal_cos(p.normal, q.normal) >= 0.65 {
+                                agree += 1
+                            }
+                        }
+                    }
+                }
+            }
+            let min_agree: u64 = if image.edge_dist[i] <= 1 { 2 } else { 3 }
+            if agree < min_agree { continue }
+            for a in 1..l_cnt {
+                let b = a
+                while b > 0 && local[b] < local[b - 1] {
+                    let t = local[b]
+                    local[b] = local[b - 1]
+                    local[b - 1] = t
+                    b -= 1
+                }
+            }
+            let med = local[l_cnt / 2]
+            if (p.inverse_depth - med).abs() > 0.028 * med && agree < 4 { continue }
+            cur[i] = p
+        }
+    }
+    let filter_passes: u64 = if config.specimen { 2 } else { 3 }
+    for _ in 0..filter_passes {
+        cur = smooth(image, cur, cost_cap)
+    }
+    cur
+}
+
+priv fn smooth(image: Level, cur: [Plane], cost_cap: f32) -> Vec<Plane> {
+    let w = image.width
+    let h = image.height
+    let next: Vec<Plane> = Vec.filled(cur.len(), Plane.invalid())
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let i = row + x
+            let p = cur[i]
+            if p.cost > cost_cap || p.inverse_depth <= 0.0 { continue }
+            let ray = image.ray(x.to_f32(), y.to_f32())
+            let ci = image.tex[i]
+            let ni = unit32(p.normal)
+            let w_sum = 0.0f32
+            let d_sum = 0.0f32
+            let n_sum: [f32; 3] = [0.0f32; 3]
+            let c_sum = 0.0f32
+            for v in std.num.max(y, 1) - 1..std.num.min(y + 2, h) {
+                let r_off = v * w
+                let dy = (v.to_i64() - y.to_i64()).to_f32()
+                for u in std.num.max(x, 1) - 1..std.num.min(x + 2, w) {
+                    let j = r_off + u
+                    let q = cur[j]
+                    if q.cost > cost_cap || q.inverse_depth <= 0.0 { continue }
+                    let d_ji = q.at(image.ray(u.to_f32(), v.to_f32()), ray)
+                    if d_ji <= 0.0 { continue }
+                    let rd = (d_ji - p.inverse_depth) / p.inverse_depth
+                    if rd.abs() > 0.014 { continue }
+                    let nq = unit32(q.normal)
+                    let nd = dot32(ni, nq)
+                    if nd < 0.78 { continue }
+                    let cj = image.tex[j]
+                    let dl = ci.y - cj.y
+                    let d1 = ci.c1 - cj.c1
+                    let d2 = ci.c2 - cj.c2
+                    let cd2 = dl * dl + d1 * d1 + d2 * d2
+                    let dx = (u.to_i64() - x.to_i64()).to_f32()
+                    let s2 = dx * dx + dy * dy
+                    let nd2 = nd * nd
+                    let scaled = rd / 0.0052
+                    let arg = s2 * 0.25 + cd2 * 55.0 + scaled * scaled
+                    let shifted = q.cost + 0.06
+                    let wt = fast_exp_neg(arg) * (nd2 * nd2) / (shifted * shifted)
+                    w_sum += wt
+                    d_sum += wt * d_ji
+                    n_sum[0] += wt * nq[0]
+                    n_sum[1] += wt * nq[1]
+                    n_sum[2] += wt * nq[2]
+                    c_sum += wt * q.cost
+                }
+            }
+            if w_sum > 0.0 {
+                let inv_w = 1.0 / w_sum
+                let d_new = d_sum * inv_w
+                let na = unit32(n_sum)
+                let n_new: [f32; 3] = if na[2] > 0.15 { slanted(na) } else { p.normal }
+                next[i] = Plane {
+                    inverse_depth: d_new,
+                    normal: n_new,
+                    cost: std.f32.min(p.cost, c_sum * inv_w + 0.015),
+                }
+            } else {
+                next[i] = p
+            }
+        }
+    }
+    next
+}
