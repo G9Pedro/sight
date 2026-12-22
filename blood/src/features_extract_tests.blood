@@ -1,0 +1,87 @@
+namespace sight.features
+
+// Replays `oracle/features_extract.rs`: the whole pass from picture files to verified pairs, with
+// a fourth view of something else so that the wide-baseline rescue runs.
+
+priv fn picture(g: Gray, k: f32, shear: f32, dx: f32, dy: f32) -> sight.image.Img {
+    let img = sight.image.Img.new(g.w, g.h, [0, 0, 0])
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let u = x.to_f32() * k + y.to_f32() * shear + dx
+            let v = y.to_f32() * k + dy
+            let p = (g.sample_bilinear(u, v) * 255.0).to_u8()
+            let at = (y * g.w + x) * 3
+            img.px[at] = p
+            img.px[at + 1] = p / 2 + 40
+            img.px[at + 2] = 255 - p
+        }
+    }
+    img
+}
+
+test "extraction and matching of picture files give Rust's features and pairs" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        let g = scene(320, 240, 420, 3)
+        let pictures: Vec<sight.image.Img> = [
+            picture(g, 1.0, 0.0, 0.0, 0.0),
+            picture(g, 0.93, 0.0, 9.25, 4.5),
+            picture(g, 0.97, 0.04, 2.0, 3.0),
+            picture(scene(320, 240, 420, 77), 1.0, 0.0, 0.0, 0.0),
+        ]
+        let frames: Vec<sight.auto_types.FrameEntry> = []
+        for i in 0..pictures.len() {
+            let path = "scratch/extract/v$i.png"
+            try { sight.image.save_png(pictures[i], path)? } catch { _ => assert(false) }
+            frames.push(sight.auto_types.FrameEntry { id: "v$i", path, width: 320, height: 240 })
+        }
+        let packet = sight.auto_types.IngestedPacket { feature_cache: FeatureCache.new(), frames }
+        let feats: Vec<sight.auto_types.FeatureSet> = []
+        let matches: Vec<sight.auto_types.MatchPair> = []
+        try {
+            let (f, m) = extract_and_match(mut packet)?
+            feats = f.clone()
+            matches = m.clone()
+        } catch { _ => assert(false) }
+        // Keypoint count, then sums of the sample positions and of their weighted colors.
+        let want: [(u64, f64, u64)] = [
+            (2077, 583175.776992321, 2772222),
+            (2534, 711367.3532435894, 3375018),
+            (2513, 700568.1785709858, 3364968),
+            (2133, 597008.7938394547, 2841498),
+        ]
+        assert(feats.len() == 4)
+        for i in 0..std.num.min(feats.len(), 4) {
+            let (n, xy, rgb) = want[i]
+            let .Some(samples) = packet.cached_samples(i) else {
+                assert(false)
+                continue
+            }
+            let positions: f64 = 0.0
+            for k in 0..samples.xy.len() {
+                positions += samples.xy[k][0].to_f64() + samples.xy[k][1].to_f64()
+            }
+            let colors: u64 = 0
+            for k in 0..samples.rgb.len() {
+                let c = samples.rgb[k]
+                colors += c[0].to_u64() + 3 * c[1].to_u64() + 7 * c[2].to_u64()
+            }
+            std.test.assert_eq("keypoints of view $i", "${feats[i].keypoints.len()} ${samples.xy.len()} $colors", "$n $n $rgb")
+            assert((positions - xy).abs() < 1e-6 * xy)
+        }
+        let pairs: [(u64, u64, u64, u64)] = [
+            (0, 1, 374, 6721538188167358510),
+            (0, 2, 434, 5741803515657224749),
+            (1, 2, 578, 4722939908813031416),
+        ]
+        std.test.assert_eq("pair count", "${matches.len()}", "3")
+        for k in 0..std.num.min(matches.len(), 3) {
+            let h: u64 = 14695981039346656037
+            for n in 0..matches[k].correspondences.len() {
+                h = (h ^ matches[k].correspondences[n][0].to_u64()).wrapping_mul(1099511628211)
+                h = (h ^ matches[k].correspondences[n][1].to_u64()).wrapping_mul(1099511628211)
+            }
+            let (i, j, count, digest) = pairs[k]
+            std.test.assert_eq("pair $k", "${matches[k].i} ${matches[k].j} ${matches[k].correspondences.len()} $h", "$i $j $count $digest")
+        }
+    }
+}
