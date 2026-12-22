@@ -110,3 +110,7 @@ sight splat
 sight splat cloud.ply
 sight splat missing.ply --out g
 sight splat cloud.ply --out g
+sight report
+sight report missing.ply
+sight report cloud.ply --out r.html
+sight report cloud.ply --out r.html --max-points 0

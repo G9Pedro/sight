@@ -20,17 +20,17 @@ pub fn unported(command: str, waiting_for: str) -> sight.Error {
 
 /// The module each command that cannot run yet is waiting for.
 priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 16] = [
+    let waiting: [(str, str); 15] = [
         ("doctor", "sight.inspect"), ("schema", "sight.inspect"), ("guide", "sight.inspect"),
         ("inspect", "sight.inspect"),
-        ("report", "sight.report"), ("auto", "sight.auto"),
+        ("auto", "sight.auto"),
         ("bench", "sight.bench"),
         ("eval", "sight.eval"), ("eval-points", "sight.eval"), ("snap", "sight.snap.run"),
         ("overlay", "sight.look.overlay"), ("rectify", "sight.look.rectify_with_options"),
         ("ortho", "sight.look.ortho_with_options"), ("connect", "sight.connect"),
         ("validate", "sight.connect"), ("predict", "sight.connect"),
     ]
-    for i in 0..16u64 {
+    for i in 0..15u64 {
         if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
     }
     .None
@@ -75,6 +75,7 @@ priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.V
         "map" => sight.geomap.run_map(a.pos, a.flags)?,
         "model" => sight.geomap.run_model(a.pos, a.flags)?,
         "render" => sight.render.run_render(sight.render.parse_args(a.pos, a.flags)?)?,
+        "report" => sight.report.run(sight.report.parse_args(a.pos, a.flags)?)?,
         "splat" => sight.splat.run(sight.splat.parse_args(a.pos, a.flags)?)?,
         "tile" => sight.tiles.tile(sight.tiles.parse_args(a.flags)?)?,
         "cad" => sight.cad.run(sight.cad.parse_args(a.pos, a.flags, argv)?)?,
