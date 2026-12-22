@@ -11,6 +11,7 @@ git -c core.autocrlf=false archive HEAD . | tar -xf - -C "$tree"
 tar -cf - parity.sh parity "$@" | tar -xf - -C "$tree"
 
 tar -C "$tree" -cf - . | ssh vps-dev 'set -e
+renice -n 15 $$ >/dev/null
 . ~/dev/sight-blood/env.sh
 work=$HOME/dev/sight-blood/work/parity
 mkdir -p $work && cd $work && rm -rf src parity && tar xf -

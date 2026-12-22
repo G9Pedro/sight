@@ -106,3 +106,7 @@ sight query crop cloud.ply --min -1,-1,0 --max 1,1,1 --out c.ply
 sight query measure cloud.ply --from 0,0,1 --to 0,0,-1
 sight query frobnicate cloud.ply
 sight query stats missing.ply
+sight splat
+sight splat cloud.ply
+sight splat missing.ply --out g
+sight splat cloud.ply --out g
