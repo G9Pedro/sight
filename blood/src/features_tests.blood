@@ -82,7 +82,7 @@ priv fn flat_descriptors(kps: [sight.auto_types.Keypoint]) -> Vec<f32> {
 }
 
 test "gray images are filtered and sampled bit for bit like Rust" {
-    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
         let g = scene(203, 157, 260, 11)
         assert(hash(g.v) == 5856210120452032699)
         assert(hash(blur(g, 0.8).v) == 591247606754932675)
@@ -127,7 +127,7 @@ test "the tilted views of the wide-baseline rescue match Rust" {
 }
 
 test "detection, description and ratio matching give Rust's keypoints" {
-    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
         let g = scene(320, 240, 420, 3)
         let all = detect(g, .None, 4000)
         check(all, Seen { n: 716, points: 9205339208305780758, angles: 154.6843752861023, scales: 2027.3630648851395, weighted: 18173.396821341095 })

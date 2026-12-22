@@ -35,27 +35,29 @@ priv fn ramp(len: u64, tail: u64) -> Vec<f32> {
 }
 
 test "tiled matching keeps the scalar ties, boundaries and tails" {
-    let sizes: [u64; 14] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 67]
-    for m in sizes {
-        for n in sizes {
-            let a = ramp(m, n)
-            let b = ramp(n, m)
-            let (rows, cols) = match_tables(a, b)
-            if m == 0 || n == 0 {
-                assert(rows.is_empty() && cols.is_empty())
-                continue
-            }
-            let (want_rows, want_cols) = scalar_tables(a, m, b, n)
-            assert(rows.len() == m && cols.len() == n)
-            for i in 0..m {
-                let x = rows[i]
-                let y = want_rows[i]
-                assert(x.s1.to_bits() == y.s1.to_bits() && x.s2.to_bits() == y.s2.to_bits() && x.j == y.j)
-            }
-            for i in 0..n {
-                let x = cols[i]
-                let y = want_cols[i]
-                assert(x.s1.to_bits() == y.s1.to_bits() && x.s2.to_bits() == y.s2.to_bits() && x.j == y.j)
+    provide { sight.gpu.Gpu.Cpu } {
+        let sizes: [u64; 14] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 67]
+        for m in sizes {
+            for n in sizes {
+                let a = ramp(m, n)
+                let b = ramp(n, m)
+                let (rows, cols) = match_tables(a, b)
+                if m == 0 || n == 0 {
+                    assert(rows.is_empty() && cols.is_empty())
+                    continue
+                }
+                let (want_rows, want_cols) = scalar_tables(a, m, b, n)
+                assert(rows.len() == m && cols.len() == n)
+                for i in 0..m {
+                    let x = rows[i]
+                    let y = want_rows[i]
+                    assert(x.s1.to_bits() == y.s1.to_bits() && x.s2.to_bits() == y.s2.to_bits() && x.j == y.j)
+                }
+                for i in 0..n {
+                    let x = cols[i]
+                    let y = want_cols[i]
+                    assert(x.s1.to_bits() == y.s1.to_bits() && x.s2.to_bits() == y.s2.to_bits() && x.j == y.j)
+                }
             }
         }
     }

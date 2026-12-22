@@ -178,7 +178,7 @@ priv fn local_motion_filter(
 /// the best preview matches of every view.
 pub fn select_pairs(
     packet: sight.auto_types.IngestedPacket, n: u64, previews: Vec<Vec<f32>>,
-) -> Vec<(u64, u64)> needs { sight.Par } {
+) -> Vec<(u64, u64)> needs { sight.Par, sight.gpu.Gpu } {
     let all: Vec<(u64, u64)> = []
     for i in 0..n { for j in i + 1..n { all.push((i, j)) } }
     if n <= 40 { return all }
@@ -481,7 +481,7 @@ pub fn verify_pair_strict(
     descs: Vec<Vec<f32>>,
     i: u64,
     j: u64,
-) -> Option<sight.auto_types.MatchPair> {
+) -> Option<sight.auto_types.MatchPair> needs { sight.gpu.Gpu } {
     let (rows, cols) = match_tables(descs[i], descs[j])
     verify_pair_strict_with_tables(packet, feats, rows, cols, i, j)
 }
@@ -492,7 +492,7 @@ pub fn verify_pair_fallback(
     descs: Vec<Vec<f32>>,
     i: u64,
     j: u64,
-) -> Option<sight.auto_types.MatchPair> {
+) -> Option<sight.auto_types.MatchPair> needs { sight.gpu.Gpu } {
     if pair_is_masked(packet, i, j) { return .None }
     let (rows, cols) = match_tables(descs[i], descs[j])
     if rows.is_empty() || cols.is_empty() { return .None }

@@ -249,7 +249,20 @@ priv fn verify_all(
     feats: Vec<sight.auto_types.FeatureSet>,
     descs: Vec<Vec<f32>>,
     pairs: Vec<(u64, u64)>,
-) -> Vec<sight.auto_types.MatchPair> needs { sight.Par } {
+) -> Vec<sight.auto_types.MatchPair> needs { sight.Par, sight.gpu.Gpu } {
+    // Every pair of a batch shares the descriptors resident on the device.
+    if pairs.len() >= 4 {
+        let batch = try { sight.gpu.Gpu.match_pairs_batch_128(descs, pairs)? } catch { _ => .None }
+        if batch is .Some(tables) {
+            let found: Vec<Option<sight.auto_types.MatchPair>> = sight.scheduler.map_dynamic(pairs.len(), 1, |k| {
+                let (i, j) = pairs[k]
+                verify_pair_strict_with_tables(
+                    packet, feats, row_bests(tables[k].rows), row_bests(tables[k].cols), i, j,
+                )
+            })
+            return present(move found)
+        }
+    }
     let found: Vec<Option<sight.auto_types.MatchPair>> = sight.scheduler.map_dynamic(pairs.len(), 1, |k| {
         let (i, j) = pairs[k]
         verify_pair_strict(packet, feats, descs, i, j)
@@ -298,7 +311,7 @@ priv fn fallback_pairs(
 /// Matches and geometrically verifies the pairs of `feats`, ordered by `(i, j)`.
 pub fn match_features(
     packet: sight.auto_types.IngestedPacket, feats: Vec<sight.auto_types.FeatureSet>,
-) -> Vec<sight.auto_types.MatchPair> needs { sight.Par } {
+) -> Vec<sight.auto_types.MatchPair> needs { sight.Par, sight.gpu.Gpu } {
     let n = feats.len()
     if n > packet.frames.len() {
         let none: Vec<sight.auto_types.MatchPair> = []
@@ -358,7 +371,7 @@ priv fn asift_wide_baseline_rescue(
     mut packet: sight.auto_types.IngestedPacket,
     mut feats: Vec<sight.auto_types.FeatureSet>,
     mut matches: Vec<sight.auto_types.MatchPair>,
-) needs { std.sys.Fs, sight.Par } {
+) needs { std.sys.Fs, sight.Par, sight.gpu.Gpu } {
     let n = feats.len()
     if n < 2 || n > 48 || packet.has_masks { return }
     let (comp, deg) = component_ids(n, matches)
@@ -415,7 +428,7 @@ enum Extraction {
 pub fn extract_and_match(
     mut packet: sight.auto_types.IngestedPacket,
 ) -> (Vec<sight.auto_types.FeatureSet>, Vec<sight.auto_types.MatchPair>)
-    needs { std.sys.Fs, sight.Par } fails { sight.Error }
+    needs { std.sys.Fs, sight.Par, sight.gpu.Gpu } fails { sight.Error }
 {
     let n = packet.frames.len()
     if n == 0 { fail sight.invalid("features: no frames") }

@@ -20,7 +20,7 @@ priv fn picture(g: Gray, k: f32, shear: f32, dx: f32, dy: f32) -> sight.image.Im
 }
 
 test "extraction and matching of picture files give Rust's features and pairs" {
-    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
         let g = scene(320, 240, 420, 3)
         let pictures: Vec<sight.image.Img> = [
             picture(g, 1.0, 0.0, 0.0, 0.0),

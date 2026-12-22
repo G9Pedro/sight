@@ -112,7 +112,7 @@ priv fn check_pairs(out: Vec<sight.auto_types.MatchPair>, want: [(u64, u64, u64,
 }
 
 test "clean views verify into Rust's pairs, models included" {
-    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
         let feats = views(9, 260, 0.01)
         let p = packet_of(4, false)
         check_pairs(match_features(p, feats), [
@@ -145,7 +145,7 @@ test "clean views verify into Rust's pairs, models included" {
 }
 
 test "noisy views verify into Rust's pairs, models included" {
-    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
         let feats = views(21, 90, 0.04)
         let p = packet_of(4, false)
         check_pairs(match_features(p, feats), [
@@ -178,7 +178,7 @@ test "noisy views verify into Rust's pairs, models included" {
 }
 
 test "pair selection and the epipolar estimators match Rust" {
-    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
         let rng = sight.geom.Rng.new(31)
         let base: Vec<[f32; 128]> = []
         for _ in 0..60 { base.push(random_descriptor(mut rng)) }

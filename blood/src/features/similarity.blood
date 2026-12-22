@@ -123,14 +123,29 @@ priv fn match_blocks(a: [f32], b: [f32], mut rows: [RowBest], mut cols: [RowBest
     }
 }
 
+/// The rows of a device table.
+pub fn row_bests(table: [(f32, f32, u32)]) -> Vec<RowBest> {
+    let out: Vec<RowBest> = Vec.with_capacity(table.len())
+    for i in 0..table.len() {
+        let (s1, s2, j) = table[i]
+        out.push(RowBest { s1, s2, j })
+    }
+    out
+}
+
 /// The best two of every row and of every column of the similarity matrix.
-pub fn match_tables(a: [f32], b: [f32]) -> (Vec<RowBest>, Vec<RowBest>) {
+pub fn match_tables(a: [f32], b: [f32]) -> (Vec<RowBest>, Vec<RowBest>) needs { sight.gpu.Gpu } {
     let na = a.len() / 128
     let nb = b.len() / 128
     if na == 0 || nb == 0 || std.num.max(na, nb) > std.u32.MAX.to_u64() {
         let none: Vec<RowBest> = []
         let neither: Vec<RowBest> = []
         return (none, neither)
+    }
+    // Large tables go to the device; any failure there falls back to this processor.
+    if na * nb >= 80000 {
+        let found = try { sight.gpu.Gpu.match_descriptors_128(a, b)? } catch { _ => .None }
+        if found is .Some(table) { return (row_bests(table.rows), row_bests(table.cols)) }
     }
     let init = RowBest { s1: -2.0, s2: -2.0, j: 0 }
     let rows: Vec<RowBest> = Vec.filled(na, init)
@@ -140,7 +155,7 @@ pub fn match_tables(a: [f32], b: [f32]) -> (Vec<RowBest>, Vec<RowBest>) {
 }
 
 /// The pairs that are each other's best and pass the distance ratio test.
-pub fn mutual_ratio_matches(a: [f32], b: [f32], ratio: f32) -> Vec<[u32; 2]> {
+pub fn mutual_ratio_matches(a: [f32], b: [f32], ratio: f32) -> Vec<[u32; 2]> needs { sight.gpu.Gpu } {
     let nb = b.len() / 128
     let (rows, cols) = match_tables(a, b)
     let out: Vec<[u32; 2]> = []
