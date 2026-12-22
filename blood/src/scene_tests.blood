@@ -1,0 +1,187 @@
+namespace sight.scene
+
+/// FNV-1a over the lines joined by newlines, as the oracle computes it.
+fn digest(lines: Vec<str>) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..lines.len() {
+        if i > 0 { h = (h ^ 10).wrapping_mul(1099511628211) }
+        let bytes: [u8] = lines[i]
+        for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    }
+    h
+}
+
+fn good_scenes() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(r#"{"views": {"a": {"size": [1280, 960], "fovDeg": 73.955193, "tiltDeg": 67.010232, "k1": 0}, "b": {"size": [1280, 960], "fovDeg": 73.955193, "tiltDeg": 62.290389, "k1": 0}, "c": {"size": [1280, 960], "fovDeg": 73.955193, "tiltDeg": 74.206831, "k1": 0}}, "points": {"p0": {"a": [397.016752, 617.079472], "b": [499.759279, 497.556703], "c": [532.274889, 714.552493]}, "p1": {"a": [742.592927, 644.729691], "b": [583.522968, 640.85038], "c": [797.740341, 587.328708]}, "p2": {"a": [748.627805, 536.568542], "b": [769.744534, 591.610468], "c": [640, 534.640069]}, "p3": {"a": [470.938416, 518.940669], "b": [650.106416, 468.25153], "c": [380.192379, 621.421356]}, "p4": {"a": [368.430488, 397.504209], "b": [485.908344, 339.453485], "c": [520.628931, 415.02262]}, "p5": {"a": [755.417043, 414.887251], "b": [575.992697, 446.51686], "c": [809.874214, 364.415238]}, "p6": {"a": [678.019732, 411.410642], "b": [771.383412, 446.51686], "c": [553.959814, 429.262793]}, "p7": {"a": [518.020784, 320.99557], "c": [483.247594, 334.445243]}}, "clickPx": 0.5, "rects": [{"points": ["p0", "p1", "p2", "p3"], "width": 3, "height": 2, "orientation": "horizontal", "sigma": 0.002}], "vertical": [["p0", "p4"], ["p1", "p5"]], "measures": [{"name": "diagonal", "kind": "distance", "a": "p4", "b": "p6"}]}"#)
+    v.push(r#"{"views": {"a": {"size": [1280, 960], "fovDeg": 73.955193, "tiltDeg": 67.010232, "k1": 0}, "b": {"size": [1280, 960], "fovDeg": 73.955193, "tiltDeg": 62.290389, "k1": 0}, "c": {"size": [1280, 960], "fovDeg": 73.955193, "tiltDeg": 74.206831, "k1": 0}}, "points": {"p0": {"a": [397.016752, 617.079472], "b": [499.759279, 497.556703], "c": [532.274889, 714.552493]}, "p1": {"a": [742.592927, 644.729691], "b": [583.522968, 640.85038], "c": [797.740341, 587.328708]}, "p2": {"a": [748.627805, 536.568542], "b": [769.744534, 591.610468], "c": [640, 534.640069]}, "p3": {"a": [470.938416, 518.940669], "b": [650.106416, 468.25153], "c": [380.192379, 621.421356]}, "p4": {"a": [368.430488, 397.504209], "b": [485.908344, 339.453485], "c": [520.628931, 415.02262]}, "p5": {"a": [755.417043, 414.887251], "b": [575.992697, 446.51686], "c": [809.874214, 364.415238]}, "p6": {"a": [678.019732, 411.410642], "b": [771.383412, 446.51686], "c": [553.959814, 429.262793]}, "p7": {"a": [518.020784, 320.99557], "c": [483.247594, 334.445243]}}, "clickPx": 0.5, "rects": [{"points": ["p0", "p1", "p2", "p3"], "width": 3, "height": 2, "orientation": "horizontal", "sigma": 0.002}], "vertical": [["p0", "p4"], ["p1", "p5"]], "measures": [{"name": "diagonal", "kind": "distance", "a": "p4", "b": "p6"}]}"#)
+    v.push(r#"{"version":1,"site":"yard \"one\"","note":"n\u00e9","clickPx":1,
+"views":{"b":{"frame":"b.jpg","size":[640,480],"video":"v.mp4","t":1.5,"utc":"2026-01-01T00:00:00Z","rangeM":10,"rangeSigma":0.5,"fovDeg":60,"fovSigmaDeg":2,"tiltDeg":80,"tiltSigmaDeg":1,"up":[[1,2],[3,4]],"horizon":[[0,1],[2,3]],"horizonSigmaDeg":0.3,"lens":"wide","lensSigma":0.1,"k1":"auto","extra":1},"a":{"size":null,"k1":{"value":0.1,"sigma":0.2}}},
+"points":{"p":{"a":[1,2],"b":{"xy":[3,4],"normal":[1,0],"sigmaNormalPx":0.5},"sigmaPx":2,"snap":true},"q":{}},
+"circles":{"c":{"rim":{"a":[[1,2],[3,4],[5,6]]},"diameter":2.5,"sigma":0.01,"orientation":"horizontal"}},
+"level":{"g":["p","q"],"h":{"points":["p"],"sigma":0.1,"z":0,"zSigma":0.2},"i":{"points":["q"]}},
+"vertical":[["p","q"],{"points":["p","q"],"sigma":0.1},{"points":["q","p"]}],
+"bars":[{"name":"b","a":"p","b":"q","length":"container-20.length","sigma":0.1}],
+"rects":[{"name":"r","points":["p","q","p","q"],"width":1,"height":"x","orientation":"vertical","sigma":0.1}],
+"coplanar":[{"name":"k","points":["p","q"],"sigma":0.1}],
+"rightAngles":[["p","q","p"]],"rightAngles3d":[["q","p","q"]],"angleSigmaDeg":0.5,
+"planes":[{"name":"pl","through":"p","along":["p","q"],"points":["p"],"sigma":0.1}],
+"parallel":[{"a":["p","q"],"b":["q","p"]}],"equal":[{"name":"e","a":["p","q"],"b":["q","p"],"sigma":1e-7}],
+"control":[{"point":"p","xy":[1,2],"datum":"gps","lngLat":[-97.62,30.22],"z":1,"sigma":2,"zSigma":3,"source":"s"}],
+"reject":false,"snap":true,
+"shadows":[{"top":"p","tip":"q","view":"a","sigmaDeg":1,"group":"g"}],
+"curves":[{"name":"c","kind":"arc","points":["p","q"],"plane":["p","q","p"],"sigma":0.1}],
+"bays":[{"name":"y","points":["p","q"],"indices":[0,1],"pitch":2.5,"sigma":0.1}],
+"cylinders":{"y":{"limbs":{"a":[[[0,1],[2,3]],[[4,5],[6,7]]]},"diameter":"pipe.diameter","sigma":0.1,"axis_point":"p"}},
+"datums":{"gps":3,"rtk":0.02},"geoOrigin":[-97.6,30.2],"origin":"p","datum":"gps","xAxis":"q",
+"measures":[{"name":"m","kind":"distance","a":"p","b":"q","c":"p","truth":2},{"kind":"height","a":"p","b":"q"},{"kind":"area","a":"p","c":"q"},{"kind":"angle","a":"p","b":"q","c":"r"}],
+"robust":"huber",
+"state":{"solves":3,"cameras":{"a":{"f":800,"cx":320,"cy":240,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,5]}},"positions":{"p":[1,2,3]},"radii":{"c":1.25},"circleAzimuths":{"c":-0.0},"reprojSigmaPx":{"p":{"a":[0.5,0.25]}},"measures":{"m":{"value":2,"errorM":0.1,"history":[[1,2,3]]}},"geo":{"k":[1,-2,3.5,null]},"journal":["solved"]},
+"unknownKey":1}"#)
+    v.push(r#"{}"#)
+    v.push(r#"{"circleAzimuths":1,"state":{"solves":0},"views":{},"level":{},"bars":[],"datums":{}}"#)
+    v.push(r#"{"state":{"solves":18446744073709551615,"geo":null,"circleAzimuths":{},"reprojSigmaPx":{}},"version":4294967295}"#)
+    v
+}
+
+fn bad_scenes() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(r#"[]"#)
+    v.push(r#"{"version":-1}"#)
+    v.push(r#"{"version":4294967296}"#)
+    v.push(r#"{"version":1.0}"#)
+    v.push(r#"{"views":[]}"#)
+    v.push(r#"{"views":{"a":1}}"#)
+    v.push(r#"{"views":{"a":{"size":[1]}}}"#)
+    v.push(r#"{"views":{"a":{"fovDeg":"x"}}}"#)
+    v.push(r#"{"views":{"a":{"up":[[1,2]]}}}"#)
+    v.push(r#"{"views":{"a":{"horizon":[[1,2],[3]]}}}"#)
+    v.push(r#"{"points":{"p":1}}"#)
+    v.push(r#"{"circles":{"c":{}}}"#)
+    v.push(r#"{"circles":{"c":{"rim":{"a":[[1,"x"]]}}}}"#)
+    v.push(r#"{"level":{"g":1}}"#)
+    v.push(r#"{"level":{"g":[1]}}"#)
+    v.push(r#"{"level":{"g":{}}}"#)
+    v.push(r#"{"level":{"g":{"points":["a"],"z":"x"}}}"#)
+    v.push(r#"{"vertical":[["a"]]}"#)
+    v.push(r#"{"vertical":["a"]}"#)
+    v.push(r#"{"vertical":[{"sigma":1}]}"#)
+    v.push(r#"{"bars":[{"a":"p","b":"q"}]}"#)
+    v.push(r#"{"bars":[{"b":"q","length":1}]}"#)
+    v.push(r#"{"rects":[{"points":["a"],"width":1,"height":1}]}"#)
+    v.push(r#"{"rightAngles":[["a","b"]]}"#)
+    v.push(r#"{"control":[{"point":"p"}]}"#)
+    v.push(r#"{"shadows":[{"top":"a","tip":"b"}]}"#)
+    v.push(r#"{"curves":[{"points":[]}]}"#)
+    v.push(r#"{"cylinders":{"y":{"limbs":{},"axisPoint":"a","axis_point":"b"}}}"#)
+    v.push(r#"{"cylinders":{"y":{"limbs":{"a":[[[0,1],[2,3]]]}}}}"#)
+    v.push(r#"{"datums":{"g":"x"}}"#)
+    v.push(r#"{"measures":[{"kind":1,"a":"x"}]}"#)
+    v.push(r#"{"reject":1}"#)
+    v.push(r#"{"note":5}"#)
+    v.push(r#"{"state":1}"#)
+    v.push(r#"{"state":{}}"#)
+    v.push(r#"{"state":{"solves":-1}}"#)
+    v.push(r#"{"state":{"solves":"3"}}"#)
+    v.push(r#"{"state":{"solves":1,"cameras":{"a":{"cx":1}}}}"#)
+    v.push(r#"{"state":{"solves":1,"positions":{"p":[1,2]}}}"#)
+    v.push(r#"{"state":{"solves":1,"measures":{"m":{"value":1}}}}"#)
+    v.push(r#"{"state":{"solves":1,"journal":[null]}}"#)
+    v.push(r#"{"state":{"solves":1,"reprojSigmaPx":{"p":{"a":[1]}}}}"#)
+    v.push(r#"{"version":1,}"#)
+    v.push(r#"{"clickPx":1e999}"#)
+    v.push(r#""#)
+    v
+}
+
+fn rewritten(text: str) -> str {
+    try {
+        let sc: Scene = sight.json.from_str(text)?
+        sight.json.to_string(sc)?
+    } catch { e => e.message() }
+}
+
+fn accepted_or_refusal(text: str) -> str {
+    try {
+        let sc: Scene = sight.json.from_str(text)?
+        "ok ${sight.json.to_string(sc)?}"
+    } catch { e => e.message() }
+}
+
+fn optional(x: Option<f64>) -> str {
+    match x { .Some(v) => "Some(${sight.fmt.debug(v)})", .None => "None" }
+}
+
+fn optional_pixel(x: Option<[f64; 2]>) -> str {
+    match x { .Some(p) => "Some([${sight.fmt.debug(p[0])}, ${sight.fmt.debug(p[1])}])", .None => "None" }
+}
+
+fn ask(mut out: Vec<str>, sc: Scene) {
+    out.push("click ${sight.fmt.debug(sc.click())}")
+    for i in 0..sc.points.len() {
+        let .Some(p) = sc.points.key_view_at(i) else { break }
+        for j in 0..sc.views.len() {
+            let .Some(v) = sc.views.key_view_at(j) else { break }
+            out.push("$p $v ${optional_pixel(sc.point_pixel(p, v))}")
+        }
+    }
+    for n in ["p", "p0", "c", "y", "c.center", "y.center", "nope", ".center"] {
+        out.push("$n ${sc.has_ref(n)}")
+    }
+    for m in sc.measures { out.push(m.label()) }
+    for i in 0..sc.views.len() {
+        let .Some(n) = sc.views.key_view_at(i) else { break }
+        let .Some(v) = sc.views.value_view_at(i) else { break }
+        out.push("$n ${optional(v.firm_fov())}")
+    }
+    for v in sc.vertical {
+        let (a, b, s) = v.pair()
+        out.push("$a $b ${optional(s)}")
+    }
+    for i in 0..sc.level.len() {
+        let .Some(n) = sc.level.key_view_at(i) else { break }
+        let .Some(l) = sc.level.value_view_at(i) else { break }
+        let joined: str = ""
+        for p in l.points() {
+            if joined.len() > 0 { joined.push(",") }
+            joined.push(p)
+        }
+        out.push("$n $joined")
+    }
+}
+
+test "scenes are written as Rust writes them" {
+    let out: Vec<str> = []
+    for s in good_scenes() { out.push(rewritten(s)) }
+    assert digest(out) == 2582529594742526175
+}
+
+test "scenes are refused with Rust's messages" {
+    let out: Vec<str> = []
+    for s in bad_scenes() { out.push(accepted_or_refusal(s)) }
+    assert digest(out) == 337594951961251340
+}
+
+test "scene lookups answer as in Rust" {
+    let out: Vec<str> = []
+    for s in good_scenes() {
+        let sc: Scene = sight.json.from_str(s)?
+        ask(mut out, sc)
+    }
+    assert digest(out) == 8859982915479651040
+}
+
+test "a level list and a full level both take new points" {
+    let a: LevelSpec = .List(["p"])
+    let b: LevelSpec = .Full { points: ["p"], sigma: .Some(0.5), z: .None, z_sigma: .None }
+    a.push_point("q")
+    b.push_point("q")
+    assert a.points().len() == 2
+    assert b.points().len() == 2
+    assert sight.json.to_string(b)? == r#"{"points":["p","q"],"sigma":0.5}"#
+}
+
+test "an edge pick moves onto the edge along its normal" {
+    let p = EdgePick.from_fit([10.0, 20.0], [12.0, 25.0], [1.0, 0.0], 0.5)
+    assert p.xy == [12.0, 20.0]
+}

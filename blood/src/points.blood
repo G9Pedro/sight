@@ -1,0 +1,188 @@
+/// The points file: one photo with map coordinates and known lengths, turned into a [[sight.scene.Scene]].
+namespace sight.points
+
+pub fn is_points_file(v: sight.json.Value) -> bool {
+    let list = match v.get("points") { .Some(p) => p.is_array(), .None => false }
+    list && v.get("views").is_none()
+}
+
+/// The member `k`, or null when `v` has none.
+priv fn at(v: sight.json.Value, k: str) -> sight.json.Value {
+    match v.get(k) { .Some(x) => x.to_owned(), .None => .Null }
+}
+priv fn num(v: sight.json.Value, k: str) -> Option<f64> {
+    match v.get(k) { .Some(x) => x.as_f64(), .None => .None }
+}
+priv fn text(v: sight.json.Value, k: str) -> Option<str> {
+    let .Some(x) = v.get(k) else { return .None }
+    match x.as_str() { .Some(s) => .Some(s.to_owned()), .None => .None }
+}
+
+priv fn pixel(v: sight.json.Value) -> Option<[f64; 2]> {
+    let .Some(x) = v.at(0) else { return .None }
+    let .Some(y) = v.at(1) else { return .None }
+    let .Some(a) = x.as_f64() else { return .None }
+    let .Some(b) = y.as_f64() else { return .None }
+    .Some([a, b])
+}
+priv fn pixel_at(v: sight.json.Value, k: str) -> Option<[f64; 2]> {
+    match v.get(k) { .Some(x) => pixel(x), .None => .None }
+}
+
+pub fn to_scene(pf: sight.json.Value) -> sight.scene.Scene fails { sight.Error } {
+    let sc: sight.scene.Scene = Default.default()
+    sc.version = .Some(1)
+    sc.reject = match pf.get("reject") { .Some(x) => x.as_bool(), .None => .None }
+    sc.click_px = .Some(num(pf, "clickPx") ?? 1.0)
+    let map_sigma = num(pf, "mapSigmaM") ?? 1.0
+    sc.views.insert("a", photo(pf))
+    add_datums(mut sc, pf)?
+    let ground: Vec<str> = []
+    add_points(mut sc, mut ground, pf, map_sigma)?
+    add_knowns(mut sc, mut ground, pf)
+    if ground.len() > 0 { sc.level.insert("ground", level_at(move ground, 0.0)) }
+    sc.note = text(pf, "note")
+    sc
+}
+
+priv fn level_at(move points: Vec<str>, z: f64) -> sight.scene.LevelSpec {
+    .Full { points: move points, sigma: .None, z: .Some(z), z_sigma: .Some(0.05) }
+}
+
+/// `v * (pi / 180)`, the order Rust multiplies in.
+priv fn radians(v: f64) -> f64 { v * (std.f64.PI / 180.0) }
+
+priv fn photo(pf: sight.json.Value) -> sight.scene.ViewSpec {
+    let view: sight.scene.ViewSpec = Default.default()
+    view.frame = text(pf, "frame")
+    view.size = pixel_at(pf, "size")
+    let fov: f64 = 60.0
+    let ln_sigma: f64 = 0.7
+    if num(pf, "fovDeg") is .Some(f) {
+        fov = f
+        ln_sigma = radians(num(pf, "fovSigmaDeg") ?? 3.0) / radians(f).sin()
+    }
+    view.fov_deg = .Some(fov)
+    view.fov_sigma_deg = .Some(ln_sigma * fov)
+    if pf.get("horizon") is .Some(h) && h.as_array() is .Some(a) {
+        let line: Vec<[f64; 2]> = []
+        for i in 0..a.len() {
+            if pixel(a[i]) is .Some(p) { line.push(p) }
+        }
+        view.horizon = .Some(move line)
+        view.horizon_sigma_deg = .Some(num(pf, "horizonSigmaDeg") ?? 0.3)
+    }
+    view.k1 = lens(at(pf, "lens"))
+    view
+}
+
+priv fn lens(v: sight.json.Value) -> Option<sight.json.Value> {
+    match v {
+        .String(s) if s == "none" => .None,
+        .Object(o) => {
+            let m = sight.json.Map.new()
+            let k1: sight.json.Value = match o.get("k1") { .Some(x) => x.to_owned(), .None => .Null }
+            m.set("value", move k1)
+            let sigma: Option<f64> = match o.get("sigma") { .Some(x) => x.as_f64(), .None => .None }
+            m.put("sigma", sigma ?? 0.005)
+            .Some(.Object(move m))
+        },
+        _ => .Some(.String("auto")),
+    }
+}
+
+priv fn add_datums(mut sc: sight.scene.Scene, pf: sight.json.Value) fails { sight.Error } {
+    let .Some(d) = pf.get("datums") else { return }
+    let .Some(m) = d.as_object() else { return }
+    for i in 0..m.len() {
+        let k = m.key_at(i)
+        let .Some(sigma) = num(m.value_at(i), "sigmaM") else { fail sight.invalid("datum \"$k\": give sigmaM") }
+        sc.datums.insert(k.to_owned(), sigma)
+    }
+}
+
+priv fn mark(mut sc: sight.scene.Scene, name: str, q: [f64; 2]) {
+    let marks: std.OrderedMap<str, sight.json.Value> = std.OrderedMap.new()
+    marks.insert("a", sight.json.Encode.encode(q))
+    sc.points.insert(name.clone(), move marks)
+}
+
+/// The clicked points: those with a map position become control, the rest lie on the ground.
+priv fn add_points(
+    mut sc: sight.scene.Scene,
+    mut ground: Vec<str>,
+    pf: sight.json.Value,
+    map_sigma: f64,
+) fails { sight.Error } {
+    let pts = at(pf, "points")
+    let .Some(list) = pts.as_array() else { fail sight.invalid("points must be a list") }
+    for i in 0..list.len() {
+        let p: view sight.json.Value = list[i]
+        let base: str = text(p, "name") ?? text(p, "ref") ?? "c$i"
+        let name: str = if sc.points.get_view(base).is_some() { "$base~$i" } else { base.clone() }
+        let .Some(q) = pixel_at(p, "image") else { fail sight.invalid("point $i: give image [x, y]") }
+        mark(mut sc, name, q)
+        let .Some(ll) = pixel_at(p, "lngLat") else {
+            ground.push(move name)
+            continue
+        }
+        let s = num(p, "sigma") ?? map_sigma
+        sc.control.push(sight.scene.ControlSpec {
+            point: move name,
+            xy: .None,
+            datum: text(p, "datum"),
+            lng_lat: .Some(ll),
+            z: .Some(num(p, "z") ?? 0.0),
+            sigma: s,
+            z_sigma: .Some(s),
+            source: text(p, "ref"),
+        })
+    }
+}
+
+/// A given number stays; anything else becomes its text, empty when there is none.
+priv fn length_of(v: sight.json.Value) -> sight.json.Value {
+    if v.is_number() { return v.clone() }
+    let s: str = match v.as_str() { .Some(x) => x.to_owned(), .None => "" }
+    .String(move s)
+}
+
+/// Known lengths: a level segment `a`-`b`, or an upright one `base`-`top`.
+priv fn add_knowns(mut sc: sight.scene.Scene, mut ground: Vec<str>, pf: sight.json.Value) {
+    let knowns = at(pf, "knowns")
+    let .Some(list) = knowns.as_array() else { return }
+    for i in 0..list.len() {
+        let k: view sight.json.Value = list[i]
+        let name: str = text(k, "name") ?? "known$i"
+        let sigma = num(k, "sigma")
+        let level = (pixel_at(k, "a"), pixel_at(k, "b"))
+        let upright = (pixel_at(k, "base"), pixel_at(k, "top"))
+        if level.0 is .Some(a) && level.1 is .Some(b) {
+            let na = "$name.a"
+            let nb = "$name.b"
+            mark(mut sc, na, a)
+            mark(mut sc, nb, b)
+            let z = num(k, "z") ?? 0.0
+            sc.level.insert("$name.level", level_at([na.clone(), nb.clone()], z))
+            sc.bars.push(bar(name, na, nb, length_of(at(k, "length")), sigma))
+        } else if upright.0 is .Some(base) && upright.1 is .Some(top) {
+            let nb = "$name.base"
+            let nt = "$name.top"
+            mark(mut sc, nb, base)
+            mark(mut sc, nt, top)
+            ground.push(nb.clone())
+            sc.vertical.push(.Pair([nb.clone(), nt.clone()]))
+            sc.bars.push(bar(name, nb, nt, length_of(at(k, "height")), sigma))
+        }
+    }
+}
+
+priv fn bar(
+    name: str,
+    a: str,
+    b: str,
+    move length: sight.json.Value,
+    sigma: Option<f64>,
+) -> sight.scene.BarSpec {
+    sight.scene.BarSpec { name: .Some(name.clone()), a: a.clone(), b: b.clone(), length: move length, sigma }
+}

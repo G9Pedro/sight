@@ -1,0 +1,135 @@
+namespace sight.priors
+
+/// FNV-1a over the lines joined by newlines, as the oracle computes it.
+fn digest(lines: Vec<str>) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..lines.len() {
+        if i > 0 { h = (h ^ 10).wrapping_mul(1099511628211) }
+        let bytes: [u8] = lines[i]
+        for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    }
+    h
+}
+
+fn values() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(r#""2.5""#)
+    v.push(r#"" 36in ""#)
+    v.push(r#""1200mm""#)
+    v.push(r#""  7 CM""#)
+    v.push(r#""3 ft""#)
+    v.push(r#""+4""#)
+    v.push(r#"".5""#)
+    v.push(r#""5.""#)
+    v.push(r#""1e3mm""#)
+    v.push(r#""inf""#)
+    v.push(r#""-inf""#)
+    v.push(r#""nan""#)
+    v.push(r#""infinity""#)
+    v.push(r#""1e999""#)
+    v.push(r#""infm""#)
+    v.push(r#""nanmm""#)
+    v.push(r#""2m""#)
+    v.push(r#""2 m ""#)
+    v.push(r#""\u00a02.5\u00a0""#)
+    v.push(r#""\u20033 \u3000m""#)
+    v.push(r#""1_0""#)
+    v.push(r#""0x10""#)
+    v.push(r#""- 1""#)
+    v.push(r#""m""#)
+    v.push(r#""""#)
+    v.push(r#""abc""#)
+    v.push(r#""unit:container-20.length""#)
+    v.push(r#""container-20.width""#)
+    v.push(r#""container-20.nothing""#)
+    v.push(r#""nope.length""#)
+    v.push(r#""unit:abc""#)
+    v.push(r#""mine.gap""#)
+    v.push(r#""mine.height""#)
+    v.push(r#""mine.a""#)
+    v.push(r#""mine.length""#)
+    v.push(r#""mine.diameter""#)
+    v.push(r#""pipe.diameter""#)
+    v.push(r#""container-20.length""#)
+    v.push(r#""a.b.c""#)
+    v.push(r#""unit:2.5""#)
+    v.push(r#"2"#)
+    v.push(r#"-3"#)
+    v.push(r#"2.5"#)
+    v.push(r#"null"#)
+    v.push(r#"true"#)
+    v.push(r#"[1]"#)
+    v.push(r#"{}"#)
+    v
+}
+
+fn bad_priors() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(r#"{"objects":1}"#)
+    v.push(r#"{"objects":{"x":{"length":"a"}}}"#)
+    v.push(r#"{"objects":{"x":{"dims":{"a":null}}}}"#)
+    v.push(r#"["#)
+    v.push(r#"{"objects":{"x":{"category":1}}}"#)
+    v
+}
+
+const EXTRA: str = r#"{"objects":{"mine":{"dims":{"length":9,"gap":0.5,"b":1,"a":2},"height":3,"sigma":{"gap":0.1,"height":"x"}},"pipe":{"diameter":1,"sigma":0.25,"basis":"typical","source":"u"},"container-20":{"length":1}}}"#
+
+fn optional(x: Option<f64>) -> str {
+    match x { .Some(v) => "Some(${sight.fmt.debug(v)})", .None => "None" }
+}
+
+fn looked_up(p: Priors, text: str) -> str {
+    try {
+        let k = p.length(sight.json.parse(text)?)?
+        "${sight.fmt.debug(k.meters)} ${optional(k.sigma)} ${k.source}"
+    } catch { e => e.message() }
+}
+
+fn listed(id: str, o: Object) -> str {
+    let out: str = "$id "
+    let dims = o.all_dims()
+    for i in 0..dims.len() {
+        let .Some(k) = dims.key_view_at(i) else { break }
+        let .Some(v) = dims.value_view_at(i) else { break }
+        if i > 0 { out.push(" ") }
+        out.push("$k=${sight.fmt.debug(v.to_owned())}:${optional(o.sigma_for(k))}")
+    }
+    out
+}
+
+fn reread(text: str) -> str {
+    try { "ok ${sight.json.to_string(Priors.from_json(text)?)?}" } catch { e => e.message() }
+}
+
+fn missing_file() -> str needs { std.sys.Fs } {
+    try {
+        let _ = Priors.load(["/nonexistent/p.json"])?
+        ""
+    } catch { e => e.message() }
+}
+
+test "the built-in priors are priors/default.json" {
+    assert digest([sight.json.to_string(Priors.builtin()?)?]) == 7759177573311383839
+}
+
+test "known lengths, their errors and added files match Rust" {
+    let p = Priors.builtin()?
+    let q = Priors.from_json(EXTRA)?
+    for i in 0..q.objects.len() {
+        let .Some(id) = q.objects.key_view_at(i) else { break }
+        let .Some(o) = q.objects.value_view_at(i) else { break }
+        p.objects.insert(id.to_owned(), o.to_owned())
+    }
+    let out: Vec<str> = []
+    for v in values() { out.push(looked_up(p, v)) }
+    for i in 0..p.objects.len() {
+        let .Some(id) = p.objects.key_view_at(i) else { break }
+        let .Some(o) = p.objects.value_view_at(i) else { break }
+        out.push(listed(id, o))
+    }
+    for s in bad_priors() { out.push(reread(s)) }
+    provide { std.sys.SystemFs } { out.push(missing_file()) }
+    out.push(sight.json.to_string(Priors.from_json("\u{feff}{}")?)?)
+    assert digest(out) == 1016624635690952477
+}

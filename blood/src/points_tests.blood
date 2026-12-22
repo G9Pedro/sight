@@ -1,0 +1,43 @@
+namespace sight.points
+
+/// FNV-1a over the lines joined by newlines, as the oracle computes it.
+fn digest(lines: Vec<str>) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..lines.len() {
+        if i > 0 { h = (h ^ 10).wrapping_mul(1099511628211) }
+        let bytes: [u8] = lines[i]
+        for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    }
+    h
+}
+
+fn inputs() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(r#"{"points":[]}"#)
+    v.push(r#"{"reject":true,"clickPx":2,"mapSigmaM":0.5,"frame":"a.jpg","size":[1280,720],"fovDeg":70,"fovSigmaDeg":5,"horizon":[[0,1],[2,3],[4],"x"],"horizonSigmaDeg":0.7,"lens":"none","note":"hi","datums":{"gps":{"sigmaM":3},"rtk":{"sigmaM":0.02}},"points":[{"name":"a","image":[1,2],"lngLat":[-97.6,30.2],"sigma":2,"z":1,"datum":"rtk","ref":"R1"},{"ref":"R2","image":[3,4],"lngLat":[-97.7,30.3]},{"image":[5,6]},{"name":"a","image":[7,8],"lngLat":[1]}],"knowns":[{"name":"w","a":[1,1],"b":[2,2],"length":3,"sigma":0.1,"z":1.5},{"base":[3,3],"top":[4,4],"height":"2.5m"},{"a":[1,1],"b":[2,2]},{"name":"skip","a":[1,1]},{"name":"w","a":[9,9],"b":[8,8],"length":[1]}]}"#)
+    v.push(r#"{"lens":{"k1":0.1,"sigma":0.02},"fovDeg":40,"points":[{"image":[1,2]}]}"#)
+    v.push(r#"{"lens":{},"points":[{"image":[1,2],"lngLat":[1,2]}],"frame":1,"size":"x","horizon":1}"#)
+    v.push(r#"{"lens":"other","points":[]}"#)
+    v.push(r#"{}"#)
+    v.push(r#"{"points":1}"#)
+    v.push(r#"{"points":[{}]}"#)
+    v.push(r#"{"points":[{"image":[1,2]},{"image":[1]}]}"#)
+    v.push(r#"{"datums":{"gps":{}},"points":[]}"#)
+    v.push(r#"{"datums":{"gps":1},"points":[]}"#)
+    v
+}
+
+fn converted(text: str) -> str {
+    try {
+        let v = sight.json.parse(text)?
+        let head = "${is_points_file(v)} "
+        let body = try { sight.json.to_string(to_scene(v)?)? } catch { e => e.message() }
+        "$head$body"
+    } catch { e => e.message() }
+}
+
+test "points files become the scenes Rust makes of them" {
+    let out: Vec<str> = []
+    for s in inputs() { out.push(converted(s)) }
+    assert digest(out) == 2584302633474777412
+}
