@@ -1,0 +1,153 @@
+/// Nearest-neighbor tables between two sets of 128-element descriptors, on the GPU or in SIMD.
+namespace sight.features
+
+/// The two best dot products of a descriptor against the other set, and where the best one is.
+@derive(Copy)
+pub struct RowBest { s1: f32, s2: f32, j: u32 }
+
+/// The descriptors of the first `n` keypoints, end to end.
+pub fn flat(kps: [sight.auto_types.Keypoint], n: u64) -> Vec<f32> {
+    let take = std.num.min(n, kps.len())
+    let v: Vec<f32> = Vec.with_capacity(take * 128)
+    for i in 0..take {
+        for x in 0..128 { v.push(kps[i].descriptor[x]) }
+    }
+    v
+}
+
+/// Eight running sums of the products, one per lane.
+@inline
+priv fn dot_lanes(a: [f32], at: u64, b: [f32], bt: u64) -> simd<f32, 8> {
+    let acc = std.simd.f32x8.splat(0.0f32)
+    for k in 0..16 {
+        acc = acc + std.simd.f32x8.load_slice(a, at + 8 * k) * std.simd.f32x8.load_slice(b, bt + 8 * k)
+    }
+    acc
+}
+
+/// The dot product of two descriptors, adding the lanes in order.
+@inline
+pub fn dot128(a: [f32], b: [f32]) -> f32 {
+    let l = dot_lanes(a, 0, b, 0).to_array()
+    let s: f32 = -0.0
+    for i in 0..8 { s += l[i] }
+    s
+}
+
+/// The lanes added in pairs: the grouping of the matching kernel.
+@inline
+priv fn pairwise(v: simd<f32, 8>) -> f32 {
+    let l = v.to_array()
+    ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))
+}
+
+@inline
+priv fn better(mut r: [RowBest], i: u64, other: u64, s: f32) {
+    let best = r[i]
+    if s > best.s1 {
+        r[i] = RowBest { s1: s, s2: best.s1, j: other.to_u32() }
+    } else if s > best.s2 {
+        r[i] = RowBest { s1: best.s1, s2: s, j: best.j }
+    }
+}
+
+@inline
+priv fn update(mut rows: [RowBest], mut cols: [RowBest], i: u64, j: u64, s: f32) {
+    better(mut rows, i, j, s)
+    better(mut cols, j, i, s)
+}
+
+/// Every query against every target, four queries by two targets at a time. 32 targets occupy
+/// 16 KiB and stay hot while the query rows sweep past. Each row and column still visits its
+/// candidates in ascending order, which decides ties.
+priv fn match_blocks(a: [f32], b: [f32], mut rows: [RowBest], mut cols: [RowBest]) {
+    let na = rows.len()
+    let nb = cols.len()
+    let blocks = na / 4
+    let start: u64 = 0
+    while start < nb {
+        let end = std.num.min(start + 32, nb)
+        for bi in 0..blocks {
+            let i = bi * 4
+            let j = start
+            while j < end {
+                // An odd tail reads its last target twice and keeps one result.
+                let next = if j + 1 < end { j + 1 } else { j }
+                let zero = std.simd.f32x8.splat(0.0f32)
+                let l0 = zero
+                let l1 = zero
+                let l2 = zero
+                let l3 = zero
+                let r0 = zero
+                let r1 = zero
+                let r2 = zero
+                let r3 = zero
+                for k in 0..16 {
+                    let x = std.simd.f32x8.load_slice(b, j * 128 + 8 * k)
+                    let y = std.simd.f32x8.load_slice(b, next * 128 + 8 * k)
+                    let v0 = std.simd.f32x8.load_slice(a, i * 128 + 8 * k)
+                    let v1 = std.simd.f32x8.load_slice(a, i * 128 + 128 + 8 * k)
+                    let v2 = std.simd.f32x8.load_slice(a, i * 128 + 256 + 8 * k)
+                    let v3 = std.simd.f32x8.load_slice(a, i * 128 + 384 + 8 * k)
+                    l0 = v0 * x + l0
+                    r0 = v0 * y + r0
+                    l1 = v1 * x + l1
+                    r1 = v1 * y + r1
+                    l2 = v2 * x + l2
+                    r2 = v2 * y + r2
+                    l3 = v3 * x + l3
+                    r3 = v3 * y + r3
+                }
+                update(mut rows, mut cols, i, j, pairwise(l0))
+                update(mut rows, mut cols, i + 1, j, pairwise(l1))
+                update(mut rows, mut cols, i + 2, j, pairwise(l2))
+                update(mut rows, mut cols, i + 3, j, pairwise(l3))
+                if j + 1 < end {
+                    update(mut rows, mut cols, i, j + 1, pairwise(r0))
+                    update(mut rows, mut cols, i + 1, j + 1, pairwise(r1))
+                    update(mut rows, mut cols, i + 2, j + 1, pairwise(r2))
+                    update(mut rows, mut cols, i + 3, j + 1, pairwise(r3))
+                }
+                j += 2
+            }
+        }
+        start += 32
+    }
+    for i in blocks * 4..na {
+        for j in 0..nb { update(mut rows, mut cols, i, j, pairwise(dot_lanes(a, i * 128, b, j * 128))) }
+    }
+}
+
+/// The best two of every row and of every column of the similarity matrix.
+pub fn match_tables(a: [f32], b: [f32]) -> (Vec<RowBest>, Vec<RowBest>) {
+    let na = a.len() / 128
+    let nb = b.len() / 128
+    if na == 0 || nb == 0 || std.num.max(na, nb) > std.u32.MAX.to_u64() {
+        let none: Vec<RowBest> = []
+        let neither: Vec<RowBest> = []
+        return (none, neither)
+    }
+    let init = RowBest { s1: -2.0, s2: -2.0, j: 0 }
+    let rows: Vec<RowBest> = Vec.filled(na, init)
+    let cols: Vec<RowBest> = Vec.filled(nb, init)
+    match_blocks(a, b, mut rows, mut cols)
+    (rows, cols)
+}
+
+/// The pairs that are each other's best and pass the distance ratio test.
+pub fn mutual_ratio_matches(a: [f32], b: [f32], ratio: f32) -> Vec<[u32; 2]> {
+    let nb = b.len() / 128
+    let (rows, cols) = match_tables(a, b)
+    let out: Vec<[u32; 2]> = []
+    if rows.is_empty() || cols.is_empty() { return out }
+    let r2 = ratio * ratio
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let j = r.j.to_u64()
+        if cols[j].j.to_u64() != i { continue }
+        let d1a = std.f32.max(2.0 - 2.0 * r.s1, 0.0)
+        let d2a = std.f32.max(2.0 - 2.0 * r.s2, 0.0)
+        if nb == 1 || d1a < r2 * d2a { out.push([i.to_u32(), r.j]) }
+    }
+    out
+}
