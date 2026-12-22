@@ -86,7 +86,7 @@ priv fn invoke(cmd: str, a: Args, argv: [str], priors: Vec<str>, strict: bool) -
         pretty: a.has("pretty"),
         full: a.has("full"),
     }
-    let result = dispatch(a, ctx)?
+    let result = dispatch(a, argv, ctx)?
     print_json(result, ctx.pretty)?
     result
 }

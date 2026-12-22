@@ -7,7 +7,7 @@ pub bundle sight.cli.Host = { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sight.Pa
 /// Runs a command for a caller that wants the answer and no printing.
 pub fn exec_value(argv: [str], ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
     try {
-        dispatch(parse(argv), ctx)?
+        dispatch(parse(argv), argv, ctx)?
     } catch {
         e => fail e.into_error(),
     }
@@ -20,17 +20,17 @@ pub fn unported(command: str, waiting_for: str) -> sight.Error {
 
 /// The module each command that cannot run yet is waiting for.
 priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 19] = [
+    let waiting: [(str, str); 18] = [
         ("doctor", "sight.inspect"), ("schema", "sight.inspect"), ("guide", "sight.inspect"),
         ("inspect", "sight.inspect"), ("query", "sight.query"),
         ("report", "sight.report"), ("splat", "sight.splat"), ("auto", "sight.auto"),
-        ("bench", "sight.bench"), ("cad", "sight.cad"),
+        ("bench", "sight.bench"),
         ("eval", "sight.eval"), ("eval-points", "sight.eval"), ("snap", "sight.snap.run"),
         ("overlay", "sight.look.overlay"), ("rectify", "sight.look.rectify_with_options"),
         ("ortho", "sight.look.ortho_with_options"), ("connect", "sight.connect"),
         ("validate", "sight.connect"), ("predict", "sight.connect"),
     ]
-    for i in 0..19u64 {
+    for i in 0..18u64 {
         if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
     }
     .None
@@ -54,19 +54,19 @@ pub fn choose_device(a: Args) -> () needs { sight.gpu.Gpu } fails { FailureKind 
     try { sight.gpu.Gpu.set_preference(device)? } catch { e => fail refused(move e) }
 }
 
-pub fn dispatch(a: Args, ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } fails { FailureKind } {
+pub fn dispatch(a: Args, argv: [str], ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } fails { FailureKind } {
     choose_device(a)?
     let cmd: str = if a.pos.len() == 0 { "help" } else { a.pos[0].clone() }
     if is_edit(cmd) && a.pos.len() > 1 && !file_exists(a.pos[1].clone()) {
         fail FailureKind.MissingScene { path: a.pos[1].clone() }
     }
-    let found: Option<sight.json.Value> = try { command(cmd, a, ctx)? } catch { e => fail refused(move e) }
+    let found: Option<sight.json.Value> = try { command(cmd, a, argv, ctx)? } catch { e => fail refused(move e) }
     let .Some(result) = found else { fail FailureKind.UnknownCommand { name: cmd.clone() } }
     result
 }
 
 /// The answer of command `cmd`, `None` when there is no such command.
-priv fn command(cmd: str, a: Args, ctx: Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } fails { sight.Error } {
+priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } fails { sight.Error } {
     if cmd == "prove" || cmd == "capture" || cmd == "motion" || cmd == "edge-cad" { return .Some(kernel(cmd, a)?) }
     if waiting_for(cmd) is .Some(module) { fail unported(cmd, module) }
     if is_edit(cmd) { return .Some(edit(cmd, a, ctx)?) }
@@ -76,6 +76,7 @@ priv fn command(cmd: str, a: Args, ctx: Ctx) -> Option<sight.json.Value> needs {
         "model" => sight.geomap.run_model(a.pos, a.flags)?,
         "render" => sight.render.run_render(sight.render.parse_args(a.pos, a.flags)?)?,
         "tile" => sight.tiles.tile(sight.tiles.parse_args(a.flags)?)?,
+        "cad" => sight.cad.run(sight.cad.parse_args(a.pos, a.flags, argv)?)?,
         "priors" => prior_list(ctx, if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None }),
         "init" => init(a)?,
         "solve" => solve(a, ctx)?,

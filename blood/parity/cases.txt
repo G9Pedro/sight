@@ -89,3 +89,8 @@ sight mesh cloud.ply --out m.ply --voxel 0.2
 sight mesh cloud.ply --out m.obj --depth 4 --target-tris 200
 sight tile --input cloud.ply --out t --normals
 sight render cloud.ply --out r.png --width 160 --height 120
+sight cad
+sight cad cloud.ply
+sight cad missing.ply --out c
+sight cad cloud.ply --out c
+sight cad cloud.ply --out c --step --dxf --section z:0 --section x:0.5
