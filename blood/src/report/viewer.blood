@@ -1,0 +1,455 @@
+/// The viewer of `src/report/viewer.html`, with LF line ends.
+namespace sight.report
+
+const VIEWER: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>sight 3D // @@TITLE@@</title>
+<style>
+:root {
+  --bg: #070b12; --panel: #0d1421; --card: #121c2e; --border: #1e2d45;
+  --text: #e2e8f0; --muted: #8fa3bf; --cyan: #38bdf8; --amber: #fbbf24;
+  --emerald: #34d399; --rose: #fb7185; --violet: #a78bfa;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+.shell { display: grid; grid-template-columns: 1fr 370px; height: 100vh; }
+@media (max-width: 960px) { .shell { grid-template-columns: 1fr; grid-template-rows: 58vh 42vh; } }
+.stage { position: relative; overflow: hidden; background: radial-gradient(circle at 45% 40%, #131f33 0%, #070b12 78%); }
+canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+canvas:active { cursor: grabbing; }
+.topbar { position: absolute; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; align-items: center; pointer-events: none; gap: 12px; }
+.brand { pointer-events: auto; background: rgba(13,20,33,.86); backdrop-filter: blur(10px); border: 1px solid var(--border); border-radius: 10px; padding: 9px 14px; display: flex; align-items: center; gap: 10px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
+.brand h1 { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: .04em; }
+.brand span { color: var(--muted); font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+.toolbar { pointer-events: auto; display: flex; flex-wrap: wrap; gap: 6px; background: rgba(13,20,33,.86); backdrop-filter: blur(10px); border: 1px solid var(--border); border-radius: 10px; padding: 6px; }
+.btn { background: #152136; color: var(--text); border: 1px solid #243652; border-radius: 7px; padding: 5px 10px; font-size: 11px; font-weight: 600; cursor: pointer; transition: .15s; }
+.btn:hover { border-color: var(--cyan); color: #fff; }
+.btn.active { background: rgba(56,189,248,.18); border-color: var(--cyan); color: var(--cyan); }
+.hud-bottom { position: absolute; left: 14px; bottom: 14px; right: 14px; display: flex; justify-content: space-between; align-items: flex-end; pointer-events: none; gap: 12px; }
+.pill { pointer-events: auto; background: rgba(13,20,33,.86); backdrop-filter: blur(10px); border: 1px solid var(--border); border-radius: 9px; padding: 8px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); }
+.pill b { color: var(--text); }
+.caliper { border-color: rgba(251,191,36,.45); color: var(--amber); }
+.sidebar { background: var(--panel); border-left: 1px solid var(--border); overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.sec-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .09em; color: var(--cyan); margin: 0 0 8px; display: flex; justify-content: space-between; }
+.kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.kpi { background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 10px 11px; }
+.kpi .k { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.kpi .v { font-size: 16px; font-weight: 700; font-family: ui-monospace, Consolas, monospace; margin-top: 2px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+.controls-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ctl label { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+input[type=range] { width: 100%; accent-color: var(--cyan); }
+.bar-row { display: grid; grid-template-columns: 74px 1fr 48px; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+.bar-track { height: 7px; background: #0a101c; border-radius: 4px; overflow: hidden; }
+.bar-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--violet)); border-radius: 4px; }
+table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+th { text-align: left; color: var(--muted); font-weight: 600; padding: 4px 4px 6px; border-bottom: 1px solid var(--border); }
+td { padding: 5px 4px; border-bottom: 1px solid rgba(30,45,69,.5); }
+.badge { display: inline-block; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 700; background: rgba(56,189,248,.14); color: var(--cyan); }
+.badge.box { background: rgba(56,189,248,.16); color: #38bdf8; }
+.badge.cylinder { background: rgba(251,191,36,.16); color: #fbbf24; }
+.badge.plane { background: rgba(52,211,153,.16); color: #34d399; }
+.badge.sphere { background: rgba(167,139,250,.16); color: #a78bfa; }
+.warn { background: rgba(251,191,36,.09); border: 1px solid rgba(251,191,36,.35); border-radius: 8px; padding: 8px 10px; font-size: 11px; color: #fde68a; }
+#overlay2d { position: absolute; inset: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="stage">
+    <canvas id="gl"></canvas>
+    <canvas id="overlay2d"></canvas>
+    <div class="topbar">
+      <div class="brand">
+        <div class="dot"></div>
+        <div>
+          <h1 id="title"></h1>
+          <span id="subtitle"></span>
+        </div>
+      </div>
+      <div class="toolbar">
+        <button class="btn active" data-view="hero">Hero</button>
+        <button class="btn" data-view="top">Top</button>
+        <button class="btn" data-view="front">Front</button>
+        <button class="btn" data-view="side">Side</button>
+        <button class="btn active" id="btnSpin">Orbit</button>
+        <button class="btn" id="btnMeasure">3D Caliper</button>
+      </div>
+    </div>
+    <div class="hud-bottom">
+      <div class="pill" id="hint">Drag: orbit · Right-drag: pan · Wheel: zoom · Click two points in Caliper mode</div>
+      <div class="pill caliper" id="caliperOut" style="display:none"></div>
+    </div>
+  </div>
+  <aside class="sidebar">
+    <div>
+      <div class="sec-title"><span>Reconstruction Telemetry</span><span id="frameTag"></span></div>
+      <div class="kpis" id="kpis"></div>
+    </div>
+    <div class="card">
+      <div class="sec-title"><span>Shading &amp; Layers</span><span id="ptCount"></span></div>
+      <div class="toolbar" style="background:none;border:none;padding:0;margin-bottom:10px" id="modeBtns">
+        <button class="btn active" data-mode="0">Lit RGB</button>
+        <button class="btn" data-mode="1">Unlit</button>
+        <button class="btn" data-mode="2">Elevation</button>
+        <button class="btn" data-mode="3">Normals</button>
+      </div>
+      <div class="controls-grid">
+        <div class="ctl"><label>Point Size <span id="psVal">2.6</span></label><input id="ptSize" type="range" min="1" max="7" step="0.2" value="2.6"></div>
+        <div class="ctl" style="display:flex;flex-wrap:wrap;gap:5px;align-items:center">
+          <button class="btn active" id="togCams">Cameras</button>
+          <button class="btn active" id="togCad">CAD</button>
+          <button class="btn active" id="togGrid">Grid</button>
+        </div>
+      </div>
+    </div>
+    <div class="card" id="stagesCard" style="display:none">
+      <div class="sec-title"><span>Pipeline Stage Timings</span><span id="totalTime"></span></div>
+      <div id="stages"></div>
+    </div>
+    <div class="card" id="dimsCard" style="display:none">
+      <div class="sec-title"><span>Metrology Dimensions</span><span>1-sigma</span></div>
+      <table><thead><tr><th>Kind</th><th>Value</th><th>± 1σ</th></tr></thead><tbody id="dimsBody"></tbody></table>
+    </div>
+    <div class="card" id="cadCard" style="display:none">
+      <div class="sec-title"><span>CAD Primitives</span><span id="cadTotal"></span></div>
+      <table><thead><tr><th>ID</th><th>Type</th><th>Geometry</th></tr></thead><tbody id="cadBody"></tbody></table>
+    </div>
+    <div id="warns"></div>
+  </aside>
+</div>
+<script>
+function escapeText(value) {
+  return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+}
+const D = @@PAYLOAD@@;
+const uLbl = D.units === 'm' ? 'm' : 'u';
+document.getElementById('title').textContent = 'SIGHT 3D // ' + D.title;
+document.getElementById('subtitle').textContent = 'sight v' + D.version + ' · ' + D.rawPoints.toLocaleString() + ' pts · ' + D.cameras + ' cams · ' + D.frame;
+document.getElementById('frameTag').textContent = D.quality ? ('quality: ' + D.quality) : D.frame;
+document.getElementById('ptCount').textContent = D.embeddedPoints.toLocaleString() + ' live';
+
+const kpis = [
+  ['3D Points', D.rawPoints.toLocaleString()],
+  ['Cameras', String(D.cameras)],
+  ['Bounds (' + uLbl + ')', D.size.map(v => v.toFixed(2)).join('×')],
+  ['Reproj Error', D.meanReprojPx != null ? (D.meanReprojPx.toFixed(2) + ' px') : 'n/a'],
+  ['CAD Primitives', String(D.cadPrimitives.length)],
+  ['Wall Time', D.wallSeconds != null ? (D.wallSeconds.toFixed(2) + ' s') : 'n/a'],
+];
+document.getElementById('kpis').innerHTML = kpis.map(([k,v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+
+if (D.stages.length) {
+  document.getElementById('stagesCard').style.display = 'block';
+  const maxS = Math.max(...D.stages.map(s => s.seconds), 0.001);
+  const sumS = D.stages.reduce((a,b) => a + b.seconds, 0);
+  document.getElementById('totalTime').textContent = sumS.toFixed(2) + 's';
+  document.getElementById('stages').innerHTML = D.stages.map(s => `<div class="bar-row"><span>${escapeText(s.stage)}</span><div class="bar-track"><div class="bar-fill" style="width:${(s.seconds/maxS*100).toFixed(1)}%"></div></div><span style="text-align:right">${s.seconds.toFixed(2)}s</span></div>`).join('');
+}
+if (D.cadDimensions.length) {
+  document.getElementById('dimsCard').style.display = 'block';
+  document.getElementById('dimsBody').innerHTML = D.cadDimensions.slice(0, 20).map(d => `<tr><td>${escapeText(d.kind)}</td><td>${Number(d.value).toFixed(4)} ${uLbl}</td><td>${d.sigma != null ? ('±' + Number(d.sigma).toFixed(4)) : '—'}</td></tr>`).join('');
+}
+if (D.cadPrimitives.length) {
+  document.getElementById('cadCard').style.display = 'block';
+  document.getElementById('cadTotal').textContent = D.cadPrimitives.length + ' fitted';
+  document.getElementById('cadBody').innerHTML = D.cadPrimitives.map(p => `<tr><td>${escapeText(p.id)}</td><td><span class="badge ${escapeText(p.type)}">${escapeText(p.type)}</span></td><td>${escapeText(p.summary)}</td></tr>`).join('');
+}
+if (D.warnings.length) {
+  document.getElementById('warns').innerHTML = D.warnings.map(w => `<div class="warn">⚠ ${escapeText(w)}</div>`).join('');
+}
+
+// Decode compact binary points (12 bytes/pt)
+const rawBin = atob(D.pointsB64);
+const bytes = new Uint8Array(rawBin.length);
+for (let i = 0; i < rawBin.length; i++) bytes[i] = rawBin.charCodeAt(i);
+const dv = new DataView(bytes.buffer);
+const N = D.embeddedPoints;
+const posArr = new Float32Array(N * 3);
+const colArr = new Float32Array(N * 3);
+const nrmArr = new Float32Array(N * 3);
+for (let i = 0; i < N; i++) {
+  const o = i * 12;
+  posArr[i*3]   = D.bmin[0] + (dv.getUint16(o, true) / 65535) * D.span[0];
+  posArr[i*3+1] = D.bmin[1] + (dv.getUint16(o+2, true) / 65535) * D.span[1];
+  posArr[i*3+2] = D.bmin[2] + (dv.getUint16(o+4, true) / 65535) * D.span[2];
+  colArr[i*3]   = bytes[o+6] / 255;
+  colArr[i*3+1] = bytes[o+7] / 255;
+  colArr[i*3+2] = bytes[o+8] / 255;
+  nrmArr[i*3]   = dv.getInt8(o+9) / 127;
+  nrmArr[i*3+1] = dv.getInt8(o+10) / 127;
+  nrmArr[i*3+2] = dv.getInt8(o+11) / 127;
+}
+
+// Build ground grid segments
+const gridLines = [];
+const gStep = Math.pow(10, Math.floor(Math.log10(Math.max(D.radius * 0.4, 1e-4))));
+const gHalf = 6;
+const gx0 = Math.round(D.focus[0] / gStep) * gStep;
+const gz0 = Math.round(D.focus[2] / gStep) * gStep;
+for (let i = -gHalf; i <= gHalf; i++) {
+  gridLines.push(gx0 + i*gStep, D.groundY, gz0 - gHalf*gStep, gx0 + i*gStep, D.groundY, gz0 + gHalf*gStep);
+  gridLines.push(gx0 - gHalf*gStep, D.groundY, gz0 + i*gStep, gx0 + gHalf*gStep, D.groundY, gz0 + i*gStep);
+}
+const camFlat = new Float32Array(D.camLines.flat());
+const cadFlat = new Float32Array(D.cadLines.flat());
+const gridFlat = new Float32Array(gridLines);
+
+// Camera & interaction state
+const state = {
+  az: 0.68, el: 0.44, dist: D.radius * 2.55,
+  target: [...D.focus],
+  spin: true, mode: 0, ptSize: 2.6,
+  showCams: true, showCad: true, showGrid: true,
+  measureMode: false, picks: [],
+};
+
+const canvas = document.getElementById('gl');
+const ov = document.getElementById('overlay2d');
+const ctx2d = ov.getContext('2d');
+const gl = canvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true }) || canvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: true });
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = Math.max(1, Math.round(w * dpr));
+  canvas.height = Math.max(1, Math.round(h * dpr));
+  ov.width = canvas.width; ov.height = canvas.height;
+  if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener('resize', resize); resize();
+
+// Matrix math (column-major 4x4)
+function mul4(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+function perspective(fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+  return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0]);
+}
+function lookAt(eye, tgt, up) {
+  let zx = eye[0]-tgt[0], zy = eye[1]-tgt[1], zz = eye[2]-tgt[2];
+  let zl = Math.hypot(zx,zy,zz) || 1; zx/=zl; zy/=zl; zz/=zl;
+  let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+  let xl = Math.hypot(xx,xy,xz) || 1; xx/=xl; xy/=xl; xz/=xl;
+  let yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+  return new Float32Array([
+    xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+    -(xx*eye[0]+xy*eye[1]+xz*eye[2]), -(yx*eye[0]+yy*eye[1]+yz*eye[2]), -(zx*eye[0]+zy*eye[1]+zz*eye[2]), 1
+  ]);
+}
+function getEye() {
+  const ce = Math.cos(state.el), se = Math.sin(state.el);
+  return [state.target[0] + state.dist * ce * Math.sin(state.az), state.target[1] + state.dist * se, state.target[2] + state.dist * ce * Math.cos(state.az)];
+}
+function getMVP() {
+  const eye = getEye();
+  const aspect = canvas.width / Math.max(1, canvas.height);
+  const up = Math.abs(state.el) > 1.52 ? [Math.sin(state.az), 0, Math.cos(state.az)] : [0, 1, 0];
+  return mul4(perspective(45 * Math.PI / 180, aspect, Math.max(D.radius * 0.002, 1e-4), D.radius * 120), lookAt(eye, state.target, up));
+}
+function projectPt(mvp, p) {
+  const x = mvp[0]*p[0]+mvp[4]*p[1]+mvp[8]*p[2]+mvp[12];
+  const y = mvp[1]*p[0]+mvp[5]*p[1]+mvp[9]*p[2]+mvp[13];
+  const w = mvp[3]*p[0]+mvp[7]*p[1]+mvp[11]*p[2]+mvp[15];
+  if (w <= 1e-5) return null;
+  return [(x/w * 0.5 + 0.5) * ov.width, (0.5 - y/w * 0.5) * ov.height, w];
+}
+
+// WebGL setup
+let progPt, progLn, bufPos, bufCol, bufNrm, bufCam, bufCad, bufGrid;
+if (gl) {
+  const mk = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
+  const link = (vs, fs) => { const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p); return p; };
+  progPt = link(`
+    attribute vec3 aPos, aCol, aNrm;
+    uniform mat4 uMvp; uniform float uSize, uYMin, uYSpan; uniform int uMode;
+    varying vec3 vCol;
+    vec3 turbo(float t) {
+      t = clamp(t, 0.0, 1.0);
+      vec3 c0 = vec3(0.19,0.07,0.23), c1 = vec3(0.24,0.42,0.88), c2 = vec3(0.13,0.78,0.73), c3 = vec3(0.97,0.71,0.18), c4 = vec3(0.94,0.27,0.27);
+      if (t < 0.25) return mix(c0, c1, t*4.0);
+      if (t < 0.5) return mix(c1, c2, (t-0.25)*4.0);
+      if (t < 0.75) return mix(c2, c3, (t-0.5)*4.0);
+      return mix(c3, c4, (t-0.75)*4.0);
+    }
+    void main() {
+      gl_Position = uMvp * vec4(aPos, 1.0);
+      gl_PointSize = uSize;
+      float nl = length(aNrm);
+      vec3 n = nl > 0.05 ? aNrm / nl : vec3(0.0, 1.0, 0.0);
+      if (uMode == 1) vCol = aCol;
+      else if (uMode == 2) vCol = turbo((aPos.y - uYMin) / max(uYSpan, 1e-5)) * (nl > 0.05 ? 0.7 + 0.3 * abs(dot(n, normalize(vec3(0.4,0.8,0.4)))) : 1.0);
+      else if (uMode == 3) vCol = nl > 0.05 ? n * 0.5 + 0.5 : vec3(0.45,0.5,0.58);
+      else {
+        float lit = nl > 0.05 ? (0.38 + 0.22*(0.5+0.5*n.y) + 0.48*abs(dot(n, normalize(vec3(0.5,0.8,0.4))))) : 1.0;
+        vCol = clamp(aCol * lit, 0.0, 1.0);
+      }
+    }`, `
+    precision mediump float; varying vec3 vCol;
+    void main() {
+      vec2 d = gl_PointCoord - 0.5;
+      if (dot(d,d) > 0.26) discard;
+      gl_FragColor = vec4(vCol, 1.0);
+    }`);
+  progLn = link(`
+    attribute vec3 aPos; uniform mat4 uMvp;
+    void main() { gl_Position = uMvp * vec4(aPos, 1.0); }`, `
+    precision mediump float; uniform vec4 uColor;
+    void main() { gl_FragColor = uColor; }`);
+  const mkBuf = (arr) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); return b; };
+  bufPos = mkBuf(posArr); bufCol = mkBuf(colArr); bufNrm = mkBuf(nrmArr);
+  bufCam = mkBuf(camFlat); bufCad = mkBuf(cadFlat); bufGrid = mkBuf(gridFlat);
+  gl.enable(gl.DEPTH_TEST);
+}
+
+function drawLines(buf, count, color, mvp) {
+  if (!count) return;
+  gl.useProgram(progLn);
+  gl.uniformMatrix4fv(gl.getUniformLocation(progLn, 'uMvp'), false, mvp);
+  gl.uniform4fv(gl.getUniformLocation(progLn, 'uColor'), color);
+  const loc = gl.getAttribLocation(progLn, 'aPos');
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.LINES, 0, count);
+}
+
+function frame() {
+  if (state.spin) state.az += 0.0045;
+  const mvp = getMVP();
+  if (gl) {
+    gl.clearColor(0.035, 0.055, 0.095, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (state.showGrid) drawLines(bufGrid, gridFlat.length / 3, [0.16, 0.23, 0.34, 1.0], mvp);
+    gl.useProgram(progPt);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progPt, 'uMvp'), false, mvp);
+    gl.uniform1f(gl.getUniformLocation(progPt, 'uSize'), state.ptSize * Math.min(devicePixelRatio || 1, 2));
+    gl.uniform1f(gl.getUniformLocation(progPt, 'uYMin'), D.bmin[1]);
+    gl.uniform1f(gl.getUniformLocation(progPt, 'uYSpan'), D.span[1]);
+    gl.uniform1i(gl.getUniformLocation(progPt, 'uMode'), state.mode);
+    for (const [name, buf] of [['aPos', bufPos], ['aCol', bufCol], ['aNrm', bufNrm]]) {
+      const loc = gl.getAttribLocation(progPt, name);
+      if (loc >= 0) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0); }
+    }
+    gl.drawArrays(gl.POINTS, 0, N);
+    if (state.showCams) drawLines(bufCam, camFlat.length / 3, [0.22, 0.74, 0.97, 1.0], mvp);
+    if (state.showCad) drawLines(bufCad, cadFlat.length / 3, [0.98, 0.75, 0.14, 1.0], mvp);
+  }
+  // 2D HUD overlay for CAD dimension labels + 3D caliper
+  ctx2d.clearRect(0, 0, ov.width, ov.height);
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  ctx2d.font = `${Math.round(11 * dpr)}px ui-monospace, Consolas, monospace`;
+  if (state.showCad) {
+    for (const dl of D.dimLabels) {
+      const p = projectPt(mvp, dl.mid);
+      if (!p) continue;
+      const tw = ctx2d.measureText(dl.label).width + 10 * dpr;
+      ctx2d.fillStyle = 'rgba(13,20,33,0.85)';
+      ctx2d.fillRect(p[0] - tw/2, p[1] - 9*dpr, tw, 17*dpr);
+      ctx2d.strokeStyle = 'rgba(251,191,36,0.6)';
+      ctx2d.strokeRect(p[0] - tw/2, p[1] - 9*dpr, tw, 17*dpr);
+      ctx2d.fillStyle = '#fde047';
+      ctx2d.fillText(dl.label, p[0] - tw/2 + 5*dpr, p[1] + 3*dpr);
+    }
+  }
+  if (state.picks.length) {
+    const spts = state.picks.map(p => projectPt(mvp, p)).filter(Boolean);
+    if (spts.length === 2) {
+      ctx2d.strokeStyle = '#fbbf24'; ctx2d.lineWidth = 2 * dpr;
+      ctx2d.beginPath(); ctx2d.moveTo(spts[0][0], spts[0][1]); ctx2d.lineTo(spts[1][0], spts[1][1]); ctx2d.stroke();
+    }
+    for (const sp of spts) {
+      ctx2d.fillStyle = '#fbbf24'; ctx2d.beginPath(); ctx2d.arc(sp[0], sp[1], 5*dpr, 0, Math.PI*2); ctx2d.fill();
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Mouse orbit/pan/zoom + 3D picking
+let drag = null;
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointerdown', e => {
+  if (state.measureMode && e.button === 0) {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    const mx = (e.clientX - rect.left) * dpr, my = (e.clientY - rect.top) * dpr;
+    const mvp = getMVP();
+    let best = null, bestD2 = (22 * dpr) ** 2, bestW = Infinity;
+    const step = Math.max(1, Math.floor(N / 35000));
+    for (let i = 0; i < N; i += step) {
+      const p = [posArr[i*3], posArr[i*3+1], posArr[i*3+2]];
+      const s = projectPt(mvp, p);
+      if (!s) continue;
+      const d2 = (s[0]-mx)**2 + (s[1]-my)**2;
+      if (d2 < bestD2 && s[2] < bestW) { bestD2 = d2; bestW = s[2]; best = p; }
+    }
+    if (best) {
+      if (state.picks.length >= 2) state.picks = [];
+      state.picks.push(best);
+      const out = document.getElementById('caliperOut');
+      out.style.display = 'block';
+      if (state.picks.length === 1) {
+        out.textContent = 'P1 locked — click P2 to measure';
+      } else {
+        const [a, b] = state.picks;
+        const dx = b[0]-a[0], dy = b[1]-a[1], dz = b[2]-a[2];
+        const d3 = Math.hypot(dx, dy, dz), dh = Math.hypot(dx, dz);
+        out.textContent = `3D: ${d3.toFixed(4)}${uLbl}  |  Plan: ${dh.toFixed(4)}${uLbl}  |  Rise: ${dy.toFixed(4)}${uLbl}`;
+      }
+    }
+    return;
+  }
+  state.spin = false; document.getElementById('btnSpin').classList.remove('active');
+  drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) {
+    const s = state.dist * 0.0014;
+    const rx = Math.cos(state.az), rz = -Math.sin(state.az);
+    state.target[0] -= dx * s * rx; state.target[2] -= dx * s * rz; state.target[1] += dy * s;
+  } else {
+    state.az -= dx * 0.0065; state.el = Math.max(-1.55, Math.min(1.55, state.el + dy * 0.0065));
+  }
+});
+canvas.addEventListener('pointerup', () => drag = null);
+canvas.addEventListener('wheel', e => { e.preventDefault(); state.dist = Math.max(D.radius * 0.25, Math.min(D.radius * 18, state.dist * Math.exp(e.deltaY * 0.0012))); }, { passive: false });
+
+document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('[data-view]').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  state.target = [...D.focus]; state.dist = D.radius * 2.55;
+  const v = b.dataset.view;
+  if (v === 'hero') { state.az = 0.68; state.el = 0.44; }
+  else if (v === 'top') { state.az = 0; state.el = 1.54; state.spin = false; document.getElementById('btnSpin').classList.remove('active'); }
+  else if (v === 'front') { state.az = 0; state.el = 0.03; state.spin = false; document.getElementById('btnSpin').classList.remove('active'); }
+  else if (v === 'side') { state.az = Math.PI/2; state.el = 0.03; state.spin = false; document.getElementById('btnSpin').classList.remove('active'); }
+}));
+document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('[data-mode]').forEach(x => x.classList.remove('active'));
+  b.classList.add('active'); state.mode = Number(b.dataset.mode);
+}));
+document.getElementById('btnSpin').addEventListener('click', e => { state.spin = !state.spin; e.target.classList.toggle('active', state.spin); });
+document.getElementById('btnMeasure').addEventListener('click', e => {
+  state.measureMode = !state.measureMode; e.target.classList.toggle('active', state.measureMode);
+  if (!state.measureMode) { state.picks = []; document.getElementById('caliperOut').style.display = 'none'; }
+});
+document.getElementById('ptSize').addEventListener('input', e => { state.ptSize = Number(e.target.value); document.getElementById('psVal').textContent = state.ptSize.toFixed(1); });
+const bindTog = (id, key) => document.getElementById(id).addEventListener('click', e => { state[key] = !state[key]; e.target.classList.toggle('active', state[key]); });
+bindTog('togCams', 'showCams'); bindTog('togCad', 'showCad'); bindTog('togGrid', 'showGrid');
+</script>
+</body>
+</html>
+"##

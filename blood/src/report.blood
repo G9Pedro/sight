@@ -1,0 +1,253 @@
+/// Build a portable interactive report with an inline scene and viewer.
+namespace sight.report
+
+pub struct ReportArgs {
+    pub input: str,
+    pub out: str,
+    pub max_points: u64,
+    pub title: Option<str>,
+}
+
+priv fn flag(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if flags.get_view(key) is .Some(v) && v is .Some(s) { out = .Some(s.clone()) }
+    out
+}
+
+/// A count as Rust's `usize::from_str` reads it: digits after at most one `+`.
+priv fn count(s: str) -> Option<u64> {
+    let digits: str = if s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    let bytes: [u8] = digits
+    if bytes.len() == 0 { return .None }
+    for b in bytes { if b < '0' || b > '9' { return .None } }
+    (try std.text.parse_u64(digits)).ok()
+}
+
+/// `<stem>-report.html` beside the input.
+priv fn beside(input: str) -> str {
+    let name: str = "sight"
+    if sight.render.rust_file_name(input) is .Some(file) {
+        name = file.clone()
+        let bytes: [u8] = file
+        let dot: u64 = 0
+        for i in 0..bytes.len() { if bytes[i] == '.' { dot = i } }
+        if dot > 0 { name = file[0..dot].clone() }
+    }
+    let file: str = "$name-report.html"
+    let parent = sight.render.parent_dir(input)
+    if parent == "" { return file }
+    std.path.join(parent, file).clone()
+}
+
+pub fn parse_args(pos: [str], flags: std.OrderedMap<str, Option<str>>) -> ReportArgs needs { std.sys.Fs } fails { sight.Error } {
+    let input: str = ""
+    if pos.len() > 1 {
+        input = pos[1].clone()
+    } else if flag(flags, "input") is .Some(v) {
+        input = v.clone()
+    } else {
+        fail sight.invalid("sight report: give <cloud.ply | auto-dir> [--out report.html]")
+    }
+    let out: str = ""
+    if flag(flags, "out") is .Some(s) {
+        out = s.clone()
+    } else if sight.ingest.is_dir(input) {
+        out = std.path.join(input, "report.html").clone()
+    } else {
+        out = beside(input)
+    }
+    let max_points: u64 = 85000
+    if flag(flags, "max-points") is .Some(s) {
+        let .Some(n) = count(s) else { fail sight.invalid("--max-points \"$s\" is not a count") }
+        max_points = n
+    }
+    ReportArgs { input, out, max_points: std.num.clamp(max_points, 1000, 300000), title: flag(flags, "title") }
+}
+
+priv fn html_escape(s: str) -> str {
+    let a: str = s.replace("&", "&amp;").clone()
+    let b: str = a.replace("<", "&lt;").clone()
+    let c: str = b.replace(">", "&gt;").clone()
+    c.replace("\"", "&quot;").clone()
+}
+
+/// Split only the template. A label can itself contain a template marker.
+priv fn viewer(title: str, payload: str) -> str fails { sight.Error } {
+    let page: str = VIEWER
+    let .Some(first) = sight.cli.find_text(page, "@@TITLE@@") else { fail sight.invalid("report: missing title marker") }
+    let head: str = page[0..first].clone()
+    let rest: str = page[first + 9..].clone()
+    let .Some(second) = sight.cli.find_text(rest, "@@PAYLOAD@@") else { fail sight.invalid("report: missing payload marker") }
+    let body: str = rest[0..second].clone()
+    let tail: str = rest[second + 11..].clone()
+    "$head$title$body$payload$tail"
+}
+
+priv fn member(v: sight.json.Value, key: str) -> sight.json.Value {
+    let out: sight.json.Value = .Null
+    if v.get(key) is .Some(x) { out = x.to_owned() }
+    out
+}
+
+priv fn list_of(v: sight.json.Value, key: str) -> Vec<sight.json.Value> {
+    let x = member(v, key)
+    let out: Vec<sight.json.Value> = []
+    if x.as_array() is .Some(items) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn number_or_zero(v: sight.json.Value) -> f64 { v.as_f64() ?? 0.0 }
+
+priv fn three(x: f64) -> str { sight.fmt.fixed(x, 3) }
+
+priv fn summary_of(p: sight.json.Value) -> str {
+    let kind: str = ""
+    let named = member(p, "type")
+    if named.as_str() is .Some(s) { kind = s.to_owned() }
+    if kind == "plane" {
+        let area = three(number_or_zero(member(p, "area")))
+        let rms = sight.fmt.fixed(number_or_zero(member(p, "rms")), 4)
+        return "area $area | rms $rms"
+    }
+    if kind == "box" {
+        let size = list_of(p, "size")
+        if size.len() != 3 { return "box" }
+        let x = three(number_or_zero(size[0]))
+        let y = three(number_or_zero(size[1]))
+        let z = three(number_or_zero(size[2]))
+        return "$x × $y × $z"
+    }
+    if kind == "cylinder" {
+        let d = three(2.0 * number_or_zero(member(p, "radius")))
+        let h = three(number_or_zero(member(p, "height")))
+        return "Ø $d × H $h"
+    }
+    if kind == "sphere" {
+        let d = three(2.0 * number_or_zero(member(p, "radius")))
+        return "Ø $d"
+    }
+    kind
+}
+
+priv fn stage_list(result: Option<sight.json.Value>) -> Vec<sight.json.Value> {
+    let out: Vec<sight.json.Value> = []
+    let .Some(v) = result else { return out }
+    let stages = member(member(v, "runtime"), "stageSeconds")
+    let .Some(m) = stages.as_object() else { return out }
+    for i in 0..m.len() {
+        let value = m.value_at(i).to_owned()
+        let .Some(seconds) = value.as_f64() else { continue }
+        let entry = sight.json.Map.new()
+        let name: str = m.key_at(i).to_owned()
+        entry.put("stage", name)
+        entry.put("seconds", (seconds * 1000.0).round() / 1000.0)
+        out.push(.Object(move entry))
+    }
+    out
+}
+
+priv fn primitive_list(cad: Option<sight.json.Value>) -> Vec<sight.json.Value> {
+    let out: Vec<sight.json.Value> = []
+    let .Some(c) = cad else { return out }
+    let all = list_of(c, "primitives")
+    for i in 0..std.num.min(all.len(), 40) {
+        let entry = sight.json.Map.new()
+        entry.set("id", member(all[i], "id"))
+        entry.set("type", member(all[i], "type"))
+        entry.set("inliers", member(all[i], "inliers"))
+        entry.put("summary", summary_of(all[i]))
+        out.push(.Object(move entry))
+    }
+    out
+}
+
+priv fn optional_text(x: Option<str>) -> sight.json.Value {
+    let out: sight.json.Value = .Null
+    if x is .Some(s) { out = .String(s.clone()) }
+    out
+}
+
+priv fn optional_number(x: Option<f64>) -> sight.json.Value {
+    let out: sight.json.Value = .Null
+    if x is .Some(n) { out = .Float(n) }
+    out
+}
+
+/// `sight report`: one HTML file holding the viewer, the thinned cloud and its overlays.
+pub fn run(args: ReportArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    if args.max_points == 0 { fail sight.invalid("report: --max-points must be positive") }
+    let t0 = std.sys.Clock.now()
+    let files = sight.render.SceneFiles.open(args.input)?
+    let title: Option<str> = args.title.clone()
+    let scene = sight.render.render_scene(files, args.input, title)?
+
+    let packed = pack_points(scene, args.max_points)
+    let wires = build_wireframes(scene)
+    let size = sight.geom.sub(scene.bmax, scene.bmin)
+
+    let stages = stage_list(files.result_json.clone())
+    let primitives = primitive_list(files.cad_json.clone())
+    let dimensions: Vec<sight.json.Value> = []
+    if files.cad_json is .Some(c) { dimensions = list_of(c, "dimensions") }
+    let warnings: Vec<sight.json.Value> = []
+    let wall: Option<f64> = .None
+    if files.result_json is .Some(v) {
+        warnings = list_of(v, "warnings")
+        wall = member(member(v, "cost"), "wallSeconds").as_f64()
+    }
+
+    let n_primitives = primitives.len()
+    let n_dimensions = dimensions.len()
+    let payload = sight.json.Map.new()
+    payload.put("title", scene.source_label)
+    payload.put("version", sight.cli.VERSION)
+    payload.put("frame", scene.frame_kind)
+    payload.put("units", scene.units)
+    payload.set("quality", optional_text(scene.quality.clone()))
+    payload.put("rawPoints", scene.raw_point_count)
+    payload.put("embeddedPoints", packed.count)
+    payload.put("cameras", scene.cameras.len())
+    payload.set("meanReprojPx", optional_number(scene.mean_reproj_px))
+    payload.set("wallSeconds", optional_number(wall))
+    payload.put("hasNormals", scene.has_normals)
+    payload.put("bmin", packed.bmin)
+    payload.put("span", packed.span)
+    let swapped: [f64; 3] = [size[0], size[2], size[1]]
+    payload.put("size", swapped)
+    payload.put("focus", scene.focus)
+    payload.put("radius", scene.radius)
+    payload.put("groundY", scene.ground_y)
+    payload.put("pointsB64", packed.base64)
+    payload.put("camLines", wires.cam_lines)
+    payload.put("cadLines", wires.cad_lines)
+    payload.set("dimLabels", .Array(wires.dim_labels.clone()))
+    payload.set("stages", .Array(move stages))
+    payload.set("cadPrimitives", .Array(move primitives))
+    payload.set("cadDimensions", .Array(move dimensions))
+    payload.set("warnings", .Array(move warnings))
+    let value: sight.json.Value = .Object(move payload)
+    let compact = value.compact()?
+    let payload_text: str = compact.replace("<", "\\u003c").clone()
+    let escaped = html_escape(scene.source_label)
+    let html = viewer(escaped, payload_text)?
+    let out_path: str = args.out.clone()
+    let dir = sight.render.parent_dir(out_path)
+    if dir != "" {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail sight.Error.Io { path: .Some(dir.clone()), text: "${e.kind}" } }
+    }
+    try { std.sys.Fs.write(out_path, std.bytes.of_str(html))? } catch { e => fail sight.Error.Io { path: .Some(out_path.clone()), text: "${e.kind}" } }
+
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("out", out_path)
+    out.put("bytes", html.len())
+    out.put("points", scene.raw_point_count)
+    out.put("embeddedPoints", packed.count)
+    out.put("cameras", scene.cameras.len())
+    out.put("cadPrimitives", n_primitives)
+    out.put("cadDimensions", n_dimensions)
+    out.put("seconds", ((std.sys.Clock.now() - t0).to_f64() / 1e9 * 1000.0).round() / 1000.0)
+    .Object(move out)
+}

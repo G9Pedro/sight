@@ -1,0 +1,201 @@
+/// The tests of `src/report/tests.rs` and the pages of `oracle/report.rs`.
+namespace sight.report
+
+const RESULT: str = r#"{"frame":"local","runtime":{"denseQuality":"standard","meanReprojPx":0.4375,"stageSeconds":{"sfm":1.23456,"dense":2,"note":"x","ingest":0.0005}},"cost":{"wallSeconds":12.5},"warnings":["low <overlap> & \"blur\""],"geometry":{"path":"main.ply"},"scene":{"toUpright":{"rotation":[1,0,0,0,0,1,0,-1,0],"translation":[0.25,0,0]},"focus":[0.1,0,0.1],"radius":0.7},"cameras":[{"id":"a","center":[1,-1,0.6],"qxyzw":[0.5,0.5,0.5,0.5]},{"id":"b","center":[-1,-1.2,0.5]},{"center":[0.2,1.3,0.9],"qxyzw":[0.1,0.7,0.2,0.3]}]}"#
+const CAD: str = r#"{"units":"mm","primitives":[{"id":"b","type":"box","center":[0,0,0],"axes":[[1,0,0],[0,1,0],[0,0,1]],"size":[0.8,0.6,0.4],"inliers":12},{"type":"cylinder","base":[0.2,0.2,-0.3],"top":[0.2,0.2,0.4],"axis":[0,0,1],"radius":0.2,"height":0.7},{"id":"s","type":"sphere","center":[-0.3,0,0.2],"radius":0.25},{"type":"plane","area":1.44,"rms":0.00123,"outline3d":{"outer":[[-0.6,-0.6,-0.5],[0.6,-0.6,-0.5],[0.6,0.6,-0.5]]},"color":[10,200,90]},{"type":"box","size":[1,2]},{"type":"torus<"}],"dimensions":[{"value":0.8,"sigma":0.0021,"kind":"len","line":[[-0.4,-0.3,0.2],[0.4,-0.3,0.2]]},{"value":1.25,"line":[[0,0,0],[0,0,1]]}]}"#
+const FLAT: str = r#"{"units":"mm","primitives":[{"id":"b","type":"box","center":[0,0,0],"axes":[[1,0,0],[0,1,0],[0,0,1]],"size":[0.8,0.6,0.4],"inliers":12},{"type":"plane","area":1.44,"rms":0.00123,"outline3d":{"outer":[[-0.6,-0.6,-0.5],[0.6,-0.6,-0.5],[0.6,0.6,-0.5]]}}],"dimensions":[{"value":0.8,"line":[[-0.4,-0.3,0.2],[0.4,-0.3,0.2]]}]}"#
+
+const RUST: str = r##"args run run/report.html 85000 None
+args a.b.ply a.b-report.html 1000 None
+args ./a.b.ply ./a.b-report.html 300000 None
+args run/main.ply run/main-report.html 85000 Some("T")
+args .hidden .hidden-report.html 85000 None
+args x.ply o/p.html 85000 None
+error sight report: give <cloud.ply | auto-dir> [--out report.html]
+error --max-points "many" is not a count
+{"ok":true,"out":"flat/report.html","bytes":29602,"points":72,"embeddedPoints":72,"cameras":3,"cadPrimitives":2,"cadDimensions":1,"seconds":0}
+hash 29602 17013233877617282276
+payload 4674 14268491413168026027
+{"ok":true,"out":"deep/er/x.html","bytes":54238,"points":1800,"embeddedPoints":1800,"cameras":0,"cadPrimitives":0,"cadDimensions":0,"seconds":0}
+hash 54238 14996865756970564525
+payload 29274 7819110803600132153
+curved 1800 3 6 2
+coarse 38296 17845020679536272218
+"##
+
+priv fn flag_map(text: str) -> std.OrderedMap<str, Option<str>> {
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    for pair in std.text.split(text, ";") {
+        if pair.len() == 0 { continue }
+        let .Some(at) = sight.cli.find_text(pair, "=") else { continue }
+        flags.insert(pair[0..at].clone(), .Some(pair[at + 1..].clone()))
+    }
+    flags
+}
+
+priv fn show(pos: [str], text: str) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    try {
+        let a = parse_args(pos, flag_map(text))?
+        let input: str = a.input.clone()
+        let target: str = a.out.clone()
+        let points = a.max_points
+        let title: str = "None"
+        if a.title is .Some(t) { title = "Some(\"$t\")" }
+        out = "args $input $target $points $title\n"
+    } catch {
+        e => {
+            let message: str = e.message().clone()
+            out = "error $message\n"
+        },
+    }
+    out
+}
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for x in b { h = (h ^ x.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn page(pos: [str], text: str) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error, std.sys.IoError } {
+    let args = parse_args(pos, flag_map(text))?
+    let target: str = args.out.clone()
+    let result = run(args)?
+    result.put("seconds", 0u64)
+    let shown = result.compact()?
+    let bytes = std.sys.Fs.read(target)?
+    let n = bytes.len()
+    let h = fnv(bytes)
+    let html: str = std.text.from_utf8_lossy(bytes)
+    let line: str = ""
+    for l in std.text.split(html, "\n") {
+        if l.starts_with("const D = ") { line = l.clone() }
+    }
+    let m = line.len()
+    let lh = fnv(std.bytes.of_str(line))
+    "$shown\nhash $n $h\npayload $m $lh\n"
+}
+
+/// `v` with every float at nine decimals: the outlines of round primitives go through sine and
+/// cosine, whose last bits are the math library's.
+priv fn coarse(v: sight.json.Value) -> sight.json.Value {
+    match v {
+        .Float(x) => .Float((x * 1e9).round() / 1e9 + 0.0),
+        .Array(items) => {
+            let out: Vec<sight.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(coarse(items[i])) }
+            .Array(move out)
+        },
+        .Object(m) => {
+            let out = sight.json.Map.new()
+            for i in 0..m.len() {
+                let name: str = m.key_at(i).to_owned()
+                out.set(name, coarse(m.value_at(i)))
+            }
+            .Object(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn curved(pos: [str]) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error, std.sys.IoError } {
+    let args = parse_args(pos, flag_map(""))?
+    let target: str = args.out.clone()
+    let result = run(args)?
+    let counts: str = ""
+    for key in ["points", "cameras", "cadPrimitives", "cadDimensions"] {
+        if result.get(key) is .Some(v) && v.as_u64() is .Some(n) { counts = "$counts $n" }
+    }
+    let html: str = std.text.from_utf8_lossy(std.sys.Fs.read(target)?)
+    let text: str = ""
+    for l in std.text.split(html, "\n") {
+        if l.starts_with("const D = ") { text = l[10..l.len() - 1].clone() }
+    }
+    let shown = coarse(sight.json.parse(text)?).compact()?
+    let n = shown.len()
+    let h = fnv(std.bytes.of_str(shown))
+    "curved$counts\ncoarse $n $h\n"
+}
+
+priv fn cloud(n: u64) -> Vec<sight.auto_types.DensePoint> {
+    let out: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..n {
+        for j in 0..n {
+            let u = i.to_f32() / (n - 1).to_f32() - 0.5f32
+            let v = j.to_f32() / (n - 1).to_f32() - 0.5f32
+            out.push(sight.auto_types.DensePoint { xyz: [u, v, 0.5], normal: [0.0, 0.0, 1.0], rgb: [90, 180, 240], sigma_m: 0.002 })
+            out.push(sight.auto_types.DensePoint { xyz: [u, 0.5, v], normal: [0.3, -1.5, 0.004], rgb: [230, 160, 80], sigma_m: 0.002 })
+        }
+    }
+    out
+}
+
+priv fn transcript() -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error, std.sys.IoError } {
+    let faces: Vec<[u32; 3]> = []
+    sight.auto_types.write_ply("run/main.ply", cloud(30), faces)?
+    sight.auto_types.write_ply("flat/dense.ply", cloud(6), faces)?
+    sight.auto_types.write_ply("a.b.ply", cloud(30), faces)?
+    std.sys.Fs.write("run/result.json", std.bytes.of_str(RESULT))?
+    std.sys.Fs.write("run/cad.json", std.bytes.of_str(CAD))?
+    std.sys.Fs.write("flat/result.json", std.bytes.of_str(RESULT))?
+    std.sys.Fs.write("flat/cad.json", std.bytes.of_str(FLAT))?
+
+    let out: str = ""
+    out = "$out${show(["report", "run"], "")}"
+    out = "$out${show(["report", "a.b.ply"], "max-points=5")}"
+    out = "$out${show(["report", "./a.b.ply"], "max-points=999999999")}"
+    out = "$out${show(["report", "run/main.ply"], "title=T")}"
+    out = "$out${show(["report", ".hidden"], "")}"
+    out = "$out${show(["report"], "input=x.ply;out=o/p.html")}"
+    out = "$out${show(["report"], "")}"
+    out = "$out${show(["report", "run"], "max-points=many")}"
+    out = "$out${page(["report", "flat"], "")?}"
+    out = "$out${page(["report", "a.b.ply"], "max-points=1000;out=deep/er/x.html;title=a<b>&\"c\" @@PAYLOAD@@")?}"
+    out = "$out${curved(["report", "run"])?}"
+    out
+}
+
+test "report writes the pages the Rust release writes" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs, std.sys.Clock.Live } {
+        let got = try { transcript()? } catch { _ => { assert false; "" } }
+        let a = std.text.split(got, "\n")
+        let b = std.text.split(RUST, "\n")
+        for i in 0..std.num.min(a.len(), b.len()) {
+            let x: str = a[i].clone()
+            let y: str = b[i].clone()
+            assert x == y
+        }
+        assert a.len() == b.len()
+    }
+}
+
+test "data cannot rewrite template markers" {
+    let html = try { viewer("@@PAYLOAD@@", "{\"title\":\"@@TITLE@@\"}")? } catch { _ => { assert false; "" } }
+    assert sight.cli.find_text(html, "// @@PAYLOAD@@</title>") is .Some(_)
+    assert sight.cli.find_text(html, "const D = {\"title\":\"@@TITLE@@\"};") is .Some(_)
+}
+
+priv fn helix() -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error, std.sys.IoError } {
+    let points: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..100u64 {
+        let a = i.to_f32() * 0.1f32
+        points.push(sight.auto_types.DensePoint { xyz: [a.cos(), a.sin(), i.to_f32() * 0.01f32], normal: [a.cos(), a.sin(), 0.0], rgb: [60, 190, 250], sigma_m: 0.001 })
+    }
+    let faces: Vec<[u32; 3]> = []
+    sight.auto_types.write_ply("sample.ply", points, faces)?
+    let result = run(ReportArgs { input: "sample.ply", out: "report.html", max_points: 5000, title: .Some("Helix") })?
+    assert result.get("ok") is .Some(ok) && ok.as_bool() is .Some(true)
+    let bytes = std.sys.Fs.read("report.html")?
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "generates self contained webgl2 report html" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs, std.sys.Clock.Live } {
+        let html = try { helix()? } catch { _ => { assert false; "" } }
+        assert sight.cli.find_text(html, "SIGHT 3D // ") is .Some(_)
+        assert sight.cli.find_text(html, "webgl2") is .Some(_)
+        assert sight.cli.find_text(html, "\"embeddedPoints\":100") is .Some(_)
+        assert sight.cli.find_text(html, "unpkg.com") is .None
+    }
+}
