@@ -15,6 +15,8 @@ run() {
     cp "$HOME"/dev/sight-blood/oracle/web/*.json "$scratch/at/"
     (cd "$scratch/at" && SIGHT_BIN=$bin timeout 120 bash -c 'sight() { "$SIGHT_BIN" "$@"; }'"
 $line" >"$scratch/stdout" 2>"$scratch/stderr" </dev/null; echo $? >"$scratch/status")
+    # Wall clock times are the one thing two runs may not share.
+    sed -i -E 's/"seconds": *\{[^}]*\}/"seconds":{}/g; s/"seconds": *[0-9.e+-]+/"seconds":0/g' "$scratch/stdout"
     mv "$scratch/stdout" "$scratch/stderr" "$scratch/status" "$out/"
     mv "$scratch/at" "$out/files"
 }

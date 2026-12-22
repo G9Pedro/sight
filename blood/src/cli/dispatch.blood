@@ -20,17 +20,17 @@ pub fn unported(command: str, waiting_for: str) -> sight.Error {
 
 /// The module each command that cannot run yet is waiting for.
 priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 21] = [
+    let waiting: [(str, str); 19] = [
         ("doctor", "sight.inspect"), ("schema", "sight.inspect"), ("guide", "sight.inspect"),
-        ("inspect", "sight.inspect"), ("render", "sight.render"), ("query", "sight.query"),
+        ("inspect", "sight.inspect"), ("query", "sight.query"),
         ("report", "sight.report"), ("splat", "sight.splat"), ("auto", "sight.auto"),
-        ("bench", "sight.bench"), ("cad", "sight.cad"), ("tile", "sight.tiles"),
+        ("bench", "sight.bench"), ("cad", "sight.cad"),
         ("eval", "sight.eval"), ("eval-points", "sight.eval"), ("snap", "sight.snap.run"),
         ("overlay", "sight.look.overlay"), ("rectify", "sight.look.rectify_with_options"),
         ("ortho", "sight.look.ortho_with_options"), ("connect", "sight.connect"),
         ("validate", "sight.connect"), ("predict", "sight.connect"),
     ]
-    for i in 0..21u64 {
+    for i in 0..19u64 {
         if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
     }
     .None
@@ -74,6 +74,8 @@ priv fn command(cmd: str, a: Args, ctx: Ctx) -> Option<sight.json.Value> needs {
         "gpu-bench" => gpu_bench(a)?,
         "map" => sight.geomap.run_map(a.pos, a.flags)?,
         "model" => sight.geomap.run_model(a.pos, a.flags)?,
+        "render" => sight.render.run_render(sight.render.parse_args(a.pos, a.flags)?)?,
+        "tile" => sight.tiles.tile(sight.tiles.parse_args(a.flags)?)?,
         "priors" => prior_list(ctx, if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None }),
         "init" => init(a)?,
         "solve" => solve(a, ctx)?,
