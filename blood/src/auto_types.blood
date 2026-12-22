@@ -461,8 +461,9 @@ priv fn point_is_finite(p: DensePoint) -> bool { p.xyz[0].is_finite() && p.xyz[1
 pub fn write_ply(path: str, points: [DensePoint], faces: [[u32; 3]]) needs { std.sys.Fs } fails { sight.Error } {
     let buf = ply_bytes(points, faces)
     let flavor = std.path.host_flavor()
-    if std.path.parent_view_in(flavor, path) is .Some(dir) && dir != "" {
-        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail sight.Error.Io { path: .Some(dir.to_owned()), text: "${e.kind}" } }
+    if std.path.parent_view_in(flavor, path) is .Some(parent) && parent != "" {
+        let dir = parent.to_owned()
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail sight.Error.Io { path: .Some(dir.clone()), text: "${e.kind}" } }
     }
     try { std.sys.Fs.write(path, buf)? } catch { e => fail sight.Error.Io { path: .Some(path.clone()), text: "${e.kind}" } }
 }

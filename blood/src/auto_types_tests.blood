@@ -1,0 +1,150 @@
+namespace sight.auto_types
+
+priv fn rot_xyz(ax: f64, ay: f64, az: f64) -> [f64; 9] {
+    let (sx, cx) = ax.sin_cos()
+    let (sy, cy) = ay.sin_cos()
+    let (sz, cz) = az.sin_cos()
+    let rx: [f64; 9] = [1.0, 0.0, 0.0, 0.0, cx, -sx, 0.0, sx, cx]
+    let ry: [f64; 9] = [cy, 0.0, sy, 0.0, 1.0, 0.0, -sy, 0.0, cy]
+    let rz: [f64; 9] = [cz, -sz, 0.0, sz, cz, 0.0, 0.0, 0.0, 1.0]
+    sight.geom.mul3(rz, sight.geom.mul3(ry, rx))
+}
+
+priv fn close(a: [f64], b: [f64], tol: f64) -> bool {
+    for i in 0..a.len() { if !((a[i] - b[i]).abs() < tol) { return false } }
+    true
+}
+
+test "the camera centre is minus R transposed t" {
+    let r = rot_xyz(0.3, -0.7, 1.1)
+    let c: [f64; 3] = [1.5, -2.0, 0.25]
+    let rc = sight.geom.mv3(r, c)
+    let t: [f64; 3] = [-rc[0], -rc[1], -rc[2]]
+    let got = camera_center_from_w2c(r, t)
+    assert close(got, c, 1e-12)
+}
+
+test "quaternions match the reference values in every branch" {
+    let id: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let q = rot_w2c_to_c2w_qxyzw(id)
+    assert close(q, [0.0, 0.0, 0.0, 1.0], 1e-15)
+    let h = 1.0 / 2.0f64.sqrt()
+    let qz = rot_w2c_to_c2w_qxyzw(sight.geom.tr3(rot_xyz(0.0, 0.0, std.f64.PI / 2.0)))
+    assert close(qz, [0.0, 0.0, h, h], 1e-12)
+    let qx = rot_w2c_to_c2w_qxyzw(sight.geom.tr3(rot_xyz(std.f64.PI, 0.0, 0.0)))
+    assert close(qx, [1.0, 0.0, 0.0, 0.0], 1e-12)
+    let qs = rot_w2c_to_c2w_qxyzw(sight.geom.tr3(rot_xyz(0.2, 0.0, 0.0)))
+    assert close(qs, [0.1f64.sin(), 0.0, 0.0, 0.1f64.cos()], 1e-12)
+    let angles: [[f64; 3]; 6] = [
+        [0.1, 0.2, 0.3], [3.0, 0.1, -0.2], [0.1, 3.0, 0.4], [-0.3, 0.2, 3.1], [2.0, -1.0, 2.5], [1.4, 1.5, -1.6],
+    ]
+    for a in angles {
+        let c2w = rot_xyz(a[0], a[1], a[2])
+        let w = rot_w2c_to_c2w_qxyzw(sight.geom.tr3(c2w))
+        assert (w[0] * w[0] + w[1] * w[1] + w[2] * w[2] + w[3] * w[3] - 1.0).abs() < 1e-12
+        let back = qxyzw_to_rot_c2w(w)
+        assert close(back, c2w, 1e-12)
+    }
+}
+
+test "the optical axis is the third column of camera to world" {
+    let c2w = rot_xyz(0.4, -0.9, 0.6)
+    let pose = CameraPose { r_w2c: sight.geom.tr3(c2w), focal: 500.0 }
+    let fwd: [f64; 3] = [c2w[2], c2w[5], c2w[8]]
+    let .Some(p) = pose.project(fwd) else { assert false; return }
+    assert close(p, [0.0, 0.0], 1e-9)
+    let back: [f64; 3] = [-fwd[0], -fwd[1], -fwd[2]]
+    assert pose.project(back).is_none()
+}
+
+test "pixel centres carry no half pixel offset" {
+    let pose = CameraPose { r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], focal: 100.0 }
+    let .Some(p) = pose.project([0.0, 0.0, 2.0]) else { assert false; return }
+    assert p[0] == 0.0 && p[1] == 0.0
+    let .Some(q) = pose.project([0.02, -0.04, 2.0]) else { assert false; return }
+    assert close(q, [1.0, -2.0], 1e-12)
+}
+
+priv fn contract(text: str) -> sight.json.Value fails { sight.Error } { sight.json.parse(text)? }
+
+test "contract intrinsics parse" {
+    let k = Intrinsics.from_contract_json(contract("""
+        {"size": [1196, 797], "focal": 1000.5, "principal": [597.5, 398.0]}
+        """)?)?
+    assert k.width == 1196 && k.height == 797
+    assert k.focal == 1000.5 && k.cx == 597.5 && k.cy == 398.0
+    assert k.fixed
+    assert (try Intrinsics.from_contract_json(contract("""
+        {"focal": 1.0}
+        """)?)).ok().is_none()
+}
+
+test "a nominal lens cannot override an explicit calibration" {
+    assert Intrinsics.allows_drift(contract("{}")?)?
+    assert !Intrinsics.allows_drift(contract(r#"{"fixed":true}"#)?)?
+    assert !Intrinsics.allows_drift(contract(r#"{"focalSource":"calibratedXmp"}"#)?)?
+    assert !Intrinsics.allows_drift(contract(r#"{"rollingShutter":{}}"#)?)?
+    assert (try Intrinsics.allows_drift(contract(r#"{"fixed":"true"}"#)?)).ok().is_none()
+}
+
+test "a mask is looked up by file name and then by stem" {
+    let c = mask_candidates("m", "frames/000.png")
+    assert c[0] == "m/000.png.png"
+    assert c[1] == "m/000.png"
+}
+
+test "the result serializes under the contract names" {
+    let r = AutoResult {
+        cameras: .Some([AutoCamera { id: "a", center: [1.0, 2.0, 3.0], qxyzw: .Some([0.0, 0.0, 0.0, 1.0]) }]),
+        dimensions: .Some([AutoDimension { id: "d", value_m: 0.5, error_m: .Some(0.01) }]),
+        elements: .Some([AutoElement { id: "e", kind: "plane" }]),
+        geometry: .Some(AutoGeometry { path: "dense.ply", kind: "dense MVS" }),
+        cost: .Some(AutoCost { wall_seconds: .Some(1.0), tool_wall_seconds: .Some(1.0) }),
+        measurement_protocol: .Some("specimen-envelope"),
+        full_optical: .Some(true),
+    }
+    assert sight.json.to_string(r)? ==
+        r#"{"frame":"arbitrary_scale","cameras":[{"id":"a","center":[1.0,2.0,3.0],"qxyzw":[0.0,0.0,0.0,1.0]}],"dimensions":[{"id":"d","valueM":0.5,"errorM":0.01}],"elements":[{"id":"e","kind":"plane","centerM":[0.0,0.0,0.0]}],"geometry":{"path":"dense.ply","kind":"dense MVS"},"cost":{"wallSeconds":1.0,"toolWallSeconds":1.0,"agentTurns":null,"agentOutputTokens":null},"measurementProtocol":"specimen-envelope","fullOptical":true}"#
+    assert sight.json.to_string(FrameKind.Local)? == r#""local""#
+    assert FrameKind.Reference.as_str() == "reference"
+    assert sight.json.to_string(AutoUnavailable.new("no frames"))? == r#"{"status":"unavailable","reason":"no frames"}"#
+}
+
+priv fn u32_at(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1].to_u32() << 8) | (b[o + 2].to_u32() << 16) | (b[o + 3].to_u32() << 24)
+}
+
+priv fn cloud_point(x: f32, c: u8) -> DensePoint {
+    DensePoint { xyz: [x, x * 2.0, -x], normal: [0.0, 0.0, 1.0], rgb: [c, c + 1, c + 2], sigma_m: 0.001 }
+}
+
+test "a binary PLY drops non-finite points and the faces that use them" {
+    provide { std.sys.MemFs } {
+        let path = "scratch/cloud/cloud.ply"
+        let bad = cloud_point(9.0, 9)
+        bad.xyz[1] = std.f32.NAN
+        let points: Vec<DensePoint> = [cloud_point(1.0, 10), bad, cloud_point(2.0, 20), cloud_point(3.0, 30)]
+        let faces: Vec<[u32; 3]> = [[0, 2, 3], [0, 1, 2]]
+        write_ply(path, points, faces)?
+        let bytes = std.sys.Fs.read(path)?
+        let header = "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+        let n = header.len()
+        assert bytes.len() == n + 3 * 27 + 13
+        let want: [u8] = header
+        for i in 0..n { assert bytes[i] == want[i] }
+        for i in 0..3 {
+            let o = n + i * 27
+            let x: f32 = (i + 1).to_u32().to_f32()
+            assert u32_at(bytes, o) == x.to_bits()
+            assert u32_at(bytes, o + 4) == (x * 2.0).to_bits()
+            assert u32_at(bytes, o + 8) == (-x).to_bits()
+        }
+        assert bytes[n + 54 + 24] == 30 && bytes[n + 54 + 25] == 31 && bytes[n + 54 + 26] == 32
+        let f = n + 81
+        assert bytes[f] == 3 && u32_at(bytes, f + 1) == 0 && u32_at(bytes, f + 5) == 1 && u32_at(bytes, f + 9) == 2
+        let one: Vec<DensePoint> = [points[0]]
+        write_ply(path, one, [])?
+        let small = std.sys.Fs.read(path)?
+        assert small.len() == header.len() - "element face 1\nproperty list uchar int vertex_indices\n".len() + 27
+    }
+}

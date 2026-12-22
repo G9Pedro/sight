@@ -1,0 +1,200 @@
+namespace sight.orient
+
+priv fn sym(mut state: u64) -> f64 { 2.0 * unit01(mut state) - 1.0 }
+priv fn unit01(mut state: u64) -> f64 { (lcg(mut state) % 1_000_000).to_f64() / 1_000_000.0 }
+
+priv fn look_at(c: [f64; 3], target: [f64; 3], g: [f64; 3], roll: f64) -> View {
+    let fwd = sight.geom.unit(sight.geom.sub(target, c))
+    let right = sight.geom.unit(sight.geom.cross(fwd, g))
+    let down = sight.geom.cross(fwd, right)
+    let (s, k) = roll.sin_cos()
+    let r = sight.geom.add([right[0] * k, right[1] * k, right[2] * k], down, s)
+    let d = sight.geom.cross(fwd, r)
+    View { r_w2c: [r[0], r[1], r[2], d[0], d[1], d[2], fwd[0], fwd[1], fwd[2]], center: c }
+}
+
+priv fn basis(g: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let a = sight.geom.unit(sight.geom.cross(g, [0.3, 0.1, 0.9]))
+    (a, sight.geom.cross(g, a))
+}
+
+priv fn around(target: [f64; 3], a: [f64; 3], x: f64, b: [f64; 3], y: f64, g: [f64; 3], z: f64) -> [f64; 3] {
+    sight.geom.add(sight.geom.add(sight.geom.add(target, a, x), b, y), g, z)
+}
+
+/// An orbit whose height is `base + swing cos t`.
+priv fn orbit(g: [f64; 3], target: [f64; 3], n: u64, arc_deg: f64, radius: f64, base: f64, swing: f64) -> Vec<View> {
+    let (a, b) = basis(g)
+    let out: Vec<View> = []
+    for i in 0..n {
+        let t = arc_deg / sight.geom.RAD * i.to_f64() / n.to_f64()
+        let c = around(target, a, radius * t.cos(), b, radius * t.sin(), g, base + swing * t.cos())
+        out.push(look_at(c, target, g, 0.0))
+    }
+    out
+}
+
+priv fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    std.num.clamp(sight.geom.dot(sight.geom.unit(a), sight.geom.unit(b)), -1.0, 1.0).acos() * sight.geom.RAD
+}
+
+priv fn gravity() -> [f64; 3] { sight.geom.mv3(sight.geom.rodrigues([0.4, -0.3, 1.1]), [0.0, -1.0, 0.0]) }
+
+priv fn off(a: [f64; 3], b: [f64; 3]) -> f64 { sight.geom.norm(sight.geom.sub(a, b)) }
+
+test "a full orbit gives up, focus and radius" {
+    let g = gravity()
+    let target: [f64; 3] = [3.0, -1.0, 7.0]
+    let views = orbit(g, target, 72, 360.0, 10.0, 4.0, 0.0)
+    let .Some(s) = estimate(views, []) else { assert false; return }
+    assert angle_between(s.up, g) < 0.01
+    assert s.up_method == UP_RIGHT_NULL
+    assert s.up_confidence > 0.95 && !s.low_confidence
+    assert off(s.focus, target) < 1e-6
+    assert s.focus_method == FOCUS_AXES
+    assert (s.radius - 116.0f64.sqrt()).abs() < 1e-6
+    assert s.ground_height.is_none()
+}
+
+test "a partial arc still finds up and focus" {
+    let g = gravity()
+    let target: [f64; 3] = [0.5, 2.0, -4.0]
+    let views = orbit(g, target, 24, 40.0, 12.0, 5.0, 0.0)
+    let .Some(s) = estimate(views, []) else { assert false; return }
+    assert angle_between(s.up, g) < 0.01
+    assert s.up_method == UP_RIGHT_NULL
+    assert s.up_confidence > 0.8
+    assert off(s.focus, target) < 1e-6
+}
+
+test "a tilted orbit plane does not tilt up" {
+    let g = gravity()
+    let target: [f64; 3] = [0.0, 0.0, 0.0]
+    let slope = (25.0 / sight.geom.RAD).tan()
+    let views = orbit(g, target, 60, 360.0, 10.0, 6.0, 10.0 * slope)
+    let mean: [f64; 3] = [0.0; 3]
+    for v in views { mean = sight.geom.add(mean, v.center, 1.0 / views.len().to_f64()) }
+    let rel: Vec<[f64; 3]> = []
+    for v in views { rel.push(sight.geom.sub(v.center, mean)) }
+    let ones: Vec<f64> = Vec.filled(rel.len(), 1.0)
+    let (_, vecs) = scatter(rel, ones)
+    let normal = vecs[0]
+    let flipped: [f64; 3] = [-g[0], -g[1], -g[2]]
+    assert std.f64.min(angle_between(normal, g), angle_between(normal, flipped)) > 20.0
+    let .Some(s) = estimate(views, []) else { assert false; return }
+    assert angle_between(s.up, g) < 0.01
+    assert off(s.focus, target) < 1e-6
+    assert !s.low_confidence
+}
+
+test "a noisy orbit with rolled outliers stays upright" {
+    let g = gravity()
+    let target: [f64; 3] = [1.0, 1.0, 1.0]
+    let (a, b) = basis(g)
+    let rng: u64 = 7
+    let views: Vec<View> = []
+    for i in 0u64..60 {
+        let t = 300.0 / sight.geom.RAD * i.to_f64() / 60.0
+        let c = around(target, a, 9.0 * t.cos(), b, 9.0 * t.sin(), g, 3.0 + 0.3 * sym(mut rng))
+        let ax = 0.4 * sym(mut rng)
+        let ay = 0.4 * sym(mut rng)
+        let aim = sight.geom.add(sight.geom.add(target, a, ax), b, ay)
+        let roll: f64 = if i % 15 == 3 { 0.35 } else { 0.01 * sym(mut rng) }
+        views.push(look_at(c, aim, g, roll))
+    }
+    let .Some(s) = estimate(views, []) else { assert false; return }
+    assert angle_between(s.up, g) < 1.0
+    assert s.up_confidence > 0.6
+    assert off(s.focus, target) < 0.5
+}
+
+priv fn ground_points(g: [f64; 3], origin: [f64; 3], level: f64, n: u64, half: f64, mut rng: u64) -> Vec<[f64; 3]> {
+    let (a, b) = basis(g)
+    let out: Vec<[f64; 3]> = []
+    for _ in 0..n {
+        let x = half * sym(mut rng)
+        let y = half * sym(mut rng)
+        out.push(around(origin, a, x, b, y, g, level + 0.01 * sym(mut rng)))
+    }
+    out
+}
+
+test "the ground is the lowest populated level" {
+    let g = gravity()
+    let target: [f64; 3] = [2.0, 0.0, -3.0]
+    let views = orbit(g, target, 48, 360.0, 10.0, 5.0, 0.0)
+    let rng: u64 = 11
+    let pts = ground_points(g, target, -1.5, 600, 8.0, mut rng)
+    let (a, b) = basis(g)
+    for _ in 0..500 {
+        let x = 2.0 * sym(mut rng)
+        let y = 2.0 * sym(mut rng)
+        pts.push(around(target, a, x, b, y, g, -1.5 + 3.0 * unit01(mut rng)))
+    }
+    for _ in 0..12 {
+        let x = 6.0 * sym(mut rng)
+        pts.push(sight.geom.add(sight.geom.add(target, a, x), g, -4.0 - 3.0 * unit01(mut rng)))
+    }
+    let .Some(s) = estimate(views, pts) else { assert false; return }
+    let truth = sight.geom.dot(target, g) - 1.5
+    let .Some(h) = s.ground_height else { assert false; return }
+    assert (h - truth).abs() < 0.1
+    assert (s.ground_confidence ?? 0.0) > 0.5
+    for _ in 0..700 {
+        let x = 8.0 * sym(mut rng)
+        let y = 8.0 * sym(mut rng)
+        pts.push(around(target, a, x, b, y, g, -2.5 - 6.0 * unit01(mut rng)))
+    }
+    let .Some(cluttered) = estimate(views, pts) else { assert false; return }
+    assert (cluttered.ground_confidence ?? 0.0) < 0.5
+}
+
+test "forward flight falls back to the ground plane, then to camera up" {
+    let g = gravity()
+    let (a, b) = basis(g)
+    let zero: [f64; 3] = [0.0; 3]
+    let views: Vec<View> = []
+    for i in 0u64..20 {
+        let c = sight.geom.add(sight.geom.add(zero, a, i.to_f64()), g, 6.0)
+        views.push(look_at(c, sight.geom.add(sight.geom.add(c, a, 3.0f64.sqrt()), g, -1.0), g, 0.0))
+    }
+    let rng: u64 = 3
+    let pts = ground_points(g, sight.geom.add(zero, a, 15.0), 0.0, 800, 12.0, mut rng)
+    for _ in 0..150 {
+        let x = 20.0 * unit01(mut rng)
+        let y = 5.0 * sym(mut rng)
+        pts.push(around(zero, a, x, b, y, g, 4.0 * unit01(mut rng)))
+    }
+    let .Some(s) = estimate(views, pts) else { assert false; return }
+    assert s.up_method == UP_PLANE
+    assert angle_between(s.up, g) < 2.0
+    assert s.focus_method == FOCUS_POINTS
+    let .Some(bare) = estimate(views, []) else { assert false; return }
+    assert bare.up_method == UP_CAMERA
+    assert bare.low_confidence && bare.up_confidence < 0.5
+    assert bare.focus_method == FOCUS_CAMERAS
+    assert angle_between(bare.up, g) < 35.0
+    assert bare.notes.len() != 0
+}
+
+test "the upright transform maps up to y and the focus to the origin" {
+    let g = gravity()
+    let target: [f64; 3] = [3.0, -1.0, 7.0]
+    let views = orbit(g, target, 36, 360.0, 10.0, 4.0, 0.0)
+    let .Some(s) = estimate(views, []) else { assert false; return }
+    let r = s.to_upright.rotation
+    let t = s.to_upright.translation
+    assert sight.geom.norm(sight.geom.add(sight.geom.mv3(r, target), t, 1.0)) < 1e-6
+    let lifted = sight.geom.add(sight.geom.mv3(r, sight.geom.add(target, g, 2.0)), t, 1.0)
+    assert off(lifted, [0.0, 2.0, 0.0]) < 1e-6
+    let first = sight.geom.add(sight.geom.mv3(r, views[0].center), t, 1.0)
+    assert first[0].abs() < 1e-6 && first[2] > 0.0 && (first[1] - 4.0).abs() < 1e-6
+    let rrt = sight.geom.mul3(r, sight.geom.tr3(r))
+    for i in 0..9 {
+        let want: f64 = if i % 4 == 0 { 1.0 } else { 0.0 }
+        assert (rrt[i] - want).abs() < 1e-9
+    }
+    let det = sight.geom.dot(sight.geom.cross([r[0], r[1], r[2]], [r[3], r[4], r[5]]), [r[6], r[7], r[8]])
+    assert (det - 1.0).abs() < 1e-9
+    assert s.to_upright.up_axis == "y"
+}
