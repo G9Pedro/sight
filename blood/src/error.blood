@@ -1,0 +1,106 @@
+/// The one failure type of Sight. Paths and original causes stay structured until the
+/// transport serializes the response.
+namespace sight
+
+/// One measurement of an undirected edge, in metres.
+pub struct ScaleReading {
+    pub name: str
+    pub meters: f64
+    pub sigma: f64
+}
+
+/// Two measurements of the same edge that disagree.
+pub struct ScaleConflict {
+    pub endpoints: [str; 2]
+    pub readings: [ScaleReading; 2]
+    pub combined_sigma: f64
+}
+
+pub enum Error {
+    InvalidInput { text: str }
+    Context { label: str, source: Box<Error> }
+    Geometry { text: str }
+    Backend { text: str }
+    Format { text: str }
+    Conflict { conflict: Box<ScaleConflict> }
+    Io { path: Option<str>, text: str }
+    Json { path: Option<str>, text: str }
+    Ply { text: str }
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .InvalidInput(_) => "invalid_input",
+        .Context { source, .. } => source.view().code(),
+        .Geometry(_) => "geometry",
+        .Backend(_) => "backend",
+        .Format(_) => "invalid_format",
+        .Conflict(_) => "scale_conflict",
+        .Io { .. } => "io",
+        .Json { .. } => "json",
+        .Ply(_) => "ply",
+    }
+}
+
+pub fn Error.context(move e: Error, label: str) -> Error {
+    .Context { label: label.clone(), source: Box.new(move e) }
+}
+
+/// The message as people read it.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Context { label, source } => "$label: ${source.view().message()}",
+        .InvalidInput(text) | .Geometry(text) | .Backend(text) | .Format(text) | .Ply(text) => text.clone(),
+        .Conflict(c) => conflict_message(c.view()),
+        .Io { path, text } | .Json { path, text } => match path {
+            .Some(p) => "$p: $text",
+            .None => text.clone(),
+        },
+    }
+}
+
+priv fn conflict_message(c: ScaleConflict) -> str {
+    let l: view ScaleReading = c.readings[0]
+    let r: view ScaleReading = c.readings[1]
+    let sigma = sight.fmt.fixed(c.combined_sigma, 2)
+    "conflicting scale anchors on ${c.endpoints[0]}–${c.endpoints[1]}: ${l.name} ${sight.fmt.display(l.meters)} ± ${sight.fmt.display(l.sigma)} m vs ${r.name} ${sight.fmt.display(r.meters)} ± ${sight.fmt.display(r.sigma)} m ($sigma combined sigma). Check the object, units and endpoint identities before solving"
+}
+
+/// The JSON body a command or tool answers with when it fails.
+pub fn Error.response(e: Error) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("ok", false)
+    m.put("error", e.message())
+    m.put("errorCode", e.code())
+    put_witness(mut m, e)
+    .Object(move m)
+}
+
+priv fn put_witness(mut m: sight.json.Map, e: Error) {
+    match e {
+        .Context { source, .. } => put_witness(mut m, source.view()),
+        .Conflict(boxed) => {
+            let c = boxed.view()
+            let readings: Vec<sight.json.Value> = []
+            for r in c.readings {
+                let o = sight.json.Map.new()
+                o.put("name", r.name)
+                o.put("lengthM", r.meters)
+                o.put("sigmaM", r.sigma)
+                readings.push(.Object(move o))
+            }
+            let w = sight.json.Map.new()
+            w.put("endpoints", c.endpoints)
+            w.put("combinedSigma", c.combined_sigma)
+            w.set("readings", .Array(move readings))
+            m.set("witness", .Object(move w))
+        },
+        _ => (),
+    }
+}
+
+pub fn invalid(text: str) -> Error { .InvalidInput(text.clone()) }
+pub fn geometry(text: str) -> Error { .Geometry(text.clone()) }
+pub fn backend(text: str) -> Error { .Backend(text.clone()) }
+pub fn format(text: str) -> Error { .Format(text.clone()) }
+pub fn json_error(text: str) -> Error { .Json { path: .None, text: text.clone() } }

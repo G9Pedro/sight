@@ -1,0 +1,126 @@
+namespace sight.json
+
+priv fn refused(s: [u8]) -> bool { (try parse_bytes(s)).ok() is .None }
+priv fn message(s: str) -> str { try { let _ = parse(s)?; "accepted" } catch { e => e.message() } }
+
+test "unicode and order survive both writers" {
+    let v = parse(r#"{"z":"\ud83d\ude80\u00e9","a":[true,null,{"~/":"\b\f\n\r\t\u0000\\\""}],"z":"\ud83d\ude80\u00e9"}"#)?
+    let .Some(z) = v.get("z") else { assert false; return }
+    assert z.as_str() is .Some(s) && s == "🚀é"
+    let .Some(p) = v.pointer("/a/2/~0~1") else { assert false; return }
+    let .Some(text) = p.as_str() else { assert false; return }
+    let raw: [u8] = text
+    assert raw.eq(b"\x08\x0c\n\r\t\x00\\\"")
+    let .Some(m) = v.as_object() else { assert false; return }
+    assert m.len() == 2 && m.key_at(0) == "z" && m.key_at(1) == "a"
+    assert Eq.eq(parse(v.compact()?)?, v)
+    assert Eq.eq(parse(v.pretty()?)?, v)
+    assert parse("{\"z\":[1,null],\"a\":{}}")?.pretty()? == "{\n  \"z\": [\n    1,\n    null\n  ],\n  \"a\": {}\n}"
+}
+
+test "invalid input is rejected with bounded errors" {
+    let bad: Vec<str> = [
+        "", "[", "{", "[1,]", "{\"x\":1,}", "01", "+1", "-.1", "1.", "1e-", "1e400", "null false",
+        "\"\n\"", "\"\0\"", "\"\\", "\"abc", r#""\x20""#, r#""\uD800""#, r#""\ud800\u0041""#,
+        r#""\udc00""#, r#""\u123""#,
+    ]
+    for s in bad { assert refused(s) }
+    assert refused(b"\xff")
+    let deep = "[".repeat(2048)
+    deep.push("]".repeat(2048))
+    assert message(deep) == "JSON nesting limit exceeded at byte 128"
+    assert message("[1 2]") == "expected comma or closing delimiter at byte 3"
+    let v: Value = .Null
+    for _ in 0..130u64 { v = .Array([std.mem.replace(mut v, .Null)]) }
+    assert (try v.compact()).ok() is .None
+}
+
+test "exact numbers and typed bounds" {
+    let xs: [f64; 7] = [1.7976931348623157e308, 2.2250738585072014e-308, 5e-324, -0.0, 1.0, -1e-7, 12345.678901234567]
+    for x in xs {
+        let back: f64 = from_str(to_string(x)?)?
+        assert back.to_bits() == x.to_bits()
+    }
+    let top: u64 = from_str("18446744073709551615")?
+    assert top == std.u64.MAX
+    let low: i64 = from_str("-9223372036854775808")?
+    assert low == std.i64.MIN
+    for s in ["-1", "256", "1.0", "null", "1e4"] {
+        let v = parse(s)?
+        assert (try Decode.decode<u8>(v)).ok() is .None
+    }
+    let nan: f64 = 0.0 / 0.0
+    assert to_string<[f64; 2]>([nan, 1.0 / 0.0])? == "[null,null]"
+    let one = parse("[1]")?
+    assert (try Decode.decode<[f64; 2]>(one)).ok() is .None
+}
+
+test "indexed map keeps its order when updated" {
+    let m = Map.new()
+    for i in 0..80u64 { m.put("$i", i) }
+    m.put("4", 42u64)
+    let .Some(gone) = m.remove("2") else { assert false; return }
+    assert gone.as_u64() is .Some(2)
+    assert m.position("4") is .Some(3)
+    assert m.len() == 79
+    for i in 0..m.len() { assert m.position(m.key_at(i)) is .Some(p) && p == i }
+    let .Some(v) = m.get("4") else { assert false; return }
+    assert v.as_u64() is .Some(42)
+}
+
+struct Input { camera_id: u64, gain: f64 }
+priv fn input(v: Value) -> Input fails { sight.Error } {
+    let m = object(v)?
+    check_keys(m, ["cameraId", "gain"])?
+    Input { camera_id: field(m, "cameraId")?, gain: optional(m, "gain")? }
+}
+
+test "strict records reject unknown keys" {
+    let x = input(parse("{\"cameraId\":5}")?)?
+    assert x.camera_id == 5 && x.gain == 0.0
+    for key in ["private", "", "camera_id", "x".repeat(10000)] {
+        let v = parse("{\"cameraId\":1}")?
+        v.put(key, 1u64)
+        let text = try { let _ = input(v)?; "accepted" } catch { e => e.message() }
+        assert text.contains("unknown field") && text.len() < 120
+    }
+    assert (try input(parse("{\"cameraId\":1,\"gain\":null}")?)).ok() is .None
+    assert (try input(parse("{}")?)).ok() is .None
+}
+
+test "a scale conflict keeps its witness through context" {
+    let c = sight.ScaleConflict {
+        endpoints: ["a", "b"],
+        readings: [
+            sight.ScaleReading { name: "tape", meters: 1.0, sigma: 0.01 },
+            sight.ScaleReading { name: "tag", meters: 1.25, sigma: 0.002 },
+        ],
+        combined_sigma: 24.516,
+    }
+    let e = sight.Error.Conflict(Box.new(move c)).context("scale")
+    assert e.code() == "scale_conflict"
+    assert e.response().compact()? == "{\"ok\":false,\"error\":\"scale: conflicting scale anchors on a–b: tape 1 ± 0.01 m vs tag 1.25 ± 0.002 m (24.52 combined sigma). Check the object, units and endpoint identities before solving\",\"errorCode\":\"scale_conflict\",\"witness\":{\"endpoints\":[\"a\",\"b\"],\"combinedSigma\":24.516,\"readings\":[{\"name\":\"tape\",\"lengthM\":1.0,\"sigmaM\":0.01},{\"name\":\"tag\",\"lengthM\":1.25,\"sigmaM\":0.002}]}}"
+}
+
+@derive(Copy, Eq, Encode, Decode)
+pub enum Kind { ArbitraryScale, @Encode(key: "loc") Local }
+
+@derive(Eq, Encode, Decode)
+@Encode(strict: true)
+pub struct Sample {
+    @Encode(key: "hfov_deg") hfov: f64,
+    @Encode(optional: true, omit: true) note: Option<str>,
+    @Encode(alias: "xs", omit: true) points: Vec<[f64; 2]>,
+    kind: Kind,
+    @Encode(skip: true) scratch: u64,
+}
+
+test "a record declares its wire form once" {
+    let s = Sample { hfov: 60.0, note: .None, points: [], kind: .Local, scratch: 9 }
+    assert to_string(s)? == "{\"hfov_deg\":60.0,\"kind\":\"loc\"}"
+    let full: Sample = from_str("{\"kind\":\"arbitrary_scale\",\"xs\":[[1,2]],\"note\":\"n\",\"hfov_deg\":1}")?
+    assert full == Sample { hfov: 1.0, note: .Some("n"), points: [[1.0, 2.0]], kind: .ArbitraryScale, scratch: 0 }
+    for bad in ["{\"kind\":\"loc\"}", "{\"hfov_deg\":1,\"kind\":\"x\"}", "{\"hfov_deg\":1,\"kind\":\"loc\",\"z\":1}", "{\"hfov_deg\":1,\"kind\":\"loc\",\"xs\":[],\"points\":[]}"] {
+        assert (try from_str<Sample>(bad)).ok().is_none()
+    }
+}

@@ -1,0 +1,246 @@
+/// Typed values on the wire. `@derive(sight.json.Encode, sight.json.Decode)` writes a record as
+/// an object, its fields in declared order, and a fieldless enum as its snake_case name.
+/// `@sight.json.Encode(..)` on a field sets the [[WireAttrs]] of both directions.
+namespace sight.json
+
+@deriver(derive_encode, attrs: WireAttrs, uses: [Map.new, with, with_filled, record, name])
+pub trait Encode {
+    fn encode(x: Self) -> Value from {};
+}
+@deriver(derive_decode, attr_owner: Encode, uses: [object, known_object, field, optional, alias, absent, pick])
+pub trait Decode {
+    fn decode(v: Value) -> Self from {} fails { sight.Error };
+}
+/// Whether a member can be left out of the output.
+pub trait Filled { fn filled(x: Self) -> bool; }
+impl<T> Filled for Option<T> { fn filled(x: Self) -> bool { x.is_some() } }
+impl<T> Filled for Vec<T> { fn filled(x: Self) -> bool { x.len() != 0 } }
+impl Filled for str { fn filled(x: Self) -> bool { x != "" } }
+impl Filled for Map { fn filled(x: Self) -> bool { !x.is_empty() } }
+impl<V> Filled for std.OrderedMap<str, V> { fn filled(x: Self) -> bool { x.len() != 0 } }
+
+impl Encode for Value { fn encode(x: Self) -> Value { x.clone() } }
+impl Decode for Value { fn decode(v: Value) -> Self fails { sight.Error } { v.clone() } }
+impl Encode for Map { fn encode(x: Self) -> Value { .Object(x.clone()) } }
+impl Encode for str { fn encode(x: Self) -> Value { .String(x.clone()) } }
+impl Encode for bool { fn encode(x: Self) -> Value { .Bool(x) } }
+impl Encode for u8 { fn encode(x: Self) -> Value { .Unsigned(x.to_u64()) } }
+impl Encode for u16 { fn encode(x: Self) -> Value { .Unsigned(x.to_u64()) } }
+impl Encode for u32 { fn encode(x: Self) -> Value { .Unsigned(x.to_u64()) } }
+impl Encode for u64 { fn encode(x: Self) -> Value { .Unsigned(x) } }
+impl Encode for i32 { fn encode(x: Self) -> Value { Encode.encode(x.to_i64()) } }
+impl Encode for i64 {
+    fn encode(x: Self) -> Value { if x < 0 { .Signed(x) } else { .Unsigned(x.to_u64()) } }
+}
+impl Encode for f64 {
+    fn encode(x: Self) -> Value { if x.is_finite() { .Float(x) } else { .Null } }
+}
+impl Encode for f32 { fn encode(x: Self) -> Value { Encode.encode(x.to_f64()) } }
+impl<T: Encode> Encode for Option<T> {
+    fn encode(x: Self) -> Value {
+        match x { .Some(v) => Encode.encode(v), .None => .Null }
+    }
+}
+
+pub fn encode_slice<T: Encode>(xs: [T]) -> Value {
+    let a: Vec<Value> = Vec.with_capacity(xs.len())
+    for x in xs { a.push(Encode.encode(x)) }
+    .Array(move a)
+}
+impl<T: Encode> Encode for Vec<T> { fn encode(x: Self) -> Value { encode_slice(x) } }
+impl<T: Encode> Encode for [T; 2] { fn encode(x: Self) -> Value { encode_slice(x) } }
+impl<T: Encode> Encode for [T; 3] { fn encode(x: Self) -> Value { encode_slice(x) } }
+impl<T: Encode> Encode for [T; 4] { fn encode(x: Self) -> Value { encode_slice(x) } }
+impl<T: Encode> Encode for [T; 6] { fn encode(x: Self) -> Value { encode_slice(x) } }
+impl<T: Encode> Encode for [T; 9] { fn encode(x: Self) -> Value { encode_slice(x) } }
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    fn encode(x: Self) -> Value { .Array([Encode.encode(x.0), Encode.encode(x.1)]) }
+}
+impl<A: Encode, B: Encode, C: Encode> Encode for (A, B, C) {
+    fn encode(x: Self) -> Value { .Array([Encode.encode(x.0), Encode.encode(x.1), Encode.encode(x.2)]) }
+}
+impl<V: Encode> Encode for std.OrderedMap<str, V> {
+    fn encode(x: Self) -> Value {
+        let m = Map.new()
+        for i in 0..x.len() {
+            let .Some(k) = x.key_view_at(i) else { break }
+            let .Some(v) = x.value_view_at(i) else { break }
+            m.set(k.to_owned(), Encode.encode<V>(v))
+        }
+        .Object(move m)
+    }
+}
+
+impl Decode for bool {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        match v { .Bool(x) => x, _ => fail sight.json_error("expected boolean") }
+    }
+}
+impl Decode for str {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        match v { .String(x) => x.clone(), _ => fail sight.json_error("expected string") }
+    }
+}
+priv fn bounded(v: Value, max: u64, name: str) -> u64 fails { sight.Error } {
+    match v {
+        .Unsigned(x) if x <= max => x,
+        _ => fail sight.json_error("expected $name"),
+    }
+}
+impl Decode for u8 {
+    fn decode(v: Value) -> Self fails { sight.Error } { bounded(v, 255, "u8")?.to_u8() }
+}
+impl Decode for u16 {
+    fn decode(v: Value) -> Self fails { sight.Error } { bounded(v, 65535, "u16")?.to_u16() }
+}
+impl Decode for u32 {
+    fn decode(v: Value) -> Self fails { sight.Error } { bounded(v, 4294967295, "u32")?.to_u32() }
+}
+/// Rust's `usize` fields decode through here too, so the message names `usize`.
+impl Decode for u64 {
+    fn decode(v: Value) -> Self fails { sight.Error } { bounded(v, std.u64.MAX, "usize")? }
+}
+impl Decode for i64 {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        match v.as_i64() { .Some(x) => x, .None => fail sight.json_error("expected i64") }
+    }
+}
+impl Decode for f64 {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        match v.as_f64() { .Some(x) => x, .None => fail sight.json_error("expected number") }
+    }
+}
+impl Decode for f32 {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let wide: f64 = Decode.decode(v)?
+        let x = wide.to_f32()
+        if !x.is_finite() { fail sight.json_error("number out of range") }
+        x
+    }
+}
+impl<T: Decode> Decode for Option<T> {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        if v is .Null { return .None }
+        let x: T = Decode.decode(v)?
+        .Some(move x)
+    }
+}
+impl<T: Decode> Decode for Vec<T> {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let .Some(a) = v.as_array() else { fail sight.json_error("expected array") }
+        let out: Vec<T> = Vec.with_capacity(a.len())
+        for i in 0..a.len() {
+            let x: T = try { Decode.decode(a[i])? } catch { e => fail sight.json_error("[$i]: ${e.message()}") }
+            out.push(move x)
+        }
+        out
+    }
+}
+priv fn exact(v: Value, n: u64) -> view Vec<Value> fails { sight.Error } {
+    match v {
+        .Array(a) if a.len() == n => a,
+        _ => fail sight.json_error("expected array of length $n"),
+    }
+}
+priv fn item<T: Decode>(a: Vec<Value>, i: u64) -> T fails { sight.Error } {
+    try { Decode.decode(a[i])? } catch { e => fail sight.json_error("[$i]: ${e.message()}") }
+}
+impl<T: Decode> Decode for [T; 2] {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let a = exact(v, 2)?
+        [item(a, 0)?, item(a, 1)?]
+    }
+}
+impl<T: Decode> Decode for [T; 3] {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let a = exact(v, 3)?
+        [item(a, 0)?, item(a, 1)?, item(a, 2)?]
+    }
+}
+impl<T: Decode> Decode for [T; 6] {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let a = exact(v, 6)?
+        [item(a, 0)?, item(a, 1)?, item(a, 2)?, item(a, 3)?, item(a, 4)?, item(a, 5)?]
+    }
+}
+impl<T: Decode> Decode for [T; 9] {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let a = exact(v, 9)?
+        [
+            item(a, 0)?, item(a, 1)?, item(a, 2)?, item(a, 3)?, item(a, 4)?,
+            item(a, 5)?, item(a, 6)?, item(a, 7)?, item(a, 8)?,
+        ]
+    }
+}
+impl<T: Decode> Decode for [T; 4] {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let a = exact(v, 4)?
+        [item(a, 0)?, item(a, 1)?, item(a, 2)?, item(a, 3)?]
+    }
+}
+impl<V: Decode> Decode for std.OrderedMap<str, V> {
+    fn decode(v: Value) -> Self fails { sight.Error } {
+        let m = object(v)?
+        let out: std.OrderedMap<str, V> = std.OrderedMap.new()
+        for i in 0..m.len() {
+            let x: V = try { Decode.decode(m.value_at(i))? } catch { e => fail within(m.key_at(i), e) }
+            out.insert(m.key_at(i).to_owned(), move x)
+        }
+        out
+    }
+}
+
+/// `v` as an object, for record decoders.
+pub fn object(v: Value) -> view Map fails { sight.Error } {
+    match v { .Object(m) => m, _ => fail sight.json_error("expected object") }
+}
+
+/// The first 80 characters of an untrusted key.
+priv fn clip(k: str) -> str {
+    let b: [u8] = k
+    let chars: u64 = 0
+    for i in 0..b.len() {
+        if (b[i] & 0xc0) != 0x80 {
+            if chars == 80 { return k[0..i] }
+            chars += 1
+        }
+    }
+    k.clone()
+}
+pub fn within(k: str, e: sight.Error) -> sight.Error { sight.json_error("${clip(k)}: ${e.message()}") }
+
+/// A required member.
+pub fn field<T: Decode>(m: Map, k: str) -> T fails { sight.Error } {
+    let .Some(v) = m.get(k) else { fail sight.json_error("missing field `$k`") }
+    try { Decode.decode(v)? } catch { e => fail within(k, e) }
+}
+/// A member that takes `d` when it is absent. An explicit null is still decoded.
+pub fn field_or<T: Decode>(m: Map, k: str, move d: T) -> T fails { sight.Error } {
+    if m.contains(k) { field(m, k)? } else { d }
+}
+/// A member that takes its type's default when it is absent.
+pub fn optional<T: Decode + Default>(m: Map, k: str) -> T fails { sight.Error } {
+    if m.contains(k) { field(m, k)? } else { Default.default() }
+}
+/// [[optional]] under `k` or its older spelling `a`, never both.
+pub fn alias<T: Decode + Default>(m: Map, k: str, a: str) -> T fails { sight.Error } {
+    if !m.contains(a) { return optional(m, k)? }
+    if m.contains(k) { fail sight.json_error("duplicate field `$k`") }
+    field(m, a)?
+}
+/// `v` as an object with no member outside `keys`.
+pub fn known_object(v: Value, keys: [str]) -> view Map from { v } fails { sight.Error } {
+    let m = object(v)?
+    check_keys(m, keys)?
+    m
+}
+/// Refuses members outside `keys`.
+pub fn check_keys(m: Map, keys: [str]) fails { sight.Error } {
+    for i in 0..m.len() {
+        let known = false
+        for k in keys {
+            if k == m.key_at(i) { known = true }
+        }
+        if !known { fail sight.json_error("unknown field `${clip(m.key_at(i))}`") }
+    }
+}

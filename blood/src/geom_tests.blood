@@ -1,0 +1,120 @@
+namespace sight.geom
+
+fn sample(c: Camera, x: [f64; 3], column: u64, step: f64) -> [f64; 2] {
+    let cam = c
+    let p = x
+    if column < 3 {
+        let axis: [f64; 3] = [0.0; 3]
+        axis[column] = step
+        cam.r = mul3(rodrigues(axis), cam.r)
+    } else if column < 6 { cam.t[column - 3] += step }
+    else if column == 6 { cam.f *= step.exp() }
+    else if column == 7 { cam.k1 += step }
+    else { p[column - 8] += step }
+    cam.project(p).0
+}
+
+test "translation and rotation columns match central differences" {
+    let c = Camera { r: rodrigues([0.31, 0.1, -0.23]), t: [0.8, -0.3, 4.3], f: 909.0, cx: 480.0, cy: 300.0, k1: 0.045 }
+    let x: [f64; 3] = [0.44, -0.17, 0.32]
+    let .Some(j) = c.linearize_visible(x, 1e-6) else { assert false; return }
+    assert c.project_visible(x) == .Some(j.pixel)
+    let rotation = left_rotation(j.camera, j.rotated)
+    for column in 0..11u64 {
+        let hi = sample(c, x, column, 1e-6)
+        let lo = sample(c, x, column, -1e-6)
+        for k in 0..2u64 {
+            let exact = if column < 3 { rotation[k][column] }
+                else if column < 6 { j.camera[k][column - 3] }
+                else if column == 6 { j.log_focal[k] }
+                else if column == 7 { j.radial[k] }
+                else { j.world[k][column - 8] }
+            assert (exact - (hi[k] - lo[k]) / 2e-6).abs() < 1e-5
+        }
+    }
+    assert c.linearize_visible([0.0, 0.0, -8.0], 0.0).is_none()
+    assert c.linearize_visible([std.f64.NAN, 0.0, 0.0], 0.0).is_none()
+}
+
+fn turned(base: Camera, w: [f64; 3]) -> Camera {
+    let c = base
+    c.r = mul3(rodrigues(w), base.r)
+    c
+}
+test "horizon uses the fitted rotation vector" {
+    let base = Camera.look_at([4.0, -1.0, 3.0], [0.0; 3], 800.0, 320.0, 240.0)
+    let w: [f64; 3] = [0.27, -0.19, 0.22]
+    let .Some(g) = turned(base, w).tilt_gradient(w) else { assert false; return }
+    for k in 0..3u64 {
+        let hi = w
+        let lo = w
+        hi[k] += 1e-6
+        lo[k] -= 1e-6
+        let numeric = (turned(base, hi).tilt_from_nadir_deg() - turned(base, lo).tilt_from_nadir_deg()) / 2e-6
+        assert (g[k] - numeric).abs() < 1e-6
+    }
+    assert Camera.look_at([0.0, 0.0, 3.0], [0.0; 3], 800.0, 320.0, 240.0).tilt_gradient([0.0; 3]).is_none()
+}
+
+test "a missing or invalid rim cannot claim full coverage" {
+    let e = Ellipse { center: [0.0, 0.0], a: 2.0, b: 1.0, major: [1.0, 0.0], rms_px: 0.0 }
+    assert arc_covered(e, []) == 0.0
+    assert arc_covered(e, [[0.0, 1.0], [std.f64.NAN, 0.0]]) == 0.0
+    assert arc_covered(e, [[2.0, 0.0], [0.0, 1.0], [-2.0, 0.0]]) == 180.0
+}
+
+test "small fits recover known answers" {
+    let c = Camera.look_at([3.0, -5.0, 2.0], [0.0; 3], 1024.0, 640.0, 480.0)
+    let world: Vec<[f64; 3]> = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.5], [-1.0, 0.3, 0.2], [0.4, -0.8, 0.9]]
+    let image: Vec<[f64; 2]> = []
+    for p in world { image.push(c.project(p).0) }
+    let off = turned(c, [0.02, -0.01, 0.03])
+    off.t[2] += 0.2
+    let back = refine_camera(off, world, image, false)
+    assert (back.f - c.f).abs() < 1e-5
+    assert norm(sub(back.center(), c.center())) < 1e-7
+    let rim: Vec<[f64; 2]> = []
+    for i in 0..12u64 {
+        let (s, k) = (i.to_f64() * 0.4).sin_cos()
+        rim.push([5.0 + 3.0 * k, -2.0 + 1.5 * s])
+    }
+    let .Some(e) = fit_ellipse(rim) else { assert false; return }
+    assert (e.a - 3.0).abs() < 1e-9 && (e.b - 1.5).abs() < 1e-9 && e.rms_px < 1e-9
+    let (x, cost) = nelder_mead([0.0, 0.0], [0.5, 0.5], 500, 1e-18, |p| (p[0] - 1.0) * (p[0] - 1.0) + (p[1] + 2.0) * (p[1] + 2.0))
+    assert cost < 1e-15 && (x[0] - 1.0).abs() < 1e-6 && (x[1] + 2.0).abs() < 1e-6
+    let r = Rng.new(7)
+    assert r.next_f64() < 1.0
+}
+
+fn eat(mut h: u64, xs: [f64]) { for x in xs { h = (h ^ x.to_bits()).wrapping_mul(1099511628211) } }
+test "arithmetic matches the Rust release bit for bit" {
+    let rng = Rng.new(42)
+    let h: u64 = 14695981039346656037
+    let c = Camera { r: [0.36, 0.48, -0.8, -0.8, 0.6, 0.0, 0.48, 0.64, 0.6], t: [0.1, -0.2, 6.0], f: 900.0, cx: 480.0, cy: 300.0, k1: 0.0 }
+    let bent = c
+    bent.k1 = 0.03
+    for _ in 0..500 {
+        let x: [f64; 3] = [rng.range(-2.0, 2.0), rng.range(-2.0, 2.0), rng.range(-2.0, 2.0)]
+        let (p, z) = c.project(x)
+        let q = bent.undistort(p)
+        eat(mut h, [p[0], p[1], z, q[0], q[1]])
+        eat(mut h, c.ray(p))
+        eat(mut h, unit(cross(x, mv3(mul3(c.r, tr3(c.r)), x))))
+    }
+    let (x, cost) = lm_small([0.0, 0.0, 0.0], 40, |p| {
+        let out: Vec<f64> = []
+        for i in 0..9u64 {
+            let t = i.to_f64()
+            out.push(p[0] + p[1] * t + p[2] * t * t - 1.0 / (1.0 + t))
+        }
+        out
+    })
+    eat(mut h, x)
+    eat(mut h, [cost])
+    let (y, low) = nelder_mead([0.0, 0.0, 0.0], [0.5, 0.0, 0.3], 200, 1e-14, |p| {
+        (p[0] - 1.0) * (p[0] - 1.0) + (p[1] + p[0] * p[2]) * (p[1] + p[0] * p[2]) + p[2] * p[2]
+    })
+    eat(mut h, y)
+    eat(mut h, [low])
+    assert h == 2479076570945550898
+}

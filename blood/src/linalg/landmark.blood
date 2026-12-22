@@ -1,0 +1,54 @@
+/// One three-coordinate elimination kernel for the survey and automatic graphs. Each graph chooses
+/// its damping and global storage, and neither has to store W V⁻¹.
+namespace sight.linalg.landmark
+
+/// Row-major V⁻¹. All nine entries stay: the survey pseudoinverse's mirrored entries can differ by
+/// a rounding bit after eigendecomposition.
+@derive(Copy)
+pub struct Inverse { m: [f64; 9] }
+
+/// A landmark's 3-vector of couplings to one column of the reduced global system.
+@derive(Copy)
+pub struct Coupling { column: u64, w: [f64; 3] }
+
+@inline
+pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// From the upper triangle xx, xy, xz, yy, yz, zz.
+@inline
+pub fn Inverse.from_upper(u: [f64; 6]) -> Inverse {
+    Inverse { m: [u[0], u[1], u[2], u[1], u[3], u[4], u[2], u[4], u[5]] }
+}
+
+@inline
+pub fn Inverse.apply(v: Inverse, x: [f64; 3]) -> [f64; 3] {
+    let m = v.m
+    [
+        m[0] * x[0] + m[1] * x[1] + m[2] * x[2],
+        m[3] * x[0] + m[4] * x[1] + m[5] * x[2],
+        m[6] * x[0] + m[7] * x[1] + m[8] * x[2],
+    ]
+}
+
+/// One row of W V⁻¹. `dot3(row, other)` is an entry of W V⁻¹ Wᵀ, and `dot3(row, g)` of W V⁻¹ g.
+@inline
+pub fn Inverse.weight(v: Inverse, w: [f64; 3]) -> [f64; 3] {
+    let m = v.m
+    [
+        w[0] * m[0] + w[1] * m[3] + w[2] * m[6],
+        w[0] * m[1] + w[1] * m[4] + w[2] * m[7],
+        w[0] * m[2] + w[1] * m[5] + w[2] * m[8],
+    ]
+}
+
+/// V⁻¹ (rhs − Wᵀ global): the optimizer passes −g, the covariance operator the point part of the
+/// measurement gradient.
+@inline
+pub fn Inverse.recover(v: Inverse, rhs: [f64; 3], couplings: [Coupling], global: [f64]) -> [f64; 3] {
+    let r = rhs
+    for c in couplings {
+        let delta = global[c.column]
+        for k in 0..3 { r[k] -= c.w[k] * delta }
+    }
+    v.apply(r)
+}

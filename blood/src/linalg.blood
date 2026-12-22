@@ -1,0 +1,487 @@
+/// Dense symmetric solvers. Plain arithmetic throughout, so every result matches the Rust release
+/// bit for bit.
+namespace sight.linalg
+
+/// Square matrix, row by row.
+pub struct Mat { n: u64, a: Vec<f64> }
+
+pub fn Mat.zeros(n: u64) -> Mat { Mat { n, a: Vec.filled(n * n, 0.0) } }
+@inline pub fn Mat.at(m: Mat, i: u64, j: u64) -> f64 { m.a[i * m.n + j] }
+@inline pub fn Mat.add(mut m: Mat, i: u64, j: u64, v: f64) { m.a[i * m.n + j] += v }
+@inline pub fn Mat.set(mut m: Mat, i: u64, j: u64, v: f64) { m.a[i * m.n + j] = v }
+pub fn Mat.diag_max(m: Mat) -> f64 {
+    let top: f64 = 0.0
+    for i in 0..m.n { top = std.f64.max(top, m.at(i, i).abs()) }
+    top
+}
+pub fn Mat.mul_vec(m: Mat, x: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(m.n)
+    for i in 0..m.n { out.push(dot(m.a[i * m.n..(i + 1) * m.n], x)) }
+    out
+}
+
+/// Complete a symmetric normal matrix assembled in the upper triangle.
+pub fn mirror_upper(mut m: [Vec<f64>]) {
+    for i in 1..m.len() { for j in 0..i { m[i][j] = m[j][i] } }
+}
+
+/// Four running sums, added pairwise: the grouping is part of the result.
+@inline
+pub fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let k: u64 = 0
+    while k + 4 <= n {
+        s0 += a[k] * b[k]
+        s1 += a[k + 1] * b[k + 1]
+        s2 += a[k + 2] * b[k + 2]
+        s3 += a[k + 3] * b[k + 3]
+        k += 4
+    }
+    let s = (s0 + s1) + (s2 + s3)
+    while k < n {
+        s += a[k] * b[k]
+        k += 1
+    }
+    s
+}
+
+/// Left-to-right sum of products. Starts at -0.0, as Rust's `Iterator::sum` does.
+@inline
+pub fn dot_in_order(a: [f64], b: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for k in 0..std.num.min(a.len(), b.len()) { s += a[k] * b[k] }
+    s
+}
+
+pub fn all_finite(x: [f64]) -> bool {
+    for v in x { if !v.is_finite() { return false } }
+    true
+}
+
+pub fn abs_max(x: [f64]) -> f64 {
+    let top: f64 = 0.0
+    for v in x { top = std.f64.max(top, v.abs()) }
+    top
+}
+
+/// Factor in place; only the lower triangle is read and written. False when not positive definite.
+pub fn cholesky_lower_inplace(n: u64, mut l: [f64]) -> bool needs { sight.Par } {
+    if n > 0xFFFF_FFFF || n * n != l.len() { return false }
+    for j in 0..n {
+        let di = j * n + j
+        let d = l[di] - dot(l[j * n..di], l[j * n..di])
+        if d <= 0.0 || !d.is_finite() { return false }
+        d = d.sqrt()
+        let inv = 1.0 / d
+        l[di] = d
+        // Starting lanes pays off only over enough dot products.
+        if (n - j - 1) * j >= 1_000_000 {
+            let pivot = l[j * n..di].to_vec()
+            sight.scheduler.chunks_mut<f64>(mut l[(j + 1) * n..], n, |_, mut row| {
+                row[j] = (row[j] - dot(row[0..j], pivot)) * inv
+            })
+        } else {
+            for i in j + 1..n {
+                let s = l[i * n + j] - dot(l[i * n..i * n + j], l[j * n..di])
+                l[i * n + j] = s * inv
+            }
+        }
+    }
+    true
+}
+
+pub fn cholesky(m: Mat) -> Option<Mat> needs { sight.Par } {
+    let n = m.n
+    let l = m.a.clone()
+    if !cholesky_lower_inplace(n, mut l) { return .None }
+    for i in 0..n { for j in i + 1..n { l[i * n + j] = 0.0 } }
+    .Some(Mat { n, a: move l })
+}
+
+/// Factor with the smallest ridge that works, and that ridge.
+pub fn cholesky_ridged(m: Mat) -> Option<(Mat, f64)> needs { sight.Par } {
+    if cholesky(m) is .Some(l) { return .Some((move l, 0.0)) }
+    let ridge = 1e-12 * std.f64.max(m.diag_max(), 1e-300)
+    for _ in 0..12 {
+        let r = m.clone()
+        for i in 0..m.n { r.a[i * m.n + i] += ridge }
+        if cholesky(r) is .Some(l) { return .Some((move l, ridge)) }
+        ridge *= 10.0
+    }
+    .None
+}
+
+pub fn chol_solve_lower(n: u64, l: [f64], b: [f64]) -> Vec<f64> {
+    let y = b.to_vec()
+    for i in 0..n {
+        let s = y[i] - dot(l[i * n..i * n + i], y[0..i])
+        y[i] = s / l[i * n + i]
+    }
+    let k = n
+    while k > 0 {
+        k -= 1
+        let yk = y[k] / l[k * n + k]
+        y[k] = yk
+        for i in 0..k { y[i] -= l[k * n + i] * yk }
+    }
+    y
+}
+
+pub fn chol_solve(l: Mat, b: [f64]) -> Vec<f64> { chol_solve_lower(l.n, l.a, b) }
+
+pub fn chol_inverse(l: Mat) -> Mat needs { sight.Par } {
+    from_columns(l.n, sight.scheduler.map<Vec<f64>>(l.n, |j| chol_solve(l, unit(l.n, j))))
+}
+
+pub fn unit(n: u64, j: u64) -> Vec<f64> {
+    let e: Vec<f64> = Vec.filled(n, 0.0)
+    e[j] = 1.0
+    e
+}
+pub fn from_columns(n: u64, cols: [Vec<f64>]) -> Mat {
+    let out = Mat.zeros(n)
+    for j in 0..n { for i in 0..n { out.a[i * n + j] = cols[j][i] } }
+    out
+}
+
+/// Gauss-Jordan with row pivoting.
+pub fn solve_small(a: [Vec<f64>], b: [f64]) -> Option<Vec<f64>> {
+    let n = b.len()
+    if a.len() != n { return .None }
+    let m: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for i in 0..n {
+        if a[i].len() != n { return .None }
+        let row: Vec<f64> = a[i].clone()
+        row.push(b[i])
+        m.push(move row)
+    }
+    for c in 0..n {
+        let p = c
+        for r in c + 1..n { if m[r][c].abs() > m[p][c].abs() { p = r } }
+        if m[p][c].abs() < 1e-300 { return .None }
+        m.swap(c, p)
+        for r in 0..n {
+            if r == c { continue }
+            let k = m[r][c] / m[c][c]
+            if k != 0.0 {
+                for j in c..n + 1 { m[r][j] -= k * m[c][j] }
+            }
+        }
+    }
+    let x: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { x.push(m[i][n] / m[i][i]) }
+    if all_finite(x) { .Some(move x) } else { .None }
+}
+
+/// Jacobi rotation `(c, s)` for diagonal gap `gap` and off-diagonal `off`.
+@inline
+priv fn rotation(gap: f64, off: f64) -> (f64, f64, f64) {
+    let theta = gap / (2.0 * off)
+    let t = if theta == 0.0 { 1.0 } else { theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt()) }
+    let c = 1.0 / (t * t + 1.0).sqrt()
+    (t, c, t * c)
+}
+
+/// Eigenvalues in rising order and their vectors, for small symmetric matrices.
+pub fn sym_eig(input: [Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let n = input.len()
+    let a: Vec<Vec<f64>> = input.to_vec()
+    let v: Vec<Vec<f64>> = Vec.with_capacity(n)
+    let scale: f64 = 0.0
+    for i in 0..n {
+        v.push(unit(n, i))
+        scale = std.f64.max(scale, abs_max(a[i]))
+    }
+    scale = std.f64.max(scale, 1e-300)
+    for _ in 0..100 {
+        let off: f64 = 0.0
+        for i in 0..n { for j in i + 1..n { off += a[i][j] * a[i][j] } }
+        if off < 1e-30 * scale * scale { break }
+        for p in 0..n {
+            for q in p + 1..n {
+                if a[p][q].abs() < 1e-300 { continue }
+                let (_, c, s) = rotation(a[q][q] - a[p][p], a[p][q])
+                for k in 0..n {
+                    let akp = a[k][p]
+                    let akq = a[k][q]
+                    a[k][p] = c * akp - s * akq
+                    a[k][q] = s * akp + c * akq
+                }
+                for k in 0..n {
+                    let apk = a[p][k]
+                    let aqk = a[q][k]
+                    a[p][k] = c * apk - s * aqk
+                    a[q][k] = s * apk + c * aqk
+                }
+                for k in 0..n {
+                    let vkp = v[k][p]
+                    let vkq = v[k][q]
+                    v[k][p] = c * vkp - s * vkq
+                    v[k][q] = s * vkp + c * vkq
+                }
+            }
+        }
+    }
+    let diag: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { diag.push(a[i][i]) }
+    let order = indices(n)
+    order.sort_by(|x, y| partial_order(diag[x], diag[y]))
+    let vals: Vec<f64> = Vec.with_capacity(n)
+    let vecs: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for i in order {
+        vals.push(diag[i])
+        let u: Vec<f64> = Vec.with_capacity(n)
+        for k in 0..n { u.push(v[k][i]) }
+        vecs.push(move u)
+    }
+    (move vals, move vecs)
+}
+
+pub fn indices(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// `partial_cmp(..).unwrap_or(Equal)`.
+@inline
+pub fn partial_order(x: f64, y: f64) -> std.Ordering {
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+/// `total_cmp`: IEEE 754 total order.
+@inline
+pub fn total_order(x: f64, y: f64) -> std.Ordering {
+    let a = total_key(x)
+    let b = total_key(y)
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+@inline priv fn total_key(x: f64) -> u64 {
+    let b = x.to_bits()
+    if b >> 63 == 1 { ~b } else { b | 0x8000_0000_0000_0000 }
+}
+
+/// Householder QR with column pivoting for an `m` by `n` system. `.None` when rank deficient.
+pub fn qr_least_squares(a: [f64], m: u64, n: u64, b: [f64]) -> Option<Vec<f64>> {
+    if m < n || n == 0 || b.len() != m || a.len() / n != m || a.len() % n != 0 { return .None }
+    let r = a.to_vec()
+    let rhs = b.to_vec()
+    let perm = indices(n)
+    let norms: Vec<f64> = Vec.with_capacity(n)
+    for j in 0..n { norms.push(column_norm2(r, 0, m, n, j)) }
+    for k in 0..n {
+        let piv = k
+        let best = norms[k]
+        for j in k + 1..n { if norms[j] > best { best = norms[j]; piv = j } }
+        if piv != k {
+            perm.swap(k, piv)
+            norms.swap(k, piv)
+            for i in 0..m { r.swap(i * n + k, i * n + piv) }
+        }
+        let norm2 = column_norm2(r, k, m, n, k)
+        if norm2.is_nan() || norm2 <= 1e-300 { return .None }
+        let alpha = if r[k * n + k] >= 0.0 { -norm2.sqrt() } else { norm2.sqrt() }
+        let v: Vec<f64> = Vec.filled(m - k, 0.0)
+        v[0] = r[k * n + k] - alpha
+        let den = v[0] * v[0]
+        for i in k + 1..m {
+            let vi = r[i * n + k]
+            v[i - k] = vi
+            den += vi * vi
+        }
+        if den.is_nan() || den <= 1e-300 { continue }
+        let beta = 2.0 / den
+        r[k * n + k] = alpha
+        for i in k + 1..m { r[i * n + k] = 0.0 }
+        for j in k + 1..n {
+            let along: f64 = 0.0
+            for i in k..m { along += v[i - k] * r[i * n + j] }
+            let s = beta * along
+            for i in k..m { r[i * n + j] -= s * v[i - k] }
+            norms[j] = column_norm2(r, k + 1, m, n, j)
+        }
+        let along: f64 = 0.0
+        for i in k..m { along += v[i - k] * rhs[i] }
+        let s = beta * along
+        for i in k..m { rhs[i] -= s * v[i - k] }
+    }
+    let top: f64 = 0.0
+    for i in 0..n { top = std.f64.max(top, r[i * n + i].abs()) }
+    if top.is_nan() || top <= 1e-300 { return .None }
+    let y: Vec<f64> = Vec.filled(n, 0.0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let diag = r[i * n + i]
+        if diag.abs() < 1e-13 * top { return .None }
+        let s = rhs[i]
+        for j in i + 1..n { s -= r[i * n + j] * y[j] }
+        y[i] = s / diag
+    }
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    for j in 0..n { x[perm[j]] = y[j] }
+    if all_finite(x) { .Some(move x) } else { .None }
+}
+priv fn column_norm2(r: [f64], from: u64, m: u64, n: u64, j: u64) -> f64 {
+    let s: f64 = 0.0
+    for i in from..m { s += r[i * n + j] * r[i * n + j] }
+    s
+}
+
+pub fn qr_solve_square(m: Mat, b: [f64]) -> Option<Vec<f64>> { qr_least_squares(m.a, m.n, m.n, b) }
+
+/// `sym_eig` for larger matrices: cheaper updates, so different rounding.
+pub fn mat_sym_eig(m: Mat) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let n = m.n
+    let a = m.a.clone()
+    let v = Mat.zeros(n).a
+    for i in 0..n { v[i * n + i] = 1.0 }
+    let scale = std.f64.max(abs_max(a), 1e-300)
+    let tol = 1e-26 * scale * scale
+    for _ in 0..80 {
+        let off: f64 = 0.0
+        for i in 0..n { for j in i + 1..n { off += a[i * n + j] * a[i * n + j] } }
+        if off <= tol { break }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p * n + q]
+                if apq.abs() <= 1e-15 * scale { continue }
+                let app = a[p * n + p]
+                let aqq = a[q * n + q]
+                let (t, c, s) = rotation(aqq - app, apq)
+                let tau = s / (1.0 + c)
+                a[p * n + p] = app - t * apq
+                a[q * n + q] = aqq + t * apq
+                a[p * n + q] = 0.0
+                a[q * n + p] = 0.0
+                for k in 0..n {
+                    if k == p || k == q { continue }
+                    let akp = a[k * n + p]
+                    let akq = a[k * n + q]
+                    let nkp = akp - s * (akq + tau * akp)
+                    let nkq = akq + s * (akp - tau * akq)
+                    a[k * n + p] = nkp
+                    a[p * n + k] = nkp
+                    a[k * n + q] = nkq
+                    a[q * n + k] = nkq
+                }
+                for k in 0..n {
+                    let vkp = v[k * n + p]
+                    let vkq = v[k * n + q]
+                    v[k * n + p] = vkp - s * (vkq + tau * vkp)
+                    v[k * n + q] = vkq + s * (vkp - tau * vkq)
+                }
+            }
+        }
+    }
+    let diag: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { diag.push(a[i * n + i]) }
+    let order = indices(n)
+    order.sort_by(|x, y| total_order(diag[x], diag[y]))
+    let vals: Vec<f64> = Vec.with_capacity(n)
+    let vecs: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for i in order {
+        vals.push(diag[i])
+        let u: Vec<f64> = Vec.with_capacity(n)
+        for k in 0..n { u.push(v[k * n + i]) }
+        vecs.push(move u)
+    }
+    (move vals, move vecs)
+}
+
+pub struct RankDiag {
+    rank: u64,
+    dim: u64,
+    min_norm_eig: f64,
+    cond_norm: f64,
+    null_modes: Vec<(f64, Vec<f64>)>,
+}
+
+/// Rank of the unit-diagonal scaling of `m`, with the directions it does not constrain.
+pub fn analyze_normalized_rank(m: Mat, tol: f64) -> RankDiag {
+    let n = m.n
+    if n == 0 { return RankDiag { rank: 0, dim: 0, min_norm_eig: 1.0, cond_norm: 1.0, null_modes: [] } }
+    let inv: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let d = m.at(i, i)
+        inv.push(if d > 1e-30 { 1.0 / d.sqrt() } else { 0.0 })
+    }
+    let norm = Mat.zeros(n)
+    for i in 0..n {
+        if inv[i] == 0.0 { continue }
+        for j in i..n {
+            if inv[j] == 0.0 { continue }
+            let v = m.at(i, j) * inv[i] * inv[j]
+            norm.a[i * n + j] = v
+            norm.a[j * n + i] = v
+        }
+    }
+    let (vals, vecs) = mat_sym_eig(norm)
+    let top = std.f64.max(vals[n - 1], 1e-30)
+    let low = std.f64.max(vals[0], 0.0)
+    let cut = tol * top
+    let null_modes: Vec<(f64, Vec<f64>)> = []
+    let rank: u64 = 0
+    for i in 0..n {
+        if vals[i] > cut { rank += 1 } else { null_modes.push((vals[i] / top, vecs[i].clone())) }
+    }
+    RankDiag {
+        rank,
+        dim: n,
+        min_norm_eig: low / top,
+        cond_norm: if low > 1e-18 * top { top / low } else { std.f64.INFINITY },
+        null_modes: move null_modes,
+    }
+}
+
+/// Pseudoinverse, rank and eigenvalues.
+pub fn pinv_sym(m: Mat, rel_tol: f64) -> (Mat, u64, Vec<f64>) {
+    let n = m.n
+    let (vals, vecs) = mat_sym_eig(m)
+    let top: f64 = 0.0
+    for v in vals { top = std.f64.max(top, v) }
+    let cut = rel_tol * top
+    let out = Mat.zeros(n)
+    let rank: u64 = 0
+    for e in 0..n {
+        if !(vals[e] > cut) { continue }
+        rank += 1
+        let inv = 1.0 / vals[e]
+        for i in 0..n {
+            let ui = vecs[e][i] * inv
+            if ui == 0.0 { continue }
+            for j in i..n {
+                let v = ui * vecs[e][j]
+                out.a[i * n + j] += v
+                if i != j { out.a[j * n + i] += v }
+            }
+        }
+    }
+    (move out, rank, move vals)
+}
+
+/// Gram-Schmidt; dependent vectors drop out.
+pub fn orthonormalize(vecs: [Vec<f64>]) -> Vec<Vec<f64>> {
+    let basis: Vec<Vec<f64>> = []
+    for v in vecs {
+        let w = project_out_subspace(v, basis)
+        let n = dot_in_order(w, w).sqrt()
+        if n > 1e-10 {
+            for i in 0..w.len() { w[i] /= n }
+            basis.push(move w)
+        }
+    }
+    basis
+}
+
+pub fn project_out_subspace(v: [f64], basis: [Vec<f64>]) -> Vec<f64> {
+    let out = v.to_vec()
+    for b in basis {
+        let d = dot_in_order(out, b)
+        for i in 0..std.num.min(out.len(), b.len()) { out[i] -= d * b[i] }
+    }
+    out
+}

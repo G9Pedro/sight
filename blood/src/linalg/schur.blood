@@ -1,0 +1,306 @@
+/// Eliminate independent three-coordinate landmarks from the normal equations.
+namespace sight.linalg
+
+@derive(Copy)
+pub enum Slot { Global(u64), Block { blk: u64, comp: u64 } }
+
+pub struct SchurPartition {
+    p: u64,
+    n_a: u64,
+    n_b: u64,
+    slots: Vec<Slot>,
+    global_of: Vec<u64>,
+    block_of: Vec<[u64; 3]>,
+}
+
+pub fn SchurPartition.dense_only(p: u64) -> SchurPartition { SchurPartition.new(p, []) }
+
+pub fn SchurPartition.new(p: u64, triples: [[u64; 3]]) -> SchurPartition {
+    let slots: Vec<Slot> = Vec.filled(p, .Global(std.u64.MAX))
+    let block_of: Vec<[u64; 3]> = Vec.with_capacity(triples.len())
+    for b in 0..triples.len() {
+        let tri = triples[b]
+        for c in 0..3 { slots[tri[c]] = .Block { blk: b, comp: c } }
+        block_of.push(tri)
+    }
+    let global_of: Vec<u64> = []
+    for k in 0..p {
+        if slots[k] is .Global(_) {
+            slots[k] = .Global(global_of.len())
+            global_of.push(k)
+        }
+    }
+    SchurPartition { p, n_a: global_of.len(), n_b: block_of.len(), slots: move slots, global_of: move global_of, block_of: move block_of }
+}
+
+pub struct SparseRow { res: f64, weight: f64, entries: Vec<(u64, f64)> }
+
+pub struct SchurBlock { v: [f64; 9], g: [f64; 3], w: Vec<sight.linalg.landmark.Coupling> }
+
+pub struct SchurSystem { part: SchurPartition, h_aa: Mat, g_a: Vec<f64>, blocks: Vec<SchurBlock> }
+
+pub fn inv3_sym(m: [f64; 9]) -> Option<[f64; 9]> {
+    let trace = m[0].abs() + m[4].abs() + m[8].abs()
+    let floor = 1e-24 * std.f64.max(trace * trace * trace, 1e-300)
+    match invert_point_block([m[0], m[1], m[2], m[4], m[5], m[8]], floor) {
+        .Some(u) => .Some(sight.linalg.landmark.Inverse.from_upper(u).m),
+        .None => .None,
+    }
+}
+
+/// Shared elimination primitive over the upper triangle xx, xy, xz, yy, yz, zz. Each caller owns
+/// its damping and determinant policy.
+@inline
+pub fn invert_point_block(u: [f64; 6], min_abs_det: f64) -> Option<[f64; 6]> {
+    let (xx, xy, xz, yy, yz, zz) = (u[0], u[1], u[2], u[3], u[4], u[5])
+    let c00 = yy * zz - yz * yz
+    let c01 = xz * yz - xy * zz
+    let c02 = xy * yz - xz * yy
+    let det = xx * c00 + xy * c01 + xz * c02
+    if !det.is_finite() || det.abs() <= min_abs_det { return .None }
+    let inv = 1.0 / det
+    let c11 = xx * zz - xz * xz
+    let c12 = xy * xz - xx * yz
+    let c22 = xx * yy - xy * xy
+    let out: [f64; 6] = [c00 * inv, c01 * inv, c02 * inv, c11 * inv, c12 * inv, c22 * inv]
+    if all_finite(out) { .Some(out) } else { .None }
+}
+
+/// The inverse, or the pseudoinverse and `true` when the block is singular.
+priv fn pinv3_sym(m: [f64; 9], rel_tol: f64) -> ([f64; 9], bool) {
+    if inv3_sym(m) is .Some(inv) { return (inv, false) }
+    let rows: Vec<Vec<f64>> = [[m[0], m[1], m[2]], [m[1], m[4], m[5]], [m[2], m[5], m[8]]]
+    let (vals, vecs) = sym_eig(rows)
+    let top: f64 = 0.0
+    for v in vals { top = std.f64.max(top, v) }
+    let cut = rel_tol * top
+    let out: [f64; 9] = [0.0; 9]
+    for e in 0..3 {
+        if !(vals[e] > cut) { continue }
+        let inv = 1.0 / vals[e]
+        for i in 0..3 { for j in 0..3 { out[3 * i + j] += inv * vecs[e][i] * vecs[e][j] } }
+    }
+    (out, true)
+}
+
+/// Subtract W V⁻¹ Wᵀ from `s`.
+priv fn SchurBlock.eliminate(b: SchurBlock, inverse: [f64; 9], mut s: Mat) {
+    let inv = sight.linalg.landmark.Inverse { m: inverse }
+    let n = b.w.len()
+    for i in 0..n {
+        let column = b.w[i].column
+        let row = inv.weight(b.w[i].w)
+        for k in i..n {
+            let other = b.w[k].column
+            let value = sight.linalg.landmark.dot3(row, b.w[k].w)
+            s.add(column, other, -value)
+            if column != other { s.add(other, column, -value) }
+        }
+    }
+}
+/// Subtract W V⁻¹ g from `rhs`.
+priv fn SchurBlock.reduce_gradient(b: SchurBlock, inverse: [f64; 9], mut rhs: [f64]) {
+    let inv = sight.linalg.landmark.Inverse { m: inverse }
+    for c in b.w { rhs[c.column] -= sight.linalg.landmark.dot3(inv.weight(c.w), b.g) }
+}
+
+pub fn SchurSystem.assemble(move part: SchurPartition, rows: [SparseRow]) -> SchurSystem {
+    let n_a = part.n_a
+    let h_aa = Mat.zeros(n_a)
+    let g_a: Vec<f64> = Vec.filled(n_a, 0.0)
+    let blocks: Vec<SchurBlock> = Vec.with_capacity(part.n_b)
+    for _ in 0..part.n_b { blocks.push(SchurBlock { v: [0.0; 9], g: [0.0; 3], w: [] }) }
+    let ga: Vec<(u64, f64)> = Vec.with_capacity(16)
+    let gb: Vec<(u64, u64, f64)> = Vec.with_capacity(12)
+    for row in rows {
+        let w2 = row.weight * row.weight
+        if w2 <= 0.0 || !w2.is_finite() || !row.res.is_finite() { continue }
+        ga.clear()
+        gb.clear()
+        for (k, val) in row.entries {
+            if val == 0.0 || !val.is_finite() { continue }
+            match part.slots[k] {
+                .Global(ia) => ga.push((ia, val)),
+                .Block { blk, comp } => gb.push((blk, comp, val)),
+            }
+        }
+        for i in 0..ga.len() {
+            let (ia, va) = ga[i]
+            g_a[ia] += w2 * va * row.res
+            for j in i..ga.len() {
+                let (ja, vb) = ga[j]
+                let prod = w2 * va * vb
+                h_aa.a[ia * n_a + ja] += prod
+                if i != j { h_aa.a[ja * n_a + ia] += prod }
+            }
+        }
+        for i in 0..gb.len() {
+            let (bi, ci, vi) = gb[i]
+            blocks[bi].g[ci] += w2 * vi * row.res
+            for j in i..gb.len() {
+                let (bj, cj, vj) = gb[j]
+                if bi != bj { continue }
+                let prod = w2 * vi * vj
+                blocks[bi].v[3 * ci + cj] += prod
+                if i != j { blocks[bi].v[3 * cj + ci] += prod }
+            }
+            for (ia, va) in ga {
+                let prod = w2 * va * vi
+                let at: u64 = 0
+                while at < blocks[bi].w.len() && blocks[bi].w[at].column != ia { at += 1 }
+                if at == blocks[bi].w.len() {
+                    blocks[bi].w.push(sight.linalg.landmark.Coupling { column: ia, w: [0.0; 3] })
+                    blocks[bi].w[at].w[ci] = prod
+                } else {
+                    blocks[bi].w[at].w[ci] += prod
+                }
+            }
+        }
+    }
+    SchurSystem { part: move part, h_aa: move h_aa, g_a: move g_a, blocks: move blocks }
+}
+
+pub fn SchurSystem.solve_damped(sys: SchurSystem, lambda: f64) -> Option<Vec<f64>> needs { sight.Par } {
+    let n_a = sys.part.n_a
+    let s = sys.h_aa.clone()
+    let rhs = sys.g_a.clone()
+    let inverses: Vec<[f64; 9]> = Vec.with_capacity(sys.blocks.len())
+    for blk in sys.blocks {
+        let vd = blk.v
+        for c in 0..3 {
+            let d = std.f64.max(vd[4 * c], 1e-12)
+            vd[4 * c] += lambda * d + 1e-12
+        }
+        let .Some(vi) = inv3_sym(vd) else { return .None }
+        blk.reduce_gradient(vi, mut rhs)
+        blk.eliminate(vi, mut s)
+        inverses.push(vi)
+    }
+    for i in 0..n_a {
+        let d = std.f64.max(sys.h_aa.at(i, i), 1e-12)
+        s.a[i * n_a + i] += lambda * d + 1e-12
+        rhs[i] = -rhs[i]
+    }
+    let solved: Option<Vec<f64>> = match cholesky(s) {
+        .Some(l) => .Some(chol_solve(l, rhs)),
+        .None => qr_solve_square(s, rhs),
+    }
+    let .Some(dx_a) = solved else { return .None }
+    if !all_finite(dx_a) { return .None }
+    let dx: Vec<f64> = Vec.filled(sys.part.p, 0.0)
+    for ia in 0..n_a { dx[sys.part.global_of[ia]] = dx_a[ia] }
+    for b in 0..sys.blocks.len() {
+        let blk = sys.blocks[b]
+        let inv = sight.linalg.landmark.Inverse { m: inverses[b] }
+        let step = inv.recover([-blk.g[0], -blk.g[1], -blk.g[2]], blk.w, dx_a)
+        if !all_finite(step) { return .None }
+        for c in 0..3 { dx[sys.part.block_of[b][c]] = step[c] }
+    }
+    .Some(move dx)
+}
+
+pub fn SchurSystem.to_dense_normal(sys: SchurSystem) -> Mat {
+    let p = sys.part.p
+    let m = Mat.zeros(p)
+    for ia in 0..sys.part.n_a {
+        let gi = sys.part.global_of[ia]
+        for ja in ia..sys.part.n_a {
+            let gj = sys.part.global_of[ja]
+            let v = sys.h_aa.at(ia, ja)
+            m.set(gi, gj, v)
+            m.set(gj, gi, v)
+        }
+    }
+    for b in 0..sys.blocks.len() {
+        let tri = sys.part.block_of[b]
+        for r in 0..3 { for c in 0..3 { m.set(tri[r], tri[c], sys.blocks[b].v[3 * r + c]) } }
+        for w in sys.blocks[b].w {
+            let gi = sys.part.global_of[w.column]
+            for c in 0..3 {
+                m.set(gi, tri[c], w.w[c])
+                m.set(tri[c], gi, w.w[c])
+            }
+        }
+    }
+    m
+}
+
+pub struct SchurCov {
+    part: SchurPartition,
+    sigma_aa: Mat,
+    v_invs: Vec<[f64; 9]>,
+    w_blocks: Vec<Vec<sight.linalg.landmark.Coupling>>,
+    degenerate_blocks: Vec<u64>,
+    ridge: f64,
+    rank_diag: Option<RankDiag>,
+}
+
+pub fn SchurCov.build(sys: SchurSystem, with_rank: bool) -> Option<SchurCov> needs { sight.Par } {
+    let n_a = sys.part.n_a
+    let s = sys.h_aa.clone()
+    let v_invs: Vec<[f64; 9]> = Vec.with_capacity(sys.blocks.len())
+    let w_blocks: Vec<Vec<sight.linalg.landmark.Coupling>> = Vec.with_capacity(sys.blocks.len())
+    let degenerate: Vec<u64> = []
+    for b in 0..sys.blocks.len() {
+        let (vi, singular) = pinv3_sym(sys.blocks[b].v, 1e-11)
+        if singular { degenerate.push(b) }
+        sys.blocks[b].eliminate(vi, mut s)
+        v_invs.push(vi)
+        w_blocks.push(sys.blocks[b].w.clone())
+    }
+    let rank_diag: Option<RankDiag> = if with_rank && n_a <= 260 { .Some(analyze_normalized_rank(s, 1e-8)) } else { .None }
+    let sigma_aa = Mat.zeros(0)
+    let ridge: f64 = 0.0
+    if cholesky_ridged(s) is .Some((l, r)) {
+        sigma_aa = chol_inverse(l)
+        ridge = r
+    } else {
+        if n_a > 260 { return .None }
+        let (pinv, rank, _) = pinv_sym(s, 1e-10)
+        if rank == 0 { return .None }
+        sigma_aa = move pinv
+    }
+    .Some(SchurCov {
+        part: sys.part.clone(),
+        sigma_aa: move sigma_aa,
+        v_invs: move v_invs,
+        w_blocks: move w_blocks,
+        degenerate_blocks: move degenerate,
+        ridge,
+        rank_diag: move rank_diag,
+    })
+}
+
+pub fn SchurCov.mul_vec(cov: SchurCov, g: [f64]) -> Vec<f64> {
+    let part = cov.part
+    let r_a: Vec<f64> = Vec.with_capacity(part.n_a)
+    for k in part.global_of { r_a.push(g[k]) }
+    for b in 0..part.n_b {
+        let tri = part.block_of[b]
+        let gb: [f64; 3] = [g[tri[0]], g[tri[1]], g[tri[2]]]
+        if gb[0] == 0.0 && gb[1] == 0.0 && gb[2] == 0.0 { continue }
+        let vb = sight.linalg.landmark.Inverse { m: cov.v_invs[b] }.apply(gb)
+        for c in cov.w_blocks[b] { r_a[c.column] -= sight.linalg.landmark.dot3(c.w, vb) }
+    }
+    let u_a = cov.sigma_aa.mul_vec(r_a)
+    let u: Vec<f64> = Vec.filled(part.p, 0.0)
+    for ia in 0..part.n_a { u[part.global_of[ia]] = u_a[ia] }
+    for b in 0..part.n_b {
+        let tri = part.block_of[b]
+        let r: [f64; 3] = [g[tri[0]], g[tri[1]], g[tri[2]]]
+        for c in cov.w_blocks[b] {
+            let delta = u_a[c.column]
+            if delta != 0.0 { for k in 0..3 { r[k] -= c.w[k] * delta } }
+        }
+        let value = sight.linalg.landmark.Inverse { m: cov.v_invs[b] }.apply(r)
+        for c in 0..3 { u[tri[c]] = value[c] }
+    }
+    u
+}
+
+pub fn SchurCov.quad_form(cov: SchurCov, g: [f64]) -> f64 { dot_in_order(g, cov.mul_vec(g)) }
+
+pub fn SchurCov.to_dense(cov: SchurCov) -> Mat needs { sight.Par } {
+    let p = cov.part.p
+    from_columns(p, sight.scheduler.map<Vec<f64>>(p, |j| cov.mul_vec(unit(p, j))))
+}

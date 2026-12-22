@@ -1,0 +1,135 @@
+/// Symmetric block storage and block-preconditioned conjugate gradients.
+namespace sight.linalg
+
+/// Upper-triangle blocks in `(row, column)` order.
+pub struct SparseBlockSym {
+    block_off: Vec<u64>,
+    block_dim: Vec<u64>,
+    n: u64,
+    blocks: std.BTreeMap<(u64, u64), Vec<f64>>,
+}
+
+pub fn SparseBlockSym.new(dims: [u64]) -> SparseBlockSym {
+    let off: Vec<u64> = Vec.with_capacity(dims.len())
+    let n: u64 = 0
+    for d in dims {
+        off.push(n)
+        n += d
+    }
+    SparseBlockSym { block_off: move off, block_dim: dims.to_vec(), n, blocks: std.BTreeMap.new() }
+}
+
+/// Add an `bi` by `bj` block, row by row; one below the diagonal lands transposed.
+pub fn SparseBlockSym.add_block(mut m: SparseBlockSym, bi: u64, bj: u64, vals: [f64]) {
+    let lo = std.num.min(bi, bj)
+    let hi = std.num.max(bi, bj)
+    let di = m.block_dim[lo]
+    let dj = m.block_dim[hi]
+    let sum: Vec<f64> = m.blocks.remove((lo, hi)) ?? Vec.filled(di * dj, 0.0)
+    if bi <= bj {
+        for k in 0..std.num.min(sum.len(), vals.len()) { sum[k] += vals[k] }
+    } else {
+        for r in 0..dj { for c in 0..di { sum[c * dj + r] += vals[r * di + c] } }
+    }
+    m.blocks.insert((lo, hi), move sum)
+}
+
+pub fn SparseBlockSym.matvec(m: SparseBlockSym, x: [f64], mut out: [f64]) {
+    for i in 0..out.len() { out[i] = 0.0 }
+    m.blocks.for_each(|key, blk| m.add_product(key, blk, x, mut out))
+}
+priv fn SparseBlockSym.add_product(m: SparseBlockSym, at: (u64, u64), blk: [f64], x: [f64], mut out: [f64]) {
+    let (bi, bj) = at
+    let di = m.block_dim[bi]
+    let dj = m.block_dim[bj]
+    let oi = m.block_off[bi]
+    let oj = m.block_off[bj]
+    for r in 0..di {
+        let row: [f64] = blk[r * dj..(r + 1) * dj]
+        if bi == bj {
+            out[oi + r] += dot(row, x[oj..oj + dj])
+            continue
+        }
+        let xi = x[oi + r]
+        let acc: f64 = 0.0
+        for c in 0..dj {
+            acc += row[c] * x[oj + c]
+            out[oj + c] += row[c] * xi
+        }
+        out[oi + r] += acc
+    }
+}
+
+priv fn SparseBlockSym.diagonal(m: SparseBlockSym, b: u64) -> Vec<f64> {
+    let d = m.block_dim[b]
+    match m.blocks.get_view((b, b)) { .Some(v) => v.to_owned(), .None => Vec.filled(d * d, 0.0) }
+}
+
+/// Factor one diagonal block, with a growing ridge when it is not positive definite.
+priv fn SparseBlockSym.factor(m: SparseBlockSym, b: u64) -> Option<Vec<f64>> needs { sight.Par } {
+    let d = m.block_dim[b]
+    let l = m.diagonal(b)
+    if cholesky_lower_inplace(d, mut l) { return .Some(move l) }
+    // The failed factorization left its pivots behind; the ridge scales with them.
+    let top: f64 = 1.0
+    for k in 0..d { top = std.f64.max(top, l[k * d + k].abs()) }
+    let ridge = 1e-10 * top
+    for _ in 0..8 {
+        let r = m.diagonal(b)
+        for k in 0..d { r[k * d + k] += ridge }
+        if cholesky_lower_inplace(d, mut r) { return .Some(move r) }
+        ridge *= 10.0
+    }
+    .None
+}
+
+priv fn SparseBlockSym.precondition(m: SparseBlockSym, factors: [Vec<f64>], r: [f64], mut z: [f64]) {
+    for b in 0..factors.len() {
+        let d = m.block_dim[b]
+        let o = m.block_off[b]
+        let s = chol_solve_lower(d, factors[b], r[o..o + d])
+        for k in 0..d { z[o + k] = s[k] }
+    }
+}
+
+/// `.None` when the system is not positive definite or misses `rel_tol` within `max_iters`.
+pub fn SparseBlockSym.pcg_solve(m: SparseBlockSym, b: [f64], max_iters: u64, rel_tol: f64) -> Option<Vec<f64>> needs { sight.Par } {
+    let n = m.n
+    if b.len() != n || !rel_tol.is_finite() || rel_tol < 0.0 { return .None }
+    if n == 0 { return .Some([]) }
+    let factors: Vec<Vec<f64>> = Vec.with_capacity(m.block_dim.len())
+    for i in 0..m.block_dim.len() {
+        let .Some(l) = m.factor(i) else { return .None }
+        factors.push(move l)
+    }
+    let b_norm = dot(b, b).sqrt()
+    if !b_norm.is_finite() { return .None }
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    if b_norm == 0.0 { return .Some(move x) }
+    let tol = rel_tol * b_norm
+    let r = b.to_vec()
+    let z: Vec<f64> = Vec.filled(n, 0.0)
+    m.precondition(factors, r, mut z)
+    let p = z.clone()
+    let rz = dot(r, z)
+    if !rz.is_finite() || rz <= 0.0 { return .None }
+    let ap: Vec<f64> = Vec.filled(n, 0.0)
+    for _ in 0..max_iters {
+        m.matvec(p, mut ap)
+        let pap = dot(p, ap)
+        if pap <= 1e-300 || !pap.is_finite() { return .None }
+        let alpha = rz / pap
+        for i in 0..n {
+            x[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+        }
+        if dot(r, r).sqrt() <= tol { return if all_finite(x) { .Some(move x) } else { .None } }
+        m.precondition(factors, r, mut z)
+        let next = dot(r, z)
+        if !next.is_finite() || next <= 0.0 { return .None }
+        let beta = next / rz
+        for i in 0..n { p[i] = z[i] + beta * p[i] }
+        rz = next
+    }
+    .None
+}

@@ -1,0 +1,494 @@
+/// Ordered JSON: values, the strict reader and both writers.
+namespace sight.json
+
+pub const DEPTH: u64 = 128
+
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Unsigned { value: u64 }
+    Signed { value: i64 }
+    Float { value: f64 }
+    String { value: str }
+    Array { items: Vec<Value> }
+    Object { map: Map }
+}
+
+/// Members in insertion order. A repeated key keeps its place and takes the last value.
+/// Small objects are scanned; larger ones carry an index.
+pub struct Map {
+    priv keys: Vec<str>
+    priv vals: Vec<Value>
+    priv index: Vec<std.Map<str, u64>>
+}
+
+const INDEX_FROM: u64 = 17
+
+pub fn Map.new() -> Map { Map { keys: [], vals: [], index: [] } }
+pub fn Map.len(m: Map) -> u64 { m.keys.len() }
+pub fn Map.is_empty(m: Map) -> bool { m.keys.len() == 0 }
+pub fn Map.key_at(m: Map, i: u64) -> view str { m.keys[i] }
+pub fn Map.value_at(m: Map, i: u64) -> view Value { m.vals[i] }
+pub fn Map.keys(m: Map) -> [str] { m.keys }
+
+pub fn Map.position(m: Map, k: str) -> Option<u64> {
+    if m.index.len() == 1 {
+        return match m.index[0].get_view(k) {
+            .Some(i) => .Some(i.to_owned()),
+            .None => .None,
+        }
+    }
+    for i in 0..m.keys.len() {
+        if m.keys[i] == k { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Map.contains(m: Map, k: str) -> bool { m.position(k) is .Some(_) }
+
+pub fn Map.get(m: Map, k: str) -> Option<view Value> from { m } {
+    match m.position(k) {
+        .Some(i) => .Some(m.vals[i]),
+        .None => .None,
+    }
+}
+
+priv fn reindex(mut m: Map) {
+    m.index = []
+    if m.keys.len() >= INDEX_FROM {
+        let ix: std.Map<str, u64> = std.Map.new()
+        for i in 0..m.keys.len() { ix.insert(m.keys[i].clone(), i) }
+        m.index.push(move ix)
+    }
+}
+
+/// Stores an owned value under `k`.
+pub fn Map.set(mut m: Map, k: str, move v: Value) {
+    match m.position(k) {
+        .Some(i) => { m.vals[i] = move v },
+        .None => {
+            let i = m.keys.len()
+            if m.index.len() == 1 { m.index[0].insert(k.clone(), i) }
+            m.keys.push(k.clone())
+            m.vals.push(move v)
+            if i + 1 == INDEX_FROM { reindex(mut m) }
+        },
+    }
+}
+
+/// Encodes `v` and stores it under `k`.
+pub fn Map.put<T: Encode>(mut m: Map, k: str, v: T) { m.set(k, Encode.encode(v)) }
+
+/// Removes `k`, closing the gap so the rest keep their order.
+pub fn Map.remove(mut m: Map, k: str) -> Option<Value> {
+    let .Some(at) = m.position(k) else { return .None }
+    let keys: Vec<str> = []
+    let vals: Vec<Value> = []
+    let out: Option<Value> = .None
+    let i: u64 = 0
+    let old_keys = std.mem.replace(mut m.keys, [])
+    let old_vals = std.mem.replace(mut m.vals, [])
+    for key in move old_keys {
+        if i != at { keys.push(key) }
+        i += 1
+    }
+    i = 0
+    for v in move old_vals {
+        if i == at { out = .Some(v) } else { vals.push(v) }
+        i += 1
+    }
+    m.keys = move keys
+    m.vals = move vals
+    reindex(mut m)
+    out
+}
+
+/// Equal when both hold the same members, in any order.
+impl Eq for Map {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            match b.get(a.keys[i]) {
+                .Some(v) => if !Eq.eq(a.vals[i], v) { return false },
+                .None => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Null => b is .Null,
+            .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+            .Unsigned(x) => match b { .Unsigned(y) => x == y, _ => false },
+            .Signed(x) => match b { .Signed(y) => x == y, _ => false },
+            .Float(x) => match b { .Float(y) => x == y, _ => false },
+            .String(x) => match b { .String(y) => x == y, _ => false },
+            .Array(x) => match b {
+                .Array(y) => {
+                    if x.len() != y.len() { return false }
+                    for i in 0..x.len() {
+                        if !Eq.eq(x[i], y[i]) { return false }
+                    }
+                    true
+                },
+                _ => false,
+            },
+            .Object(x) => match b { .Object(y) => Eq.eq(x, y), _ => false },
+        }
+    }
+}
+
+const NULL: Value = .Null
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Unsigned(x) => .Some(x.to_f64()),
+        .Signed(x) => .Some(x.to_f64()),
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v { .Unsigned(x) => .Some(x), _ => .None }
+}
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Signed(x) => .Some(x),
+        .Unsigned(x) => if x <= 9223372036854775807 { .Some(x.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v { .Bool(x) => .Some(x), _ => .None }
+}
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v { .String(x) => .Some(x), _ => .None }
+}
+pub fn Value.as_array(v: Value) -> Option<view Vec<Value>> {
+    match v { .Array(x) => .Some(x), _ => .None }
+}
+pub fn Value.as_object(v: Value) -> Option<view Map> {
+    match v { .Object(x) => .Some(x), _ => .None }
+}
+pub fn Value.is_object(v: Value) -> bool { v is .Object(_) }
+pub fn Value.is_array(v: Value) -> bool { v is .Array(_) }
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+pub fn Value.is_number(v: Value) -> bool { v is .Unsigned(_) | .Signed(_) | .Float(_) }
+pub fn Value.is_f64(v: Value) -> bool { v is .Float(_) }
+
+pub fn Value.get(v: Value, k: str) -> Option<view Value> from { v } {
+    match v {
+        .Object(m) => match m.position(k) { .Some(i) => .Some(m.vals[i]), .None => .None },
+        _ => .None,
+    }
+}
+pub fn Value.at(v: Value, i: u64) -> Option<view Value> from { v } {
+    match v { .Array(a) => a.get_view(i), _ => .None }
+}
+
+/// Stores `x` under `k`. A null becomes an object first; any other kind traps.
+pub fn Value.set(mut v: Value, k: str, move x: Value) {
+    match move std.mem.replace(mut v, .Null) {
+        .Object(m) => {
+            let o = move m
+            o.set(k, move x)
+            v = .Object(move o)
+        },
+        .Null => {
+            let o = Map.new()
+            o.set(k, move x)
+            v = .Object(move o)
+        },
+        _ => assert false,
+    }
+}
+pub fn Value.put<T: Encode>(mut v: Value, k: str, x: T) { v.set(k, Encode.encode(x)) }
+
+/// RFC 6901 lookup.
+pub fn Value.pointer(v: Value, path: str) -> Option<view Value> from { v } {
+    if path.len() == 0 { return .Some(v) }
+    if !path.starts_with("/") { return .None }
+    walk(v, path, 1)
+}
+priv fn walk(v: Value, path: str, start: u64) -> Option<view Value> from { v } {
+    let raw: [u8] = path
+    let end = start
+    while end < raw.len() && raw[end] != '/' { end += 1 }
+    let part: str = path[start..end].clone()
+    let name: str = part.replace("~1", "/").replace("~0", "~").clone()
+    let .Some(next) = child(v, name) else { return .None }
+    if end >= raw.len() { return .Some(next) }
+    walk(next, path, end + 1)
+}
+priv fn child(v: Value, name: str) -> Option<view Value> from { v } {
+    match array_index(name) { .Some(i) if v is .Array(_) => v.at(i), _ => v.get(name) }
+}
+priv fn array_index(part: str) -> Option<u64> {
+    let b: [u8] = part
+    if b.len() == 0 || b[0] == '+' || (b.len() > 1 && b[0] == '0') { return .None }
+    (try std.text.parse_u64(part)).ok()
+}
+
+struct Parser { i: u64 }
+
+priv fn stop(p: Parser, msg: str) -> sight.Error { sight.json_error("$msg at byte ${p.i}") }
+@inline priv fn peek(s: [u8], p: Parser) -> u8 { if p.i < s.len() { s[p.i] } else { 0 } }
+@inline priv fn eat(s: [u8], mut p: Parser, c: u8) -> bool {
+    if peek(s, p) != c { return false }
+    p.i += 1
+    true
+}
+priv fn space(s: [u8], mut p: Parser) {
+    while p.i < s.len() {
+        let c = s[p.i]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return }
+        p.i += 1
+    }
+}
+
+pub fn parse_bytes(b: [u8]) -> Value fails { sight.Error } {
+    if !b.is_valid_utf8() { fail sight.json_error("invalid utf-8 sequence") }
+    let p = Parser { i: 0 }
+    let v = value(b, mut p, 0)?
+    space(b, mut p)
+    if p.i != b.len() { fail stop(p, "trailing input") }
+    v
+}
+
+pub fn parse(s: str) -> Value fails { sight.Error } { parse_bytes(s)? }
+
+priv fn value(s: [u8], mut p: Parser, d: u64) -> Value fails { sight.Error } {
+    space(s, mut p)
+    if d >= DEPTH { fail stop(p, "JSON nesting limit exceeded") }
+    let c = peek(s, p)
+    if c == '"' { return .String(string(s, mut p)?) }
+    if c == '{' {
+        p.i += 1
+        space(s, mut p)
+        let m = Map.new()
+        if eat(s, mut p, '}') { return .Object(move m) }
+        while true {
+            let key = string(s, mut p)?
+            space(s, mut p)
+            if !eat(s, mut p, ':') { fail stop(p, "expected colon") }
+            m.set(key, value(s, mut p, d + 1)?)
+            space(s, mut p)
+            if eat(s, mut p, '}') { break }
+            if !eat(s, mut p, ',') { fail stop(p, "expected comma or closing delimiter") }
+            space(s, mut p)
+        }
+        return .Object(move m)
+    }
+    if c == '[' {
+        p.i += 1
+        space(s, mut p)
+        let a: Vec<Value> = []
+        if eat(s, mut p, ']') { return .Array(move a) }
+        while true {
+            a.push(value(s, mut p, d + 1)?)
+            space(s, mut p)
+            if eat(s, mut p, ']') { break }
+            if !eat(s, mut p, ',') { fail stop(p, "expected comma or closing delimiter") }
+            space(s, mut p)
+        }
+        return .Array(move a)
+    }
+    if c == '-' || (c >= '0' && c <= '9') { return number(s, mut p)? }
+    if word(s, mut p, b"null") { return .Null }
+    if word(s, mut p, b"true") { return .Bool(true) }
+    if word(s, mut p, b"false") { return .Bool(false) }
+    fail stop(p, "expected JSON value")
+}
+
+priv fn word(s: [u8], mut p: Parser, w: [u8]) -> bool {
+    if p.i + w.len() > s.len() || !s[p.i..p.i + w.len()].eq(w) { return false }
+    p.i += w.len()
+    true
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digits(s: [u8], mut p: Parser) fails { sight.Error } {
+    if !digit(peek(s, p)) { fail stop(p, "expected digit") }
+    while digit(peek(s, p)) { p.i += 1 }
+}
+
+priv fn number(s: [u8], mut p: Parser) -> Value fails { sight.Error } {
+    let start = p.i
+    let neg = eat(s, mut p, '-')
+    if !eat(s, mut p, '0') { digits(s, mut p)? }
+    let float = eat(s, mut p, '.')
+    if float { digits(s, mut p)? }
+    if eat(s, mut p, 'e') || eat(s, mut p, 'E') {
+        float = true
+        if !eat(s, mut p, '-') { let _ = eat(s, mut p, '+') }
+        digits(s, mut p)?
+    }
+    let text = s[start..p.i]
+    if !float && !text.eq(b"-0") {
+        if neg {
+            if (try std.num.parse_i64_bytes(text)).ok() is .Some(x) { return .Signed(x) }
+        } else {
+            if (try std.text.parse_u64(std.text.from_utf8_lossy(text))).ok() is .Some(x) { return .Unsigned(x) }
+        }
+    }
+    match (try std.num.parse_f64_bytes(text)).ok() {
+        .Some(x) if x.is_finite() => .Float(x),
+        _ => fail stop(p, "number out of range"),
+    }
+}
+
+priv fn hex(s: [u8], mut p: Parser) -> u32 fails { sight.Error } {
+    let n: u32 = 0
+    for _ in 0..4u64 {
+        let c = peek(s, p)
+        let x: u8 = if digit(c) {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail stop(p, "invalid Unicode escape")
+        }
+        n = n * 16 + x.to_u32()
+        p.i += 1
+    }
+    n
+}
+
+priv fn string(s: [u8], mut p: Parser) -> str fails { sight.Error } {
+    if !eat(s, mut p, '"') { fail stop(p, "expected string") }
+    let out: str = ""
+    while true {
+        let start = p.i
+        while p.i < s.len() && s[p.i] >= ' ' && s[p.i] != '"' && s[p.i] != '\\' { p.i += 1 }
+        // The document is valid UTF-8 and runs end at ASCII bytes.
+        if p.i > start { out.push(std.text.from_utf8_lossy(s[start..p.i])) }
+        if eat(s, mut p, '"') { return out }
+        if !eat(s, mut p, '\\') { fail stop(p, "control character or unterminated string") }
+        let c = peek(s, p)
+        if c == 0 { fail stop(p, "missing escape") }
+        p.i += 1
+        if c == '"' || c == '\\' || c == '/' {
+            out.push_byte(c)
+        } else if c == 'n' {
+            out.push_byte('\n')
+        } else if c == 'r' {
+            out.push_byte('\r')
+        } else if c == 't' {
+            out.push_byte('\t')
+        } else if c == 'f' {
+            out.push_byte(12)
+        } else if c == 'b' {
+            out.push_byte(8)
+        } else if c == 'u' {
+            let n = hex(s, mut p)?
+            if n >= 0xd800 && n <= 0xdbff {
+                if !eat(s, mut p, '\\') || !eat(s, mut p, 'u') { fail stop(p, "missing low surrogate") }
+                let low = hex(s, mut p)?
+                if low < 0xdc00 || low > 0xdfff { fail stop(p, "invalid low surrogate") }
+                n = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00)
+            } else if n >= 0xdc00 && n <= 0xdfff {
+                fail stop(p, "invalid surrogate")
+            }
+            out.push_scalar(n)
+        } else {
+            fail stop(p, "invalid escape")
+        }
+    }
+    out
+}
+
+priv fn quote(s: str, mut w: std.bytes.Bytes) {
+    let b: [u8] = s
+    w.push_byte('"')
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= ' ' && c != '"' && c != '\\' { continue }
+        w.push_bytes(b[from..i])
+        from = i + 1
+        w.push_byte('\\')
+        if c == '"' || c == '\\' {
+            w.push_byte(c)
+        } else if c == '\n' {
+            w.push_byte('n')
+        } else if c == '\r' {
+            w.push_byte('r')
+        } else if c == '\t' {
+            w.push_byte('t')
+        } else if c == 8 {
+            w.push_byte('b')
+        } else if c == 12 {
+            w.push_byte('f')
+        } else {
+            let h: [u8; 16] = b"0123456789abcdef"
+            w.push_str("u00")
+            w.push_byte(h[(c >> 4).to_u64()])
+            w.push_byte(h[(c & 15).to_u64()])
+        }
+    }
+    w.push_bytes(b[from..])
+    w.push_byte('"')
+}
+
+priv fn indent(mut w: std.bytes.Bytes, n: u64) {
+    w.push_byte('\n')
+    for _ in 0..n { w.push_byte(' ') }
+}
+
+/// Appends `v`; answers false past the nesting limit.
+priv fn write(v: Value, mut w: std.bytes.Bytes, pretty: bool, d: u64) -> bool {
+    if d >= DEPTH { return false }
+    match v {
+        .Null => w.push_str("null"),
+        .Bool(b) => w.push_str(if b { "true" } else { "false" }),
+        .String(s) => quote(s, mut w),
+        .Unsigned(x) => w.push_u64(x),
+        .Signed(x) => w.push_str("$x"),
+        .Float(x) => w.push_str(if x.is_finite() { sight.fmt.debug(x) } else { "null" }),
+        .Array(a) => {
+            w.push_byte('[')
+            for i in 0..a.len() {
+                if i > 0 { w.push_byte(',') }
+                if pretty { indent(mut w, 2 * d + 2) }
+                if !write(a[i], mut w, pretty, d + 1) { return false }
+            }
+            if pretty && a.len() > 0 { indent(mut w, 2 * d) }
+            w.push_byte(']')
+        },
+        .Object(m) => {
+            w.push_byte('{')
+            for i in 0..m.len() {
+                if i > 0 { w.push_byte(',') }
+                if pretty { indent(mut w, 2 * d + 2) }
+                quote(m.keys[i], mut w)
+                w.push_str(if pretty { ": " } else { ":" })
+                if !write(m.vals[i], mut w, pretty, d + 1) { return false }
+            }
+            if pretty && m.len() > 0 { indent(mut w, 2 * d) }
+            w.push_byte('}')
+        },
+    }
+    true
+}
+
+priv fn render(v: Value, pretty: bool) -> std.bytes.Bytes fails { sight.Error } {
+    let w = std.bytes.Bytes.new()
+    if !write(v, mut w, pretty, 0) { fail sight.json_error("JSON nesting limit exceeded") }
+    w
+}
+
+pub fn Value.compact(v: Value) -> str fails { sight.Error } {
+    std.text.from_utf8_lossy(render(v, false)?)
+}
+pub fn Value.pretty(v: Value) -> str fails { sight.Error } {
+    std.text.from_utf8_lossy(render(v, true)?)
+}
+pub fn to_string<T: Encode>(x: T) -> str fails { sight.Error } { Encode.encode(x).compact()? }
+pub fn to_string_pretty<T: Encode>(x: T) -> str fails { sight.Error } { Encode.encode(x).pretty()? }
+pub fn from_str<T: Decode>(s: str) -> T fails { sight.Error } { Decode.decode(parse(s)?)? }

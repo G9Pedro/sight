@@ -1,0 +1,123 @@
+/// Parallel loops whose results never depend on the lane count. Every helper hands results back
+/// in input order; reductions happen on the caller, over that order.
+///
+/// `SIGHT_THREADS` (or the older `RAYON_NUM_THREADS`) sets the lanes a loop is cut into;
+/// `Lanes.AtMost` lowers that for one block and can never raise it.
+namespace sight.scheduler
+
+pub shareable service Lanes {
+    fn count() -> u64
+}
+pub layer Lanes.Of(n: u64): Lanes { fn count() -> u64 { std.num.clamp(n, 1, 256) } }
+pub layer Lanes.AtMost(n: u64): Lanes needs { Lanes } {
+    fn count() -> u64 { std.num.clamp(n, 1, Lanes.count()) }
+}
+
+/// What a function needs to run a parallel loop.
+pub bundle sight.Par = { std.tasks.Tasks, Lanes }
+
+/// The lane count the environment asks for: at most 256, and `min(cores, 8)` when it is silent.
+pub fn requested_lanes() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    for key in ["SIGHT_THREADS", "RAYON_NUM_THREADS"] {
+        let .Some(text) = std.sys.Env.var(key) else { continue }
+        let .Some(n) = (try std.text.parse_u64(text)).ok() else { continue }
+        if n > 0 { return std.num.min(n, 256) }
+    }
+    std.num.clamp(std.tasks.Tasks.width(), 1, 8)
+}
+
+@derive(Copy)
+pub struct Span { lo: u64, hi: u64 }
+
+/// `0..n` cut into at most `lanes` contiguous spans whose lengths differ by at most one.
+pub fn spans(n: u64, lanes: u64) -> Vec<Span> {
+    let k = std.num.clamp(lanes, 1, std.num.max(n, 1))
+    let out: Vec<Span> = Vec.with_capacity(k)
+    for i in 0..k { out.push(Span { lo: edge(n, k, i), hi: edge(n, k, i + 1) }) }
+    out
+}
+priv fn edge(n: u64, k: u64, i: u64) -> u64 { i * (n / k) + std.num.min(i, n % k) }
+
+/// `[f(0), f(1), .. f(n - 1)]`.
+pub fn map<U: std.Portable>(n: u64, f: |u64| -> U from {}) -> Vec<U> needs { sight.Par } {
+    map_min<U>(n, 1, f)
+}
+
+/// `map` for cheap bodies: at least `grain` indexes per lane, so starting a lane pays off.
+pub fn map_min<U: std.Portable>(n: u64, grain: u64, f: |u64| -> U from {}) -> Vec<U> needs { sight.Par } {
+    let lanes = lanes_for(n, grain)
+    if lanes <= 1 { return each_of<U>(n, f) }
+    std.tasks.par_map_dynamic(indexes(n), (n - 1) / lanes + 1, f)
+}
+
+/// `map` for uneven bodies: an idle lane takes the next block of `grain` indexes. A budget below
+/// the pool's width falls back to one block per lane.
+pub fn map_dynamic<U: std.Portable>(n: u64, grain: u64, f: |u64| -> U from {}) -> Vec<U> needs { sight.Par } {
+    if lanes_for(n, 1) <= 1 { return each_of<U>(n, f) }
+    if Lanes.count() < std.tasks.Tasks.width() { return map<U>(n, f) }
+    std.tasks.par_map_dynamic(indexes(n), std.num.max(grain, 1), f)
+}
+
+/// One call per lane, each returning any number of results; joined in index order. Scratch buffers
+/// live inside `f`, one set per lane. `f` gets at least `grain` indexes unless `n` is smaller.
+pub fn map_spans<U: std.Portable>(n: u64, grain: u64, f: |Span| -> Vec<U> from {}) -> Vec<U> needs { sight.Par } {
+    if n == 0 { return [] }
+    let lanes = lanes_for(n, grain)
+    if lanes <= 1 { return f(Span { lo: 0, hi: n }) }
+    concat<U>(std.tasks.par_map(spans(n, lanes), f))
+}
+
+/// Runs `f(i, chunk)` on consecutive disjoint chunks of `width` items; the last may be shorter.
+pub fn chunks_mut<T: std.Portable>(mut items: [T], width: u64, f: |u64, mut [T]| -> () from {}) needs { sight.Par } {
+    let n = items.len()
+    if Lanes.count() > 1 && n > width {
+        std.tasks.par_for_chunks_mut<T>(mut items, width, f)
+        return
+    }
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < n {
+        let end = std.num.min(at + width, n)
+        f(i, mut items[at..end])
+        at = end
+        i += 1
+    }
+}
+
+/// Sum in index order: the same bits as the serial loop. Starts at -0.0, as Rust's
+/// `Iterator::sum` does.
+pub fn sum(n: u64, f: |u64| -> f64 from {}) -> f64 needs { sight.Par } {
+    let total: f64 = -0.0
+    for x in map<f64>(n, f) { total += x }
+    total
+}
+
+/// The failure with the lowest index, or `.None` when every call passes.
+pub fn first_failure<E: std.Portable>(n: u64, f: |u64| -> Option<E> from {}) -> Option<E> needs { sight.Par } {
+    for e in move map<Option<E>>(n, f) {
+        if e.is_some() { return e }
+    }
+    .None
+}
+
+pub fn concat<U>(move parts: Vec<Vec<U>>) -> Vec<U> {
+    let n: u64 = 0
+    for p in parts { n += p.len() }
+    let out: Vec<U> = Vec.with_capacity(n)
+    for p in move parts { for x in move p { out.push(move x) } }
+    out
+}
+
+priv fn lanes_for(n: u64, grain: u64) -> u64 needs { Lanes } {
+    std.num.min(Lanes.count(), n / std.num.max(grain, 1))
+}
+priv fn indexes(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+priv fn each_of<U>(n: u64, f: |u64| -> U from {}) -> Vec<U> {
+    let out: Vec<U> = Vec.with_capacity(n)
+    for i in 0..n { out.push(f(i)) }
+    out
+}

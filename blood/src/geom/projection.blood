@@ -1,0 +1,77 @@
+/// Pixel derivatives for both camera models: two rows, one per pixel axis. A camera Jacobian is
+/// by camera XYZ; pulling it back through the rotation gives the one by world XYZ.
+namespace sight.geom
+
+
+@inline
+pub fn world_jacobian(j: [[f64; 3]; 2], r: [f64; 9]) -> [[f64; 3]; 2] { [pull_back(j[0], r), pull_back(j[1], r)] }
+@inline priv fn pull_back(g: [f64; 3], r: [f64; 9]) -> [f64; 3] {
+    [
+        g[0] * r[0] + g[1] * r[3] + g[2] * r[6],
+        g[0] * r[1] + g[1] * r[4] + g[2] * r[7],
+        g[0] * r[2] + g[1] * r[5] + g[2] * r[8],
+    ]
+}
+/// By left increments exp([δ]×)v: v = R X when translation moves on its own, R X + t for a full
+/// camera twist.
+@inline
+pub fn left_rotation(j: [[f64; 3]; 2], v: [f64; 3]) -> [[f64; 3]; 2] { [cross(v, j[0]), cross(v, j[1])] }
+
+/// Survey cameras store an absolute rotation vector about a local origin; its increments pass
+/// through the SO(3) left Jacobian.
+@inline
+pub fn rotation_column(j: [[f64; 3]; 2], v: [f64; 3], left: [f64; 9], column: u64) -> [f64; 2] {
+    let delta = cross([left[column], left[3 + column], left[6 + column]], v)
+    [dot(j[0], delta), dot(j[1], delta)]
+}
+
+/// The camera and lens terms capture design needs. Log focal has no unit; radial is the inverse
+/// model's half-diagonal coefficient.
+@derive(Copy)
+pub struct ProjectedPoint {
+    pixel: [f64; 2],
+    camera: [[f64; 3]; 2],
+    world: [[f64; 3]; 2],
+    /// R X, and R X + t.
+    rotated: [f64; 3],
+    position: [f64; 3],
+    log_focal: [f64; 2],
+    radial: [f64; 2],
+}
+
+/// Degrees of tilt per radian of the fitted rotation vector; undefined straight down.
+pub fn Camera.tilt_gradient(c: Camera, rotation_vector: [f64; 3]) -> Option<[f64; 3]> {
+    let left = so3_left_jac(rotation_vector)
+    let x = c.r[2]
+    let y = c.r[5]
+    let sin_tilt = x.hypot(y)
+    if sin_tilt <= 1e-12 || !sin_tilt.is_finite() { return .None }
+    let g: [f64; 3] = [0.0; 3]
+    for k in 0..3 { g[k] = (left[k] * y - left[3 + k] * x) * RAD / sin_tilt }
+    .Some(g)
+}
+
+/// `.None` for a point the lens cannot see or invert, so no view planner credits it.
+pub fn Camera.linearize_visible(c: Camera, x: [f64; 3], near: f64) -> Option<ProjectedPoint> {
+    let rotated = mv3(c.r, x)
+    let p: [f64; 3] = [rotated[0] + c.t[0], rotated[1] + c.t[1], rotated[2] + c.t[2]]
+    let depth = p[2]
+    if !(depth > near && near >= 0.0 && depth.is_finite() && c.f > 0.0) { return .None }
+    let ideal: [f64; 2] = [c.cx + c.f * p[0] / depth, c.cy + c.f * p[1] / depth]
+    let (pixel, lens, radial) = c.distort_with_jac(ideal)
+    let recovered = c.undistort(pixel)
+    let du = ideal[0] - c.cx
+    let dv = ideal[1] - c.cy
+    let log_focal: [f64; 2] = [0.0; 2]
+    let camera: [[f64; 3]; 2] = [[0.0; 3]; 2]
+    for i in 0..2 {
+        if !pixel[i].is_finite() || !((ideal[i] - recovered[i]).abs() <= 1e-5) { return .None }
+        log_focal[i] = lens[i][0] * du + lens[i][1] * dv
+        camera[i] = [lens[i][0] * c.f / depth, lens[i][1] * c.f / depth, -log_focal[i] / depth]
+    }
+    let world = world_jacobian(camera, c.r)
+    for i in 0..2 {
+        if !sight.linalg.all_finite(world[i]) || !radial[i].is_finite() || !log_focal[i].is_finite() { return .None }
+    }
+    .Some(ProjectedPoint { pixel, camera, world, rotated, position: p, log_focal, radial })
+}

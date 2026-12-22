@@ -1,0 +1,348 @@
+/// Cameras, rotations and small fits.
+///
+/// Rotations are row-major world-to-camera; +Z looks forward and +Y runs down the image.
+/// Distortion belongs to the lens and applies after the perspective division.
+namespace sight.geom
+
+
+/// Degrees in a radian.
+pub const RAD: f64 = 180.0 / std.f64.PI
+
+@inline
+pub fn mul3(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let o: [f64; 9] = [0.0; 9]
+    for i in 0..3 {
+        for j in 0..3 { o[3 * i + j] = a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j] }
+    }
+    o
+}
+@inline pub fn tr3(m: [f64; 9]) -> [f64; 9] { [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]] }
+@inline
+pub fn mv3(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+@inline pub fn row(m: [f64; 9], i: u64) -> [f64; 3] { [m[3 * i], m[3 * i + 1], m[3 * i + 2]] }
+@inline pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+/// `a + k b`.
+@inline pub fn add(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { [a[0] + k * b[0], a[1] + k * b[1], a[2] + k * b[2]] }
+@inline pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+@inline
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+@inline pub fn norm(a: [f64; 3]) -> f64 { dot(a, a).sqrt() }
+@inline
+pub fn unit(a: [f64; 3]) -> [f64; 3] {
+    let n = std.f64.max(norm(a), 1e-300)
+    [a[0] / n, a[1] / n, a[2] / n]
+}
+@inline pub fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+
+/// Rotation matrix of the rotation vector `w`.
+pub fn rodrigues(w: [f64; 3]) -> [f64; 9] {
+    let th = norm(w)
+    if th < 1e-12 { return [1.0, -w[2], w[1], w[2], 1.0, -w[0], -w[1], w[0], 1.0] }
+    let (x, y, z) = (w[0] / th, w[1] / th, w[2] / th)
+    let (s, c) = th.sin_cos()
+    let cc = 1.0 - c
+    [
+        c + x * x * cc,
+        x * y * cc - z * s,
+        x * z * cc + y * s,
+        y * x * cc + z * s,
+        c + y * y * cc,
+        y * z * cc - x * s,
+        z * x * cc - y * s,
+        z * y * cc + x * s,
+        c + z * z * cc,
+    ]
+}
+
+pub fn so3_left_jac(w: [f64; 3]) -> [f64; 9] {
+    let th2 = dot(w, w)
+    let a = 0.5 - th2 / 24.0 + th2 * th2 / 720.0
+    let b = 1.0 / 6.0 - th2 / 120.0 + th2 * th2 / 5040.0
+    if !(th2 < 1e-10) {
+        let th = th2.sqrt()
+        a = (1.0 - th.cos()) / th2
+        b = (th - th.sin()) / (th2 * th)
+    }
+    let (x, y, z) = (w[0], w[1], w[2])
+    [
+        1.0 + b * -(y * y + z * z),
+        -a * z + b * (x * y),
+        a * y + b * (x * z),
+        a * z + b * (x * y),
+        1.0 + b * -(x * x + z * z),
+        -a * x + b * (y * z),
+        -a * y + b * (x * z),
+        a * x + b * (y * z),
+        1.0 + b * -(x * x + y * y),
+    ]
+}
+
+pub fn rz(deg: f64) -> [f64; 9] {
+    let (s, c) = (deg / RAD).sin_cos()
+    [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0]
+}
+pub fn rtilt(deg: f64) -> [f64; 9] {
+    let (s, c) = (deg / RAD).sin_cos()
+    [1.0, 0.0, 0.0, 0.0, -c, -s, 0.0, s, -c]
+}
+pub fn rot_of(roll: f64, tilt: f64, az: f64) -> [f64; 9] { mul3(mul3(rz(roll), rtilt(tilt)), rz(az)) }
+
+/// `n / 1` in three dimensions, `.None` unless the point sits past `near` in front of the camera.
+@inline
+pub fn normalized_ray(p: [f64; 3], near: f64) -> Option<[f64; 2]> {
+    if !(p[2] > near && near >= 0.0 && p[2].is_finite()) { return .None }
+    let ray: [f64; 2] = [p[0] / p[2], p[1] / p[2]]
+    if ray[0].is_finite() && ray[1].is_finite() { .Some(ray) } else { .None }
+}
+
+/// `R X + t`.
+@inline
+pub fn to_camera(r: [f64; 9], t: [f64; 3], x: [f64; 3]) -> [f64; 3] {
+    let v = mv3(r, x)
+    [v[0] + t[0], v[1] + t[1], v[2] + t[2]]
+}
+
+@derive(Copy)
+pub struct Ellipse { center: [f64; 2], a: f64, b: f64, major: [f64; 2], rms_px: f64 }
+
+pub fn fit_ellipse(points: [[f64; 2]]) -> Option<Ellipse> {
+    if points.len() < 5 { return .None }
+    let fitted = conic_ellipse(points)
+    if fitted.is_none() { fitted = moment_ellipse(points) }
+    let .Some(el) = fitted else { return .None }
+    let ss: f64 = 0.0
+    for p in points {
+        let dx = p[0] - el.center[0]
+        let dy = p[1] - el.center[1]
+        let u = (dx * el.major[0] + dy * el.major[1]) / el.a
+        let v = (dx * -el.major[1] + dy * el.major[0]) / el.b
+        let r = std.f64.max(u.hypot(v), 1e-12)
+        let e = (r - 1.0) * ((u / r) * el.a).hypot((v / r) * el.b)
+        ss += e * e
+    }
+    .Some(Ellipse { center: el.center, a: el.a, b: el.b, major: el.major, rms_px: (ss / points.len().to_f64()).sqrt() })
+}
+
+pub fn centroid2(points: [[f64; 2]]) -> [f64; 2] {
+    let c: [f64; 2] = [-0.0, -0.0]
+    for p in points {
+        c[0] += p[0]
+        c[1] += p[1]
+    }
+    let n = points.len().to_f64()
+    [c[0] / n, c[1] / n]
+}
+
+priv fn moment_ellipse(points: [[f64; 2]]) -> Option<Ellipse> {
+    let n = points.len().to_f64()
+    let m = centroid2(points)
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+    let syy: f64 = 0.0
+    for p in points {
+        let x = p[0] - m[0]
+        let y = p[1] - m[1]
+        sxx += x * x / n
+        sxy += x * y / n
+        syy += y * y / n
+    }
+    let (vals, vecs) = sight.linalg.sym_eig([[sxx, sxy], [sxy, syy]])
+    let i: u64 = if vals[0] >= vals[1] { 0 } else { 1 }
+    let j = 1 - i
+    if vals[j].is_nan() || vals[j] <= 0.0 { return .None }
+    let mn = vecs[i][0].hypot(vecs[i][1])
+    .Some(Ellipse {
+        center: m,
+        a: (2.0 * vals[i]).sqrt(),
+        b: (2.0 * vals[j]).sqrt(),
+        major: [vecs[i][0] / mn, vecs[i][1] / mn],
+        rms_px: 0.0,
+    })
+}
+
+priv fn conic_ellipse(points: [[f64; 2]]) -> Option<Ellipse> {
+    let m = centroid2(points)
+    let spread: f64 = -0.0
+    for p in points { spread += (p[0] - m[0]) * (p[0] - m[0]) + (p[1] - m[1]) * (p[1] - m[1]) }
+    let sc = std.f64.max((spread / points.len().to_f64()).sqrt(), 1e-9)
+    let nm: Vec<Vec<f64>> = []
+    for _ in 0..5 { nm.push(Vec.filled(5, 0.0)) }
+    let rhs: Vec<f64> = Vec.filled(5, 0.0)
+    for p in points {
+        let x = (p[0] - m[0]) / sc
+        let y = (p[1] - m[1]) / sc
+        let r: [f64; 5] = [x * x, x * y, y * y, x, y]
+        for i in 0..5 {
+            rhs[i] += r[i]
+            for j in 0..5 { nm[i][j] += r[i] * r[j] }
+        }
+    }
+    let .Some(q) = sight.linalg.solve_small(nm, rhs) else { return .None }
+    let (a, b, c, d, e) = (q[0], q[1], q[2], q[3], q[4])
+    let det = 4.0 * a * c - b * b
+    if det.is_nan() || det <= 0.0 { return .None }
+    let x0 = (b * e - 2.0 * c * d) / det
+    let y0 = (b * d - 2.0 * a * e) / det
+    let k = 1.0 + a * x0 * x0 + b * x0 * y0 + c * y0 * y0
+    let (vals, vecs) = sight.linalg.sym_eig([[a / k, b / (2.0 * k)], [b / (2.0 * k), c / k]])
+    if !(vals[0] > 0.0 && vals[1] > 0.0) { return .None }
+    let mn = vecs[0][0].hypot(vecs[0][1])
+    .Some(Ellipse {
+        center: [m[0] + x0 * sc, m[1] + y0 * sc],
+        a: sc / vals[0].sqrt(),
+        b: sc / vals[1].sqrt(),
+        major: [vecs[0][0] / mn, vecs[0][1] / mn],
+        rms_px: 0.0,
+    })
+}
+
+/// Degrees of the rim that `pts` span: 360 less the widest gap.
+pub fn arc_covered(e: Ellipse, pts: [[f64; 2]]) -> f64 {
+    let angles: Vec<f64> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let x = p[0] - e.center[0]
+        let y = p[1] - e.center[1]
+        let v = (x * -e.major[1] + y * e.major[0]) / e.b
+        let u = (x * e.major[0] + y * e.major[1]) / e.a
+        angles.push(v.atan2(u) * RAD)
+    }
+    if angles.len() < 2 || !sight.linalg.all_finite(angles) { return 0.0 }
+    angles.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let last = angles.len() - 1
+    let gap = std.f64.max(0.0, angles[0] + 360.0 - angles[last])
+    for i in 0..last { gap = std.f64.max(gap, angles[i + 1] - angles[i]) }
+    360.0 - gap
+}
+
+/// How much a fit over a partial arc widens its uncertainty, at most sixfold.
+pub fn arc_widening(arc_deg: f64) -> f64 {
+    if arc_deg.is_nan() || arc_deg >= 180.0 { return 1.0 }
+    std.f64.min(1.0 / (1.0 - (std.f64.max(arc_deg, 1.0) / 2.0 / RAD).cos()).sqrt(), 6.0)
+}
+
+struct Vertex { x: Vec<f64>, cost: f64 }
+
+/// Simplex search from `start`, whose first simplex steps along each axis by `steps`.
+pub fn nelder_mead(start: [f64], steps: [f64], iters: u64, tol: f64, f: |[f64]| -> f64) -> (Vec<f64>, f64) {
+    let n = start.len()
+    let simplex: Vec<Vertex> = [Vertex { x: start.to_vec(), cost: f(start) }]
+    for i in 0..n {
+        let x = start.to_vec()
+        x[i] += if steps[i] == 0.0 { 0.0 } else { steps[i] }
+        let cost = f(x)
+        simplex.push(Vertex { x: move x, cost })
+    }
+    for _ in 0..iters {
+        simplex.sort_by(|a, b| sight.linalg.partial_order(a.cost, b.cost))
+        if (simplex[n].cost - simplex[0].cost).abs() < tol { break }
+        let cen: Vec<f64> = Vec.filled(n, 0.0)
+        for i in 0..n { for j in 0..n { cen[j] += simplex[i].x[j] / n.to_f64() } }
+        let refl: Vec<f64> = Vec.with_capacity(n)
+        for j in 0..n { refl.push(cen[j] + (cen[j] - simplex[n].x[j])) }
+        let cr = f(refl)
+        if cr < simplex[0].cost {
+            let far: Vec<f64> = Vec.with_capacity(n)
+            for j in 0..n { far.push(cen[j] + 2.0 * (cen[j] - simplex[n].x[j])) }
+            let ce = f(far)
+            simplex[n] = if ce < cr { Vertex { x: move far, cost: ce } } else { Vertex { x: move refl, cost: cr } }
+            continue
+        }
+        if cr < simplex[n - 1].cost {
+            simplex[n] = Vertex { x: move refl, cost: cr }
+            continue
+        }
+        let near: Vec<f64> = Vec.with_capacity(n)
+        for j in 0..n { near.push(cen[j] + 0.5 * (simplex[n].x[j] - cen[j])) }
+        let cc = f(near)
+        if cc < std.f64.min(cr, simplex[n].cost) {
+            simplex[n] = Vertex { x: move near, cost: cc }
+            continue
+        }
+        for i in 1..n + 1 {
+            let x: Vec<f64> = Vec.with_capacity(n)
+            for j in 0..n { x.push(simplex[0].x[j] + 0.5 * (simplex[i].x[j] - simplex[0].x[j])) }
+            let cost = f(x)
+            simplex[i] = Vertex { x: move x, cost }
+        }
+    }
+    simplex.sort_by(|a, b| sight.linalg.partial_order(a.cost, b.cost))
+    (simplex[0].x.clone(), simplex[0].cost)
+}
+
+/// Levenberg-Marquardt with forward differences, for a handful of parameters. `.1` is the final
+/// sum of squares, infinite when `start` has no finite cost.
+pub fn lm_small(start: [f64], iters: u64, res: |[f64]| -> Vec<f64>) -> (Vec<f64>, f64) {
+    let p = start.to_vec()
+    let r = res(p)
+    let cost = sight.linalg.dot_in_order(r, r)
+    if !cost.is_finite() { return (move p, std.f64.INFINITY) }
+    let lambda: f64 = 1e-3
+    let n = p.len()
+    for _ in 0..iters {
+        let jac: Vec<Vec<f64>> = Vec.with_capacity(n)
+        for k in 0..n {
+            let step = 1e-7 * std.f64.max(p[k].abs(), 1.0)
+            let q = p.clone()
+            q[k] += step
+            let slope = res(q)
+            for i in 0..r.len() { slope[i] = (slope[i] - r[i]) / step }
+            jac.push(move slope)
+        }
+        let jtj: Vec<Vec<f64>> = Vec.with_capacity(n)
+        let jtr: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let line: Vec<f64> = Vec.with_capacity(n)
+            for j in 0..n { line.push(sight.linalg.dot_in_order(jac[i], jac[j])) }
+            jtj.push(move line)
+            let back: f64 = -0.0
+            for k in 0..r.len() { back += -jac[i][k] * r[k] }
+            jtr.push(back)
+        }
+        let improved = false
+        for _ in 0..12 {
+            let a = jtj.clone()
+            for i in 0..n { a[i][i] = jtj[i][i] + lambda * std.f64.max(jtj[i][i], 1e-12) }
+            if sight.linalg.solve_small(a, jtr) is .Some(d) {
+                let q = p.clone()
+                for i in 0..n { q[i] += d[i] }
+                let rq = res(q)
+                let c = sight.linalg.dot_in_order(rq, rq)
+                if c.is_finite() && c < cost {
+                    improved = (cost - c) / std.f64.max(cost, 1e-300) > 1e-12
+                    p = move q
+                    r = move rq
+                    cost = c
+                    lambda = std.f64.max(lambda / 10.0, 1e-12)
+                    break
+                }
+            }
+            lambda *= 10.0
+        }
+        if !improved { break }
+    }
+    (move p, cost)
+}
+
+/// xorshift64*, seeded the same way in every release so scenes and samples replay.
+pub struct Rng { s: u64 }
+pub fn Rng.new(seed: u64) -> Rng { Rng { s: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 } }
+pub fn Rng.next_f64(mut r: Rng) -> f64 {
+    r.s ^= r.s >> 12
+    r.s ^= r.s << 25
+    r.s ^= r.s >> 27
+    (r.s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11).to_f64() / 9007199254740992.0
+}
+pub fn Rng.gauss(mut r: Rng) -> f64 {
+    let u = std.f64.max(r.next_f64(), 1e-300)
+    let v = r.next_f64()
+    (-2.0 * u.ln()).sqrt() * (2.0 * std.f64.PI * v).cos()
+}
+pub fn Rng.range(mut r: Rng, a: f64, b: f64) -> f64 { a + (b - a) * r.next_f64() }

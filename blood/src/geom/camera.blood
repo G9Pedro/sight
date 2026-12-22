@@ -1,0 +1,148 @@
+/// The survey camera: one focal length and one radial term, whose stored polynomial maps
+/// distorted pixels to ideal ones over the half diagonal.
+namespace sight.geom
+
+@derive(Copy, sight.json.Encode, sight.json.Decode)
+pub struct Camera {
+    f: f64,
+    cx: f64,
+    cy: f64,
+    r: [f64; 9],
+    t: [f64; 3],
+    @sight.json.Encode(optional: true) k1: f64,
+}
+
+/// The pixel of a point in front of the camera. Optimizers use `project`, whose signed depth
+/// feeds their penalties.
+pub fn Camera.project_visible(c: Camera, x: [f64; 3]) -> Option<[f64; 2]> {
+    let (ideal, depth) = c.project_ideal(x)
+    if depth <= 1e-9 || !depth.is_finite() { return .None }
+    let p = c.distort(ideal)
+    if p[0].is_finite() && p[1].is_finite() { .Some(p) } else { .None }
+}
+@inline
+pub fn Camera.project_ideal(c: Camera, x: [f64; 3]) -> ([f64; 2], f64) {
+    let v = to_camera(c.r, c.t, x)
+    ([c.cx + c.f * v[0] / v[2], c.cy + c.f * v[1] / v[2]], v[2])
+}
+pub fn Camera.project(c: Camera, x: [f64; 3]) -> ([f64; 2], f64) {
+    let (p, z) = c.project_ideal(x)
+    (c.distort(p), z)
+}
+pub fn Camera.half_diag(c: Camera) -> f64 { std.f64.max(c.cx.hypot(c.cy), 1.0) }
+
+/// Inverse of the radial map, shared by the value and derivative paths.
+priv fn Camera.distorted_radius(c: Camera, ri: f64) -> f64 {
+    let r = ri
+    for _ in 0..10 {
+        let f = r * (1.0 + c.k1 * r * r) - ri
+        let df = 1.0 + 3.0 * c.k1 * r * r
+        if df.abs() < 1e-6 { break }
+        let next = std.f64.max(r - f / df, 0.0)
+        let done = (next - r).abs() < 1e-14
+        r = next
+        if done { break }
+    }
+    r
+}
+
+pub fn Camera.distort(c: Camera, q: [f64; 2]) -> [f64; 2] {
+    if c.k1 == 0.0 { return q }
+    let dx = q[0] - c.cx
+    let dy = q[1] - c.cy
+    let ri = dx.hypot(dy) / c.half_diag()
+    if ri.is_nan() || ri <= 1e-12 { return q }
+    let k = c.distorted_radius(ri) / ri
+    [c.cx + dx * k, c.cy + dy * k]
+}
+
+/// The distorted pixel, its [[f64; 3]; 2] by rows, and its derivative by `k1`.
+pub fn Camera.distort_with_jac(c: Camera, q: [f64; 2]) -> ([f64; 2], [[f64; 2]; 2], [f64; 2]) {
+    let hd = c.half_diag()
+    let dx = q[0] - c.cx
+    let dy = q[1] - c.cy
+    let ri = dx.hypot(dy) / hd
+    let eye: [[f64; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]]
+    if ri.is_nan() || ri <= 1e-12 { return (q, eye, [0.0, 0.0]) }
+    if c.k1 == 0.0 {
+        let r2 = ri * ri
+        return (q, eye, [-dx * r2, -dy * r2])
+    }
+    let r = c.distorted_radius(ri)
+    let k = r / ri
+    let g = 1.0 / std.f64.max(1.0 + 3.0 * c.k1 * r * r, 1e-6)
+    let inv = 1.0 / (ri * hd)
+    let nx = dx * inv
+    let ny = dy * inv
+    let gk = g - k
+    (
+        [c.cx + dx * k, c.cy + dy * k],
+        [[k + gk * nx * nx, gk * nx * ny], [gk * nx * ny, k + gk * ny * ny]],
+        [-dx * k * r * r * g, -dy * k * r * r * g],
+    )
+}
+
+/// The horizon as `a x + b y + c = 0` with a unit normal, in ideal pixels.
+pub fn Camera.horizon_line_ideal(c: Camera, dip_rad: f64) -> Option<[f64; 3]> {
+    let a = c.r[2] / c.f
+    let b = c.r[5] / c.f
+    let d = c.r[8] - a * c.cx - b * c.cy + dip_rad.sin()
+    let n = a.hypot(b)
+    if n < 1e-12 { .None } else { .Some([a / n, b / n, d / n]) }
+}
+pub fn Camera.undistort(c: Camera, p: [f64; 2]) -> [f64; 2] {
+    if c.k1 == 0.0 { return p }
+    let hd = c.half_diag()
+    let dx = p[0] - c.cx
+    let dy = p[1] - c.cy
+    let k = 1.0 + c.k1 * ((dx * dx + dy * dy) / (hd * hd))
+    [c.cx + dx * k, c.cy + dy * k]
+}
+pub fn Camera.center(c: Camera) -> [f64; 3] {
+    let v = mv3(tr3(c.r), c.t)
+    [-v[0], -v[1], -v[2]]
+}
+/// Unit world direction through a pixel.
+pub fn Camera.ray(c: Camera, p: [f64; 2]) -> [f64; 3] {
+    let q = c.undistort(p)
+    unit(mv3(tr3(c.r), [(q[0] - c.cx) / c.f, (q[1] - c.cy) / c.f, 1.0]))
+}
+pub fn Camera.forward(c: Camera) -> [f64; 3] { row(c.r, 2) }
+pub fn Camera.tilt_from_nadir_deg(c: Camera) -> f64 { std.num.clamp(-c.r[8], -1.0, 1.0).acos() * RAD }
+pub fn Camera.look_azimuth_deg(c: Camera) -> f64 { (c.r[7].atan2(c.r[6]) * RAD + 360.0) % 360.0 }
+pub fn Camera.hfov_deg(c: Camera, w: f64) -> f64 { 2.0 * (w / 2.0 / c.f).atan() * RAD }
+pub fn Camera.look_at(eye: [f64; 3], target: [f64; 3], f: f64, cx: f64, cy: f64) -> Camera {
+    let fwd = unit(sub(target, eye))
+    let up: [f64; 3] = if fwd[2].abs() > 0.999 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let right = unit(cross(fwd, up))
+    let down = cross(fwd, right)
+    let r: [f64; 9] = [right[0], right[1], right[2], down[0], down[1], down[2], fwd[0], fwd[1], fwd[2]]
+    let t = mv3(r, eye)
+    Camera { f, cx, cy, r, t: [-t[0], -t[1], -t[2]], k1: 0.0 }
+}
+
+/// Resection from known points: small rotation and translation steps, and log focal unless fixed.
+pub fn refine_camera(cam: Camera, world: [[f64; 3]], image: [[f64; 2]], fix_focal: bool) -> Camera {
+    let start: Vec<f64> = Vec.filled(if fix_focal { 6 } else { 7 }, 0.0)
+    let (x, _) = lm_small(start, 100, |x| {
+        let c = cam.stepped(x)
+        let out: Vec<f64> = Vec.with_capacity(world.len() * 2)
+        for i in 0..std.num.min(world.len(), image.len()) {
+            let (p, z) = c.project(world[i])
+            out.push(if z <= 0.0 { 1e6 } else { p[0] - image[i][0] })
+            out.push(if z <= 0.0 { 1e6 } else { p[1] - image[i][1] })
+        }
+        out
+    })
+    cam.stepped(x)
+}
+priv fn Camera.stepped(c: Camera, x: [f64]) -> Camera {
+    Camera {
+        f: if x.len() > 6 { c.f * x[6].exp() } else { c.f },
+        cx: c.cx,
+        cy: c.cy,
+        r: mul3(rodrigues([x[0], x[1], x[2]]), c.r),
+        t: [c.t[0] + x[3], c.t[1] + x[4], c.t[2] + x[5]],
+        k1: c.k1,
+    }
+}

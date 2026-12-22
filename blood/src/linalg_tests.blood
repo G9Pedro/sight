@@ -1,0 +1,209 @@
+namespace sight.linalg
+
+/// The Rust tests' generator.
+struct Lcg { s: u64 }
+fn Lcg.next(mut r: Lcg) -> f64 {
+    r.s = r.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (r.s >> 11).to_f64() / 9007199254740992.0 - 0.5
+}
+fn close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() < tol }
+fn toeplitz(n: u64, ridge: f64) -> Mat {
+    let m = Mat.zeros(n)
+    for i in 0..n { for j in 0..n {
+        let v = 1.0 / (1.0 + (i.to_f64() - j.to_f64()).abs())
+        m.set(i, j, v + if i == j { ridge } else { 0.0 })
+    } }
+    m
+}
+fn digest(x: [f64]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for v in x { h = (h ^ v.to_bits()).wrapping_mul(1099511628211) }
+    h
+}
+fn digest_rows(rows: [Vec<f64>]) -> u64 {
+    let flat: Vec<f64> = []
+    for r in rows { for v in r { flat.push(v) } }
+    digest(flat)
+}
+fn schur_rows() -> (Vec<[u64; 3]>, Vec<SparseRow>, Lcg) {
+    let triples: Vec<[u64; 3]> = []
+    for i in 0..5u64 { triples.push([14 + 3 * i, 15 + 3 * i, 16 + 3 * i]) }
+    let rows: Vec<SparseRow> = []
+    let r = Lcg { s: 12345 }
+    for cam in 0..2u64 { for pt in 0..5u64 { for _ in 0..2 {
+        let entries: Vec<(u64, f64)> = []
+        for k in 0..7u64 { entries.push((7 * cam + k, r.next() * 2.0)) }
+        for c in 0..3u64 { entries.push((14 + 3 * pt + c, r.next() * 2.0)) }
+        rows.push(SparseRow { res: r.next(), weight: 1.2, entries: move entries })
+    } } }
+    for k in 0..14u64 { rows.push(SparseRow { res: r.next() * 0.1, weight: 0.5, entries: [(k, 1.0)] }) }
+    (move triples, move rows, r)
+}
+
+test "cholesky inverse round trip" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let n: u64 = 300
+        let m = toeplitz(n, n.to_f64() * 0.1)
+        let .Some(l) = cholesky(m) else { assert false; return }
+        let inv = chol_inverse(l)
+        let i: u64 = 0
+        while i < n {
+            let j: u64 = 0
+            while j < n {
+                let s: f64 = 0.0
+                for k in 0..n { s += m.at(i, k) * inv.at(k, j) }
+                assert close(s, if i == j { 1.0 } else { 0.0 }, 1e-9)
+                j += 41
+            }
+            i += 37
+        }
+    }
+}
+
+test "qr least squares matches the exact solution" {
+    let a: Vec<f64> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 2.0, -1.0, 3.0]
+    let want: [f64; 3] = [1.5, -2.25, 0.75]
+    let b: Vec<f64> = []
+    for i in 0..4u64 { b.push(a[3 * i] * want[0] + a[3 * i + 1] * want[1] + a[3 * i + 2] * want[2]) }
+    let .Some(x) = qr_least_squares(a, 4, 3, b) else { assert false; return }
+    for k in 0..3u64 { assert close(x[k], want[k], 1e-12) }
+}
+
+test "schur solve and covariance match dense cholesky" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let (triples, rows, r) = schur_rows()
+        let p: u64 = 29
+        let sys = SchurSystem.assemble(SchurPartition.new(p, triples), rows)
+        let dense = sys.to_dense_normal()
+        let damped = dense.clone()
+        let lam = 0.05
+        for i in 0..p { damped.add(i, i, lam * std.f64.max(dense.at(i, i), 1e-12) + 1e-12) }
+        let g: Vec<f64> = Vec.filled(p, 0.0)
+        for row in rows { for (k, v) in row.entries { g[k] -= row.weight * row.weight * v * row.res } }
+        let .Some(by_schur) = sys.solve_damped(lam) else { assert false; return }
+        let .Some(l) = cholesky(damped) else { assert false; return }
+        let by_dense = chol_solve(l, g)
+        for k in 0..p { assert close(by_schur[k], by_dense[k], 1e-10) }
+        let .Some(cov) = SchurCov.build(sys, true) else { assert false; return }
+        let .Some(l0) = cholesky(dense) else { assert false; return }
+        let t: Vec<f64> = []
+        for _ in 0..p { t.push(r.next()) }
+        let u = cov.mul_vec(t)
+        let want = chol_inverse(l0).mul_vec(t)
+        for k in 0..p { assert close(u[k], want[k], 1e-9) }
+    }
+}
+
+fn block_chain() -> (SparseBlockSym, Mat) {
+    let sp = SparseBlockSym.new(Vec.filled(20, 6u64))
+    let dense = Mat.zeros(120)
+    for b in 0..20u64 {
+        let diag: Vec<f64> = Vec.filled(36, 0.0)
+        let off: Vec<f64> = Vec.filled(36, 0.0)
+        for r in 0..6u64 { for c in 0..6u64 {
+            let gap = 1.0 + (r.to_f64() - c.to_f64()).abs()
+            diag[r * 6 + c] = if r == c { 10.0 + r.to_f64() } else { 0.2 / gap }
+            off[r * 6 + c] = -0.35 / gap
+            dense.add(b * 6 + r, b * 6 + c, diag[r * 6 + c])
+            if b + 1 < 20 {
+                dense.add(b * 6 + r, (b + 1) * 6 + c, off[r * 6 + c])
+                dense.add((b + 1) * 6 + c, b * 6 + r, off[r * 6 + c])
+            }
+        } }
+        sp.add_block(b, b, diag)
+        if b + 1 < 20 { sp.add_block(b, b + 1, off) }
+    }
+    (move sp, move dense)
+}
+
+test "sparse block pcg matches dense cholesky" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let (sp, dense) = block_chain()
+        let b: Vec<f64> = []
+        for i in 0..120u64 { b.push((i.to_f64() * 0.7).sin()) }
+        let .Some(l) = cholesky(dense) else { assert false; return }
+        let want = chol_solve(l, b)
+        let .Some(x) = sp.pcg_solve(b, 200, 1e-12) else { assert false; return }
+        for i in 0..120u64 { assert close(x[i], want[i], 1e-9) }
+    }
+}
+
+test "repeated entries accumulate before forming the normal" {
+    let part = SchurPartition.new(4, [[1u64, 2, 3]])
+    let rows: Vec<SparseRow> = [SparseRow { res: 1.0, weight: 2.0, entries: [(0, 2.0), (0, -1.0), (1, 3.0), (1, 2.0)] }]
+    let m = SchurSystem.assemble(move part, rows).to_dense_normal()
+    assert m.at(0, 0) == 4.0
+    assert m.at(0, 1) == 20.0
+    assert m.at(1, 0) == 20.0
+    assert m.at(1, 1) == 100.0
+}
+
+test "failed or unconverged systems never return a zero solution" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(1) } {
+        let s = SparseBlockSym.new([1u64])
+        s.add_block(0, 0, [2.0])
+        assert s.pcg_solve([0.0], 1, 1e-8) == .Some([0.0])
+        assert s.pcg_solve([1.0], 0, 1e-8).is_none()
+        assert s.pcg_solve([std.f64.NAN], 1, 1e-8).is_none()
+        assert s.pcg_solve([], 1, 1e-8).is_none()
+        assert solve_small([[1.0]], [1.0, 2.0]).is_none()
+        assert qr_least_squares([], std.u64.MAX, 2, []).is_none()
+    }
+}
+
+test "landmark elimination matches hand-worked values" {
+    let inv = sight.linalg.landmark.Inverse.from_upper([2.0, 1.0, 0.0, 3.0, 1.0, 2.0])
+    let track: Vec<sight.linalg.landmark.Coupling> = [
+        sight.linalg.landmark.Coupling { column: 3, w: [1.0, 1.0, 0.0] },
+        sight.linalg.landmark.Coupling { column: 0, w: [-1.0, 2.0, 1.0] },
+        sight.linalg.landmark.Coupling { column: 2, w: [0.0, 0.0, 2.0] },
+    ]
+    let g: [f64; 3] = [1.0, 2.0, -1.0]
+    let last: Vec<f64> = Vec.filled(4, 0.0)
+    let rhs: Vec<f64> = Vec.filled(4, 0.0)
+    for c in track {
+        let row = inv.weight(c.w)
+        rhs[c.column] -= sight.linalg.landmark.dot3(row, g)
+        last[c.column] -= sight.linalg.landmark.dot3(inv.weight(track[0].w), c.w)
+    }
+    assert rhs == [-8.0, 0.0, 0.0, -10.0]
+    assert last == [-6.0, 0.0, -2.0, -7.0]
+    assert inv.recover(g, track, [1.0, 0.0, 1.0, 1.0]) == [1.0, -6.0, -9.0]
+}
+
+/// Digests printed by `oracle/linalg.rs` built against the Rust release.
+test "every solver matches the Rust release bit for bit" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let (triples, rows, r) = schur_rows()
+        let sys = SchurSystem.assemble(SchurPartition.new(29, triples), rows)
+        let dense = sys.to_dense_normal()
+        let nested: Vec<Vec<f64>> = []
+        for i in 0..29u64 { nested.push(dense.a[i * 29..(i + 1) * 29].to_vec()) }
+        let g: Vec<f64> = []
+        for _ in 0..29u64 { g.push(r.next()) }
+        let out: Vec<u64> = [digest(dense.a)]
+        out.push(digest(sys.solve_damped(0.05) ?? []))
+        let .Some(cov) = SchurCov.build(sys, true) else { assert false; return }
+        out.push(digest(cov.mul_vec(g)))
+        out.push(digest(cov.to_dense().a))
+        out.push(digest(sym_eig(nested).0))
+        out.push(digest_rows(sym_eig(nested).1))
+        out.push(digest(mat_sym_eig(dense).0))
+        out.push(digest_rows(mat_sym_eig(dense).1))
+        out.push(digest(solve_small(nested, g) ?? []))
+        out.push(digest(qr_least_squares(dense.a, 29, 29, g) ?? []))
+        out.push(digest(pinv_sym(dense, 1e-3).0.a))
+        out.push(digest_rows(orthonormalize(nested)))
+        let .Some(big) = cholesky(toeplitz(2100, 3.0)) else { assert false; return }
+        out.push(digest(big.a))
+        let (sp, _) = block_chain()
+        out.push(digest(sp.pcg_solve(Vec.filled(120, 1.0f64), 200, 1e-12) ?? []))
+        let want: Vec<u64> = [
+            223342024210151638, 1590138151491390299, 11986618402719671783, 16588347176644390328,
+            3324028592382086240, 9668473970817623560, 6768452361003450994, 14445279324711492651,
+            16146667877062605649, 2936599018453020517, 14041974595897363511, 6141588907648322858,
+            3453953216407459444, 17796851189024494721,
+        ]
+        assert out == want
+    }
+}

@@ -1,0 +1,99 @@
+/// Number text laid out byte for byte as the Rust release prints it.
+namespace sight.fmt
+
+/// `{x}`: shortest digits, never an exponent, no `.0` on whole numbers.
+pub fn display(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x > 0.0 { "inf" } else { "-inf" } }
+    let (neg, digits, point) = decimal(x)
+    let out: str = if neg { "-" } else { "" }
+    push_plain(mut out, digits, point)
+    out
+}
+
+/// `{x:?}`: shortest digits, `.0` on whole numbers, an exponent below 1e-4 and from 1e16 up.
+pub fn debug(x: f64) -> str {
+    if !x.is_finite() { return display(x) }
+    let a = x.abs()
+    let (neg, digits, point) = decimal(x)
+    let out: str = if neg { "-" } else { "" }
+    if a != 0.0 && (a < 1e-4 || a >= 1e16) {
+        out.push(digits[0..1])
+        if digits.len() > 1 {
+            out.push(".")
+            out.push(digits[1..])
+        }
+        out.push("e")
+        out.push_i64(point - 1)
+        return out
+    }
+    push_plain(mut out, digits, point)
+    if point >= digits.len().to_i64() { out.push(".0") }
+    out
+}
+
+/// `{x:.n}`: the exact value rounded half to even.
+pub fn fixed(x: f64, places: u8) -> str {
+    if !x.is_finite() { return display(x) }
+    let s: str = ""
+    s.push_f64_ties_even(x, places)
+    s
+}
+
+/// Sign, shortest significant digits and the position of the decimal point among them.
+priv fn decimal(x: f64) -> (bool, str, i64) {
+    if x == 0.0 { return (x.to_bits() != 0, "0", 1) }
+    let s: str = ""
+    s.push_f64_shortest(x)
+    let b: [u8] = s
+    let neg = b[0] == '-'
+    let digits: str = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let i: u64 = if neg { 1 } else { 0 }
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' || c == 'E' {
+            i += 1
+            let minus = b[i] == '-'
+            if minus || b[i] == '+' { i += 1 }
+            while i < b.len() {
+                exponent = exponent * 10 + (b[i] - '0').to_i64()
+                i += 1
+            }
+            if minus { exponent = 0 - exponent }
+        } else {
+            if digits.len() > 0 || c != '0' {
+                digits.push_byte(c)
+                if !seen_point { point += 1 }
+            } else if seen_point {
+                point -= 1
+            }
+        }
+        i += 1
+    }
+    let n = digits.len()
+    let d: [u8] = digits
+    while n > 1 && d[n - 1] == '0' { n -= 1 }
+    let kept: view str = digits[0..n]
+    (neg, kept.to_owned(), point + exponent)
+}
+
+priv fn push_plain(mut out: str, digits: str, point: i64) {
+    let n = digits.len().to_i64()
+    if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(digits)
+    } else if point >= n {
+        out.push(digits)
+        for _ in 0..(point - n).to_u64() { out.push("0") }
+    } else {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..])
+    }
+}

@@ -1,0 +1,142 @@
+/// The derivers behind [[Encode]] and [[Decode]].
+namespace sight.json
+
+/// How one member travels. `strict` belongs to the record: it refuses members it does not know.
+pub struct WireAttrs {
+    /// The wire key, or an enum variant's text; empty keeps the declared name.
+    pub key: str = "",
+    /// An older key that is read when `key` is absent.
+    pub alias: str = "",
+    /// Reads as the type's default when absent.
+    pub optional: bool = false,
+    /// Left out of the output when `None` or empty.
+    pub omit: bool = false,
+    /// Never travels, and reads as the type's default.
+    pub skip: bool = false,
+    pub strict: bool = false,
+}
+
+pub fn with<T: Encode>(move m: Map, k: str, v: T) -> Map {
+    m.put(k, v)
+    m
+}
+pub fn with_filled<T: Encode + Filled>(move m: Map, k: str, v: T) -> Map {
+    if Filled.filled(v) { m.put(k, v) }
+    m
+}
+pub fn record(move m: Map) -> Value { .Object(move m) }
+pub fn name(text: str) -> Value { .String(text.clone()) }
+pub fn absent<T: Default>() -> T { Default.default() }
+/// The one of `values` whose name in `names` is the text `v`.
+pub fn pick<T>(v: Value, names: [str], move values: Vec<T>, what: str) -> T fails { sight.Error } {
+    let at = names.len()
+    if v is .String(s) {
+        for i in 0..names.len() { if names[i] == s { at = i } }
+    }
+    let i: u64 = 0
+    for x in move values {
+        if i == at { return x }
+        i += 1
+    }
+    fail sight.json_error("invalid $what")
+}
+
+priv fn wire_key(attrs: Vec<std.meta.AttrArg>, declared: str) -> str fails { std.meta.Refused } {
+    let set = std.meta.attr_str(attrs, "key", "")?
+    if set != "" { set } else { declared.clone() }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_encode(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let x = std.meta.param(mut b, 0)
+        let body = match std.meta.def_info(s, s.target).shape {
+            .Struct { linear: false, fields } => {
+                let fresh = std.meta.declared_use(s, "sight.json.Map.new")?
+                let with = std.meta.declared_use(s, "sight.json.with")?
+                let with_filled = std.meta.declared_use(s, "sight.json.with_filled")?
+                let record = std.meta.declared_use(s, "sight.json.record")?
+                let m = quote { $fresh() }
+                for f in fields {
+                    if std.meta.attr_bool(f.attrs, "skip")? { continue }
+                    let key = wire_key(f.attrs, f.name)?
+                    let put = if std.meta.attr_bool(f.attrs, "omit")? { with_filled } else { with }
+                    m = quote { $put::<$(f.ty)>(move $m, $key, $x.$(f.name)) }
+                }
+                quote { $record(move $m) }
+            },
+            .Enum { linear: false, variants } => {
+                let name = std.meta.declared_use(s, "sight.json.name")?
+                let arms: Vec<std.meta.MatchArm> = []
+                for v in variants {
+                    let text = wire_key(v.attrs, std.text.camel_case(v.name, '_'))?
+                    let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", [])
+                    arms.push(std.meta.arm(mut b, pat, quote { $name($text) }))
+                }
+                quote { match $x { ..$arms } }
+            },
+            _ => fail std.meta.Refused { field: "", reason: "Encode expects a record or a fieldless enum" },
+        }
+        std.meta.emit_one(b, "encode", .Default, body)
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_decode(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let v = std.meta.param(mut b, 0)
+        let target = s.target
+        let body = match std.meta.def_info(s, s.target).shape {
+            .Struct { linear: false, fields } => {
+                let object = std.meta.declared_use(s, "sight.json.object")?
+                let known = std.meta.declared_use(s, "sight.json.known_object")?
+                let field = std.meta.declared_use(s, "sight.json.field")?
+                let optional = std.meta.declared_use(s, "sight.json.optional")?
+                let alias = std.meta.declared_use(s, "sight.json.alias")?
+                let absent = std.meta.declared_use(s, "sight.json.absent")?
+                let keys: Vec<std.meta.Expr> = []
+                for f in fields {
+                    if std.meta.attr_bool(f.attrs, "skip")? { continue }
+                    let key = wire_key(f.attrs, f.name)?
+                    keys.push(quote { $key })
+                    let older = std.meta.attr_str(f.attrs, "alias", "")?
+                    if older != "" { keys.push(quote { $older }) }
+                }
+                let strict = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "strict")?
+                let inits: Vec<std.meta.FieldInit> = []
+                let first = true
+                for f in fields {
+                    let value = if std.meta.attr_bool(f.attrs, "skip")? {
+                        quote { $absent::<$(f.ty)>() }
+                    } else {
+                        let m = if strict && first { quote { $known($v, [..$keys])? } } else { quote { $object($v)? } }
+                        first = false
+                        let key = wire_key(f.attrs, f.name)?
+                        let older = std.meta.attr_str(f.attrs, "alias", "")?
+                        if older != "" { quote { $alias::<$(f.ty)>($m, $key, $older)? } }
+                        else if std.meta.attr_bool(f.attrs, "optional")? { quote { $optional::<$(f.ty)>($m, $key)? } }
+                        else { quote { $field::<$(f.ty)>($m, $key)? } }
+                    }
+                    inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+                }
+                quote { $target { ..$inits } }
+            },
+            .Enum { linear: false, variants } => {
+                let pick = std.meta.declared_use(s, "sight.json.pick")?
+                let names: Vec<std.meta.Expr> = []
+                let values: Vec<std.meta.Expr> = []
+                for v in variants {
+                    let text = wire_key(v.attrs, std.text.camel_case(v.name, '_'))?
+                    names.push(quote { $text })
+                    values.push(std.meta.enum_unit(mut b, target, v.name))
+                }
+                let what = std.meta.def_info(s, target).name
+                quote { $pick($v, [..$names], [..$values], $what)? }
+            },
+            _ => fail std.meta.Refused { field: "", reason: "Decode expects a record or a fieldless enum" },
+        }
+        std.meta.emit_one(b, "decode", .Default, body)
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

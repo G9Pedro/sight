@@ -1,0 +1,47 @@
+namespace sight.scheduler
+
+priv fn term(i: u64) -> f64 { let t: [f64; 4] = [1e16, 1.0, -1e16, 0.25]; t[i % 4] }
+
+priv fn parity(n: u64) needs { sight.Par } {
+    let want: Vec<u64> = []
+    let serial: f64 = -0.0
+    for i in 0..n {
+        want.push(i * 2)
+        serial += term(i)
+    }
+    assert map<u64>(n, |i| i * 2) == want
+    assert map_min<u64>(n, 8, |i| i * 2) == want
+    assert map_dynamic<u64>(n, 8, |i| i * 2) == want
+    assert sum(n, |i| term(i)).to_bits() == serial.to_bits()
+    let cells: Vec<u64> = Vec.filled(n, 0)
+    chunks_mut<u64>(mut cells, 3, |k, mut part| { for i in 0..part.len() { part[i] = k } })
+    for i in 0..n { assert cells[i] == i / 3 }
+}
+
+test "loops keep input order at every width" {
+    for lanes in [1u64, 2, 3, 7, 8] {
+        provide { std.tasks.PoolTasks, Lanes.Of(lanes) } {
+            for n in [0u64, 1, 2, 5, 19, 101, 1025] { parity(n) }
+            assert first_failure<u64>(31, |i| if i > 0 && i % 3 == 0 { .Some(i) } else { .None }) == .Some(3)
+        }
+    }
+}
+
+test "a nested budget only shrinks" {
+    provide { Lanes.Of(2) } {
+        assert Lanes.count() == 2
+        provide { Lanes.AtMost(99) } { assert Lanes.count() == 2 }
+        provide { Lanes.AtMost(1) } { assert Lanes.count() == 1 }
+    }
+}
+
+test "spans cover the range once" {
+    for (n, k) in [(0u64, 4u64), (3, 8), (10, 4), (101, 7)] {
+        let at: u64 = 0
+        for s in spans(n, k) {
+            assert s.lo == at
+            at = s.hi
+        }
+        assert at == n
+    }
+}
