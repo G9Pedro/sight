@@ -6,3 +6,6 @@ pub struct FrameSamples {
     xy: Vec<[f32; 2]>,
     rgb: Vec<[u8; 3]>,
 }
+
+/// The smallest difference-of-Gaussian response an unmasked keypoint may have.
+pub const CONTRAST: f32 = 0.008

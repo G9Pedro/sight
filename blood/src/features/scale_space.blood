@@ -1,0 +1,378 @@
+/// Gaussian and difference pyramids, extrema and corner localization.
+namespace sight.features
+
+const SCALES: u64 = 3
+pub const SIGMA0: f32 = 1.6
+
+const EDGE_R: f64 = 10.0
+
+/// One resolution of the pyramid: the blurred layers and their differences.
+pub struct Octave { gauss: Vec<Gray>, dog: Vec<Gray> }
+
+/// A keypoint candidate in the coordinates of its octave.
+@derive(Copy)
+pub struct Cand {
+    o: u64,
+    s: u64,
+    x: f32,
+    y: f32,
+    sigma_oct: f32,
+    response: f32,
+    harris: bool,
+    from_raw: bool,
+}
+
+/// `2^e` rounded once to `f32`.
+@inline
+priv fn pow2(e: f32) -> f32 { std.f64.pow(2.0, e.to_f64()).to_f32() }
+
+pub fn build_pyramid(base: Gray, min_dim: u64) -> Vec<Octave> {
+    let sig: Vec<f32> = [SIGMA0]
+    for k in 1..SCALES + 3 {
+        let prev = SIGMA0 * pow2((k - 1).to_f32() / SCALES.to_f32())
+        let total = prev * pow2(1.0 / SCALES.to_f32())
+        sig.push((total * total - prev * prev).sqrt())
+    }
+    let octaves: Vec<Octave> = []
+    let cur = base.clone()
+    loop {
+        let gauss: Vec<Gray> = [cur.clone()]
+        for k in 1..SCALES + 3 {
+            let g = blur(gauss[k - 1], sig[k])
+            gauss.push(move g)
+        }
+        let dog: Vec<Gray> = Vec.with_capacity(SCALES + 2)
+        for k in 0..SCALES + 2 { dog.push(difference(gauss[k + 1], gauss[k])) }
+        let next = downsample(gauss[SCALES])
+        let small = std.num.min(next.w, next.h) < min_dim
+        octaves.push(Octave { gauss: move gauss, dog: move dog })
+        if small || octaves.len() >= 8 { break }
+        cur = move next
+    }
+    octaves
+}
+
+priv fn difference(a: Gray, b: Gray) -> Gray {
+    let n = std.num.min(a.v.len(), b.v.len())
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { v.push(a.v[i] - b.v[i]) }
+    Gray { w: b.w, h: b.h, v }
+}
+
+/// Whether none of the 27 samples of `img` around `i` reaches `v`, leaving out the center of
+/// the middle layer.
+@inline
+priv fn exceeds(v: f32, img: [f32], i: u64, w: u64, middle: bool) -> bool {
+    for dy in 0..3 {
+        let row = i + dy * w - w
+        for dx in 0..3 {
+            let j = row + dx - 1
+            if middle && j == i { continue }
+            let u = img[j]
+            if (v > 0.0 && u >= v) || (v < 0.0 && u <= v) { return false }
+        }
+    }
+    true
+}
+
+pub fn dog_extrema(oct: Octave, o: u64, threshold: f32, mut out: Vec<Cand>) {
+    let w = oct.dog[0].w
+    let h = oct.dog[0].h
+    let border: u64 = 5
+    if w <= 2 * border || h <= 2 * border { return }
+    let pre = 0.5 * threshold
+    for s in 1..SCALES + 1 {
+        for y in border..h - border {
+            for x in border..w - border {
+                let i = y * w + x
+                let v = oct.dog[s].v[i]
+                if v.abs() < pre { continue }
+                if !exceeds(v, oct.dog[s - 1].v, i, w, false) { continue }
+                if !exceeds(v, oct.dog[s].v, i, w, true) { continue }
+                if !exceeds(v, oct.dog[s + 1].v, i, w, false) { continue }
+                if refine_dog(oct, o, x, y, s, threshold) is .Some(c) { out.push(c) }
+            }
+        }
+    }
+}
+
+/// Quadratic refinement of a difference extremum, with the contrast and edge tests.
+pub fn refine_dog(oct: Octave, o: u64, x0: u64, y0: u64, s0: u64, threshold: f32) -> Option<Cand> {
+    let w = oct.dog[0].w.to_i64()
+    let h = oct.dog[0].h.to_i64()
+    let x = x0.to_i64()
+    let y = y0.to_i64()
+    let s = s0.to_i64()
+    let off: [f64; 3] = [0.0; 3]
+    let grad: [f64; 3] = [0.0; 3]
+    let val: f64 = 0.0
+    let hm_last: [f64; 9] = [0.0; 9]
+    let det_last: f64 = 0.0
+    let converged = false
+    for iter in 0..8 {
+        let p: view Vec<f32> = oct.dog[(s - 1).to_u64()].v
+        let m: view Vec<f32> = oct.dog[s.to_u64()].v
+        let n: view Vec<f32> = oct.dog[(s + 1).to_u64()].v
+        let i = (y * w + x).to_u64()
+        let row = w.to_u64()
+        let c = m[i].to_f64()
+        let dx = 0.5 * (m[i + 1].to_f64() - m[i - 1].to_f64())
+        let dy = 0.5 * (m[i + row].to_f64() - m[i - row].to_f64())
+        let ds = 0.5 * (n[i].to_f64() - p[i].to_f64())
+        let dxx = m[i + 1].to_f64() + m[i - 1].to_f64() - 2.0 * c
+        let dyy = m[i + row].to_f64() + m[i - row].to_f64() - 2.0 * c
+        let dss = n[i].to_f64() + p[i].to_f64() - 2.0 * c
+        let dxy = 0.25
+            * (m[i + row + 1].to_f64() - m[i + row - 1].to_f64() - m[i - row + 1].to_f64()
+                + m[i - row - 1].to_f64())
+        let dxs = 0.25 * (n[i + 1].to_f64() - n[i - 1].to_f64() - p[i + 1].to_f64() + p[i - 1].to_f64())
+        let dys = 0.25
+            * (n[i + row].to_f64() - n[i - row].to_f64() - p[i + row].to_f64() + p[i - row].to_f64())
+        let hm: [f64; 9] = [dxx, dxy, dxs, dxy, dyy, dys, dxs, dys, dss]
+        let det = sight.sfm.det3(hm)
+        if det.abs() < 1e-18 || !det.is_finite() { return .None }
+        let inv = inv3(hm, det)
+        off = [
+            -(inv[0] * dx + inv[1] * dy + inv[2] * ds),
+            -(inv[3] * dx + inv[4] * dy + inv[5] * ds),
+            -(inv[6] * dx + inv[7] * dy + inv[8] * ds),
+        ]
+        grad = [dx, dy, ds]
+        val = c
+        hm_last = hm
+        det_last = det
+        let lim: f64 = if iter < 6 { 0.5 } else { 0.58 }
+        if within(off, lim) {
+            converged = true
+            break
+        }
+        let sx = std.f64.clamp(off[0].round(), -1.0, 1.0).to_i64()
+        let sy = std.f64.clamp(off[1].round(), -1.0, 1.0).to_i64()
+        let ss = std.f64.clamp(off[2].round(), -1.0, 1.0).to_i64()
+        if sx == 0 && sy == 0 && ss == 0 {
+            converged = within(off, 0.6)
+            break
+        }
+        x += sx
+        y += sy
+        s += ss
+        if s < 1 || s > 3 || x < 5 || y < 5 || x >= w - 5 || y >= h - 5 { return .None }
+    }
+    if !converged { return .None }
+    let contrast = val + 0.5 * (grad[0] * off[0] + grad[1] * off[1] + grad[2] * off[2])
+    if !contrast.is_finite() || contrast.abs() < threshold.to_f64() { return .None }
+    let sign: f64 = if contrast > 0.0 { -1.0 } else { 1.0 }
+    let h00 = sign * hm_last[0]
+    let h01 = sign * hm_last[1]
+    let h11 = sign * hm_last[4]
+    let h22 = sign * hm_last[8]
+    let det2 = h00 * h11 - h01 * h01
+    let det3_s = sign * det_last
+    if !(h00 > 0.0 && h11 > 0.0 && h22 > 0.0 && det2 > 0.0 && det3_s > 0.0) { return .None }
+    let tr = h00 + h11
+    if tr * tr * EDGE_R >= (EDGE_R + 1.0) * (EDGE_R + 1.0) * det2 { return .None }
+    let ss = (s.to_f64() + off[2]).to_f32()
+    .Some(Cand {
+        o,
+        s: s.to_u64(),
+        x: (x.to_f64() + off[0]).to_f32(),
+        y: (y.to_f64() + off[1]).to_f32(),
+        sigma_oct: SIGMA0 * pow2(ss / 3.0),
+        response: contrast.abs().to_f32(),
+        harris: false,
+        from_raw: false,
+    })
+}
+
+priv fn within(off: [f64; 3], lim: f64) -> bool {
+    for i in 0..3 { if !(off[i].is_finite() && off[i].abs() < lim) { return false } }
+    true
+}
+
+priv fn inv3(m: [f64; 9], det: f64) -> [f64; 9] {
+    let id = 1.0 / det
+    [
+        (m[4] * m[8] - m[5] * m[7]) * id,
+        (m[2] * m[7] - m[1] * m[8]) * id,
+        (m[1] * m[5] - m[2] * m[4]) * id,
+        (m[5] * m[6] - m[3] * m[8]) * id,
+        (m[0] * m[8] - m[2] * m[6]) * id,
+        (m[2] * m[3] - m[0] * m[5]) * id,
+        (m[3] * m[7] - m[4] * m[6]) * id,
+        (m[1] * m[6] - m[0] * m[7]) * id,
+        (m[0] * m[4] - m[1] * m[3]) * id,
+    ]
+}
+
+/// How much of the gradient energy around a point runs radially: small at a corner.
+priv fn tangent_corner_energy(g: Gray, qx: f64, qy: f64) -> f64 {
+    let inv2s2 = -0.5 / (1.6 * 1.6)
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for v in 0..7 {
+        let dyf = v.to_f64() - 3.0
+        for u in 0..7 {
+            if u == 3 && v == 3 { continue }
+            let dxf = u.to_f64() - 3.0
+            let (_, gx, gy) = g.sample_bicubic_with_grad(qx + dxf, qy + dyf)
+            let g2 = gx * gx + gy * gy
+            let d2 = dxf * dxf + dyf * dyf
+            let wgt = std.f64.exp(d2 * inv2s2)
+            let gd = gx * dxf + gy * dyf
+            num += wgt * gd * gd
+            den += wgt * g2 * d2
+        }
+    }
+    if den > 1e-18 { num / den } else { 1.0 }
+}
+
+/// Moves a corner onto the point its surrounding edges meet in; `false` leaves it where it was.
+pub fn forstner_polish(g: Gray, x0: f32, y0: f32) -> (f32, f32, bool) {
+    let w = g.w.to_f32()
+    let h = g.h.to_f32()
+    if x0 < 5.0 || y0 < 5.0 || x0 >= w - 5.0 || y0 >= h - 5.0 { return (x0, y0, false) }
+    let e0 = tangent_corner_energy(g, x0.to_f64(), y0.to_f64())
+    if e0 > 0.35 { return (x0, y0, false) }
+    let qx = x0.to_f64()
+    let qy = y0.to_f64()
+    let e_cur = e0
+    let inv2s2 = -0.5 / (1.6 * 1.6)
+    for _ in 0..8 {
+        let a00: f64 = 0.0
+        let a01: f64 = 0.0
+        let a11: f64 = 0.0
+        let b0: f64 = 0.0
+        let b1: f64 = 0.0
+        for v in 0..7 {
+            let dyf = v.to_f64() - 3.0
+            for u in 0..7 {
+                let dxf = u.to_f64() - 3.0
+                let (_, gx, gy) = g.sample_bicubic_with_grad(qx + dxf, qy + dyf)
+                let wgt = std.f64.exp((dxf * dxf + dyf * dyf) * inv2s2)
+                let gd = gx * dxf + gy * dyf
+                a00 += wgt * gx * gx
+                a01 += wgt * gx * gy
+                a11 += wgt * gy * gy
+                b0 += wgt * gx * gd
+                b1 += wgt * gy * gd
+            }
+        }
+        let det = a00 * a11 - a01 * a01
+        let tr = a00 + a11
+        if det.is_nan() || det <= 1e-12 || tr * tr > 12.0 * det { break }
+        let step_x = (a11 * b0 - a01 * b1) / det
+        let step_y = (-a01 * b0 + a00 * b1) / det
+        if !step_x.is_finite() || !step_y.is_finite() { break }
+        let sn = step_x.hypot(step_y)
+        if sn > 0.75 { break }
+        let nx = qx + step_x
+        let ny = qy + step_y
+        if (nx - x0.to_f64()).hypot(ny - y0.to_f64()) > 1.25 { break }
+        let e_new = tangent_corner_energy(g, nx, ny)
+        if !(e_new < e_cur) { break }
+        qx = nx
+        qy = ny
+        e_cur = e_new
+        if sn < 1e-3 { break }
+    }
+    if e_cur < 0.28 { (qx.to_f32(), qy.to_f32(), true) } else { (x0, y0, false) }
+}
+
+/// Corners of the two finest octaves: Harris maxima over scale, polished on the raw layer.
+pub fn harris_laplace(oct: Octave, o: u64, mut out: Vec<Cand>) {
+    if o > 1 { return }
+    let w = oct.gauss[0].w
+    let h = oct.gauss[0].h
+    let border: u64 = 6
+    if w <= 2 * border || h <= 2 * border { return }
+    for s in 1..3 {
+        let sigma = SIGMA0 * pow2(s.to_f32() / 3.0)
+        let resp = harris_response(oct.gauss[s], sigma)
+        let maxr: f32 = 0.0
+        for i in 0..resp.len() { maxr = std.f32.max(maxr, resp[i]) }
+        if !(maxr > 0.0) { continue }
+        let thr = std.f32.max(0.005 * maxr, 2e-8)
+        for y in border..h - border {
+            for x in border..w - border {
+                let i = y * w + x
+                let r = resp[i]
+                if r < thr { continue }
+                if !strict_maximum(resp, i, w) { continue }
+                let lap = oct.dog[s].v[i].abs()
+                if lap < 0.5 * CONTRAST || lap < oct.dog[s - 1].v[i].abs() || lap < oct.dog[s + 1].v[i].abs() {
+                    continue
+                }
+                let east = resp[i + 1]
+                let west = resp[i - 1]
+                let south = resp[i + w]
+                let north = resp[i - w]
+                let gx = 0.5 * (east - west)
+                let gy = 0.5 * (south - north)
+                let hxx = east + west - 2.0 * r
+                let hyy = south + north - 2.0 * r
+                let hxy = 0.25 * (resp[i + w + 1] - resp[i + w - 1] - resp[i - w + 1] + resp[i - w - 1])
+                let det = hxx * hyy - hxy * hxy
+                let ox: f32 = 0.0
+                let oy: f32 = 0.0
+                if det.abs() > 1e-20 {
+                    ox = -(hyy * gx - hxy * gy) / det
+                    oy = -(hxx * gy - hxy * gx) / det
+                    if ox.abs() > 0.75 || oy.abs() > 0.75 {
+                        ox = 0.0
+                        oy = 0.0
+                    }
+                }
+                let (px, py, ok) = forstner_polish(oct.gauss[0], x.to_f32() + ox, y.to_f32() + oy)
+                if !ok { continue }
+                out.push(Cand {
+                    o, s, x: px, y: py, sigma_oct: sigma, response: r / maxr, harris: true, from_raw: true,
+                })
+            }
+        }
+    }
+}
+
+/// The scale-normalized Harris measure of every pixel.
+priv fn harris_response(g: Gray, sigma: f32) -> Vec<f32> {
+    let w = g.w
+    let h = g.h
+    let ixx = Gray.new(w, h)
+    let iyy = Gray.new(w, h)
+    let ixy = Gray.new(w, h)
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let gx = 0.5 * (g.v[i + 1] - g.v[i - 1])
+            let gy = 0.5 * (g.v[i + w] - g.v[i - w])
+            ixx.v[i] = gx * gx
+            iyy.v[i] = gy * gy
+            ixy.v[i] = gx * gy
+        }
+    }
+    let si = 1.4 * sigma
+    let a = blur(ixx, si)
+    let b = blur(iyy, si)
+    let c = blur(ixy, si)
+    let sigma2 = sigma * sigma
+    let sigma4 = sigma2 * sigma2
+    let resp: Vec<f32> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        let det = a.v[i] * b.v[i] - c.v[i] * c.v[i]
+        let tr = a.v[i] + b.v[i]
+        resp.push((det - 0.04 * tr * tr) * sigma4)
+    }
+    resp
+}
+
+@inline
+priv fn strict_maximum(resp: [f32], i: u64, w: u64) -> bool {
+    let r = resp[i]
+    for dy in 0..3 {
+        let row = i + dy * w - w
+        for dx in 0..3 {
+            let j = row + dx - 1
+            if j != i && resp[j] >= r { return false }
+        }
+    }
+    true
+}

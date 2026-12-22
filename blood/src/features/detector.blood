@@ -1,0 +1,348 @@
+/// Mask-aware candidate selection and localization on raw image samples.
+namespace sight.features
+
+const MASKED_CONTRAST: f32 = 0.0035
+
+priv fn near_foreground(
+    mask: sight.auto_types.MaskImage, w: u64, h: u64, x: f32, y: f32, r: i64,
+) -> bool {
+    let sx = mask.width.to_f32() / std.num.max(w, 1).to_f32()
+    let sy = mask.height.to_f32() / std.num.max(h, 1).to_f32()
+    let mx = (x * sx).round().to_i64()
+    let my = (y * sy).round().to_i64()
+    let steps: [i64; 3] = [-r, 0, r]
+    for a in 0..3 {
+        for b in 0..3 { if mask.is_foreground(mx + steps[b], my + steps[a]) { return true } }
+    }
+    false
+}
+
+/// An equalized candidate, localized again on the unequalized pyramid where that agrees.
+priv fn polish_cand_on_raw(raw_oct: Octave, c: Cand, eq_oct: Octave) -> (f32, f32, f32) {
+    if !c.harris {
+        let w = raw_oct.dog[c.s].w.to_i64()
+        let h = raw_oct.dog[c.s].h.to_i64()
+        let cx = c.x.round().to_i64()
+        let cy = c.y.round().to_i64()
+        if cx < 6 || cy < 6 || cx >= w - 6 || cy >= h - 6 { return (c.x, c.y, c.sigma_oct) }
+        let pos = eq_oct.dog[c.s].v[(cy * w + cx).to_u64()] >= 0.0
+        let best_x = cx
+        let best_y = cy
+        let best_v: f32 = if pos { std.f32.NEG_INFINITY } else { std.f32.INFINITY }
+        for a in 0..3 {
+            let dy = a.to_i64() - 1
+            for b in 0..3 {
+                let dx = b.to_i64() - 1
+                let v = raw_oct.dog[c.s].v[((cy + dy) * w + (cx + dx)).to_u64()]
+                if (pos && v > best_v) || (!pos && v < best_v) {
+                    best_v = v
+                    best_x = cx + dx
+                    best_y = cy + dy
+                }
+            }
+        }
+        if (pos && best_v > 0.0008) || (!pos && best_v < -0.0008) {
+            if refine_dog(raw_oct, c.o, best_x.to_u64(), best_y.to_u64(), c.s, 0.0012) is .Some(rc) {
+                if (rc.x - c.x).hypot(rc.y - c.y) <= 1.25 { return (rc.x, rc.y, rc.sigma_oct) }
+            }
+        }
+        return (c.x, c.y, c.sigma_oct)
+    }
+    let layer: u64 = if c.o <= 1 { 0 } else { c.s }
+    let (fx, fy, ok) = forstner_polish(raw_oct.gauss[layer], c.x, c.y)
+    if ok && (fx - c.x).hypot(fy - c.y) <= 1.25 { return (fx, fy, c.sigma_oct) }
+    (c.x, c.y, c.sigma_oct)
+}
+
+/// Position and scale in the coordinates of the input image.
+@inline
+priv fn to_img(c: Cand, coord_scale: f32) -> (f32, f32, f32) {
+    let k = (1u64 << c.o).to_f32() * coord_scale
+    (c.x * k, c.y * k, c.sigma_oct * k)
+}
+
+/// The grid cell of a point, as one key.
+@inline
+priv fn cell_key(gx: i64, gy: i64) -> i64 { gx * 4294967296 + gy }
+
+/// Whether a point of the grid lies within `radius` of `(x, y)` at a scale within `limit` of `s`.
+priv fn has_neighbor(
+    grid: Map<i64, Vec<[f32; 3]>>, x: f32, y: f32, s: f32, side: f32, radius: f32, limit: f32,
+) -> bool {
+    let gx = (x / side).to_i64()
+    let gy = (y / side).to_i64()
+    for a in 0..3 {
+        for b in 0..3 {
+            if grid.get_view(cell_key(gx + b.to_i64() - 1, gy + a.to_i64() - 1)) is .Some(v) {
+                for i in 0..v.len() {
+                    let p = v[i]
+                    let ratio = std.f32.max(p[2] / s, s / p[2])
+                    if (p[0] - x).hypot(p[1] - y) < radius && ratio < limit { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Extrema of the unequalized pyramid and the corners, then what only equalization shows.
+priv fn candidates(
+    octaves: Vec<Octave>, raw_octaves: Vec<Octave>, coord_scale: f32, masked: bool,
+) -> Vec<Cand> needs { sight.Par } {
+    let raw_thr: f32 = if masked { MASKED_CONTRAST } else { CONTRAST }
+    let eq_thr: f32 = if masked { 0.0065 } else { CONTRAST }
+    let raw_parts: Vec<Vec<Cand>> = sight.scheduler.map_dynamic(raw_octaves.len(), 1, |o| {
+        let found: Vec<Cand> = []
+        dog_extrema(raw_octaves[o], o, raw_thr, mut found)
+        for i in 0..found.len() {
+            let c = found[i]
+            found[i] = Cand {
+                o: c.o, s: c.s, x: c.x, y: c.y, sigma_oct: c.sigma_oct, response: c.response,
+                harris: c.harris, from_raw: true,
+            }
+        }
+        harris_laplace(raw_octaves[o], o, mut found)
+        found
+    })
+    let eq_parts: Vec<Vec<Cand>> = sight.scheduler.map_dynamic(octaves.len(), 1, |o| {
+        let found: Vec<Cand> = []
+        dog_extrema(octaves[o], o, eq_thr, mut found)
+        found
+    })
+    let cands = sight.scheduler.concat(move raw_parts)
+    let raw_grid: Map<i64, Vec<[f32; 3]>> = Map.new()
+    for i in 0..cands.len() {
+        let (x, y, s) = to_img(cands[i], coord_scale)
+        raw_grid.push_entry(cell_key((x / 3.0).to_i64(), (y / 3.0).to_i64()), [x, y, s])
+    }
+    for part in eq_parts {
+        for found in part {
+            let c = found
+            let (x, y, s) = to_img(c, coord_scale)
+            if has_neighbor(raw_grid, x, y, s, 3.0, 2.5, 1.8) { continue }
+            let (px, py, ps) = polish_cand_on_raw(raw_octaves[c.o], c, octaves[c.o])
+            cands.push(Cand {
+                o: c.o, s: c.s, x: px, y: py, sigma_oct: ps, response: c.response,
+                harris: c.harris, from_raw: c.from_raw,
+            })
+        }
+    }
+    cands
+}
+
+priv fn foreground_only(
+    cands: Vec<Cand>, m: sight.auto_types.MaskImage, w: u64, h: u64, coord_scale: f32,
+) -> Vec<Cand> {
+    let kept: Vec<Cand> = []
+    for c in cands {
+        let (x, y, s) = to_img(c, coord_scale)
+        let keep = if !c.harris && c.response < CONTRAST {
+            m.is_foreground(
+                (x * m.width.to_f32() / w.to_f32()).round().to_i64(),
+                (y * m.height.to_f32() / h.to_f32()).round().to_i64(),
+            )
+        } else {
+            near_foreground(m, w, h, x, y, std.f32.max(s, 2.0).to_i64())
+        }
+        if keep { kept.push(c) }
+    }
+    kept
+}
+
+/// How many of the ascending `sorted` lie below `v`, as a share.
+priv fn percentile(sorted: [f32], v: f32) -> f32 {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < v { lo = mid + 1 } else { hi = mid }
+    }
+    lo.to_f32() / std.num.max(sorted.len(), 1).to_f32()
+}
+
+priv fn sorted_responses(cands: Vec<Cand>, harris: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for c in cands { if c.harris == harris { out.push(c.response) } }
+    out.sort_by(|a, b| sight.linalg.partial_order(a.to_f64(), b.to_f64()))
+    out
+}
+
+/// A candidate with its place in the selection: its cell's round, its score and its index.
+@derive(Copy)
+struct Ranked { round: u64, score: u64, k: u64 }
+
+/// Picks up to `cap` candidates that are strong and spread over the image: every cell of a
+/// 16-wide grid gives its best before any gives its second. Returns them in that order, with the
+/// score of every candidate.
+priv fn select(cands: Vec<Cand>, w: u64, h: u64, coord_scale: f32, cap: u64) -> (Vec<u64>, Vec<f32>) {
+    let dog_r = sorted_responses(cands, false)
+    let har_r = sorted_responses(cands, true)
+    let cell = std.f32.max(std.num.max(w, h).to_f32() / 16.0, 8.0)
+    let gw = (w.to_f32() / cell).ceil().to_u64() + 1
+    let dog_grid: Map<i64, Vec<[f32; 3]>> = Map.new()
+    for c in cands {
+        if c.harris { continue }
+        let (x, y, s) = to_img(c, coord_scale)
+        dog_grid.push_entry(cell_key((x / 4.0).to_i64(), (y / 4.0).to_i64()), [x, y, s])
+    }
+    let scored: Vec<(f32, u64)> = []
+    let score_of: Vec<f32> = Vec.filled(cands.len(), 0.0f32)
+    for k in 0..cands.len() {
+        let c = cands[k]
+        let (x, y, s) = to_img(c, coord_scale)
+        if c.harris && has_neighbor(dog_grid, x, y, s, 4.0, 2.0, 1.6) { continue }
+        let p = if c.harris { percentile(har_r, c.response) } else { percentile(dog_r, c.response) }
+        let scale_pref = 1.0 / (1.0 + 0.14 * std.f32.max(s - 1.2, 0.0))
+        let raw_pref: f32 = if c.from_raw { 1.0 } else { 0.70 }
+        let score = p * scale_pref * raw_pref
+        score_of[k] = score
+        scored.push((score, k))
+    }
+    scored.sort_by(|a, b| {
+        match sight.linalg.partial_order(b.0.to_f64(), a.0.to_f64()) {
+            .Equal => a.1.cmp(b.1),
+            other => other,
+        }
+    })
+    let filled: Map<u64, u64> = Map.new()
+    let ranked: Vec<Ranked> = Vec.with_capacity(scored.len())
+    for i in 0..scored.len() {
+        let (p, k) = scored[i]
+        let (x, y, _) = to_img(cands[k], coord_scale)
+        let cidx = (y / cell).to_u64() * gw + (x / cell).to_u64()
+        let round = filled.lookup(cidx) ?? 0
+        filled.insert(cidx, round + 1)
+        ranked.push(Ranked { round, score: (p * 1e6).to_u64(), k })
+    }
+    ranked.sort_by(|a, b| {
+        if a.round != b.round { return a.round.cmp(b.round) }
+        if a.score != b.score { return b.score.cmp(a.score) }
+        a.k.cmp(b.k)
+    })
+    let want = std.num.min(std.num.max(cap * 9 / 10, 1), ranked.len())
+    let chosen: Vec<u64> = Vec.with_capacity(want)
+    for i in 0..want { chosen.push(ranked[i].k) }
+    (chosen, score_of)
+}
+
+/// Gradient planes for the layers that many chosen windows share, within eight megabytes.
+priv fn gradient_fields(octaves: Vec<Octave>, cands: Vec<Cand>, chosen: Vec<u64>) -> Vec<Vec<Gradients>> {
+    let counts: Vec<Vec<u64>> = Vec.with_capacity(octaves.len())
+    for i in 0..octaves.len() { counts.push(Vec.filled(octaves[i].gauss.len(), 0u64)) }
+    for i in 0..chosen.len() {
+        let c = cands[chosen[i]]
+        counts[c.o][c.s] += 1
+    }
+    let budget: u64 = 8 * 1024 * 1024 / 8
+    let fields: Vec<Vec<Gradients>> = Vec.with_capacity(octaves.len())
+    for o in 0..octaves.len() {
+        let layers: Vec<Gradients> = []
+        for s in 0..octaves[o].gauss.len() {
+            let pixels = octaves[o].gauss[s].v.len()
+            let cache = counts[o][s] * 800 > pixels && pixels <= budget
+            if cache { budget -= pixels }
+            layers.push(Gradients.new(octaves[o].gauss[s], cache))
+        }
+        fields.push(move layers)
+    }
+    fields
+}
+
+priv fn inside(x: f32, y: f32, w: u64, h: u64) -> bool {
+    x >= 0.0 && y >= 0.0 && x <= (w - 1).to_f32() && y <= (h - 1).to_f32()
+}
+
+priv fn detect_inner(
+    gray: Gray, mask: Option<sight.auto_types.MaskImage>, cap: u64,
+) -> Vec<sight.auto_types.Keypoint> needs { sight.Par } {
+    let tiles: u64 = if mask.is_some() { 6 } else { 8 }
+    let eq = if mask is .Some(m) {
+        masked_clahe(gray, tiles, 2.5, .Some(m.clone()))
+    } else {
+        clahe(gray, tiles, 2.5)
+    }
+    // Small images are doubled first.
+    let up = std.num.max(gray.w, gray.h) <= 1000
+    let init_sigma: f32 = if up { 1.0 } else { 0.5 }
+    let coord_scale: f32 = if up { 0.5 } else { 1.0 }
+    let blur_s = std.f32.max(SIGMA0 * SIGMA0 - init_sigma * init_sigma, 0.01).sqrt()
+    let base = if up { blur(upsample_bicubic(eq), blur_s) } else { blur(eq, blur_s) }
+    let raw_base = if up { blur(upsample_bicubic(gray), blur_s) } else { blur(gray, blur_s) }
+    let octaves = build_pyramid(base, 24)
+    let raw_octaves = build_pyramid(raw_base, 24)
+    let cands = candidates(octaves, raw_octaves, coord_scale, mask.is_some())
+    if mask is .Some(m) { cands = foreground_only(cands, m, gray.w, gray.h, coord_scale) }
+    let (chosen, score_of) = select(cands, gray.w, gray.h, coord_scale, cap)
+    let fields = gradient_fields(octaves, cands, chosen)
+    let parts: Vec<Vec<sight.auto_types.Keypoint>> = sight.scheduler.map_dynamic(chosen.len(), 16, |i| {
+        let k = chosen[i]
+        let c = cands[k]
+        let angles = orientations(octaves[c.o].gauss[c.s], fields[c.o][c.s], c.x, c.y, c.sigma_oct)
+        let (x, y, s) = to_img(c, coord_scale)
+        let out: Vec<sight.auto_types.Keypoint> = []
+        for a in angles {
+            let descriptor = describe(octaves[c.o].gauss[c.s], fields[c.o][c.s], c.x, c.y, c.sigma_oct, a)
+            out.push(sight.auto_types.Keypoint {
+                x, y, scale: s, angle: a, response: score_of[k], descriptor,
+            })
+        }
+        out
+    })
+    let kps: Vec<sight.auto_types.Keypoint> = []
+    for part in parts {
+        for kp in part {
+            if kps.len() >= cap { return kps }
+            if inside(kp.x, kp.y, gray.w, gray.h) && described(kp.descriptor) { kps.push(kp.clone()) }
+        }
+    }
+    kps
+}
+
+priv fn described(d: [f32; 128]) -> bool {
+    for i in 0..128 { if d[i] > 0.0 { return true } }
+    false
+}
+
+/// Up to `cap` keypoints with their descriptors; with a mask, of its foreground only.
+pub fn detect(
+    gray: Gray, mask: Option<sight.auto_types.MaskImage>, cap: u64,
+) -> Vec<sight.auto_types.Keypoint> needs { sight.Par } {
+    if mask is .Some(m) {
+        let .Some(bounds) = mask_roi_bounds(m, gray.w, gray.h, 32) else {
+            let none: Vec<sight.auto_types.Keypoint> = []
+            return none
+        }
+        let (x0, y0, x1, y1) = bounds
+        let rw = x1 - x0
+        let rh = y1 - y0
+        // Work inside the box when it saves a quarter of the pixels.
+        if rw * rh * 4 < gray.w * gray.h * 3 {
+            let sub_v: Vec<f32> = Vec.with_capacity(rw * rh)
+            for y in y0..y1 {
+                for x in x0..x1 { sub_v.push(gray.v[y * gray.w + x]) }
+            }
+            let sub_gray = Gray { w: rw, h: rh, v: sub_v }
+            let sub_fg: Vec<u8> = Vec.filled(rw * rh, 0u8)
+            for ly in 0..rh {
+                let my = ((y0 + ly) * m.height.to_u64() / std.num.max(gray.h, 1)).to_i64()
+                for lx in 0..rw {
+                    let mx = ((x0 + lx) * m.width.to_u64() / std.num.max(gray.w, 1)).to_i64()
+                    if m.is_foreground(mx, my) { sub_fg[ly * rw + lx] = 1 }
+                }
+            }
+            let sub_mask = sight.auto_types.MaskImage { width: rw.to_u32(), height: rh.to_u32(), foreground: sub_fg }
+            let found = detect_inner(sub_gray, .Some(move sub_mask), cap)
+            let ox = x0.to_f32()
+            let oy = y0.to_f32()
+            let kps: Vec<sight.auto_types.Keypoint> = []
+            for kp in found {
+                let moved = kp.clone()
+                moved.x += ox
+                moved.y += oy
+                if inside(moved.x, moved.y, gray.w, gray.h) { kps.push(move moved) }
+            }
+            return kps
+        }
+    }
+    detect_inner(gray, mask, cap)
+}
