@@ -30,7 +30,7 @@ priv fn carve_view(
 ) -> Option<CarveView> {
     if !pose.registered { return .None }
     let .Some(mask) = packet.masks[outline.frame] else { return .None }
-    let field = MaskField.new(mask, outline, cautious, 0.8)
+    let field = MaskField.build(mask, outline, cautious, 0.8)
     let tolerance: f64 = if cautious { 1.0 } else { 0.25 }
     .Some(CarveView { pose: pose.clone(), outline: outline.clone(), mask: mask.clone(), field, tolerance })
 }

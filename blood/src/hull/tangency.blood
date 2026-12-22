@@ -225,7 +225,8 @@ priv fn nudge(
     let translation = 0.50 * length * angular
     let weight: f64 = if constrained { 0.38 } else { 0.13 }
     let context = Nudge { view: i, initial: initial.clone(), length, weight }
-    let best = tangency_score(context, current, previous, frontiers, pairs)
+    let best = current.clone()
+    let best_loss = tangency_score(context, current, previous, frontiers, pairs)
     let signs: [f64; 2] = [-1.0, 1.0]
     for axis in 0..6 {
         for sign in signs {
@@ -233,11 +234,11 @@ priv fn nudge(
             delta[axis] = sign * (if axis < 3 { angular } else { translation })
             let candidate = adjust_pose(current, delta)
             let loss = tangency_score(context, candidate, previous, frontiers, pairs)
-            if loss < best {
-                best = loss
-                current = candidate
+            if loss < best_loss {
+                best_loss = loss
+                best = candidate
             }
         }
     }
-    current
+    best
 }

@@ -109,9 +109,9 @@ priv fn boundary_points(views: [CarveView], center: [f64; 3], radius: f64) -> (V
         let found: Vec<[f64; 3]> = []
         for i in span.lo..span.hi {
             let point: [f64; 3] = [
-                origin[0] + ((i % resolution).to_f64() + 0.5) * step,
-                origin[1] + ((i / resolution % resolution).to_f64() + 0.5) * step,
-                origin[2] + ((i / resolution / resolution).to_f64() + 0.5) * step,
+                origin[0] + (i % resolution).to_f64() * step,
+                origin[1] + (i / resolution % resolution).to_f64() * step,
+                origin[2] + (i / resolution / resolution).to_f64() * step,
             ]
             if on_boundary(views, point, step, limit) { found.push(point) }
         }
@@ -241,7 +241,9 @@ priv fn rim_pose(view: CarveView, samples: [SurfaceCell]) -> Option<sight.auto_t
     for p in points { middle = sight.geom.add(middle, p, share) }
     let depth = std.f64.max(view.pose.to_camera(middle)[2], 1e-9)
     let base = view.pose
-    let reach = 0.5 * std.num.max(view.mask.width, view.mask.height).to_f64()
+    let extent_x = (view.outline.max[0] - view.outline.min[0] + 1).to_f64()
+    let extent_y = (view.outline.max[1] - view.outline.min[1] + 1).to_f64()
+    let reach = 0.5 * std.f64.max(extent_x, extent_y)
     let units: [f64; 6] = [
         1.0 / base.focal, 1.0 / base.focal, 1.0 / base.focal,
         depth / base.focal, depth / base.focal, depth / reach,

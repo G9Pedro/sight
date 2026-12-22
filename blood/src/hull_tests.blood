@@ -1,0 +1,295 @@
+namespace sight.hull
+
+// Replays `oracle/hull.rs`: a box with an ellipsoid on one face, seen by twenty cameras.
+
+priv const PI: f64 = std.f64.PI
+
+priv fn make_pose(frame: u64, center: [f64; 3], f: f64) -> sight.auto_types.CameraPose {
+    let target: [f64; 3] = [0.0; 3]
+    let look = sight.geom.unit(sight.geom.sub(target, center))
+    let up_ref: [f64; 3] = [0.0, 0.0, 1.0]
+    let right = sight.geom.unit(sight.geom.cross(look, up_ref))
+    let down = sight.geom.cross(look, right)
+    let r: [f64; 9] = [
+        right[0], right[1], right[2], down[0], down[1], down[2], look[0], look[1], look[2],
+    ]
+    let t = sight.geom.mv3(r, center)
+    sight.auto_types.CameraPose {
+        frame_idx: frame, id: "$frame", r_w2c: r, t_w2c: [-t[0], -t[1], -t[2]],
+        focal: f, cx: 160.0, cy: 120.0, registered: true,
+    }
+}
+
+priv fn texture_at(p: [f64; 3]) -> u8 {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let val: f64 = 0.5
+    let freqs: [(f64, f64, f64, f64); 5] = [
+        (17.0, 23.0, 19.0, 0.22),
+        (31.0, -29.0, 37.0, 0.18),
+        (-47.0, 41.0, 53.0, 0.15),
+        (67.0, 71.0, -61.0, 0.12),
+        (97.0, -89.0, 83.0, 0.08),
+    ]
+    for freq in freqs {
+        let (fx, fy, fz, amp) = freq
+        val += amp * (fx * x + fy * y + fz * z).sin() * (fy * x - fz * y + fx * z).cos()
+    }
+    let gx = (x * 24.0).floor().to_i64().to_i32().wrapping_mul(73856093)
+    let gy = (y * 24.0).floor().to_i64().to_i32().wrapping_mul(19349663)
+    let gz = (z * 24.0).floor().to_i64().to_i32().wrapping_mul(83492791)
+    let h = ((gx ^ gy ^ gz) & 255).to_f64() / 255.0 - 0.5
+    val += 0.28 * h
+    (std.num.clamp(val, 0.05, 0.95) * 255.0).round().to_u64().to_u8()
+}
+
+priv fn object_hit(o: [f64; 3], d: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let half: [f64; 3] = [0.26, 0.12, 0.10]
+    let radii: [f64; 3] = [0.10, 0.09, 0.13]
+    let a = box_hit(o, d, half)
+    let shifted: [f64; 3] = [o[0] - 0.12, o[1] - 0.05, o[2] - 0.12]
+    let b = if ellipsoid_hit(shifted, d, radii) is .Some(hit) {
+        let p = hit.0
+        let moved: [f64; 3] = [p[0] + 0.12, p[1] + 0.05, p[2] + 0.12]
+        Option<([f64; 3], [f64; 3])>.Some((moved, hit.1))
+    } else {
+        Option<([f64; 3], [f64; 3])>.None
+    }
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return .Some(x) }
+    let near_x = sight.geom.norm(sight.geom.sub(x.0, o))
+    let near_y = sight.geom.norm(sight.geom.sub(y.0, o))
+    if near_x <= near_y { .Some(x) } else { .Some(y) }
+}
+
+priv fn normal_of(p: [f64; 3], radii: [f64; 3]) -> [f64; 3] {
+    sight.geom.unit([
+        p[0] / (radii[0] * radii[0]), p[1] / (radii[1] * radii[1]), p[2] / (radii[2] * radii[2]),
+    ])
+}
+
+priv fn ellipsoid_hit(origin: [f64; 3], dir: [f64; 3], radii: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let o: [f64; 3] = [origin[0] / radii[0], origin[1] / radii[1], origin[2] / radii[2]]
+    let d: [f64; 3] = [dir[0] / radii[0], dir[1] / radii[1], dir[2] / radii[2]]
+    let a = sight.geom.dot(d, d)
+    let b = sight.geom.dot(o, d)
+    let c = sight.geom.dot(o, o) - 1.0
+    let disc = b * b - a * c
+    if disc < 0.0 { return .None }
+    let t = (-b - disc.sqrt()) / a
+    if t <= 1e-6 { return .None }
+    let p: [f64; 3] = [origin[0] + t * dir[0], origin[1] + t * dir[1], origin[2] + t * dir[2]]
+    .Some((p, normal_of(p, radii)))
+}
+
+priv fn box_hit(origin: [f64; 3], dir: [f64; 3], half: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let tmin: f64 = 1e-6
+    let tmax: f64 = std.f64.INFINITY
+    let axis: u64 = 0
+    let sign: f64 = 1.0
+    for k in 0..3u64 {
+        if dir[k].abs() < 1e-12 {
+            if origin[k].abs() > half[k] { return .None }
+            continue
+        }
+        let inv = 1.0 / dir[k]
+        let t1 = (-half[k] - origin[k]) * inv
+        let t2 = (half[k] - origin[k]) * inv
+        let s: f64 = -1.0
+        if t1 > t2 {
+            let swap = t1
+            t1 = t2
+            t2 = swap
+            s = 1.0
+        }
+        if t1 > tmin {
+            tmin = t1
+            axis = k
+            sign = s
+        }
+        tmax = std.f64.min(tmax, t2)
+        if tmin > tmax { return .None }
+    }
+    let p: [f64; 3] = [origin[0] + tmin * dir[0], origin[1] + tmin * dir[1], origin[2] + tmin * dir[2]]
+    let n: [f64; 3] = [0.0; 3]
+    n[axis] = sign
+    .Some((p, n))
+}
+
+/// Renders every ground-truth view to a PNG under `dir` with its mask.
+priv fn render_scene(
+    dir: str, gt: [sight.auto_types.CameraPose],
+) -> sight.auto_types.IngestedPacket needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+    let w: u64 = 320
+    let h: u64 = 240
+    for i in 0..gt.len() {
+        let cam = gt[i]
+        let center = cam.center()
+        let to_world = sight.geom.tr3(cam.r_w2c)
+        let data: Vec<u8> = Vec.filled(w * h * 3, 240u8)
+        let fg: Vec<u8> = Vec.filled(w * h, 0u8)
+        for y in 0..h {
+            for x in 0..w {
+                let d_cam: [f64; 3] = [(x.to_f64() - cam.cx) / cam.focal, (y.to_f64() - cam.cy) / cam.focal, 1.0]
+                let ray = sight.geom.unit(sight.geom.mv3(to_world, d_cam))
+                if object_hit(center, ray) is .Some(hit) {
+                    let idx = y * w + x
+                    fg[idx] = 1
+                    let light: [f64; 3] = [0.3, 0.2, 0.9]
+                    let shade = std.f64.min(
+                        0.55 + 0.45 * std.f64.max(sight.geom.dot(hit.1, sight.geom.unit(light)), 0.0), 1.0,
+                    )
+                    let tex = std.num.clamp(texture_at(hit.0).to_f64() * shade, 0.0, 255.0).to_u64().to_u8()
+                    data[idx * 3] = tex
+                    data[idx * 3 + 1] = tex
+                    data[idx * 3 + 2] = tex
+                }
+            }
+        }
+        let path = std.path.join(dir, "$i.png")
+        try { sight.image.save_png(sight.image.Img { w, h, px: data }, path)? } catch { _ => assert(false) }
+        frames.push(sight.auto_types.FrameEntry { id: cam.id.clone(), path, width: 320, height: 240 })
+        masks.push(.Some(sight.auto_types.MaskImage { width: 320, height: 240, foreground: fg }))
+    }
+    sight.auto_types.IngestedPacket {
+        feature_cache: sight.features.FeatureCache.new(), frames, masks, has_masks: true,
+        intrinsics: .Some(sight.auto_types.Intrinsics { width: 320, height: 240, focal: 440.0, cx: 160.0, cy: 120.0 }),
+    }
+}
+
+priv fn cameras() -> Vec<sight.auto_types.CameraPose> {
+    let gt: Vec<sight.auto_types.CameraPose> = []
+    let rings: [(f64, f64); 2] = [(18.0, 0.0), (42.0, 18.0)]
+    for ring in rings {
+        let el = ring.0 * (PI / 180.0)
+        for k in 0..10u64 {
+            let az = (k.to_f64() * (2.0 * PI) / 10.0) + ring.1 * (PI / 180.0)
+            let c: [f64; 3] = [2.0 * el.cos() * az.cos(), 2.0 * el.cos() * az.sin(), 2.0 * el.sin()]
+            gt.push(make_pose(gt.len(), c, 440.0))
+        }
+    }
+    gt
+}
+
+/// What the Rust release printed for one scene.
+priv struct Expected {
+    notes: Vec<str>,
+    iou: f64,
+    voxel: f64,
+    points: u64,
+    faces: u64,
+    sum: [f64; 3],
+    r: [f64; 9],
+    t: [f64; 3],
+}
+
+priv fn near(got: f64, want: f64, tolerance: f64) { assert((got - want).abs() <= tolerance) }
+
+/// Every `every`th camera is known; zero means none.
+priv fn solve(
+    dir: str, every: u64, mut model: sight.auto_types.SparseModel,
+) -> Option<sight.auto_types.VisualHull> needs { sight.Par, std.sys.Fs, sight.gpu.Gpu } {
+    let gt = cameras()
+    let packet = render_scene(dir, gt)
+    for p in gt { if every > 0 && p.frame_idx % every == 0 { model.poses.push(p.clone()) } }
+    solve_silhouette_poses_and_hull(packet, mut model, .None)
+}
+
+/// Exact where no transcendental feeds a decision: the known-camera scene.
+priv fn check_exact(
+    hull: sight.auto_types.VisualHull, model: sight.auto_types.SparseModel, want: Expected,
+) {
+    assert(model.notes.len() == want.notes.len())
+    for i in 0..want.notes.len() { assert(model.notes[i] == want.notes[i]) }
+    near(hull.silhouette_iou, want.iou, 1e-6)
+    near(hull.voxel_size_m, want.voxel, 1e-9)
+    assert(hull.cloud.points.len() == want.points)
+    assert(hull.cloud.faces.len() == want.faces)
+    let sum = absolute_sum(hull)
+    for k in 0..3 { near(sum[k], want.sum[k], 1e-2) }
+    assert(model.poses.len() == 20)
+    for k in 0..9 { near(model.poses[1].r_w2c[k], want.r[k], 1e-6) }
+    for k in 0..3 { near(model.poses[1].t_w2c[k], want.t[k], 1e-6) }
+}
+
+/// Camera recovery runs discrete searches over `sin`/`cos`, and Blood's differ from glibc's by an
+/// ulp. Adding one ulp to one starting rotation entry in the Rust release moves its own IoU by
+/// 7e-4, its point count by 90 and a rotation entry by 1e-4; the bounds here are that wide.
+priv fn check_recovered(
+    hull: sight.auto_types.VisualHull, model: sight.auto_types.SparseModel, want: Expected,
+) {
+    assert(model.notes.len() == want.notes.len())
+    assert(model.notes[0] == want.notes[0])
+    near(hull.silhouette_iou, want.iou, 2e-3)
+    near(hull.voxel_size_m, want.voxel, 1e-6)
+    near(hull.cloud.points.len().to_f64(), want.points.to_f64(), 300.0)
+    near(hull.cloud.faces.len().to_f64(), want.faces.to_f64(), 600.0)
+    let sum = absolute_sum(hull)
+    for k in 0..3 { near(sum[k], want.sum[k], want.sum[k] * 1e-2) }
+    assert(model.poses.len() == 20)
+    for k in 0..9 { near(model.poses[1].r_w2c[k], want.r[k], 1e-3) }
+    for k in 0..3 { near(model.poses[1].t_w2c[k], want.t[k], 3e-3) }
+}
+
+priv fn absolute_sum(hull: sight.auto_types.VisualHull) -> [f64; 3] {
+    let sum: [f64; 3] = [0.0; 3]
+    for p in hull.cloud.points {
+        for k in 0..3 { sum[k] += p.xyz[k].to_f64().abs() }
+    }
+    sum
+}
+
+test "a hull from known cameras matches Rust" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.SystemFs } {
+        let model = sight.auto_types.SparseModel {}
+        let .Some(hull) = solve("/tmp/sight_blood_hull_known", 1, mut model) else {
+            assert(false)
+            return
+        }
+        check_exact(hull, model, Expected {
+            notes: ["hull audit: 100.0% of sampled vertices project into the foreground of at least 80% of 20 views; hull center inside 20/20 view frustums; silhouette IoU 0.9809 raw, 0.9809 against hole-repaired masks"],
+            iou: 0.9808923487604337,
+            voxel: 0.00244348223200746,
+            points: 151010,
+            faces: 302260,
+            sum: [22577.333500893856, 12878.478540506587, 14435.150960054394],
+            r: [-0.5877852522924731, 0.8090169943749475, 0.0, 0.24999999999999997, 0.1816356320013402, -0.9510565162951536, -0.7694208842938134, -0.5590169943749475, -0.3090169943749474],
+            t: [-1.1102230246251565e-16, -0.0, 2.0],
+        })
+    }
+}
+
+test "a hull with few known cameras is rejected as in Rust" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.SystemFs } {
+        let model = sight.auto_types.SparseModel {}
+        assert(solve("/tmp/sight_blood_hull_partial", 4, mut model).is_none())
+        assert(model.notes.len() == 0)
+    }
+}
+
+test "a hull with no known cameras recovers them as Rust does" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.SystemFs } {
+        let model = sight.auto_types.SparseModel {}
+        let .Some(hull) = solve("/tmp/sight_blood_hull_blind", 0, mut model) else {
+            assert(false)
+            return
+        }
+        check_recovered(hull, model, Expected {
+            notes: [
+                "photo refine: sym=0.715, pairs=38, az_edges=0/0, wide_rescue=5, ba_tracks=775/830(ok), guided=+55, polished=806(0.058px), ba_med=0.177px, masked-feature reproj med 2.30->0.69 px (mean 2.82->1.49 px over 628->1070 inliers)",
+                "hull audit: 100.0% of sampled vertices project into the foreground of at least 80% of 20 views; hull center inside 20/20 view frustums; silhouette IoU 0.8155 raw, 0.8155 against hole-repaired masks",
+            ],
+            iou: 0.815544218729128,
+            voxel: 0.00135133411089732,
+            points: 145236,
+            faces: 290620,
+            sum: [15507.542781705262, 70394.82037821412, 174176.54435777664],
+            r: [0.8536147424291841, -0.39357979529890863, -0.34122839307424196, -0.2333128427950373, -0.8745657427075834, 0.4250880838946573, -0.4657327440651545, -0.283248488812919, -0.8383694321065985],
+            t: [-0.700123113499082, 0.11114553021888463, 0.009192836766355905],
+        })
+    }
+}

@@ -136,7 +136,7 @@ pub struct MaskField {
 
 pub fn MaskField.from_mask(mask: sight.auto_types.MaskImage) -> Option<MaskField> {
     let .Some(outline) = outline_of(0, mask) else { return .None }
-    .Some(MaskField.new(mask, outline, true, 0.0))
+    .Some(MaskField.build(mask, outline, true, 0.0))
 }
 
 priv fn fill_pinholes(mut bits: Vec<bool>, w: u64, h: u64) {
@@ -229,7 +229,7 @@ priv fn thicken(mut distance: Vec<i32>, w: u64, h: u64, margin: f64) {
     }
 }
 
-priv fn MaskField.new(mask: sight.auto_types.MaskImage, outline: Outline, repair: bool, thin_margin: f64) -> MaskField {
+fn MaskField.build(mask: sight.auto_types.MaskImage, outline: Outline, repair: bool, thin_margin: f64) -> MaskField {
     let padding: u64 = 9
     let first: [i64; 2] = [outline.min[0].to_i64() - 9, outline.min[1].to_i64() - 9]
     let w = outline.max[0] - outline.min[0] + 1 + 2 * padding
