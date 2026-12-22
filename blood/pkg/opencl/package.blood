@@ -4,10 +4,11 @@ Package {
     name: "opencl"
     ffi: Ffi {
         symbols: [
+            "sight_cl_*",
             "dlopen", "dlsym", "dlclose", "strdup", "free",
             "LoadLibraryExA", "GetProcAddress", "FreeLibrary", "_strdup",
-            "@indirect",
         ]
+        common: Link { c_sources: ["c/calls.c"] }
         linux: Link { libs: ["dl"] }
     }
 }

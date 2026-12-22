@@ -80,13 +80,11 @@ priv fn check_matching(gpu: GpuContext) needs { std.test.Asserts, Os, std.sys.Cl
 }
 
 test "device matching and batched matching give the Rust release's tables" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                if open_any() is .Some(gpu) {
-                    try { check_matching(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
-                    gpu.close()
-                }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            if open_any() is .Some(gpu) {
+                try { check_matching(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                gpu.close()
             }
         }
     }
@@ -162,13 +160,11 @@ priv fn check_patchmatch(gpu: GpuContext) needs { std.test.Asserts, Os } fails {
 }
 
 test "a PatchMatch level gives the Rust release's planes and costs" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                if open_any() is .Some(gpu) {
-                    try { check_patchmatch(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
-                    gpu.close()
-                }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            if open_any() is .Some(gpu) {
+                try { check_patchmatch(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                gpu.close()
             }
         }
     }
@@ -217,13 +213,11 @@ priv fn check_splat(gpu: GpuContext) needs { std.test.Asserts, Os } fails { sigh
 }
 
 test "splatting and its optimizer steps give the Rust release's pixels and Gaussians" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                if open_any() is .Some(gpu) {
-                    try { check_splat(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
-                    gpu.close()
-                }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            if open_any() is .Some(gpu) {
+                try { check_splat(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                gpu.close()
             }
         }
     }
@@ -248,13 +242,11 @@ priv fn check_runtime(gpu: GpuContext) needs { std.test.Asserts, Os, std.sys.Clo
 }
 
 test "the device round trips a byte, refuses a ragged table and batches as it matches one pair" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                if open_any() is .Some(gpu) {
-                    try { check_runtime(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
-                    gpu.close()
-                }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            if open_any() is .Some(gpu) {
+                try { check_runtime(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                gpu.close()
             }
         }
     }
@@ -356,13 +348,11 @@ priv fn check_odd(gpu: GpuContext) needs { std.test.Asserts, Os } fails { sight.
 }
 
 test "odd image patchmatch and splat dispatches" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                if open_any() is .Some(gpu) {
-                    try { check_odd(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
-                    gpu.close()
-                }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            if open_any() is .Some(gpu) {
+                try { check_odd(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                gpu.close()
             }
         }
     }
@@ -383,30 +373,26 @@ test "rejects damaged match tables" {
 }
 
 test "a library without the OpenCL symbols is refused and closed" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                let library = opencl.open(c"libm.so.6")
-                std.test.assert_eq("libm opens", library != 0, true)
-                let message = try {
-                    let _ = bind(library)?
-                    "bound"
-                } catch { e => e.message() }
-                std.test.assert_eq("missing", message.starts_with("OpenCL symbol missing: clGetPlatformIDs"), true)
-            }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            let library = opencl.open(c"libm.so.6")
+            std.test.assert_eq("libm opens", library != 0, true)
+            let message = try {
+                let _ = bind(library)?
+                "bound"
+            } catch { e => e.message() }
+            std.test.assert_eq("missing", message.starts_with("OpenCL symbol missing: clGetPlatformIDs"), true)
         }
     }
 }
 
 test "choosing the processor skips the device probe" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                provide { sight.gpu.Gpu.OpenCl(DEVICE_ALL, "CPU") } {
-                    std.test.assert_eq("preference", sight.gpu.Gpu.preference(), "cpu")
-                    std.test.assert_eq("no device", sight.gpu.Gpu.device_name().is_none(), true)
-                    std.test.assert_eq("disabled", sight.gpu.Gpu.probe_status().compact()?, "{\"available\":false,\"disabledBy\":\"SIGHT_DEVICE=cpu\"}")
-                }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            provide { sight.gpu.Gpu.OpenCl(DEVICE_ALL, "CPU") } {
+                std.test.assert_eq("preference", sight.gpu.Gpu.preference(), "cpu")
+                std.test.assert_eq("no device", sight.gpu.Gpu.device_name().is_none(), true)
+                std.test.assert_eq("disabled", sight.gpu.Gpu.probe_status().compact()?, "{\"available\":false,\"disabledBy\":\"SIGHT_DEVICE=cpu\"}")
             }
         }
     }

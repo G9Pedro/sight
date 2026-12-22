@@ -1,8 +1,10 @@
 /// The one device the program uses: opened when first wanted, closed with the `provide` block.
 ///
 /// Every operation answers `None` when there is no usable device, so callers fall back to the
-/// processor. A root provides it with the system bindings:
-/// `provide { opencl.Sys, sight.gpu.Gpu.OpenCl(sight.gpu.DEVICE_GPU, std.sys.Env.var("SIGHT_DEVICE") ?? "auto") } { .. }`.
+/// processor. A root provides it over the system bindings, from a `main` that needs
+/// `std.sys.Stdio`, `std.sys.Env` and `std.sys.Clock`:
+/// `provide { opencl.Sys } { provide { sight.gpu.Gpu.OpenCl(sight.gpu.DEVICE_GPU,
+/// std.sys.Env.var("SIGHT_DEVICE") ?? "auto") } { .. } }`.
 /// `Gpu.Cpu` is a program without a device.
 namespace sight.gpu
 

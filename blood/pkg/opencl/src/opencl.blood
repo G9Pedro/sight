@@ -2,7 +2,8 @@
 /// from the loaded library; handles are the `u64` values of the C pointers, zero for null.
 namespace opencl
 
-/// The system loader and the calls through resolved entry points.
+/// The system loader and the calls through resolved entry points. A call goes through a C function
+/// of `c/calls.c`: an `@indirect` operation would cost `std.Unsafe`, which no `main` can grant.
 pub shareable extern service Sys {
     @target(os: "linux", os: "macos") priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
     @target(os: "linux", os: "macos") priv fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
@@ -13,41 +14,41 @@ pub shareable extern service Sys {
     @target(os: "windows") priv fn free_library(module: u64) -> i32 = "FreeLibrary";
     @target(os: "windows") priv fn win_strdup(s: std.ffi.CStr) -> u64 = "_strdup";
     priv fn free(p: u64) = "free";
-    @indirect priv fn platform_count(fp: u64, n: u32, out: u64, mut count: u32) -> i32;
-    @indirect priv fn platforms(fp: u64, n: u32, @ptr mut out: [u64], mut count: u32) -> i32;
-    @indirect priv fn device_count(fp: u64, platform: u64, kind: u64, n: u32, out: u64, mut count: u32) -> i32;
-    @indirect priv fn devices(fp: u64, platform: u64, kind: u64, n: u32, @ptr mut out: [u64], mut count: u32) -> i32;
-    @indirect priv fn info_u32(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u32], mut actual: u64) -> i32;
-    @indirect priv fn info_u64(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u64], mut actual: u64) -> i32;
-    @indirect priv fn info_size(fp: u64, device: u64, param: u32, size: u64, out: u64, mut actual: u64) -> i32;
-    @indirect priv fn info_bytes(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u8], mut actual: u64) -> i32;
-    @indirect priv fn log_size(fp: u64, program: u64, device: u64, param: u32, size: u64, out: u64, mut actual: u64) -> i32;
-    @indirect priv fn log_bytes(fp: u64, program: u64, device: u64, param: u32, size: u64, @ptr mut out: [u8], mut actual: u64) -> i32;
-    @indirect priv fn create_context(fp: u64, properties: u64, n: u32, @ptr devices: [u64], notify: u64, user: u64, mut err: i32) -> u64;
-    @indirect priv fn release(fp: u64, handle: u64) -> i32;
-    @indirect priv fn create_queue(fp: u64, context: u64, device: u64, properties: u64, mut err: i32) -> u64;
-    @indirect priv fn create_program(fp: u64, context: u64, n: u32, @ptr strings: [u64], @ptr lengths: [u64], mut err: i32) -> u64;
-    @indirect priv fn build_program(fp: u64, program: u64, n: u32, @ptr devices: [u64], options: std.ffi.CStr, notify: u64, user: u64) -> i32;
-    @indirect priv fn create_kernel(fp: u64, program: u64, name: std.ffi.CStr, mut err: i32) -> u64;
-    @indirect priv fn create_buffer_empty(fp: u64, context: u64, flags: u64, size: u64, host: u64, mut err: i32) -> u64;
-    @indirect priv fn enqueue_range(fp: u64, queue: u64, kernel: u64, dims: u32, offset: u64, @ptr global: [u64], @ptr local: [u64], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn finish(fp: u64, queue: u64) -> i32;
-    @indirect priv fn create_buffer_f32(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [f32], mut err: i32) -> u64;
-    @indirect priv fn write_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [f32], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn read_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [f32], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn create_buffer_u32(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [u32], mut err: i32) -> u64;
-    @indirect priv fn write_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [u32], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn read_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u32], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn create_buffer_u8(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [u8], mut err: i32) -> u64;
-    @indirect priv fn write_u8(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [u8], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn read_u8(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u8], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn create_buffer_plane(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [[f32; 4]], mut err: i32) -> u64;
-    @indirect priv fn write_plane(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [[f32; 4]], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn read_plane(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [[f32; 4]], waits: u32, wait_list: u64, event: u64) -> i32;
-    @indirect priv fn set_arg_mem(fp: u64, kernel: u64, index: u32, size: u64, mut value: u64) -> i32;
-    @indirect priv fn set_arg_i32(fp: u64, kernel: u64, index: u32, size: u64, mut value: i32) -> i32;
-    @indirect priv fn set_arg_u32(fp: u64, kernel: u64, index: u32, size: u64, mut value: u32) -> i32;
-    @indirect priv fn set_arg_f32(fp: u64, kernel: u64, index: u32, size: u64, mut value: f32) -> i32;
+    priv fn platform_count(fp: u64, n: u32, out: u64, mut count: u32) -> i32 = "sight_cl_platform_count";
+    priv fn platforms(fp: u64, n: u32, @ptr mut out: [u64], mut count: u32) -> i32 = "sight_cl_platforms";
+    priv fn device_count(fp: u64, platform: u64, kind: u64, n: u32, out: u64, mut count: u32) -> i32 = "sight_cl_device_count";
+    priv fn devices(fp: u64, platform: u64, kind: u64, n: u32, @ptr mut out: [u64], mut count: u32) -> i32 = "sight_cl_devices";
+    priv fn info_u32(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u32], mut actual: u64) -> i32 = "sight_cl_info_u32";
+    priv fn info_u64(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u64], mut actual: u64) -> i32 = "sight_cl_info_u64";
+    priv fn info_size(fp: u64, device: u64, param: u32, size: u64, out: u64, mut actual: u64) -> i32 = "sight_cl_info_size";
+    priv fn info_bytes(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u8], mut actual: u64) -> i32 = "sight_cl_info_bytes";
+    priv fn log_size(fp: u64, program: u64, device: u64, param: u32, size: u64, out: u64, mut actual: u64) -> i32 = "sight_cl_log_size";
+    priv fn log_bytes(fp: u64, program: u64, device: u64, param: u32, size: u64, @ptr mut out: [u8], mut actual: u64) -> i32 = "sight_cl_log_bytes";
+    priv fn create_context(fp: u64, properties: u64, n: u32, @ptr devices: [u64], notify: u64, user: u64, mut err: i32) -> u64 = "sight_cl_create_context";
+    priv fn release(fp: u64, handle: u64) -> i32 = "sight_cl_release";
+    priv fn create_queue(fp: u64, context: u64, device: u64, properties: u64, mut err: i32) -> u64 = "sight_cl_create_queue";
+    priv fn create_program(fp: u64, context: u64, n: u32, @ptr strings: [u64], @ptr lengths: [u64], mut err: i32) -> u64 = "sight_cl_create_program";
+    priv fn build_program(fp: u64, program: u64, n: u32, @ptr devices: [u64], options: std.ffi.CStr, notify: u64, user: u64) -> i32 = "sight_cl_build_program";
+    priv fn create_kernel(fp: u64, program: u64, name: std.ffi.CStr, mut err: i32) -> u64 = "sight_cl_create_kernel";
+    priv fn create_buffer_empty(fp: u64, context: u64, flags: u64, size: u64, host: u64, mut err: i32) -> u64 = "sight_cl_create_buffer_empty";
+    priv fn enqueue_range(fp: u64, queue: u64, kernel: u64, dims: u32, offset: u64, @ptr global: [u64], @ptr local: [u64], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_enqueue_range";
+    priv fn finish(fp: u64, queue: u64) -> i32 = "sight_cl_finish";
+    priv fn create_buffer_f32(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [f32], mut err: i32) -> u64 = "sight_cl_create_buffer_f32";
+    priv fn write_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [f32], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_write_f32";
+    priv fn read_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [f32], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_read_f32";
+    priv fn create_buffer_u32(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [u32], mut err: i32) -> u64 = "sight_cl_create_buffer_u32";
+    priv fn write_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [u32], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_write_u32";
+    priv fn read_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u32], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_read_u32";
+    priv fn create_buffer_u8(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [u8], mut err: i32) -> u64 = "sight_cl_create_buffer_u8";
+    priv fn write_u8(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [u8], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_write_u8";
+    priv fn read_u8(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u8], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_read_u8";
+    priv fn create_buffer_plane(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [[f32; 4]], mut err: i32) -> u64 = "sight_cl_create_buffer_plane";
+    priv fn write_plane(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [[f32; 4]], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_write_plane";
+    priv fn read_plane(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [[f32; 4]], waits: u32, wait_list: u64, event: u64) -> i32 = "sight_cl_read_plane";
+    priv fn set_arg_mem(fp: u64, kernel: u64, index: u32, size: u64, mut value: u64) -> i32 = "sight_cl_set_arg_mem";
+    priv fn set_arg_i32(fp: u64, kernel: u64, index: u32, size: u64, mut value: i32) -> i32 = "sight_cl_set_arg_i32";
+    priv fn set_arg_u32(fp: u64, kernel: u64, index: u32, size: u64, mut value: u32) -> i32 = "sight_cl_set_arg_u32";
+    priv fn set_arg_f32(fp: u64, kernel: u64, index: u32, size: u64, mut value: f32) -> i32 = "sight_cl_set_arg_f32";
 }
 
 /// The entry points, in the order of `symbol_names`.

@@ -95,10 +95,8 @@ priv fn check_enumeration() needs { Os, std.sys.Clock, opencl_stub.Stub, std.tes
 }
 
 test "enumeration rejects missing corrupt or changing ids" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys, opencl_stub.Stub } { check_enumeration() }
-        }
+    provide { std.sys.Host } {
+        provide { opencl.Sys, opencl_stub.Stub } { check_enumeration() }
     }
 }
 
@@ -122,10 +120,8 @@ priv fn check_info() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asser
 }
 
 test "invalid device info never reaches context creation" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys, opencl_stub.Stub } { check_info() }
-        }
+    provide { std.sys.Host } {
+        provide { opencl.Sys, opencl_stub.Stub } { check_info() }
     }
 }
 
@@ -144,11 +140,9 @@ priv fn check_partial() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.As
 }
 
 test "partial creation failures release every handle once in reverse order" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys, opencl_stub.Stub } {
-                try { check_partial()? } catch { e => std.test.assert_eq("error", e.message(), "") }
-            }
+    provide { std.sys.Host } {
+        provide { opencl.Sys, opencl_stub.Stub } {
+            try { check_partial()? } catch { e => std.test.assert_eq("error", e.message(), "") }
         }
     }
 }
@@ -166,10 +160,8 @@ priv fn check_build() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asse
 }
 
 test "failed build retains the original error and bounds the log" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys, opencl_stub.Stub } { check_build() }
-        }
+    provide { std.sys.Host } {
+        provide { opencl.Sys, opencl_stub.Stub } { check_build() }
     }
 }
 
@@ -228,11 +220,9 @@ priv fn check_groups() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Ass
 }
 
 test "groups respect total and per axis limits including padding" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys, opencl_stub.Stub } {
-                try { check_groups()? } catch { e => std.test.assert_eq("error", e.message(), "") }
-            }
+    provide { std.sys.Host } {
+        provide { opencl.Sys, opencl_stub.Stub } {
+            try { check_groups()? } catch { e => std.test.assert_eq("error", e.message(), "") }
         }
     }
 }
@@ -279,11 +269,9 @@ priv fn check_transfers() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.
 }
 
 test "transfers and dispatch propagate errors and release resources" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys, opencl_stub.Stub } {
-                try { check_transfers()? } catch { e => std.test.assert_eq("error", e.message(), "") }
-            }
+    provide { std.sys.Host } {
+        provide { opencl.Sys, opencl_stub.Stub } {
+            try { check_transfers()? } catch { e => std.test.assert_eq("error", e.message(), "") }
         }
     }
 }
@@ -330,26 +318,22 @@ priv fn check_invalid() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.As
 }
 
 test "invalid dispatches fail before device allocations" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys, opencl_stub.Stub } {
-                try { check_invalid()? } catch { e => std.test.assert_eq("error", e.message(), "") }
-            }
+    provide { std.sys.Host } {
+        provide { opencl.Sys, opencl_stub.Stub } {
+            try { check_invalid()? } catch { e => std.test.assert_eq("error", e.message(), "") }
         }
     }
 }
 
 test "a probe that finds nothing is kept" {
-    provide { std.Unsafe } {
-        provide { std.sys.Host } {
-            provide { opencl.Sys } {
-                // An accelerator: no system these tests run on has one.
-                provide { sight.gpu.Gpu.OpenCl(8, "auto") } {
-                    let first = sight.gpu.Gpu.probe_status().compact()?
-                    std.test.assert_eq("unavailable", first.contains("\"available\":false"), true)
-                    std.test.assert_eq("kept", sight.gpu.Gpu.probe_status().compact()?, first)
-                    std.test.assert_eq("no device", sight.gpu.Gpu.device_name().is_none(), true)
-                }
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            // An accelerator: no system these tests run on has one.
+            provide { sight.gpu.Gpu.OpenCl(8, "auto") } {
+                let first = sight.gpu.Gpu.probe_status().compact()?
+                std.test.assert_eq("unavailable", first.contains("\"available\":false"), true)
+                std.test.assert_eq("kept", sight.gpu.Gpu.probe_status().compact()?, first)
+                std.test.assert_eq("no device", sight.gpu.Gpu.device_name().is_none(), true)
             }
         }
     }
