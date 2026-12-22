@@ -1,0 +1,87 @@
+/// Shared fixture readers and digests for the HEVC tests.
+namespace sight.video.hevc
+
+pub struct Rng { pub state: u64 }
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+pub const DIGEST_SEED: u64 = 14695981039346656037
+
+@overflow(wrap)
+pub fn mix(h: u64, s: str) -> u64 {
+    let out = h
+    let bytes: [u8] = s
+    for b in bytes { out = (out ^ b.to_u64()) * 1099511628211 }
+    out
+}
+
+pub fn damage(mut rng: Rng, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let keep = data.len()
+    if rng.next() % 5 == 0 { keep = rng.next() % (data.len() + 1) }
+    for i in 0..keep { out.push(data[i]) }
+    if out.len() > 0 {
+        let flips = rng.next() % 4 + 1
+        for _ in 0..flips {
+            let at = rng.next() % out.len()
+            out[at] = out[at] ^ (1u8 << (rng.next() % 8).to_u8())
+        }
+    }
+    out
+}
+
+pub fn copy_of(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
+/// The parts of a packed fixture: the hvcC record, then one access unit each.
+pub fn fixture(name: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { sight.Error } {
+    let file = try { std.sys.Fs.read("testdata/hevc/$name.bin")? } catch {
+        _ => fail sight.invalid("missing fixture $name")
+    }
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 4
+    while at < file.len() {
+        let n: u64 = 0
+        for i in 0..4u64 { n = (n << 8) | file[at + i].to_u64() }
+        out.push(copy_of(file[at + 4..at + 4 + n]))
+        at += 4 + n
+    }
+    out
+}
+
+/// The NAL units of an access unit with `len` byte lengths.
+pub fn units(sample: [u8], len: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < sample.len() {
+        let n: u64 = 0
+        for i in 0..len { n = (n << 8) | sample[at + i].to_u64() }
+        out.push(copy_of(sample[at + len..at + len + n]))
+        at += len + n
+    }
+    out
+}
+
+/// The NAL units listed in an hvcC record.
+pub fn record_units(config: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 23
+    for _ in 0..config[22].to_u64() {
+        let count = (config[at + 1].to_u64() << 8) | config[at + 2].to_u64()
+        at += 3
+        for _ in 0..count {
+            let n = (config[at].to_u64() << 8) | config[at + 1].to_u64()
+            out.push(copy_of(config[at + 2..at + 2 + n]))
+            at += 2 + n
+        }
+    }
+    out
+}

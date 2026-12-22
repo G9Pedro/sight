@@ -1,0 +1,436 @@
+// Adapted from Rust Motion 1.3.0. See ../hevc.blood and LICENSE-MIT.
+
+/// NAL unit header (7.3.1.2) and slice segment header (7.3.6).
+namespace sight.video.hevc
+
+pub const NAL_RADL_N: u64 = 6
+pub const NAL_RADL_R: u64 = 7
+pub const NAL_RASL_N: u64 = 8
+pub const NAL_RASL_R: u64 = 9
+pub const NAL_RSV_VCL_N14: u64 = 14
+pub const NAL_BLA_W_LP: u64 = 16
+pub const NAL_BLA_N_LP: u64 = 18
+pub const NAL_IDR_W_RADL: u64 = 19
+pub const NAL_IDR_N_LP: u64 = 20
+pub const NAL_RSV_IRAP_23: u64 = 23
+pub const NAL_VPS: u64 = 32
+pub const NAL_SPS: u64 = 33
+pub const NAL_PPS: u64 = 34
+pub const NAL_EOS: u64 = 36
+pub const NAL_EOB: u64 = 37
+
+pub const SLICE_B: u64 = 0
+pub const SLICE_P: u64 = 1
+pub const SLICE_I: u64 = 2
+
+@derive(Copy)
+pub struct NalHeader {
+    pub nal_type: u64,
+    pub layer_id: u64,
+    pub temporal_id: u64,
+}
+
+pub fn NalHeader.parse(b: [u8]) -> NalHeader fails { sight.Error } {
+    ensure(b.len() >= 2, "NAL unit too short")?
+    ensure(b[0] & 0x80 == 0, "forbidden_zero_bit set")?
+    let first = b[0].to_u64()
+    let second = b[1].to_u64()
+    let tid = second & 7
+    ensure(tid != 0, "nuh_temporal_id_plus1 is 0")?
+    NalHeader {
+        nal_type: (first >> 1) & 0x3f,
+        layer_id: ((first & 1) << 5) | (second >> 3),
+        temporal_id: tid - 1,
+    }
+}
+
+pub fn NalHeader.is_vcl(n: NalHeader) -> bool { n.nal_type < 32 }
+pub fn NalHeader.is_irap(n: NalHeader) -> bool {
+    n.nal_type >= NAL_BLA_W_LP && n.nal_type <= NAL_RSV_IRAP_23
+}
+pub fn NalHeader.is_idr(n: NalHeader) -> bool {
+    n.nal_type == NAL_IDR_W_RADL || n.nal_type == NAL_IDR_N_LP
+}
+pub fn NalHeader.is_bla(n: NalHeader) -> bool {
+    n.nal_type >= NAL_BLA_W_LP && n.nal_type <= NAL_BLA_N_LP
+}
+pub fn NalHeader.is_rasl(n: NalHeader) -> bool { n.nal_type == NAL_RASL_N || n.nal_type == NAL_RASL_R }
+pub fn NalHeader.is_radl(n: NalHeader) -> bool { n.nal_type == NAL_RADL_N || n.nal_type == NAL_RADL_R }
+/// Sub-layer non-reference picture (TRAIL_N, TSA_N, ..., RSV_VCL_N14).
+pub fn NalHeader.is_sub_layer_non_ref(n: NalHeader) -> bool {
+    n.nal_type <= NAL_RSV_VCL_N14 && n.nal_type % 2 == 0
+}
+
+/// Explicit weighted prediction parameters for one reference (7.4.7.3), already derived.
+/// Offsets are in 8-bit units.
+@derive(Copy)
+pub struct WpEntry {
+    pub luma_weight: i32,
+    pub luma_offset: i32,
+    pub luma_flag: bool,
+    pub chroma_weight: [i32; 2],
+    pub chroma_offset: [i32; 2],
+    pub chroma_flag: bool,
+}
+
+pub struct PredWeightTable {
+    pub luma_log2_denom: u64,
+    pub chroma_log2_denom: u64,
+    pub l0: Vec<WpEntry>,
+    pub l1: Vec<WpEntry>,
+}
+
+/// A long-term entry of a slice header.
+@derive(Copy)
+pub struct LtEntry {
+    pub poc_lsb: u64,
+    pub used: bool,
+    pub msb_present: bool,
+    /// DeltaPocMsbCycleLt.
+    pub msb_cycle: u64,
+}
+
+pub struct SliceHeader {
+    pub nal: NalHeader,
+    pub first_slice_segment_in_pic: bool,
+    pub no_output_of_prior_pics: bool,
+    pub pps_id: u64,
+    pub dependent: bool,
+    pub segment_address: u64,
+    pub slice_type: u64,
+    pub pic_output: bool,
+    pub poc_lsb: u64,
+    /// The short-term RPS used by this picture (from the SPS or the header).
+    pub st_rps: StRps,
+    pub st_rps_bits: u64,
+    pub lt: Vec<LtEntry>,
+    pub temporal_mvp: bool,
+    pub sao_luma: bool,
+    pub sao_chroma: bool,
+    pub num_ref_idx: [u64; 2],
+    pub list_entry: [Option<Vec<u64>>; 2],
+    pub mvd_l1_zero: bool,
+    pub cabac_init_flag: bool,
+    pub collocated_from_l0: bool,
+    pub collocated_ref_idx: u64,
+    pub pwt: Option<PredWeightTable>,
+    pub max_num_merge_cand: u64,
+    pub qp_delta: i32,
+    pub cb_qp_offset: i32,
+    pub cr_qp_offset: i32,
+    pub deblocking_disabled: bool,
+    pub beta_offset_div2: i32,
+    pub tc_offset_div2: i32,
+    pub loop_filter_across_slices: bool,
+    /// Byte offset of slice_segment_data() in the RBSP.
+    pub data_offset: u64,
+}
+
+priv fn ceil_log2(n: u64) -> u64 {
+    if n <= 1 { 0 } else { 64 - (n - 1).leading_zeros() }
+}
+
+pub fn SliceHeader.is_intra(s: SliceHeader) -> bool { s.slice_type == SLICE_I }
+pub fn SliceHeader.is_b(s: SliceHeader) -> bool { s.slice_type == SLICE_B }
+
+/// NumPicTotalCurr (7-55), without pps_curr_pic_ref.
+pub fn SliceHeader.num_pic_total_curr(s: SliceHeader) -> u64 {
+    let n: u64 = 0
+    for e in s.st_rps.s0 { if e.used { n += 1 } }
+    for e in s.st_rps.s1 { if e.used { n += 1 } }
+    for e in s.lt { if e.used { n += 1 } }
+    n
+}
+
+/// Parses a slice segment header, checking the parameter sets it names. The last header of
+/// `prev` is the preceding slice segment of the same picture (a dependent segment copies it).
+pub fn SliceHeader.parse(d: [u8], nal: NalHeader, sets: ParamSets, prev: [SliceHeader]) -> SliceHeader fails { sight.Error } {
+    let r = Bits.new()
+    let first = r.flag(d)?
+    let no_output_of_prior_pics = if nal.is_irap() { r.flag(d)? } else { false }
+    let pps_id = r.ue(d)?
+    ensure(pps_id < 64, "slice_pic_parameter_set_id out of range")?
+    sets.check(pps_id)?
+    let sps_id = sets.sps_of(pps_id)?
+    let .Some(pps) = sets.pps[pps_id] else { fail sight.invalid("missing HEVC PPS") }
+    let .Some(sps) = sets.sps[sps_id] else { fail sight.invalid("missing HEVC SPS") }
+    let dependent = false
+    let segment_address: u64 = 0
+    if !first {
+        if pps.dependent_slice_segments_enabled { dependent = r.flag(d)? }
+        let pic_size = sps.width_in_ctbs() * sps.height_in_ctbs()
+        segment_address = r.read(d, ceil_log2(pic_size))?
+        ensure(segment_address < pic_size, "slice_segment_address out of range")?
+    }
+    if dependent && prev.len() == 0 {
+        fail invalid("dependent slice segment without a preceding slice")
+    }
+    let sh = if dependent {
+        prev[prev.len() - 1].clone()
+    } else {
+        SliceHeader {
+            nal,
+            first_slice_segment_in_pic: first,
+            no_output_of_prior_pics,
+            pps_id,
+            dependent: false,
+            segment_address,
+            slice_type: SLICE_I,
+            pic_output: true,
+            poc_lsb: 0,
+            st_rps: StRps.new(),
+            st_rps_bits: 0,
+            lt: [],
+            temporal_mvp: false,
+            sao_luma: false,
+            sao_chroma: false,
+            num_ref_idx: [0, 0],
+            list_entry: [.None, .None],
+            mvd_l1_zero: false,
+            cabac_init_flag: false,
+            collocated_from_l0: true,
+            collocated_ref_idx: 0,
+            pwt: .None,
+            max_num_merge_cand: 5,
+            qp_delta: 0,
+            cb_qp_offset: 0,
+            cr_qp_offset: 0,
+            deblocking_disabled: pps.deblocking_disabled,
+            beta_offset_div2: pps.beta_offset_div2,
+            tc_offset_div2: pps.tc_offset_div2,
+            loop_filter_across_slices: pps.loop_filter_across_slices,
+            data_offset: 0,
+        }
+    }
+    sh.nal = nal
+    sh.first_slice_segment_in_pic = first
+    sh.no_output_of_prior_pics = no_output_of_prior_pics
+    sh.pps_id = pps_id
+    sh.dependent = dependent
+    sh.segment_address = segment_address
+    if !dependent { independent_fields(mut sh, mut r, d, pps, sps)? }
+    if pps.tiles_enabled || pps.entropy_coding_sync {
+        let n = r.ue(d)?
+        ensure(n <= sps.width_in_ctbs() * sps.height_in_ctbs(), "num_entry_point_offsets out of range")?
+        if n > 0 {
+            let len = r.ue(d)? + 1
+            ensure(len <= 32, "offset_len_minus1 out of range")?
+            for _ in 0..n { r.skip(d, len)? }
+        }
+    }
+    if pps.slice_header_extension_present {
+        let len = r.ue(d)?
+        ensure(len <= 256, "slice_segment_header_extension_length out of range")?
+        r.skip(d, 8 * len)?
+    }
+    // byte_alignment(): alignment_bit_equal_to_one then zeros
+    ensure(r.flag(d)?, "missing alignment_bit_equal_to_one")?
+    r.byte_align()
+    sh.data_offset = r.bit / 8
+    ensure(sh.data_offset <= d.len(), "slice header runs past the NAL unit")?
+    sh
+}
+
+// The part of the header that a dependent slice segment inherits.
+priv fn independent_fields(mut sh: SliceHeader, mut r: Bits, d: [u8], pps: Pps, sps: Sps) fails { sight.Error } {
+    let nal = sh.nal
+    r.skip(d, pps.num_extra_slice_header_bits)?
+    let st = r.ue(d)?
+    if st > 2 { fail invalid("slice_type $st") }
+    sh.slice_type = st
+    if nal.is_irap() { ensure(sh.slice_type == SLICE_I, "IRAP picture with inter slice")? }
+    if pps.output_flag_present { sh.pic_output = r.flag(d)? }
+    if sps.separate_colour_plane { r.skip(d, 2)? }
+    if !nal.is_idr() {
+        reference_sets(mut sh, mut r, d, sps)?
+        if sps.temporal_mvp { sh.temporal_mvp = r.flag(d)? }
+    }
+    if sps.sao {
+        sh.sao_luma = r.flag(d)?
+        if sps.chroma_array_type() != 0 { sh.sao_chroma = r.flag(d)? }
+    }
+    if sh.slice_type != SLICE_I { inter_fields(mut sh, mut r, d, pps, sps)? }
+    sh.qp_delta = r.se(d)?
+    let qp = pps.init_qp + sh.qp_delta
+    let qp_bd = 6 * (sps.bit_depth_luma.to_i32() - 8)
+    if qp < -qp_bd || qp > 51 { fail invalid("SliceQpY $qp out of range") }
+    if pps.slice_chroma_qp_offsets_present {
+        sh.cb_qp_offset = r.se(d)?
+        sh.cr_qp_offset = r.se(d)?
+        ensure(
+            sh.cb_qp_offset >= -12 && sh.cb_qp_offset <= 12 && sh.cr_qp_offset >= -12 && sh.cr_qp_offset <= 12,
+            "slice chroma QP offset out of range",
+        )?
+    }
+    let override_flag = if pps.deblocking_override_enabled { r.flag(d)? } else { false }
+    if override_flag {
+        sh.deblocking_disabled = r.flag(d)?
+        if !sh.deblocking_disabled {
+            sh.beta_offset_div2 = r.se(d)?
+            sh.tc_offset_div2 = r.se(d)?
+            ensure(
+                sh.beta_offset_div2 >= -6 && sh.beta_offset_div2 <= 6 && sh.tc_offset_div2 >= -6 && sh.tc_offset_div2 <= 6,
+                "deblocking offsets out of range",
+            )?
+        }
+    }
+    if pps.loop_filter_across_slices && (sh.sao_luma || sh.sao_chroma || !sh.deblocking_disabled) {
+        sh.loop_filter_across_slices = r.flag(d)?
+    }
+}
+
+priv fn reference_sets(mut sh: SliceHeader, mut r: Bits, d: [u8], sps: Sps) fails { sight.Error } {
+    sh.poc_lsb = r.read(d, sps.log2_max_poc_lsb)?
+    let count = sps.st_rps.len()
+    if !r.flag(d)? {
+        let start = r.bit
+        sh.st_rps = StRps.parse(mut r, d, count, sps.st_rps[0..count], count)?
+        sh.st_rps_bits = r.bit - start
+    } else {
+        ensure(count != 0, "no short-term RPS in the SPS")?
+        let idx: u64 = if count > 1 { r.read(d, ceil_log2(count))? } else { 0 }
+        ensure(idx < count, "short_term_ref_pic_set_idx out of range")?
+        sh.st_rps = sps.st_rps[idx].clone()
+    }
+    if sps.long_term_refs_present {
+        let listed = sps.lt_ref_pics.len()
+        let num_lt_sps: u64 = if listed != 0 { r.ue(d)? } else { 0 }
+        ensure(num_lt_sps <= listed, "num_long_term_sps out of range")?
+        let num_lt_pics = r.ue(d)?
+        ensure(num_lt_sps + num_lt_pics <= 32, "too many long-term pictures")?
+        let msb_acc: u32 = 0
+        for i in 0..num_lt_sps + num_lt_pics {
+            let poc_lsb: u64 = 0
+            let used = false
+            if i < num_lt_sps {
+                let idx: u64 = if listed > 1 { r.read(d, ceil_log2(listed))? } else { 0 }
+                ensure(idx < listed, "lt_idx_sps out of range")?
+                poc_lsb = sps.lt_ref_pics[idx].poc_lsb
+                used = sps.lt_ref_pics[idx].used
+            } else {
+                poc_lsb = r.read(d, sps.log2_max_poc_lsb)?
+                used = r.flag(d)?
+            }
+            let msb_present = r.flag(d)?
+            let cycle: u32 = if msb_present { r.ue(d)?.to_u32() } else { 0 }
+            // DeltaPocMsbCycleLt accumulates within each of the two groups (7-52)
+            if i == 0 || i == num_lt_sps {
+                msb_acc = cycle
+            } else {
+                msb_acc = msb_acc.wrapping_add(cycle)
+            }
+            sh.lt.push(LtEntry { poc_lsb, used, msb_present, msb_cycle: msb_acc.to_u64() })
+        }
+    }
+}
+
+priv fn inter_fields(mut sh: SliceHeader, mut r: Bits, d: [u8], pps: Pps, sps: Sps) fails { sight.Error } {
+    let b = sh.is_b()
+    sh.num_ref_idx = [pps.num_ref_idx_l0_default, if b { pps.num_ref_idx_l1_default } else { 0 }]
+    if r.flag(d)? {
+        sh.num_ref_idx[0] = r.ue(d)? + 1
+        if b { sh.num_ref_idx[1] = r.ue(d)? + 1 }
+    }
+    ensure(sh.num_ref_idx[0] <= 15 && sh.num_ref_idx[1] <= 15, "num_ref_idx_active out of range")?
+    let total = sh.num_pic_total_curr()
+    ensure(total > 0, "inter slice without reference pictures in the RPS")?
+    if pps.lists_modification_present && total > 1 {
+        let bits = ceil_log2(total)
+        let lists: u64 = if b { 2 } else { 1 }
+        for l in 0..lists {
+            if r.flag(d)? {
+                let e: Vec<u64> = []
+                for _ in 0..sh.num_ref_idx[l] {
+                    let v = r.read(d, bits)?
+                    ensure(v < total, "list_entry out of range")?
+                    e.push(v)
+                }
+                sh.list_entry[l] = .Some(e)
+            }
+        }
+    }
+    if b { sh.mvd_l1_zero = r.flag(d)? }
+    if pps.cabac_init_present { sh.cabac_init_flag = r.flag(d)? }
+    if sh.temporal_mvp {
+        if b { sh.collocated_from_l0 = r.flag(d)? }
+        let l: u64 = if sh.collocated_from_l0 { 0 } else { 1 }
+        if sh.num_ref_idx[l] > 1 {
+            sh.collocated_ref_idx = r.ue(d)?
+            ensure(sh.collocated_ref_idx < sh.num_ref_idx[l], "collocated_ref_idx out of range")?
+        }
+    }
+    if (pps.weighted_pred && sh.slice_type == SLICE_P) || (pps.weighted_bipred && b) {
+        sh.pwt = .Some(parse_pwt(mut r, d, sh, sps)?)
+    }
+    let five_minus = r.ue(d)?
+    ensure(five_minus <= 4, "five_minus_max_num_merge_cand out of range")?
+    sh.max_num_merge_cand = 5 - five_minus
+}
+
+priv fn parse_pwt(mut r: Bits, d: [u8], sh: SliceHeader, sps: Sps) -> PredWeightTable fails { sight.Error } {
+    let luma_log2_denom = r.ue(d)?
+    ensure(luma_log2_denom <= 7, "luma_log2_weight_denom out of range")?
+    let chroma = sps.chroma_array_type() != 0
+    let chroma_log2_denom: u64 = 0
+    if chroma {
+        let v = luma_log2_denom.to_i32() + r.se(d)?
+        ensure(v >= 0 && v <= 7, "ChromaLog2WeightDenom out of range")?
+        chroma_log2_denom = v.to_u64()
+    }
+    let l0 = parse_weights(mut r, d, sh.num_ref_idx[0], luma_log2_denom, chroma_log2_denom, chroma)?
+    let l1: Vec<WpEntry> = []
+    if sh.is_b() { l1 = parse_weights(mut r, d, sh.num_ref_idx[1], luma_log2_denom, chroma_log2_denom, chroma)? }
+    PredWeightTable { luma_log2_denom, chroma_log2_denom, l0, l1 }
+}
+
+priv fn parse_weights(
+    mut r: Bits,
+    d: [u8],
+    n: u64,
+    luma_log2_denom: u64,
+    chroma_log2_denom: u64,
+    chroma: bool,
+) -> Vec<WpEntry> fails { sight.Error } {
+    let zero = WpEntry {
+        luma_weight: 0,
+        luma_offset: 0,
+        luma_flag: false,
+        chroma_weight: [0, 0],
+        chroma_offset: [0, 0],
+        chroma_flag: false,
+    }
+    let e: Vec<WpEntry> = Vec.filled(n, zero)
+    for i in 0..n { e[i].luma_flag = r.flag(d)? }
+    if chroma {
+        for i in 0..n { e[i].chroma_flag = r.flag(d)? }
+    }
+    let luma_one = 1i32 << luma_log2_denom.to_i32()
+    let chroma_one = 1i32 << chroma_log2_denom.to_i32()
+    for i in 0..n {
+        e[i].luma_weight = luma_one
+        if e[i].luma_flag {
+            let dw = r.se(d)?
+            let off = r.se(d)?
+            ensure(dw >= -128 && dw <= 127 && off >= -128 && off <= 127, "luma weight out of range")?
+            e[i].luma_weight = luma_one + dw
+            e[i].luma_offset = off
+        }
+        e[i].chroma_weight = [chroma_one, chroma_one]
+        if e[i].chroma_flag {
+            let half: i32 = 128 // wpOffsetHalfRangeC (no high_precision_offsets)
+            for c in 0..2u64 {
+                let dw = r.se(d)?
+                let doff = r.se(d)?
+                ensure(dw >= -128 && dw <= 127 && doff >= -4 * half && doff < 4 * half, "chroma weight out of range")?
+                let w = chroma_one + dw
+                e[i].chroma_weight[c] = w
+                e[i].chroma_offset[c] = std.num.clamp(
+                    half - ((half * w) >> chroma_log2_denom.to_i32()) + doff,
+                    -half,
+                    half - 1,
+                )
+            }
+        }
+    }
+    e
+}

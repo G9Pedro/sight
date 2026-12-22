@@ -1,0 +1,43 @@
+/// Ports of the table tests of hevc/tables.rs.
+namespace sight.video.hevc
+
+priv fn at(x: u64, y: u64) -> u8 { (x | (y << 4)).to_u8() }
+
+test "the 4x4 scans" {
+    let s = SCAN_4[0]
+    assert s[0] == at(0, 0) && s[1] == at(0, 1) && s[2] == at(1, 0)
+    assert s[3] == at(0, 2) && s[4] == at(1, 1) && s[5] == at(2, 0)
+    assert s[15] == at(3, 3)
+    assert SCAN_2[0] == [at(0, 0), at(0, 1), at(1, 0), at(1, 1)]
+    assert SCAN_4[2][1] == at(0, 1)
+    assert SCAN_4[1][1] == at(1, 0)
+}
+
+priv fn product(a: u64, b: u64) -> i64 {
+    let d: i64 = 0
+    for k in 0..32u64 { d += TRANS_MATRIX[a][k].to_i64() * TRANS_MATRIX[b][k].to_i64() }
+    d
+}
+
+test "the DCT matrix is nearly orthogonal with even and odd basis functions" {
+    for a in 0..32u64 {
+        for b in 0..32u64 {
+            let d = product(a, b)
+            if a == b { assert (d - 131072).abs() < 1000 } else { assert d.abs() < 1000 }
+        }
+    }
+    for n in 0..32u64 {
+        for m in 0..16u64 {
+            let a = TRANS_MATRIX[n][m].to_i32()
+            let b = TRANS_MATRIX[n][31 - m].to_i32()
+            assert a == (if n % 2 == 0 { b } else { -b })
+        }
+    }
+}
+
+test "the chroma QP table" {
+    assert qpc_420(29) == 29
+    assert qpc_420(30) == 29
+    assert qpc_420(43) == 37
+    assert qpc_420(51) == 45
+}

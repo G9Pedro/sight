@@ -1,0 +1,276 @@
+/// Parameter sets, slice headers and the CABAC engine against `oracle/hevc_params.rs`.
+namespace sight.video.hevc
+
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn list_digest(s: ScalingList) -> str {
+    let h = DIGEST_SEED
+    for i in 0..24u64 {
+        let f = s.factor(i / 6, i % 6)
+        for v in f { h = step(h, v.to_u64()) }
+    }
+    "$h"
+}
+
+@overflow(wrap)
+priv fn step(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+priv fn list_or_dash(s: Option<ScalingList>) -> str {
+    if s is .Some(l) { list_digest(l) } else { "-" }
+}
+
+priv fn pictures(v: [DeltaPoc]) -> str {
+    let o = ""
+    for i in 0..v.len() {
+        let sep = if i == 0 { "" } else { "," }
+        o = "$o$sep${v[i].delta}:${bit(v[i].used)}"
+    }
+    o
+}
+
+priv fn rps(s: StRps) -> str {
+    "${pictures(s.s0[0..s.s0.len()])}/${pictures(s.s1[0..s.s1.len()])}"
+}
+
+priv fn show_vps(v: Vps) -> str { "vps ${v.id} ${v.max_sub_layers_minus1}" }
+
+priv fn show_sps(s: Sps) -> str {
+    let o = "sps ${s.vps_id} ${s.max_sub_layers_minus1} ${s.id} ${s.chroma_format_idc} ${bit(s.separate_colour_plane)} ${s.width}x${s.height} ${s.conf_win.left},${s.conf_win.right},${s.conf_win.top},${s.conf_win.bottom} ${s.bit_depth_luma}/${s.bit_depth_chroma} ${s.log2_max_poc_lsb} ${s.max_dec_pic_buffering} ${s.log2_min_cb} ${s.log2_ctb} ${s.log2_min_tb} ${s.log2_max_tb} ${s.max_th_depth_inter} ${s.max_th_depth_intra}"
+    o = "$o ${bit(s.scaling_list_enabled)} ${list_or_dash(s.scaling_list)} ${bit(s.amp)}${bit(s.sao)}${bit(s.pcm)} ${s.pcm_bit_depth_luma} ${s.pcm_bit_depth_chroma} ${s.log2_min_pcm} ${s.log2_max_pcm} ${bit(s.pcm_loop_filter_disabled)}"
+    for i in 0..s.st_rps.len() { o = "$o [${rps(s.st_rps[i])}]" }
+    o = "$o ${bit(s.long_term_refs_present)}"
+    for r in s.lt_ref_pics { o = "$o ${r.poc_lsb}:${bit(r.used)}" }
+    o = "$o ${bit(s.temporal_mvp)} ${bit(s.strong_intra_smoothing)}"
+    if s.vui is .Some(v) {
+        o = "$o vui ${v.sar_width}:${v.sar_height} ${bit(v.full_range)} ${v.colour_primaries} ${v.transfer_characteristics} ${v.matrix_coefficients} ${bit(v.field_seq)}"
+        if v.timing is .Some(t) { o = "$o ${t.units}/${t.scale}" }
+    }
+    let c = s.crop_rect()
+    "$o ${bit(s.range_extension)} ${s.extension_flags} crop ${c.x},${c.y},${c.width},${c.height}"
+}
+
+priv fn show_pps(p: Pps) -> str {
+    let o = "pps ${p.id} ${p.sps_id} ${bit(p.dependent_slice_segments_enabled)}${bit(p.output_flag_present)} ${p.num_extra_slice_header_bits} ${bit(p.sign_data_hiding)}${bit(p.cabac_init_present)} ${p.num_ref_idx_l0_default} ${p.num_ref_idx_l1_default} ${p.init_qp} ${bit(p.constrained_intra_pred)}${bit(p.transform_skip)}${bit(p.cu_qp_delta_enabled)} ${p.diff_cu_qp_delta_depth} ${p.cb_qp_offset} ${p.cr_qp_offset} ${bit(p.slice_chroma_qp_offsets_present)}${bit(p.weighted_pred)}${bit(p.weighted_bipred)}${bit(p.transquant_bypass)}${bit(p.tiles_enabled)}${bit(p.entropy_coding_sync)}"
+    o = "$o ${p.num_tile_columns}x${p.num_tile_rows} ${bit(p.uniform_spacing)}"
+    for v in p.column_widths { o = "$o c$v" }
+    for v in p.row_heights { o = "$o r$v" }
+    "$o ${bit(p.loop_filter_across_tiles)}${bit(p.loop_filter_across_slices)} ${bit(p.deblocking_override_enabled)}${bit(p.deblocking_disabled)} ${p.beta_offset_div2} ${p.tc_offset_div2} ${list_or_dash(p.scaling_list)} ${bit(p.lists_modification_present)} ${p.log2_parallel_merge_level} ${bit(p.slice_header_extension_present)} ${bit(p.range_extension)} ${p.extension_flags}"
+}
+
+priv fn show_header(h: SliceHeader) -> str {
+    let o = "sh ${h.nal.nal_type} ${h.nal.layer_id} ${h.nal.temporal_id} ${bit(h.first_slice_segment_in_pic)}${bit(h.no_output_of_prior_pics)} ${h.pps_id} ${bit(h.dependent)}${h.segment_address} ${h.slice_type} ${bit(h.pic_output)} ${h.poc_lsb} ${rps(h.st_rps)} ${h.st_rps_bits}"
+    for e in h.lt { o = "$o lt${e.poc_lsb},${bit(e.used)},${bit(e.msb_present)},${e.msb_cycle}" }
+    o = "$o ${bit(h.temporal_mvp)}${bit(h.sao_luma)}${bit(h.sao_chroma)} ${h.num_ref_idx[0]},${h.num_ref_idx[1]}"
+    for l in 0..2u64 {
+        if h.list_entry[l] is .Some(v) {
+            o = "$o e"
+            for i in 0..v.len() {
+                let sep = if i == 0 { "" } else { "," }
+                o = "$o$sep${v[i]}"
+            }
+        } else {
+            o = "$o -"
+        }
+    }
+    o = "$o ${bit(h.mvd_l1_zero)}${bit(h.cabac_init_flag)}${bit(h.collocated_from_l0)} ${h.collocated_ref_idx}"
+    if h.pwt is .Some(t) {
+        o = "$o w${t.luma_log2_denom},${t.chroma_log2_denom}"
+        o = "${show_weights(move o, t.l0[0..t.l0.len()])} ;"
+        o = "${show_weights(move o, t.l1[0..t.l1.len()])} ;"
+    }
+    "$o ${h.max_num_merge_cand} ${h.qp_delta} ${h.cb_qp_offset} ${h.cr_qp_offset} ${bit(h.deblocking_disabled)} ${h.beta_offset_div2} ${h.tc_offset_div2} ${bit(h.loop_filter_across_slices)} ${h.data_offset}"
+}
+
+priv fn show_weights(move o: str, l: [WpEntry]) -> str {
+    let out = o
+    for e in l {
+        out = "$out ${e.luma_weight},${e.luma_offset},${bit(e.luma_flag)} ${e.chroma_weight[0]},${e.chroma_offset[0]},${e.chroma_weight[1]},${e.chroma_offset[1]},${bit(e.chroma_flag)}"
+    }
+    out
+}
+
+pub fn show_set(kind: u64, payload: [u8]) -> str {
+    try {
+        if kind == NAL_VPS {
+            show_vps(Vps.parse(payload)?)
+        } else if kind == NAL_SPS {
+            let s = Sps.parse(payload)?
+            show_sps(s)
+        } else {
+            let p = Pps.parse(payload)?
+            show_pps(p)
+        }
+    } catch {
+        e => e.message()
+    }
+}
+
+test "the CABAC engine decodes the oracle's random operations" {
+    let rng = Rng { state: 0x2545f4914f6cdd1d }
+    let data: Vec<u8> = []
+    for _ in 0..4000 { data.push(rng.next().to_u8()) }
+    let d: [u8] = data[0..data.len()]
+    let h = DIGEST_SEED
+    for _ in 0..40 {
+        let qp = (rng.next() % 70).to_i32() - 10
+        let t = rng.next() % 3
+        let pos = rng.next() % 3990
+        let c = (try Cabac.new(d, pos, qp, t)).ok()
+        assert c is .Some(_)
+        if c is .Some(e) {
+            let engine = e.clone()
+            h = run_ops(mut engine, d, mut rng, h)
+        }
+    }
+    assert h == 5534539529321866888
+}
+
+priv fn run_ops(mut c: Cabac, d: [u8], mut rng: Rng, start: u64) -> u64 {
+    let h = start
+    for _ in 0..600 {
+        let op = rng.next() % 8
+        let v: u32 = if op == 0 {
+            c.decode_bypass(d)
+        } else if op == 1 {
+            let n = rng.next() % 17
+            c.decode_bypass_bits(d, n)
+        } else if op == 2 {
+            c.decode_terminate(d)
+        } else {
+            let at = rng.next() % 256
+            c.decode_decision(d, at)
+        }
+        h = mix(h, "$v,")
+    }
+    mix(h, "${c.bit_pos()} ${c.overrun(d)};")
+}
+
+// The readable lines and the digests the oracle printed for one fixture.
+priv struct Expected {
+    slices: u64,
+    parsed: u64,
+    damaged: u64,
+}
+
+priv fn digests(name: str) -> Expected needs { std.sys.Fs } fails { sight.Error } {
+    let all = fixture(name)?
+    let config = all[0].clone()
+    let len = (config[21].to_u64() & 3) + 1
+    let sets = ParamSets.new()
+    let h = DIGEST_SEED
+    let count: u64 = 0
+    let seen: Vec<SliceHeader> = []
+    let slices: Vec<Vec<u8>> = []
+    let records = record_units(config[0..config.len()])
+    for i in 0..records.len() {
+        let n = records[i].clone()
+        let kind = (n[0].to_u64() >> 1) & 63
+        sets.store(kind, n[0..n.len()])?
+        let payload = rbsp(n[0..n.len()])?
+        h = mix(h, show_set(kind, payload[0..payload.len()]))
+    }
+    for k in 1..all.len() {
+        let nals = units(all[k][0..all[k].len()], len)
+        for i in 0..nals.len() {
+            let n = nals[i].clone()
+            let hdr = NalHeader.parse(n[0..n.len()])?
+            if !hdr.is_vcl() {
+                sets.store(hdr.nal_type, n[0..n.len()])?
+                continue
+            }
+            let payload = rbsp(n[0..n.len()])?
+            slices.push(move n)
+            try {
+                let sh = SliceHeader.parse(payload[0..payload.len()], hdr, sets, seen[0..seen.len()])?
+                h = mix(h, show_header(sh))
+                seen.push(move sh)
+                count += 1
+            } catch {
+                e => h = mix(h, e.message())
+            }
+        }
+    }
+    let rng = Rng { state: 0x9e3779b97f4a7c15 }
+    let bad = DIGEST_SEED
+    for i in 0..records.len() {
+        let n = records[i].clone()
+        let kind = (n[0].to_u64() >> 1) & 63
+        let payload = rbsp(n[0..n.len()])?
+        for _ in 0..1500 {
+            let b = damage(mut rng, payload[0..payload.len()])
+            bad = mix(bad, show_set(kind, b[0..b.len()]))
+        }
+    }
+    let first: u64 = std.num.min(seen.len(), 1)
+    for k in 0..std.num.min(slices.len(), 8) {
+        let n = slices[k].clone()
+        let hdr = NalHeader.parse(n[0..n.len()])?
+        let payload = rbsp(n[0..n.len()])?
+        for _ in 0..600 {
+            let b = damage(mut rng, payload[0..payload.len()])
+            let s = try {
+                let sh = SliceHeader.parse(b[0..b.len()], hdr, sets, seen[0..first])?
+                show_header(sh)
+            } catch {
+                e => e.message()
+            }
+            bad = mix(bad, s)
+        }
+    }
+    for i in 0..records.len() {
+        for _ in 0..200 {
+            let b = damage(mut rng, records[i][0..records[i].len()])
+            if b.len() >= 2 {
+                let s = try { show_bytes(rbsp(b[0..b.len()])?) } catch { e => e.message() }
+                bad = mix(bad, s)
+            }
+            let t = try {
+                let x = NalHeader.parse(b[0..b.len()])?
+                "${x.nal_type} ${x.layer_id} ${x.temporal_id}"
+            } catch {
+                e => e.message()
+            }
+            bad = mix(bad, t)
+        }
+    }
+    Expected { slices: count, parsed: h, damaged: bad }
+}
+
+priv fn show_bytes(v: Vec<u8>) -> str {
+    let o = "["
+    for i in 0..v.len() {
+        let sep = if i == 0 { "" } else { ", " }
+        o = "$o$sep${v[i]}"
+    }
+    "$o]"
+}
+
+priv fn same(name: str, slices: u64, parsed: u64, damaged: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let got = (try digests(name)).ok()
+    if got is .Some(g) {
+        let ok = g.slices == slices && g.parsed == parsed && g.damaged == damaged
+        if !ok { std.sys.Stdio.eprintln("$name got ${g.slices} ${g.parsed} ${g.damaged}") }
+        ok
+    } else {
+        false
+    }
+}
+
+test "headers parse, and damaged ones are refused, as the Rust decoder does: 8 bit" {
+    provide { std.sys.Host } {
+        assert same("seek", 5, 6191740515196111653, 11377249328578634133)
+        assert same("bframes", 8, 5198906605651860954, 5801226580885455583)
+        assert same("slices", 18, 736375272939603919, 5706181086938321604)
+        assert same("full", 0, 4919647109248002186, 17607297449111987516)
+    }
+}
+
+test "headers parse, and damaged ones are refused, as the Rust decoder does: other tools" {
+    provide { std.sys.Host } {
+        assert same("ten", 6, 15296288325837134513, 17153407052565010713)
+        assert same("lossless", 4, 10830524186344666792, 3635888567758361882)
+        assert same("lists", 5, 14251081348577564983, 1984167732625110661)
+        assert same("fades", 10, 4157455455631944111, 2471102168260285834)
+        assert same("intra", 3, 11446631057570813788, 4248323697812921816)
+    }
+}

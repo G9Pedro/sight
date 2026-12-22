@@ -1,0 +1,938 @@
+// Adapted from Rust Motion 1.3.0. See ../hevc.blood and LICENSE-MIT.
+
+/// Parameter sets: VPS (7.3.2.1), SPS (7.3.2.2), PPS (7.3.2.3), profile/tier/level, scaling
+/// lists (7.3.4), short-term reference picture sets (7.3.7) and VUI (E.2.1).
+namespace sight.video.hevc
+
+// profile_tier_level() is descriptive. The actual enabled tools are validated instead.
+priv fn skip_ptl(mut r: Bits, d: [u8], n: u64) fails { sight.Error } {
+    ensure(n <= 6, "too many HEVC temporal layers")?
+    r.skip(d, 96)?
+    if n > 0 {
+        let bits: u64 = 0
+        for _ in 0..n {
+            if r.flag(d)? { bits += 88 }
+            if r.flag(d)? { bits += 8 }
+        }
+        r.skip(d, 2 * (8 - n) + bits)?
+    }
+}
+
+priv fn skip_sub_layer_hrd(mut r: Bits, d: [u8], cpb_cnt: u64, sub_pic: bool) fails { sight.Error } {
+    for _ in 0..cpb_cnt {
+        r.ue(d)?
+        r.ue(d)?
+        if sub_pic {
+            r.ue(d)?
+            r.ue(d)?
+        }
+        r.skip(d, 1)?
+    }
+}
+
+/// hrd_parameters() (E.2.2), skipped.
+pub fn skip_hrd(mut r: Bits, d: [u8], common: bool, max_sub_layers_minus1: u64) fails { sight.Error } {
+    let nal = false
+    let vcl = false
+    let sub_pic = false
+    if common {
+        nal = r.flag(d)?
+        vcl = r.flag(d)?
+        if nal || vcl {
+            sub_pic = r.flag(d)?
+            if sub_pic { r.skip(d, 8 + 5 + 1 + 5)? }
+            r.skip(d, 8)?
+            if sub_pic { r.skip(d, 4)? }
+            r.skip(d, 15)?
+        }
+    }
+    for _ in 0..max_sub_layers_minus1 + 1 {
+        let fixed_general = r.flag(d)?
+        let fixed_cvs = if !fixed_general { r.flag(d)? } else { true }
+        let low_delay = false
+        if fixed_cvs {
+            r.ue(d)?
+        } else {
+            low_delay = r.flag(d)?
+        }
+        let cpb_cnt: u64 = 1
+        if !low_delay {
+            cpb_cnt = r.ue(d)? + 1
+            ensure(cpb_cnt <= 32, "cpb_cnt_minus1 out of range")?
+        }
+        if nal { skip_sub_layer_hrd(mut r, d, cpb_cnt, sub_pic)? }
+        if vcl { skip_sub_layer_hrd(mut r, d, cpb_cnt, sub_pic)? }
+    }
+}
+
+/// Video parameter set (only the fields a single-layer decoder needs).
+@derive(Copy)
+pub struct Vps {
+    pub id: u64,
+    pub max_sub_layers_minus1: u64,
+}
+
+pub fn Vps.parse(d: [u8]) -> Vps fails { sight.Error } {
+    let r = Bits.new()
+    let id = r.read(d, 4)?
+    r.skip(d, 2 + 6)?
+    let max_sub_layers_minus1 = r.read(d, 3)?
+    r.skip(d, 1 + 16)?
+    skip_ptl(mut r, d, max_sub_layers_minus1)?
+    Vps { id, max_sub_layers_minus1 }
+}
+
+@derive(Copy)
+pub struct Timing {
+    pub units: u64,
+    pub scale: u64,
+}
+
+/// VUI fields relevant for output.
+@derive(Copy)
+pub struct Vui {
+    pub sar_width: u64,
+    pub sar_height: u64,
+    pub full_range: bool,
+    pub colour_primaries: u64,
+    pub transfer_characteristics: u64,
+    pub matrix_coefficients: u64,
+    pub field_seq: bool,
+    pub timing: Option<Timing>,
+}
+
+const SAR_TABLE: [[u16; 2]; 17] = [
+    [0, 0], [1, 1], [12, 11], [10, 11], [16, 11], [40, 33], [24, 11], [20, 11], [32, 11],
+    [80, 33], [18, 11], [15, 11], [64, 33], [160, 99], [4, 3], [3, 2], [2, 1],
+]
+
+priv fn parse_vui(mut r: Bits, d: [u8], max_sub_layers_minus1: u64) -> Vui fails { sight.Error } {
+    let v = Vui {
+        sar_width: 0,
+        sar_height: 0,
+        full_range: false,
+        colour_primaries: 2,
+        transfer_characteristics: 2,
+        matrix_coefficients: 2,
+        field_seq: false,
+        timing: .None,
+    }
+    if r.flag(d)? {
+        let idc = r.read(d, 8)?
+        if idc == 255 {
+            v.sar_width = r.read(d, 16)?
+            v.sar_height = r.read(d, 16)?
+        } else if idc < 17 {
+            v.sar_width = SAR_TABLE[idc][0].to_u64()
+            v.sar_height = SAR_TABLE[idc][1].to_u64()
+        }
+    }
+    if r.flag(d)? { r.skip(d, 1)? }
+    if r.flag(d)? {
+        r.skip(d, 3)?
+        v.full_range = r.flag(d)?
+        if r.flag(d)? {
+            v.colour_primaries = r.read(d, 8)?
+            v.transfer_characteristics = r.read(d, 8)?
+            v.matrix_coefficients = r.read(d, 8)?
+        }
+    }
+    if r.flag(d)? {
+        r.ue(d)?
+        r.ue(d)?
+    }
+    r.skip(d, 1)? // neutral_chroma_indication_flag
+    v.field_seq = r.flag(d)?
+    r.skip(d, 1)? // frame_field_info_present_flag
+    if r.flag(d)? {
+        for _ in 0..4 { r.ue(d)? }
+    }
+    if r.flag(d)? {
+        let units = r.read(d, 32)?
+        let scale = r.read(d, 32)?
+        v.timing = .Some(Timing { units, scale })
+        if r.flag(d)? { r.ue(d)? }
+        if r.flag(d)? { skip_hrd(mut r, d, true, max_sub_layers_minus1)? }
+    }
+    if r.flag(d)? {
+        r.skip(d, 3)?
+        for _ in 0..5 { r.ue(d)? }
+    }
+    v
+}
+
+/// Scaling list data (7.3.4) with prediction resolved: lists in up-right diagonal coefficient
+/// order.
+@derive(Copy)
+pub struct ScalingList {
+    /// [sizeId][matrixId][i]; sizeId 0 uses 16 entries.
+    pub lists: [[[u8; 64]; 6]; 4],
+    /// scaling_list_dc_coef for sizeId 2, 3.
+    pub dc: [[u8; 6]; 2],
+}
+
+/// Default lists (Tables 7-5, 7-6).
+pub fn ScalingList.default_lists() -> ScalingList {
+    let lists: [[[u8; 64]; 6]; 4] = [[[16u8; 64]; 6]; 4]
+    for size in 1..4u64 {
+        for m in 0..6u64 {
+            lists[size][m] = if m < 3 { DEFAULT_SCALING_INTRA } else { DEFAULT_SCALING_INTER }
+        }
+    }
+    ScalingList { lists, dc: [[16u8; 6]; 2] }
+}
+
+pub fn ScalingList.parse(mut r: Bits, d: [u8]) -> ScalingList fails { sight.Error } {
+    let sl = ScalingList.default_lists()
+    for size in 0..4u64 {
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        let m: u64 = 0
+        while m < 6 {
+            let coef_num: u64 = if size == 0 { 16 } else { 64 }
+            if !r.flag(d)? {
+                let delta = r.ue(d)? * step
+                ensure(delta <= m, "scaling_list_pred_matrix_id_delta out of range")?
+                if delta == 0 {
+                    // default list
+                    let def = ScalingList.default_lists()
+                    sl.lists[size][m] = def.lists[size][m]
+                    if size > 1 { sl.dc[size - 2][m] = 16 }
+                } else {
+                    let rm = m - delta
+                    let from = sl.lists[size][rm]
+                    sl.lists[size][m] = from
+                    if size > 1 {
+                        let dc = sl.dc[size - 2][rm]
+                        sl.dc[size - 2][m] = dc
+                    }
+                }
+            } else {
+                let next: i32 = 8
+                if size > 1 {
+                    let dc = r.se(d)?
+                    ensure(dc >= -7 && dc <= 247, "scaling_list_dc_coef_minus8 out of range")?
+                    next = dc + 8
+                    sl.dc[size - 2][m] = next.to_u8()
+                }
+                for i in 0..coef_num {
+                    let delta = r.se(d)?
+                    ensure(delta >= -128 && delta <= 127, "scaling_list_delta_coef out of range")?
+                    next = (next + delta + 256) & 255
+                    sl.lists[size][m][i] = next.to_u8()
+                }
+            }
+            m += step
+        }
+    }
+    // 32x32 chroma lists (only used for ChromaArrayType 3) are copied from the 16x16 ones.
+    for m in [1u64, 2, 4, 5] {
+        let from = sl.lists[2][m]
+        sl.lists[3][m] = from
+        let dc = sl.dc[0][m]
+        sl.dc[1][m] = dc
+    }
+    sl
+}
+
+/// ScalingFactor for sizeId (log2 size = sizeId + 2) and matrixId as a row-major [y][x] matrix
+/// (7-44..7-48).
+pub fn ScalingList.factor(s: ScalingList, size_id: u64, matrix_id: u64) -> Vec<u8> {
+    let n: u64 = 4u64 << size_id
+    let out = Vec.filled(n * n, 0u8)
+    if size_id == 0 {
+        for i in 0..16u64 {
+            let at = SCAN_4[0][i].to_u64()
+            out[(at >> 4) * 4 + (at & 15)] = s.lists[0][matrix_id][i]
+        }
+        return out
+    }
+    let rep = n / 8
+    for i in 0..64u64 {
+        let at = SCAN_8[0][i].to_u64()
+        let x = at & 15
+        let y = at >> 4
+        let v = s.lists[size_id][matrix_id][i]
+        for j in 0..rep {
+            for k in 0..rep { out[(y * rep + j) * n + x * rep + k] = v }
+        }
+    }
+    if size_id >= 2 { out[0] = s.dc[size_id - 2][matrix_id] }
+    out
+}
+
+/// One picture of a reference picture set: its POC distance and UsedByCurrPic.
+@derive(Copy)
+pub struct DeltaPoc {
+    pub delta: i32,
+    pub used: bool,
+}
+
+/// A short-term reference picture set (7.4.8), resolved.
+pub struct StRps {
+    /// DeltaPocS0 (negative, decreasing).
+    pub s0: Vec<DeltaPoc>,
+    /// DeltaPocS1 (positive, increasing).
+    pub s1: Vec<DeltaPoc>,
+}
+
+pub fn StRps.new() -> StRps { StRps { s0: [], s1: [] } }
+
+pub fn StRps.num_delta_pocs(s: StRps) -> u64 { s.s0.len() + s.s1.len() }
+
+/// st_ref_pic_set(idx) with the previously parsed candidate sets `sets` (idx == sets.len() for a
+/// slice-header RPS).
+pub fn StRps.parse(mut r: Bits, d: [u8], idx: u64, sets: [StRps], num_sets: u64) -> StRps fails { sight.Error } {
+    let inter = if idx != 0 { r.flag(d)? } else { false }
+    let out = StRps.new()
+    if inter {
+        let delta_idx: u64 = if idx == num_sets { r.ue(d)? + 1 } else { 1 }
+        ensure(delta_idx <= idx, "delta_idx_minus1 out of range")?
+        let at = idx - delta_idx
+        let sign = r.flag(d)?
+        let abs = r.ue(d)?.to_i32() + 1
+        ensure(abs <= 1 << 15, "abs_delta_rps_minus1 out of range")?
+        let delta_rps = if sign { -abs } else { abs }
+        let n = sets[at].num_delta_pocs()
+        let used = Vec.filled(n + 1, false)
+        let use_delta = Vec.filled(n + 1, true)
+        for j in 0..n + 1 {
+            used[j] = r.flag(d)?
+            if !used[j] { use_delta[j] = r.flag(d)? }
+        }
+        let nneg = sets[at].s0.len()
+        let npos = sets[at].s1.len()
+        for k in 0..npos {
+            let j = npos - 1 - k
+            let v = sets[at].s1[j].delta + delta_rps
+            if v < 0 && use_delta[nneg + j] { out.s0.push(DeltaPoc { delta: v, used: used[nneg + j] }) }
+        }
+        if delta_rps < 0 && use_delta[n] { out.s0.push(DeltaPoc { delta: delta_rps, used: used[n] }) }
+        for j in 0..nneg {
+            let v = sets[at].s0[j].delta + delta_rps
+            if v < 0 && use_delta[j] { out.s0.push(DeltaPoc { delta: v, used: used[j] }) }
+        }
+        for k in 0..nneg {
+            let j = nneg - 1 - k
+            let v = sets[at].s0[j].delta + delta_rps
+            if v > 0 && use_delta[j] { out.s1.push(DeltaPoc { delta: v, used: used[j] }) }
+        }
+        if delta_rps > 0 && use_delta[n] { out.s1.push(DeltaPoc { delta: delta_rps, used: used[n] }) }
+        for j in 0..npos {
+            let v = sets[at].s1[j].delta + delta_rps
+            if v > 0 && use_delta[nneg + j] { out.s1.push(DeltaPoc { delta: v, used: used[nneg + j] }) }
+        }
+        ensure(out.num_delta_pocs() <= 16, "too many pictures in RPS")?
+    } else {
+        let nneg = r.ue(d)?
+        let npos = r.ue(d)?
+        ensure(nneg <= 16 && npos <= 16 && nneg + npos <= 16, "too many pictures in RPS")?
+        let poc: i32 = 0
+        for _ in 0..nneg {
+            let v = r.ue(d)?.to_i32() + 1
+            ensure(v <= 1 << 15, "delta_poc_s0_minus1 out of range")?
+            poc -= v
+            let used = r.flag(d)?
+            out.s0.push(DeltaPoc { delta: poc, used })
+        }
+        poc = 0
+        for _ in 0..npos {
+            let v = r.ue(d)?.to_i32() + 1
+            ensure(v <= 1 << 15, "delta_poc_s1_minus1 out of range")?
+            poc += v
+            let used = r.flag(d)?
+            out.s1.push(DeltaPoc { delta: poc, used })
+        }
+    }
+    out
+}
+
+/// A long-term picture listed in the SPS.
+@derive(Copy)
+pub struct LtRef {
+    pub poc_lsb: u64,
+    pub used: bool,
+}
+
+/// Conformance window in luma samples.
+@derive(Copy)
+pub struct Window {
+    pub left: u64,
+    pub right: u64,
+    pub top: u64,
+    pub bottom: u64,
+}
+
+/// A rectangle in luma samples.
+@derive(Copy)
+pub struct Rect {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Sequence parameter set.
+pub struct Sps {
+    /// Which stored set this is: a set sent again is a different one.
+    pub serial: u64,
+    pub vps_id: u64,
+    pub max_sub_layers_minus1: u64,
+    pub id: u64,
+    pub chroma_format_idc: u64,
+    pub separate_colour_plane: bool,
+    pub width: u64,
+    pub height: u64,
+    pub conf_win: Window,
+    pub bit_depth_luma: u64,
+    pub bit_depth_chroma: u64,
+    pub log2_max_poc_lsb: u64,
+    pub max_dec_pic_buffering: u64,
+    pub log2_min_cb: u64,
+    pub log2_ctb: u64,
+    pub log2_min_tb: u64,
+    pub log2_max_tb: u64,
+    pub max_th_depth_inter: u64,
+    pub max_th_depth_intra: u64,
+    pub scaling_list_enabled: bool,
+    /// SPS-level scaling list (defaults when enabled without data).
+    pub scaling_list: Option<ScalingList>,
+    pub amp: bool,
+    pub sao: bool,
+    pub pcm: bool,
+    pub pcm_bit_depth_luma: u64,
+    pub pcm_bit_depth_chroma: u64,
+    pub log2_min_pcm: u64,
+    pub log2_max_pcm: u64,
+    pub pcm_loop_filter_disabled: bool,
+    pub st_rps: Vec<StRps>,
+    pub long_term_refs_present: bool,
+    pub lt_ref_pics: Vec<LtRef>,
+    pub temporal_mvp: bool,
+    pub strong_intra_smoothing: bool,
+    pub vui: Option<Vui>,
+    /// Range extension flags that change decoding (any set means unsupported).
+    pub range_extension: bool,
+    pub extension_flags: u64,
+}
+
+pub fn Sps.parse(d: [u8]) -> Sps fails { sight.Error } {
+    let r = Bits.new()
+    let vps_id = r.read(d, 4)?
+    let max_sub_layers_minus1 = r.read(d, 3)?
+    ensure(max_sub_layers_minus1 <= 6, "sps_max_sub_layers_minus1 out of range")?
+    r.skip(d, 1)?
+    skip_ptl(mut r, d, max_sub_layers_minus1)?
+    let id = r.ue(d)?
+    ensure(id < 16, "sps_seq_parameter_set_id out of range")?
+    let chroma_format_idc = r.ue(d)?
+    ensure(chroma_format_idc <= 3, "chroma_format_idc out of range")?
+    let separate_colour_plane = if chroma_format_idc == 3 { r.flag(d)? } else { false }
+    let width = r.ue(d)?
+    let height = r.ue(d)?
+    if !(width > 0 && height > 0 && width <= 16888 && height <= 16888 && width * height <= 35651584) {
+        fail invalid("picture size ${width}x$height out of range")
+    }
+    let conf_win = Window { left: 0, right: 0, top: 0, bottom: 0 }
+    if r.flag(d)? {
+        conf_win.left = r.ue(d)?
+        conf_win.right = r.ue(d)?
+        conf_win.top = r.ue(d)?
+        conf_win.bottom = r.ue(d)?
+    }
+    ensure(conf_win.left + conf_win.right < width && conf_win.top + conf_win.bottom < height, "invalid crop")?
+    let bit_depth_luma = r.ue(d)? + 8
+    let bit_depth_chroma = r.ue(d)? + 8
+    ensure(bit_depth_luma <= 16 && bit_depth_chroma <= 16, "bit depth out of range")?
+    let log2_max_poc_lsb = r.ue(d)? + 4
+    ensure(log2_max_poc_lsb <= 16, "log2_max_pic_order_cnt_lsb_minus4 out of range")?
+    let ordering_all = r.flag(d)?
+    let dpb: u64 = 1
+    let reorder: u64 = 0
+    let start: u64 = if ordering_all { 0 } else { max_sub_layers_minus1 }
+    for _ in start..max_sub_layers_minus1 + 1 {
+        // the values of the highest sub-layer are used
+        dpb = r.ue(d)? + 1
+        reorder = r.ue(d)?
+        r.ue(d)? // max_latency_increase_plus1
+    }
+    ensure(dpb <= 16 && reorder < dpb, "sps_max_dec_pic_buffering out of range")?
+    let log2_min_cb = r.ue(d)? + 3
+    let log2_ctb = log2_min_cb + r.ue(d)?
+    let log2_min_tb = r.ue(d)? + 2
+    let log2_max_tb = log2_min_tb + r.ue(d)?
+    ensure(log2_ctb >= 4 && log2_ctb <= 6 && log2_min_cb <= log2_ctb, "CTB size out of range")?
+    ensure(
+        log2_min_tb < log2_min_cb && log2_max_tb <= std.num.min(log2_ctb, 5),
+        "transform block sizes out of range",
+    )?
+    ensure(
+        width % (1u64 << log2_min_cb) == 0 && height % (1u64 << log2_min_cb) == 0,
+        "picture size not a multiple of MinCbSizeY",
+    )?
+    let max_th_depth_inter = r.ue(d)?
+    let max_th_depth_intra = r.ue(d)?
+    ensure(
+        max_th_depth_inter <= log2_ctb - log2_min_tb && max_th_depth_intra <= log2_ctb - log2_min_tb,
+        "transform hierarchy depth out of range",
+    )?
+    let scaling_list_enabled = r.flag(d)?
+    let scaling_list: Option<ScalingList> = .None
+    if scaling_list_enabled {
+        scaling_list = .Some(if r.flag(d)? { ScalingList.parse(mut r, d)? } else { ScalingList.default_lists() })
+    }
+    let amp = r.flag(d)?
+    let sao = r.flag(d)?
+    let pcm = r.flag(d)?
+    let pcm_bit_depth_luma: u64 = 8
+    let pcm_bit_depth_chroma: u64 = 8
+    let log2_min_pcm: u64 = 0
+    let log2_max_pcm: u64 = 0
+    let pcm_loop_filter_disabled = false
+    if pcm {
+        pcm_bit_depth_luma = r.read(d, 4)? + 1
+        pcm_bit_depth_chroma = r.read(d, 4)? + 1
+        log2_min_pcm = r.ue(d)? + 3
+        log2_max_pcm = log2_min_pcm + r.ue(d)?
+        pcm_loop_filter_disabled = r.flag(d)?
+        ensure(
+            pcm_bit_depth_luma <= bit_depth_luma && pcm_bit_depth_chroma <= bit_depth_chroma,
+            "PCM bit depth out of range",
+        )?
+        ensure(log2_max_pcm <= std.num.min(log2_ctb, 5), "PCM size out of range")?
+    }
+    let num_st = r.ue(d)?
+    ensure(num_st <= 64, "num_short_term_ref_pic_sets out of range")?
+    let st_rps: Vec<StRps> = Vec.with_capacity(num_st)
+    for i in 0..num_st {
+        let s = StRps.parse(mut r, d, i, st_rps[0..st_rps.len()], num_st)?
+        st_rps.push(move s)
+    }
+    let long_term_refs_present = r.flag(d)?
+    let lt_ref_pics: Vec<LtRef> = []
+    if long_term_refs_present {
+        let n = r.ue(d)?
+        ensure(n <= 32, "num_long_term_ref_pics_sps out of range")?
+        for _ in 0..n {
+            let poc_lsb = r.read(d, log2_max_poc_lsb)?
+            let used = r.flag(d)?
+            lt_ref_pics.push(LtRef { poc_lsb, used })
+        }
+    }
+    let temporal_mvp = r.flag(d)?
+    let strong_intra_smoothing = r.flag(d)?
+    let vui: Option<Vui> = .None
+    if r.flag(d)? { vui = .Some(parse_vui(mut r, d, max_sub_layers_minus1)?) }
+    let range_extension = false
+    let extension_flags: u64 = 0
+    if r.flag(d)? {
+        extension_flags = r.read(d, 8)?
+        if extension_flags & 0x80 != 0 {
+            // sps_range_extension(): any enabled tool is outside Main / Main 10
+            range_extension = r.read(d, 9)? != 0
+        }
+    }
+    Sps {
+        serial: 0,
+        vps_id,
+        max_sub_layers_minus1,
+        id,
+        chroma_format_idc,
+        separate_colour_plane,
+        width,
+        height,
+        conf_win,
+        bit_depth_luma,
+        bit_depth_chroma,
+        log2_max_poc_lsb,
+        max_dec_pic_buffering: dpb,
+        log2_min_cb,
+        log2_ctb,
+        log2_min_tb,
+        log2_max_tb,
+        max_th_depth_inter,
+        max_th_depth_intra,
+        scaling_list_enabled,
+        scaling_list,
+        amp,
+        sao,
+        pcm,
+        pcm_bit_depth_luma,
+        pcm_bit_depth_chroma,
+        log2_min_pcm,
+        log2_max_pcm,
+        pcm_loop_filter_disabled,
+        st_rps,
+        long_term_refs_present,
+        lt_ref_pics,
+        temporal_mvp,
+        strong_intra_smoothing,
+        vui,
+        range_extension,
+        extension_flags,
+    }
+}
+
+/// ChromaArrayType.
+pub fn Sps.chroma_array_type(s: Sps) -> u64 {
+    if s.separate_colour_plane { 0 } else { s.chroma_format_idc }
+}
+pub fn Sps.sub_width_c(s: Sps) -> u64 {
+    if s.chroma_format_idc == 1 || s.chroma_format_idc == 2 { 2 } else { 1 }
+}
+pub fn Sps.sub_height_c(s: Sps) -> u64 { if s.chroma_format_idc == 1 { 2 } else { 1 } }
+pub fn Sps.ctb_size(s: Sps) -> u64 { 1u64 << s.log2_ctb }
+pub fn Sps.width_in_ctbs(s: Sps) -> u64 { (s.width + s.ctb_size() - 1) / s.ctb_size() }
+pub fn Sps.height_in_ctbs(s: Sps) -> u64 { (s.height + s.ctb_size() - 1) / s.ctb_size() }
+pub fn Sps.max_poc_lsb(s: Sps) -> i32 { 1i32 << s.log2_max_poc_lsb.to_i32() }
+
+/// Cropped output rectangle in luma samples.
+pub fn Sps.crop_rect(s: Sps) -> Rect {
+    let sw = s.sub_width_c()
+    let sh = s.sub_height_c()
+    let x = std.num.min(s.conf_win.left * sw, s.width - 1)
+    let y = std.num.min(s.conf_win.top * sh, s.height - 1)
+    let right = x + s.conf_win.right * sw
+    let bottom = y + s.conf_win.bottom * sh
+    let width = if s.width > right { s.width - right } else { 1 }
+    let height = if s.height > bottom { s.height - bottom } else { 1 }
+    Rect { x, y, width, height }
+}
+
+/// Refuses the features this decoder does not handle.
+pub fn Sps.check_supported(s: Sps) fails { sight.Error } {
+    if s.chroma_format_idc != 1 {
+        fail unsupported("chroma_format_idc ${s.chroma_format_idc} (only 4:2:0)")
+    }
+    if s.bit_depth_luma > 12 || s.bit_depth_chroma > 12 {
+        fail unsupported("bit depth ${s.bit_depth_luma}/${s.bit_depth_chroma}")
+    }
+    if s.range_extension { fail unsupported("SPS range extension tools") }
+    if s.extension_flags & 0x7f != 0 { fail unsupported("SPS multilayer / 3D / SCC extensions") }
+}
+
+/// Picture parameter set.
+pub struct Pps {
+    /// Which stored set this is: a set sent again is a different one.
+    pub serial: u64,
+    pub id: u64,
+    pub sps_id: u64,
+    pub dependent_slice_segments_enabled: bool,
+    pub output_flag_present: bool,
+    pub num_extra_slice_header_bits: u64,
+    pub sign_data_hiding: bool,
+    pub cabac_init_present: bool,
+    pub num_ref_idx_l0_default: u64,
+    pub num_ref_idx_l1_default: u64,
+    pub init_qp: i32,
+    pub constrained_intra_pred: bool,
+    pub transform_skip: bool,
+    pub cu_qp_delta_enabled: bool,
+    pub diff_cu_qp_delta_depth: u64,
+    pub cb_qp_offset: i32,
+    pub cr_qp_offset: i32,
+    pub slice_chroma_qp_offsets_present: bool,
+    pub weighted_pred: bool,
+    pub weighted_bipred: bool,
+    pub transquant_bypass: bool,
+    pub tiles_enabled: bool,
+    pub entropy_coding_sync: bool,
+    pub num_tile_columns: u64,
+    pub num_tile_rows: u64,
+    pub uniform_spacing: bool,
+    /// column_width_minus1 + 1 (explicit spacing only).
+    pub column_widths: Vec<u64>,
+    pub row_heights: Vec<u64>,
+    pub loop_filter_across_tiles: bool,
+    pub loop_filter_across_slices: bool,
+    pub deblocking_override_enabled: bool,
+    pub deblocking_disabled: bool,
+    pub beta_offset_div2: i32,
+    pub tc_offset_div2: i32,
+    pub scaling_list: Option<ScalingList>,
+    pub lists_modification_present: bool,
+    pub log2_parallel_merge_level: u64,
+    pub slice_header_extension_present: bool,
+    pub range_extension: bool,
+    pub extension_flags: u64,
+}
+
+pub fn Pps.parse(d: [u8]) -> Pps fails { sight.Error } {
+    let r = Bits.new()
+    let id = r.ue(d)?
+    ensure(id < 64, "pps_pic_parameter_set_id out of range")?
+    let sps_id = r.ue(d)?
+    ensure(sps_id < 16, "pps_seq_parameter_set_id out of range")?
+    let dependent_slice_segments_enabled = r.flag(d)?
+    let output_flag_present = r.flag(d)?
+    let num_extra_slice_header_bits = r.read(d, 3)?
+    let sign_data_hiding = r.flag(d)?
+    let cabac_init_present = r.flag(d)?
+    let num_ref_idx_l0_default = r.ue(d)? + 1
+    let num_ref_idx_l1_default = r.ue(d)? + 1
+    ensure(
+        num_ref_idx_l0_default <= 15 && num_ref_idx_l1_default <= 15,
+        "num_ref_idx_default_active out of range",
+    )?
+    let init_qp = 26 + r.se(d)?
+    ensure(init_qp >= -24 && init_qp <= 51, "invalid initial QP")?
+    let constrained_intra_pred = r.flag(d)?
+    let transform_skip = r.flag(d)?
+    let cu_qp_delta_enabled = r.flag(d)?
+    let diff_cu_qp_delta_depth: u64 = if cu_qp_delta_enabled { r.ue(d)? } else { 0 }
+    ensure(diff_cu_qp_delta_depth <= 3, "diff_cu_qp_delta_depth out of range")?
+    let cb_qp_offset = r.se(d)?
+    let cr_qp_offset = r.se(d)?
+    ensure(
+        cb_qp_offset >= -12 && cb_qp_offset <= 12 && cr_qp_offset >= -12 && cr_qp_offset <= 12,
+        "chroma QP offset out of range",
+    )?
+    let slice_chroma_qp_offsets_present = r.flag(d)?
+    let weighted_pred = r.flag(d)?
+    let weighted_bipred = r.flag(d)?
+    let transquant_bypass = r.flag(d)?
+    let tiles_enabled = r.flag(d)?
+    let entropy_coding_sync = r.flag(d)?
+    let num_tile_columns: u64 = 1
+    let num_tile_rows: u64 = 1
+    let uniform_spacing = true
+    let column_widths: Vec<u64> = []
+    let row_heights: Vec<u64> = []
+    let loop_filter_across_tiles = true
+    if tiles_enabled {
+        num_tile_columns = r.ue(d)? + 1
+        num_tile_rows = r.ue(d)? + 1
+        ensure(num_tile_columns <= 64 && num_tile_rows <= 64, "too many tiles")?
+        uniform_spacing = r.flag(d)?
+        if !uniform_spacing {
+            for _ in 0..num_tile_columns - 1 { column_widths.push(r.ue(d)? + 1) }
+            for _ in 0..num_tile_rows - 1 { row_heights.push(r.ue(d)? + 1) }
+        }
+        loop_filter_across_tiles = r.flag(d)?
+    }
+    let loop_filter_across_slices = r.flag(d)?
+    let deblocking_control_present = r.flag(d)?
+    let deblocking_override_enabled = false
+    let deblocking_disabled = false
+    let beta_offset_div2: i32 = 0
+    let tc_offset_div2: i32 = 0
+    if deblocking_control_present {
+        deblocking_override_enabled = r.flag(d)?
+        deblocking_disabled = r.flag(d)?
+        if !deblocking_disabled {
+            beta_offset_div2 = r.se(d)?
+            tc_offset_div2 = r.se(d)?
+            ensure(offsets_in_range(beta_offset_div2, tc_offset_div2), "deblocking offsets out of range")?
+        }
+    }
+    let scaling_list: Option<ScalingList> = .None
+    if r.flag(d)? { scaling_list = .Some(ScalingList.parse(mut r, d)?) }
+    let lists_modification_present = r.flag(d)?
+    let log2_parallel_merge_level = r.ue(d)? + 2
+    ensure(log2_parallel_merge_level <= 6, "log2_parallel_merge_level out of range")?
+    let slice_header_extension_present = r.flag(d)?
+    let range_extension = false
+    let extension_flags: u64 = 0
+    if r.flag(d)? {
+        extension_flags = r.read(d, 8)?
+        if extension_flags & 0x80 != 0 {
+            // pps_range_extension(): treated as unsupported when it enables anything
+            let any = false
+            if transform_skip {
+                if r.ue(d)? != 0 { any = true }
+            }
+            if r.flag(d)? { any = true } // cross_component_prediction
+            if r.flag(d)? { any = true } // chroma_qp_offset_list
+            range_extension = any
+        }
+    }
+    Pps {
+        serial: 0,
+        id,
+        sps_id,
+        dependent_slice_segments_enabled,
+        output_flag_present,
+        num_extra_slice_header_bits,
+        sign_data_hiding,
+        cabac_init_present,
+        num_ref_idx_l0_default,
+        num_ref_idx_l1_default,
+        init_qp,
+        constrained_intra_pred,
+        transform_skip,
+        cu_qp_delta_enabled,
+        diff_cu_qp_delta_depth,
+        cb_qp_offset,
+        cr_qp_offset,
+        slice_chroma_qp_offsets_present,
+        weighted_pred,
+        weighted_bipred,
+        transquant_bypass,
+        tiles_enabled,
+        entropy_coding_sync,
+        num_tile_columns,
+        num_tile_rows,
+        uniform_spacing,
+        column_widths,
+        row_heights,
+        loop_filter_across_tiles,
+        loop_filter_across_slices,
+        deblocking_override_enabled,
+        deblocking_disabled,
+        beta_offset_div2,
+        tc_offset_div2,
+        scaling_list,
+        lists_modification_present,
+        log2_parallel_merge_level,
+        slice_header_extension_present,
+        range_extension,
+        extension_flags,
+    }
+}
+
+priv fn offsets_in_range(beta: i32, tc: i32) -> bool { beta >= -6 && beta <= 6 && tc >= -6 && tc <= 6 }
+
+pub fn Pps.check_supported(p: Pps) fails { sight.Error } {
+    if p.range_extension { fail unsupported("PPS range extension tools") }
+    if p.extension_flags & 0x7f != 0 { fail unsupported("PPS multilayer / 3D / SCC extensions") }
+}
+
+/// CTB addressing for a PPS/SPS pair: tile boundaries and the raster <-> tile scan conversion
+/// (6.5.1).
+pub struct Layout {
+    pub rs_to_ts: Vec<u64>,
+    pub ts_to_rs: Vec<u64>,
+    /// By tile scan address.
+    pub tile_id: Vec<u64>,
+}
+
+pub fn Layout.new(sps: Sps, pps: Pps) -> Layout fails { sight.Error } {
+    let w = sps.width_in_ctbs()
+    let h = sps.height_in_ctbs()
+    let nc = pps.num_tile_columns
+    let nr = pps.num_tile_rows
+    ensure(nc <= w && nr <= h, "more tiles than CTBs")?
+    let colw: Vec<u64> = []
+    let rowh: Vec<u64> = []
+    if pps.uniform_spacing {
+        for i in 0..nc { colw.push((i + 1) * w / nc - i * w / nc) }
+        for j in 0..nr { rowh.push((j + 1) * h / nr - j * h / nr) }
+    } else {
+        let sw: u64 = 0
+        let sh: u64 = 0
+        for v in pps.column_widths { sw += v }
+        for v in pps.row_heights { sh += v }
+        ensure(sw < w && sh < h, "tile sizes exceed the picture")?
+        for v in pps.column_widths { colw.push(v) }
+        colw.push(w - sw)
+        for v in pps.row_heights { rowh.push(v) }
+        rowh.push(h - sh)
+    }
+    let col_bd: Vec<u64> = [0]
+    let acc: u64 = 0
+    for c in colw {
+        acc += c
+        col_bd.push(acc)
+    }
+    let row_bd: Vec<u64> = [0]
+    acc = 0
+    for r in rowh {
+        acc += r
+        row_bd.push(acc)
+    }
+    let n = w * h
+    let rs_to_ts = Vec.filled(n, 0u64)
+    for rs in 0..n {
+        let tbx = rs % w
+        let tby = rs / w
+        let tile_x: u64 = 0
+        for i in 0..nc { if tbx >= col_bd[i] { tile_x = i } }
+        let tile_y: u64 = 0
+        for j in 0..nr { if tby >= row_bd[j] { tile_y = j } }
+        let v: u64 = 0
+        for i in 0..tile_x { v += rowh[tile_y] * colw[i] }
+        for j in 0..tile_y { v += w * rowh[j] }
+        rs_to_ts[rs] = v + (tby - row_bd[tile_y]) * colw[tile_x] + tbx - col_bd[tile_x]
+    }
+    let ts_to_rs = Vec.filled(n, 0u64)
+    for rs in 0..n { ts_to_rs[rs_to_ts[rs]] = rs }
+    let tile_id = Vec.filled(n, 0u64)
+    let tid: u64 = 0
+    for j in 0..nr {
+        for i in 0..nc {
+            for y in row_bd[j]..row_bd[j + 1] {
+                for x in col_bd[i]..col_bd[i + 1] { tile_id[rs_to_ts[y * w + x]] = tid }
+            }
+            tid += 1
+        }
+    }
+    Layout { rs_to_ts, ts_to_rs, tile_id }
+}
+
+/// Tile id of the CTB at raster address `rs`.
+@inline
+pub fn Layout.tile_of_rs(l: Layout, rs: u64) -> u64 { l.tile_id[l.rs_to_ts[rs]] }
+
+/// The parameter sets seen so far.
+pub struct ParamSets {
+    pub vps: Vec<Option<Vps>>,
+    pub sps: Vec<Option<Sps>>,
+    pub pps: Vec<Option<Pps>>,
+    pub stored: u64,
+}
+
+pub fn ParamSets.new() -> ParamSets {
+    let vps: Vec<Option<Vps>> = []
+    let sps: Vec<Option<Sps>> = []
+    let pps: Vec<Option<Pps>> = []
+    for _ in 0..16 {
+        vps.push(.None)
+        sps.push(.None)
+    }
+    for _ in 0..64 { pps.push(.None) }
+    ParamSets { vps, sps, pps, stored: 0 }
+}
+
+/// Keeps the VPS, SPS or PPS of a NAL unit. Other unit types are ignored.
+pub fn ParamSets.store(mut s: ParamSets, nal_type: u64, nal: [u8]) fails { sight.Error } {
+    if nal_type == NAL_VPS {
+        let payload = rbsp(nal)?
+        let vps = Vps.parse(payload[0..payload.len()])?
+        let at = vps.id
+        s.vps[at] = .Some(vps)
+    } else if nal_type == NAL_SPS {
+        let payload = rbsp(nal)?
+        let sps = Sps.parse(payload[0..payload.len()])?
+        s.stored += 1
+        sps.serial = s.stored
+        let at = sps.id
+        s.sps[at] = .Some(move sps)
+    } else if nal_type == NAL_PPS {
+        let payload = rbsp(nal)?
+        let pps = Pps.parse(payload[0..payload.len()])?
+        s.stored += 1
+        pps.serial = s.stored
+        let at = pps.id
+        s.pps[at] = .Some(move pps)
+    }
+}
+
+/// The SPS a PPS slot refers to. Both must have been checked with [[ParamSets.check]].
+pub fn ParamSets.sps_of(s: ParamSets, pps_id: u64) -> u64 fails { sight.Error } {
+    if s.pps[pps_id] is .Some(p) { return p.sps_id }
+    fail sight.invalid("missing HEVC PPS")
+}
+
+/// Refuses a PPS slot whose sets are missing or not decodable.
+pub fn ParamSets.check(s: ParamSets, pps_id: u64) fails { sight.Error } {
+    let sps_id = s.sps_of(pps_id)?
+    let .Some(p) = s.pps[pps_id] else { fail sight.invalid("missing HEVC PPS") }
+    let .Some(q) = s.sps[sps_id] else { fail sight.invalid("missing HEVC SPS") }
+    let .Some(v) = s.vps[q.vps_id] else { fail sight.invalid("missing HEVC VPS") }
+    ensure(q.max_sub_layers_minus1 <= v.max_sub_layers_minus1, "invalid temporal layers")?
+    q.check_supported()?
+    p.check_supported()?
+    ensure(q.bit_depth_luma == q.bit_depth_chroma, "mixed bit depths")?
+    ensure(p.diff_cu_qp_delta_depth <= q.log2_ctb - q.log2_min_cb, "invalid QP depth")?
+    let crop = q.crop_rect()
+    ensure((crop.width | crop.height) & 1 == 0, "invalid 4:2:0 crop")?
+}

@@ -1,0 +1,193 @@
+// Adapted from Rust Motion 1.3.0. See ../hevc.blood and LICENSE-MIT.
+
+/// CABAC arithmetic decoding engine (9.3.4.3) and context initialisation (9.3.2.2). The engine
+/// does not hold the slice data: each decode call is given the same bytes.
+namespace sight.video.hevc
+
+/// Table 9-52 (same values as H.264) rangeTabLPS[pStateIdx][qCodIRangeIdx].
+pub const RANGE_TAB_LPS: [[u8; 4]; 64] = [
+    [128, 176, 208, 240], [128, 167, 197, 227], [128, 158, 187, 216], [123, 150, 178, 205],
+    [116, 142, 169, 195], [111, 135, 160, 185], [105, 128, 152, 175], [100, 122, 144, 166],
+    [95, 116, 137, 158], [90, 110, 130, 150], [85, 104, 123, 142], [81, 99, 117, 135],
+    [77, 94, 111, 128], [73, 89, 105, 122], [69, 85, 100, 116], [66, 80, 95, 110],
+    [62, 76, 90, 104], [59, 72, 86, 99], [56, 69, 81, 94], [53, 65, 77, 89],
+    [51, 62, 73, 85], [48, 59, 69, 80], [46, 56, 66, 76], [43, 53, 63, 72],
+    [41, 50, 59, 69], [39, 48, 56, 65], [37, 45, 54, 62], [35, 43, 51, 59],
+    [33, 41, 48, 56], [32, 39, 46, 53], [30, 37, 43, 50], [29, 35, 41, 48],
+    [27, 33, 39, 45], [26, 31, 37, 43], [24, 30, 35, 41], [23, 28, 33, 39],
+    [22, 27, 32, 37], [21, 26, 30, 35], [20, 24, 29, 33], [19, 23, 27, 31],
+    [18, 22, 26, 30], [17, 21, 25, 28], [16, 20, 23, 27], [15, 19, 22, 25],
+    [14, 18, 21, 24], [14, 17, 20, 23], [13, 16, 19, 22], [12, 15, 18, 21],
+    [12, 14, 17, 20], [11, 14, 16, 19], [11, 13, 15, 18], [10, 12, 15, 17],
+    [10, 12, 14, 16], [9, 11, 13, 15], [9, 11, 12, 14], [8, 10, 12, 14],
+    [8, 9, 11, 13], [7, 9, 11, 12], [7, 9, 10, 12], [7, 8, 10, 11],
+    [6, 8, 9, 11], [6, 7, 9, 10], [6, 7, 8, 9], [2, 2, 2, 2],
+]
+
+/// Combined state transition by `pStateIdx << 1 | valMPS` and whether the bin is the LPS.
+pub const NEXT_STATE: [[u8; 2]; 128] = [
+    [2, 1], [3, 0], [4, 0], [5, 1], [6, 2], [7, 3], [8, 4], [9, 5],
+    [10, 4], [11, 5], [12, 8], [13, 9], [14, 8], [15, 9], [16, 10], [17, 11],
+    [18, 12], [19, 13], [20, 14], [21, 15], [22, 16], [23, 17], [24, 18], [25, 19],
+    [26, 18], [27, 19], [28, 22], [29, 23], [30, 22], [31, 23], [32, 24], [33, 25],
+    [34, 26], [35, 27], [36, 26], [37, 27], [38, 30], [39, 31], [40, 30], [41, 31],
+    [42, 32], [43, 33], [44, 32], [45, 33], [46, 36], [47, 37], [48, 36], [49, 37],
+    [50, 38], [51, 39], [52, 38], [53, 39], [54, 42], [55, 43], [56, 42], [57, 43],
+    [58, 44], [59, 45], [60, 44], [61, 45], [62, 46], [63, 47], [64, 48], [65, 49],
+    [66, 48], [67, 49], [68, 50], [69, 51], [70, 52], [71, 53], [72, 52], [73, 53],
+    [74, 54], [75, 55], [76, 54], [77, 55], [78, 56], [79, 57], [80, 58], [81, 59],
+    [82, 58], [83, 59], [84, 60], [85, 61], [86, 60], [87, 61], [88, 60], [89, 61],
+    [90, 62], [91, 63], [92, 64], [93, 65], [94, 64], [95, 65], [96, 66], [97, 67],
+    [98, 66], [99, 67], [100, 66], [101, 67], [102, 68], [103, 69], [104, 68], [105, 69],
+    [106, 70], [107, 71], [108, 70], [109, 71], [110, 70], [111, 71], [112, 72], [113, 73],
+    [114, 72], [115, 73], [116, 72], [117, 73], [118, 74], [119, 75], [120, 74], [121, 75],
+    [122, 74], [123, 75], [124, 76], [125, 77], [124, 76], [125, 77], [126, 126], [127, 127],
+]
+
+/// Context states, padded to a power of two so that the per-bin index needs no bounds check.
+const CTX_SLOTS: u64 = 256
+
+/// Initialises all context variables for `slice_qp` and `init_type` (9.3.2.2). Each context is
+/// stored as `pStateIdx << 1 | valMps`.
+pub fn init_contexts(mut ctx: [u8; 256], slice_qp: i32, init_type: u64) {
+    let qp = std.num.clamp(slice_qp, 0, 51)
+    for i in 0..NUM_CTX {
+        let v = CABAC_INIT[init_type][i].to_i32()
+        let m = (v >> 4) * 5 - 45
+        let n = ((v & 15) << 3) - 16
+        let pre = std.num.clamp(((m * qp) >> 4) + n, 1, 126)
+        ctx[i] = if pre <= 63 { ((63 - pre) << 1).to_u8() } else { (((pre - 64) << 1) | 1).to_u8() }
+    }
+}
+
+pub struct Cabac {
+    /// Byte position of the next byte to load into `value`.
+    pub next_byte: u64,
+    pub range: u64,
+    /// ivlOffset scaled by 2^bits: the offset, then the bits loaded but not yet consumed.
+    pub value: u64,
+    pub bits: u64,
+    pub ctx: [u8; 256],
+}
+
+/// An engine over `data` starting at byte `pos`.
+pub fn Cabac.new(data: [u8], pos: u64, slice_qp: i32, init_type: u64) -> Cabac fails { sight.Error } {
+    let c = Cabac { next_byte: pos, range: 0, value: 0, bits: 0, ctx: [0u8; 256] }
+    init_contexts(mut c.ctx, slice_qp, init_type)
+    c.init_engine(data)?
+    c
+}
+
+/// 9.3.2.6: ivlCurrRange = 510, ivlOffset = read_bits(9) from the current byte position.
+pub fn Cabac.init_engine(mut c: Cabac, data: [u8]) fails { sight.Error } {
+    c.range = 510
+    c.value = 0
+    c.bits = 0
+    c.refill(data)
+    c.bits -= 9
+    ensure((c.value >> c.bits) < 510, "invalid CABAC offset at init")?
+}
+
+/// Loads 32 more bits (zeros past the end of the data).
+@inline
+pub fn Cabac.refill(mut c: Cabac, data: [u8]) {
+    let b = c.next_byte
+    let n = data.len()
+    let w: u64 = 0
+    if b + 4 <= n {
+        w = (data[b].to_u64() << 24) | (data[b + 1].to_u64() << 16) | (data[b + 2].to_u64() << 8) | data[b + 3].to_u64()
+    } else {
+        for i in 0..4u64 {
+            let byte: u64 = if b + i < n { data[b + i].to_u64() } else { 0 }
+            w = (w << 8) | byte
+        }
+    }
+    c.next_byte += 4
+    c.value = (c.value << 32) | w
+    c.bits += 32
+}
+
+/// Bit position of the next bit not consumed by the arithmetic decoder (for PCM samples and
+/// substream ends after `decode_terminate` returned 1).
+pub fn Cabac.bit_pos(c: Cabac) -> u64 { c.next_byte * 8 - c.bits }
+
+/// Continue reading at byte `pos` (call `init_engine` afterwards).
+pub fn Cabac.set_byte_pos(mut c: Cabac, pos: u64) {
+    c.next_byte = pos
+    c.value = 0
+    c.bits = 0
+}
+
+/// True when the reader has run past the end of the data (corrupt stream).
+pub fn Cabac.overrun(c: Cabac, data: [u8]) -> bool { c.bit_pos() > data.len() * 8 }
+
+@inline
+priv fn Cabac.renorm(mut c: Cabac, data: [u8]) {
+    // ivlCurrRange < 512 always, so the shift is 0 when no renormalisation is needed.
+    let shift = c.range.leading_zeros() - 55
+    c.range <<= shift
+    if c.bits < shift { c.refill(data) }
+    c.bits -= shift
+}
+
+/// 9.3.4.3.2: one context coded bin.
+@inline(always)
+pub fn Cabac.decode_decision(mut c: Cabac, data: [u8], ctx_idx: u64) -> u32 {
+    let at = ctx_idx & (CTX_SLOTS - 1)
+    let s = (c.ctx[at] & 127).to_u64()
+    let q = (c.range >> 6) & 3
+    let lps = RANGE_TAB_LPS[s >> 1][q].to_u64()
+    let mps_range = c.range - lps
+    let scaled = mps_range << c.bits
+    let is_lps = c.value >= scaled
+    let bin = (s & 1).to_u32()
+    if is_lps {
+        c.value -= scaled
+        c.range = lps
+        c.ctx[at] = NEXT_STATE[s][1]
+        c.renorm(data)
+        bin ^ 1
+    } else {
+        c.range = mps_range
+        c.ctx[at] = NEXT_STATE[s][0]
+        c.renorm(data)
+        bin
+    }
+}
+
+@inline(always)
+pub fn Cabac.decode_bypass(mut c: Cabac, data: [u8]) -> u32 {
+    if c.bits == 0 { c.refill(data) }
+    c.bits -= 1
+    let scaled = c.range << c.bits
+    if c.value >= scaled {
+        c.value -= scaled
+        1
+    } else {
+        0
+    }
+}
+
+/// `n` (<= 16) bypass bins at once, most significant first. A run of bypass bins is the binary
+/// digits of floor(ivlOffset / ivlCurrRange) in the bit scaled representation, so one division
+/// replaces `n` compare and subtract steps.
+@inline(always)
+pub fn Cabac.decode_bypass_bits(mut c: Cabac, data: [u8], n: u64) -> u32 {
+    if c.bits < n { c.refill(data) }
+    let s = c.bits - n
+    let r = ((c.value >> s) / c.range).to_u32()
+    c.value -= (r.to_u64() * c.range) << s
+    c.bits = s
+    r
+}
+
+pub fn Cabac.decode_terminate(mut c: Cabac, data: [u8]) -> u32 {
+    c.range -= 2
+    let scaled = c.range << c.bits
+    if c.value >= scaled {
+        1
+    } else {
+        c.renorm(data)
+        0
+    }
+}
