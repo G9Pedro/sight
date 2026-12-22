@@ -1,0 +1,174 @@
+namespace sight.ba
+
+priv fn eat(mut h: u64, xs: [f64]) { for x in xs { h = (h ^ x.to_bits()).wrapping_mul(1099511628211) } }
+priv fn word(mut h: u64, v: u64) { h = (h ^ v).wrapping_mul(1099511628211) }
+
+priv fn eat_pixel(mut h: u64, p: Option<[f64; 2]>) {
+    match p {
+        .Some(q) => eat(mut h, q),
+        .None => word(mut h, 1),
+    }
+}
+
+priv fn draw3(mut rng: sight.geom.Rng, lo: f64, hi: f64) -> [f64; 3] {
+    let a = rng.range(lo, hi)
+    let b = rng.range(lo, hi)
+    let c = rng.range(lo, hi)
+    [a, b, c]
+}
+
+priv fn camera(mut rng: sight.geom.Rng) -> BaCamera {
+    let q = draw3(mut rng, -0.2, 0.2)
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + 1.0 * 1.0).sqrt()
+    let r = sight.geom.tr3(sight.auto_types.qxyzw_to_rot_c2w([q[0] / n, q[1] / n, q[2] / n, 1.0 / n]))
+    let tx = rng.range(-0.5, 0.5)
+    let ty = rng.range(-0.5, 0.5)
+    let tz = rng.range(3.0, 6.0)
+    BaCamera { r, t: [tx, ty, tz], lens: 0 }
+}
+
+priv fn lens(mut rng: sight.geom.Rng) -> BaLens {
+    let f = rng.range(700.0, 1100.0)
+    let cx = rng.range(470.0, 490.0)
+    let cy = rng.range(290.0, 310.0)
+    let k1 = rng.range(-0.1, 0.1)
+    let k2 = rng.range(-0.02, 0.02)
+    let p1 = rng.range(-0.004, 0.004)
+    let p2 = rng.range(-0.004, 0.004)
+    let aspect = rng.range(0.9, 1.1)
+    BaLens.fixed_with_aspect([f, cx, cy, k1, k2, p1, p2], aspect)
+}
+
+/// Replays `oracle/ba_projection.rs`, whose sections share one random stream.
+test "projection kernels and track refinement match Rust bit for bit" {
+    let rng = sight.geom.Rng.new(11)
+    let h: u64 = 14695981039346656037
+    for k in 0u64..300 {
+        let cam = camera(mut rng)
+        let l = lens(mut rng)
+        let x = draw3(mut rng, -1.5, 1.5)
+        let u = rng.range(0.0, 960.0)
+        let v = rng.range(0.0, 600.0)
+        let px: [f64; 2] = [u, v]
+        eat(mut h, distort(l.p, x[0] * 0.3, x[1] * 0.3))
+        eat(mut h, undistort_aspect(l.p, l.aspect, px))
+        eat(mut h, undistort(l.p, px))
+        eat_pixel(mut h, project_px(cam.r, cam.t, l.p, x))
+        eat_pixel(mut h, project_px_lens(cam.r, cam.t, l, x))
+        let at = project_px_lens(cam.r, cam.t, l, x) ?? px
+        let nu = at[0] + rng.range(-3.0, 3.0)
+        let nv = at[1] + rng.range(-3.0, 3.0)
+        let loss: RobustLoss = if k % 2 == 0 { .Huber(2.0) } else { .Cauchy(1.5) }
+        match linearize_obs(cam, l, x, [nu, nv], loss) {
+            .Some(j) => {
+                eat(mut h, j.residual)
+                eat(mut h, [j.weight])
+                for row in j.pose { eat(mut h, row) }
+                for row in j.lens { eat(mut h, row) }
+                for row in j.point { eat(mut h, row) }
+            },
+            .None => word(mut h, 1),
+        }
+        match project_jac_point(cam, l, x) {
+            .Some(pj) => {
+                eat(mut h, pj.0)
+                for row in pj.1 { eat(mut h, row) }
+            },
+            .None => word(mut h, 1),
+        }
+        let v0 = rng.range(1.0, 3.0)
+        let v1 = rng.range(-0.5, 0.5)
+        let v2 = rng.range(-0.5, 0.5)
+        let v3 = rng.range(1.0, 3.0)
+        let v4 = rng.range(-0.5, 0.5)
+        let v5 = rng.range(1.0, 3.0)
+        match damped_inv_sym3([v0, v1, v2, v3, v4, v5], 1e-3) {
+            .Some(i) => eat(mut h, i.apply(x)),
+            .None => word(mut h, 1),
+        }
+    }
+    assert h == 13080673690634924440
+
+    let h: u64 = 14695981039346656037
+    let moved: u64 = 0
+    for k in 0u64..150 {
+        let x = draw3(mut rng, -1.5, 1.5)
+        let cams: Vec<BaCamera> = []
+        for _ in 0..2 + k % 4 { cams.push(camera(mut rng)) }
+        let l = lens(mut rng)
+        let obs: Vec<TrackObservation> = []
+        for c in cams {
+            let .Some(p) = project_px_lens(c.r, c.t, l, x) else { assert false; return }
+            let u = p[0] + rng.range(-1.0, 1.0)
+            let v = p[1] + rng.range(-1.0, 1.0)
+            obs.push(TrackObservation.new(c, l, [u, v]))
+        }
+        let sx = x[0] + rng.range(-0.2, 0.2)
+        let sy = x[1] + rng.range(-0.2, 0.2)
+        let sz = x[2] + rng.range(-0.2, 0.2)
+        match refine_track(obs, [sx, sy, sz], 20) {
+            .Some(p) => {
+                if p[0] != sx || p[1] != sy || p[2] != sz { moved += 1 }
+                eat(mut h, p)
+            },
+            .None => word(mut h, 1),
+        }
+    }
+    assert moved == 150
+    assert h == 13296504293470287039
+}
+
+test "distorted derivatives predict two sided pixel motion" {
+    let lens = BaLens.fixed_with_aspect([920.0, 480.0, 350.0, -0.08, 0.014, 0.003, -0.002], 1.07)
+    let cam = BaCamera { r: sight.geom.rodrigues([0.15, -0.2, 0.1]), t: [0.3, -0.15, 4.0], lens: 0 }
+    let x: [f64; 3] = [1.1, -0.72, 0.6]
+    let .Some(j) = linearize_obs(cam, lens, x, [0.0, 0.0], .Huber(1.0)) else { assert false; return }
+    let .Some(photo) = project_jac_point(cam, lens, x) else { assert false; return }
+    assert j.residual[0] == photo.0[0] && j.residual[1] == photo.0[1]
+    let step = 1e-6
+    for column in 0u64..17 {
+        let a = moved_pixel(cam, lens, x, column, step)
+        let b = moved_pixel(cam, lens, x, column, -step)
+        for axis in 0..2 {
+            let numeric = (a[axis] - b[axis]) / (2.0 * step)
+            let analytic = if column < 6 {
+                j.pose[axis][column]
+            } else if column < 14 {
+                j.lens[axis][column - 6]
+            } else {
+                j.point[axis][column - 14]
+            }
+            assert (numeric - analytic).abs() < 1e-5
+            if column >= 14 { assert (numeric - photo.1[axis][column - 14]).abs() < 1e-5 }
+        }
+    }
+}
+
+/// The pixel after one of the 17 parameters (pose, lens with aspect, point) moves by `h`.
+priv fn moved_pixel(base: BaCamera, l: BaLens, at: [f64; 3], column: u64, h: f64) -> [f64; 2] {
+    let cam = base
+    let lens = l
+    let x = at
+    if column < 3 {
+        let w: [f64; 3] = [0.0; 3]
+        w[column] = h
+        cam.r = sight.geom.mul3(sight.geom.rodrigues(w), cam.r)
+    } else if column < 6 {
+        cam.t[column - 3] += h
+    } else if column < 13 {
+        lens.p[column - 6] += h
+    } else if column == 13 {
+        lens.aspect += h
+    } else {
+        x[column - 14] += h
+    }
+    project_px_lens(cam.r, cam.t, lens, x) ?? [std.f64.NAN, std.f64.NAN]
+}
+
+test "an invalid or overflowing lens does not publish a pixel" {
+    let id: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let fs: [f64; 4] = [-1.0, 0.0, std.f64.INFINITY, std.f64.MAX]
+    for f in fs {
+        assert project_px(id, [0.0, 0.0, 0.0], [f, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [2.0, 1.0, 1.0]).is_none()
+    }
+}

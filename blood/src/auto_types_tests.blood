@@ -148,3 +148,112 @@ test "a binary PLY drops non-finite points and the faces that use them" {
         assert small.len() == header.len() - "element face 1\nproperty list uchar int vertex_indices\n".len() + 27
     }
 }
+
+priv fn eat(mut h: u64, xs: [f64]) { for x in xs { h = (h ^ x.to_bits()).wrapping_mul(1099511628211) } }
+priv fn word(mut h: u64, v: u64) { h = (h ^ v).wrapping_mul(1099511628211) }
+
+priv fn rotation(mut rng: sight.geom.Rng, spread: f64) -> [f64; 9] {
+    let x = rng.range(-spread, spread)
+    let y = rng.range(-spread, spread)
+    let z = rng.range(-spread, spread)
+    let w = 1.0 - 2.0 * spread * rng.next_f64()
+    let n = (x * x + y * y + z * z + w * w).sqrt()
+    qxyzw_to_rot_c2w([x / n, y / n, z / n, w / n])
+}
+
+priv fn draw3(mut rng: sight.geom.Rng, lo: f64, hi: f64) -> [f64; 3] {
+    let a = rng.range(lo, hi)
+    let b = rng.range(lo, hi)
+    let c = rng.range(lo, hi)
+    [a, b, c]
+}
+
+/// Replays `oracle/auto_types.rs`, whose sections share one random stream.
+test "poses, PLY bytes, triangulation and lens groups match Rust bit for bit" {
+    provide { std.sys.MemFs } {
+        let rng = sight.geom.Rng.new(7)
+        let h: u64 = 14695981039346656037
+        for i in 0u64..300 {
+            let c2w = rotation(mut rng, 1.0)
+            let t = draw3(mut rng, -3.0, 3.0)
+            let pose = CameraPose {
+                r_w2c: sight.geom.tr3(c2w), t_w2c: t, focal: 900.0, focal_y: if i % 2 == 0 { 0.0 } else { 910.0 },
+                cx: 479.5, cy: 299.5, k1: 0.01, k2: -0.002, p1: 0.001, p2: -0.0015, registered: true,
+            }
+            eat(mut h, pose.center())
+            eat(mut h, pose.qxyzw())
+            eat(mut h, c2w)
+            for _ in 0..4 {
+                let x = draw3(mut rng, -4.0, 4.0)
+                eat(mut h, pose.to_camera(x))
+                match pose.project(x) {
+                    .Some(p) => eat(mut h, p),
+                    .None => word(mut h, 1),
+                }
+            }
+        }
+        assert h == 9227432892915859758
+
+        let points: Vec<DensePoint> = []
+        for i in 0u64..50 {
+            let a = rng.range(-2.0, 2.0).to_f32()
+            let b = rng.range(-2.0, 2.0).to_f32()
+            let c = rng.range(-2.0, 2.0).to_f32()
+            let xyz: [f32; 3] = [a, b, c]
+            if i % 9 == 4 { xyz[i % 3] = std.f32.INFINITY }
+            let shade = i.to_u8()
+            points.push(DensePoint {
+                xyz, normal: [0.6, 0.0, 0.8], rgb: [shade, (2 * i).to_u8(), 255 - shade], sigma_m: 0.01,
+            })
+        }
+        let faces: Vec<[u32; 3]> = []
+        for i in 0u32..40 { faces.push([i, i + 3, i + 7]) }
+        write_ply("oracle.ply", points, faces)?
+        let bytes = std.sys.Fs.read("oracle.ply")?
+        let f: u64 = 14695981039346656037
+        for b in bytes { word(mut f, b.to_u64()) }
+        assert bytes.len() == 1824
+        assert f == 9083478650685271622
+
+        let h: u64 = 14695981039346656037
+        let angles: Vec<f64> = []
+        let found: u64 = 0
+        for i in 0u64..200 {
+            let target = draw3(mut rng, -1.0, 1.0)
+            let obs: Vec<([f64; 9], [f64; 3], [f64; 2])> = []
+            for _ in 0..2 + i % 4 {
+                let r = sight.geom.tr3(rotation(mut rng, 0.15))
+                let tx = rng.range(-1.0, 1.0)
+                let ty = rng.range(-1.0, 1.0)
+                let tz = rng.range(5.0, 7.0)
+                let c = sight.geom.mv3(sight.geom.mul3(r, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]), target)
+                let z = c[2] + tz
+                let u = (c[0] + tx) / z + rng.range(-1e-3, 1e-3)
+                let v = (c[1] + ty) / z + rng.range(-1e-3, 1e-3)
+                obs.push((r, [tx, ty, tz], [u, v]))
+            }
+            if sight.sfm.triangulate(obs) is .Some(x) {
+                found += 1
+                eat(mut h, x)
+                if i < 4 { angles.push(sight.sfm.ray_angle(obs[0].1, obs[1].1, x)) }
+            }
+        }
+        assert found == 200
+        assert h == 12973205490351361757
+        let want: [f64; 4] = [0.18315487593718263, 0.12203213242684245, 0.06907393876154823, 0.19787317529764958]
+        for i in 0..4 { assert (angles[i] - want[i]).abs() < 1e-12 }
+
+        let k = Intrinsics { width: 1000, height: 750, focal: 812.3, cx: 501.2, cy: 371.9, k1: 0.02, k2: -0.01, p1: 0.001, p2: 0.002 }
+        let sizes: [(u32, u32); 6] = [(1000, 750), (500, 375), (1000, 750), (333, 249), (500, 375), (0, 0)]
+        let frames: Vec<FrameEntry> = []
+        for s in sizes { frames.push(FrameEntry { width: s.0, height: s.1 }) }
+        let packet = IngestedPacket { feature_cache: sight.features.FeatureCache.new(), frames }
+        for round in 0..2 {
+            if round == 1 { packet.frame_focals_px = [700.0, 701.0, 702.0] }
+            let h: u64 = 14695981039346656037
+            for g in sight.sfm.lens_groups(packet) { word(mut h, g) }
+            for i in 0..6 { eat(mut h, sight.sfm.frame_lens(packet, k, i)) }
+            assert h == [5581719281694008867u64, 3729001840056529195u64][round]
+        }
+    }
+}
