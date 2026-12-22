@@ -1,0 +1,412 @@
+/// Which way is up, what the cameras look at, and where the ground is.
+namespace sight.orient
+
+pub const UP_RIGHT_NULL: str = "camera-right-null-space"
+pub const UP_PLANE: str = "dominant-plane-normal"
+pub const UP_CAMERA: str = "camera-up-average"
+pub const FOCUS_AXES: str = "optical-axis-intersection"
+pub const FOCUS_POINTS: str = "point-median"
+pub const FOCUS_CAMERAS: str = "camera-centroid"
+const LOW_CONFIDENCE: f64 = 0.5
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct UprightTransform {
+    rotation: [f64; 9] = [0.0; 9],
+    translation: [f64; 3] = [0.0; 3],
+    @sight.json.Encode(key: "upAxis") up_axis: str = "",
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct SceneFrame {
+    up: [f64; 3],
+    @sight.json.Encode(key: "upConfidence") up_confidence: f64,
+    @sight.json.Encode(key: "upMethod") up_method: str,
+    @sight.json.Encode(key: "lowConfidence") low_confidence: bool,
+    focus: [f64; 3],
+    @sight.json.Encode(key: "focusMethod") focus_method: str,
+    radius: f64,
+    @sight.json.Encode(key: "groundHeight", optional: true, omit: true) ground_height: Option<f64>,
+    @sight.json.Encode(key: "groundConfidence", optional: true, omit: true) ground_confidence: Option<f64>,
+    @sight.json.Encode(key: "toUpright") to_upright: UprightTransform,
+    @sight.json.Encode(omit: true) notes: Vec<str>,
+}
+
+/// A camera as the estimate sees it.
+@derive(Copy)
+pub struct View { r_w2c: [f64; 9], center: [f64; 3] }
+
+priv fn View.right(v: View) -> [f64; 3] { [v.r_w2c[0], v.r_w2c[1], v.r_w2c[2]] }
+priv fn View.up(v: View) -> [f64; 3] { [-v.r_w2c[3], -v.r_w2c[4], -v.r_w2c[5]] }
+priv fn View.forward(v: View) -> [f64; 3] { [v.r_w2c[6], v.r_w2c[7], v.r_w2c[8]] }
+
+priv fn finite(v: [f64; 3]) -> bool { v[0].is_finite() && v[1].is_finite() && v[2].is_finite() }
+
+priv fn sort_values(mut v: [f64]) { v.sort_by { a, b => sight.linalg.partial_order(a, b) } }
+
+priv fn median(mut v: [f64]) -> f64 {
+    if v.len() == 0 { return 0.0 }
+    sort_values(mut v)
+    v[v.len() / 2]
+}
+
+priv fn median_point(points: [[f64; 3]]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        let axis: Vec<f64> = Vec.with_capacity(points.len())
+        for p in points { axis.push(p[k]) }
+        out[k] = median(mut axis)
+    }
+    out
+}
+
+/// Eigenvalues and eigenvectors of the weighted second moment of `vs`.
+priv fn scatter(vs: [[f64; 3]], w: [f64]) -> (Vec<f64>, Vec<[f64; 3]>) {
+    let m: Vec<Vec<f64>> = [Vec.filled(3, 0.0), Vec.filled(3, 0.0), Vec.filled(3, 0.0)]
+    let total: f64 = -0.0
+    for x in w { total += x }
+    let sw = std.f64.max(total, 1e-300)
+    for n in 0..vs.len() {
+        let v = vs[n]
+        let wi = w[n]
+        for i in 0..3 {
+            for j in 0..3 { m[i][j] += wi * v[i] * v[j] / sw }
+        }
+    }
+    let (vals, vecs) = sight.linalg.sym_eig(m)
+    let out: Vec<[f64; 3]> = Vec.with_capacity(vecs.len())
+    for v in vecs { out.push([v[0], v[1], v[2]]) }
+    (move vals, move out)
+}
+
+priv fn angle_deg(sine: f64) -> f64 { std.f64.min(sine.abs(), 1.0).asin() * sight.geom.RAD }
+
+priv struct UpEstimate { up: [f64; 3], confidence: f64, method: str }
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn estimate_up(views: [View], points: [[f64; 3]], mut notes: Vec<str>) -> UpEstimate {
+    let rights: Vec<[f64; 3]> = Vec.with_capacity(views.len())
+    let cam_up: [f64; 3] = [0.0; 3]
+    let cam_fwd: [f64; 3] = [0.0; 3]
+    for v in views {
+        rights.push(v.right())
+        cam_up = sight.geom.add(cam_up, v.up(), 1.0)
+        cam_fwd = sight.geom.add(cam_fwd, v.forward(), 1.0)
+    }
+    let n = views.len()
+    let count = n.to_f64()
+    let w: Vec<f64> = Vec.filled(n, 1.0)
+    let (vals, vecs) = scatter(rights, w)
+    for _ in 0..4 {
+        let axis = vecs[0]
+        for i in 0..n {
+            let e = sight.geom.dot(rights[i], axis) / 0.05
+            w[i] = 1.0 / (1.0 + e * e)
+        }
+        let (a, b) = scatter(rights, w)
+        vals = move a
+        vecs = move b
+    }
+    let axis = sight.geom.unit(vecs[0])
+    let spread = std.f64.max(vals[1], 0.0)
+    let span_deg = angle_deg((spread / (spread + std.f64.max(vals[2], 1e-300))).sqrt())
+    let resid: Vec<f64> = Vec.with_capacity(n)
+    for r in rights { resid.push(angle_deg(sight.geom.dot(r, axis))) }
+    let close: u64 = 0
+    for a in resid { if a < 5.0 { close += 1 } }
+    let inliers = close.to_f64() / std.num.max(n, 1).to_f64()
+    let sigma_deg = 1.4826 * median(mut resid)
+    let dir_err_deg = sigma_deg / (std.f64.max((span_deg / sight.geom.RAD).sin(), 1e-6) * count.sqrt())
+    let conf = clamp01(span_deg / 6.0) * clamp01(1.0 - sigma_deg / 8.0) * clamp01(1.0 - dir_err_deg / 3.0) * inliers
+    if n >= 3 && span_deg >= 2.0 && conf > 0.0 {
+        let along_up = sight.geom.dot(axis, sight.geom.unit(cam_up)) * sight.geom.norm(cam_up) / count
+        let along_fwd = sight.geom.dot(axis, sight.geom.unit(cam_fwd)) * sight.geom.norm(cam_fwd) / count
+        let sign: f64 = 1.0
+        if along_up.abs() > 0.2 {
+            if along_up < 0.0 { sign = -1.0 }
+        } else if along_fwd.abs() > 0.2 {
+            conf *= 0.7
+            notes.push("up sign taken from the viewing direction: the cameras look along the up axis, so they are assumed to look down")
+            if along_fwd > 0.0 { sign = -1.0 }
+        } else {
+            conf *= 0.3
+            notes.push("up sign is ambiguous: neither the camera up vectors nor the viewing direction pick a side")
+            if !(along_up >= 0.0) { sign = -1.0 }
+        }
+        return UpEstimate { up: [axis[0] * sign, axis[1] * sign, axis[2] * sign], confidence: conf, method: UP_RIGHT_NULL }
+    }
+    let shared_right = sight.geom.unit(vecs[2])
+    let guess = sight.geom.add(cam_up, shared_right, -sight.geom.dot(cam_up, shared_right))
+    if sight.geom.norm(guess) < 1e-9 { guess = cam_up }
+    if sight.geom.norm(guess) < 1e-9 {
+        notes.push("up could not be estimated: camera up vectors cancel out")
+        return UpEstimate { up: [0.0, 0.0, 1.0], confidence: 0.0, method: UP_CAMERA }
+    }
+    let unit_guess = sight.geom.unit(guess)
+    if dominant_plane(points) is .Some(plane) {
+        let (normal, frac) = (plane.0, plane.1)
+        if sight.geom.dot(normal, unit_guess) < 0.0 { normal = [-normal[0], -normal[1], -normal[2]] }
+        if sight.geom.dot(normal, unit_guess) > (45.0 / sight.geom.RAD).cos() && frac >= 0.3 {
+            let percent = sight.fmt.fixed(100.0 * frac, 0)
+            notes.push("cameras share one heading, so up is the normal of the dominant plane ($percent% of the sparse points)")
+            return UpEstimate { up: normal, confidence: std.f64.min(0.15 + frac, 0.6), method: UP_PLANE }
+        }
+    }
+    notes.push("cameras share one heading and no ground-like plane was found: up is the average camera up, which is off by the camera pitch")
+    UpEstimate { up: unit_guess, confidence: 0.2, method: UP_CAMERA }
+}
+
+priv fn lcg(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    state >> 33
+}
+
+/// The normal of the plane that holds the most points, and the share it holds.
+priv fn dominant_plane(points: [[f64; 3]]) -> Option<([f64; 3], f64)> {
+    if points.len() < 40 { return .None }
+    let step = std.num.max(points.len() / 4000, 1)
+    let pts: Vec<[f64; 3]> = []
+    let at: u64 = 0
+    while at < points.len() {
+        pts.push(points[at])
+        at += step
+    }
+    let centre = median_point(pts)
+    let dist: Vec<f64> = Vec.with_capacity(pts.len())
+    for p in pts { dist.push(sight.geom.norm(sight.geom.sub(p, centre))) }
+    let scale = median(mut dist)
+    if !(scale > 0.0) { return .None }
+    let tol = 0.02 * scale
+    let seed: u64 = 0x5eed
+    let best: u64 = 0
+    let normal: [f64; 3] = [0.0; 3]
+    let offset: f64 = 0.0
+    for _ in 0..400 {
+        let a = pts[lcg(mut seed) % pts.len()]
+        let b = pts[lcg(mut seed) % pts.len()]
+        let c = pts[lcg(mut seed) % pts.len()]
+        let nrm = sight.geom.cross(sight.geom.sub(b, a), sight.geom.sub(c, a))
+        if sight.geom.norm(nrm) < 1e-9 * scale * scale { continue }
+        let n = sight.geom.unit(nrm)
+        let d = sight.geom.dot(n, a)
+        let count: u64 = 0
+        for p in pts { if (sight.geom.dot(n, p) - d).abs() < tol { count += 1 } }
+        if count > best {
+            best = count
+            normal = n
+            offset = d
+        }
+    }
+    if best < 20 { return .None }
+    let inl: Vec<[f64; 3]> = []
+    for p in pts { if (sight.geom.dot(normal, p) - offset).abs() < tol { inl.push(p) } }
+    let mean: [f64; 3] = [0.0; 3]
+    for p in inl { mean = sight.geom.add(mean, p, 1.0 / inl.len().to_f64()) }
+    let rel: Vec<[f64; 3]> = Vec.with_capacity(inl.len())
+    for p in inl { rel.push(sight.geom.sub(p, mean)) }
+    let ones: Vec<f64> = Vec.filled(rel.len(), 1.0)
+    let (_, vecs) = scatter(rel, ones)
+    .Some((sight.geom.unit(vecs[0]), best.to_f64() / pts.len().to_f64()))
+}
+
+/// How far each optical axis passes from `focus`.
+priv fn misses(views: [View], dirs: [[f64; 3]], focus: [f64; 3]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(views.len())
+    for i in 0..views.len() {
+        out.push(sight.geom.norm(sight.geom.cross(sight.geom.sub(focus, views[i].center), dirs[i])))
+    }
+    out
+}
+
+priv fn distances(views: [View], focus: [f64; 3]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(views.len())
+    for v in views { out.push(sight.geom.norm(sight.geom.sub(v.center, focus))) }
+    out
+}
+
+/// The point the optical axes meet at, when they do.
+priv fn axis_focus(views: [View]) -> Option<[f64; 3]> {
+    if views.len() < 3 { return .None }
+    let dirs: Vec<[f64; 3]> = Vec.with_capacity(views.len())
+    for v in views { dirs.push(sight.geom.unit(v.forward())) }
+    let w: Vec<f64> = Vec.filled(views.len(), 1.0)
+    let (vals, _) = scatter(dirs, w)
+    if vals[1] < 0.004 { return .None }
+    let focus: [f64; 3] = [0.0; 3]
+    for _ in 0..4 {
+        let a: Vec<Vec<f64>> = [Vec.filled(3, 0.0), Vec.filled(3, 0.0), Vec.filled(3, 0.0)]
+        let b: Vec<f64> = Vec.filled(3, 0.0)
+        for n in 0..views.len() {
+            let d = dirs[n]
+            for i in 0..3 {
+                for j in 0..3 {
+                    let identity: f64 = if i == j { 1.0 } else { 0.0 }
+                    let m = w[n] * (identity - d[i] * d[j])
+                    a[i][j] += m
+                    b[i] += m * views[n].center[j]
+                }
+            }
+        }
+        let .Some(x) = sight.linalg.solve_small(a, b) else { return .None }
+        focus = [x[0], x[1], x[2]]
+        let miss = misses(views, dirs, focus)
+        let sorted = miss.clone()
+        let s = std.f64.max(median(mut sorted), 1e-12)
+        for i in 0..w.len() {
+            let r = miss[i] / (3.0 * s)
+            w[i] = 1.0 / (1.0 + r * r)
+        }
+    }
+    if !finite(focus) { return .None }
+    let ahead: u64 = 0
+    for i in 0..views.len() {
+        if sight.geom.dot(sight.geom.sub(focus, views[i].center), dirs[i]) > 0.0 { ahead += 1 }
+    }
+    let dist = distances(views, focus)
+    let radius = median(mut dist)
+    let miss = misses(views, dirs, focus)
+    if ahead * 10 >= views.len() * 7 && median(mut miss) < 0.5 * radius { .Some(focus) } else { .None }
+}
+
+/// The lowest well populated height near the focus, and how far to trust it.
+priv fn ground_height(views: [View], points: [[f64; 3]], up: [f64; 3], focus: [f64; 3], radius: f64) -> Option<(f64, f64)> {
+    let h: Vec<f64> = []
+    for p in points {
+        let d = sight.geom.sub(p, focus)
+        let along = sight.geom.dot(d, up)
+        if sight.geom.norm(sight.geom.add(d, up, -along)) < 2.5 * radius { h.push(sight.geom.dot(p, up)) }
+    }
+    if h.len() < 60 || !(radius > 0.0) { return .None }
+    sort_values(mut h)
+    let band = 0.03 * radius
+    let counts: Vec<u64> = Vec.filled(h.len(), 0)
+    let j: u64 = 0
+    for i in 0..h.len() {
+        while j < h.len() && h[j] <= h[i] + band { j += 1 }
+        counts[i] = j - i
+    }
+    let peak: u64 = 0
+    for c in counts { peak = std.num.max(peak, c) }
+    let need = std.num.max(std.num.max(peak / 2, h.len() * 3 / 100), 15)
+    let first = counts.len()
+    for i in 0..counts.len() {
+        if counts[i] >= need {
+            first = i
+            break
+        }
+    }
+    if first == counts.len() { return .None }
+    let level = h[first + counts[first] / 2]
+    let supporting: u64 = 0
+    let below: u64 = 0
+    for x in h {
+        if (x - level).abs() <= band { supporting += 1 }
+        if x < level - 2.0 * band { below += 1 }
+    }
+    let support = supporting.to_f64() / h.len().to_f64()
+    let cam_h: Vec<f64> = Vec.with_capacity(views.len())
+    for v in views { cam_h.push(sight.geom.dot(v.center, up)) }
+    sort_values(mut cam_h)
+    let below_cameras = level < cam_h[cam_h.len() / 10]
+    let under = below.to_f64() / h.len().to_f64()
+    let trust: f64 = if below_cameras { 1.0 } else { 0.3 }
+    let confidence = std.f64.min(support / 0.15, 1.0) * std.f64.max(1.0 - under / 0.3, 0.0) * trust
+    if confidence >= 0.1 { .Some((level, confidence)) } else { .None }
+}
+
+/// The rigid motion that puts the focus at the origin, up on +Y and the first camera ahead on +Z.
+priv fn upright(up: [f64; 3], focus: [f64; 3], views: [View]) -> UprightTransform {
+    let ez: [f64; 3] = [0.0; 3]
+    for v in views {
+        let h = horizontal(sight.geom.sub(v.center, focus), up)
+        if sight.geom.norm(h) > 1e-9 {
+            ez = h
+            break
+        }
+    }
+    if sight.geom.norm(ez) < 1e-9 {
+        let k: u64 = 0
+        for i in 1..3 { if up[i].abs() < up[k].abs() { k = i } }
+        let e: [f64; 3] = [0.0; 3]
+        e[k] = 1.0
+        ez = horizontal(e, up)
+    }
+    let z = sight.geom.unit(ez)
+    let x = sight.geom.unit(sight.geom.cross(up, z))
+    let rotation: [f64; 9] = [x[0], x[1], x[2], up[0], up[1], up[2], z[0], z[1], z[2]]
+    let t = sight.geom.mv3(rotation, focus)
+    UprightTransform { rotation, translation: [-t[0], -t[1], -t[2]], up_axis: "y" }
+}
+
+priv fn horizontal(v: [f64; 3], up: [f64; 3]) -> [f64; 3] { sight.geom.add(v, up, -sight.geom.dot(v, up)) }
+
+/// `.None` without one camera with a finite pose.
+pub fn estimate(all_views: [View], all_points: [[f64; 3]]) -> Option<SceneFrame> {
+    let views: Vec<View> = []
+    for v in all_views { if finite(v.center) && sight.linalg.all_finite(v.r_w2c) { views.push(v) } }
+    if views.len() == 0 { return .None }
+    let points: Vec<[f64; 3]> = []
+    for p in all_points { if finite(p) { points.push(p) } }
+    let notes: Vec<str> = []
+    let est = estimate_up(views, points, mut notes)
+    let up = sight.geom.unit(est.up)
+    let n = views.len().to_f64()
+    let focus: [f64; 3] = [0.0; 3]
+    let focus_method: str = ""
+    if axis_focus(views) is .Some(f) {
+        focus = f
+        focus_method = FOCUS_AXES.clone()
+    } else if points.len() >= 20 {
+        notes.push("optical axes do not converge on one point: focus is the median of the sparse points")
+        focus = median_point(points)
+        focus_method = FOCUS_POINTS.clone()
+    } else {
+        notes.push("optical axes do not converge and there are too few points: focus is the camera centroid")
+        for v in views { focus = sight.geom.add(focus, v.center, 1.0 / n) }
+        focus_method = FOCUS_CAMERAS.clone()
+    }
+    let dist = distances(views, focus)
+    let radius = median(mut dist)
+    if !(radius > 0.0) {
+        let away: Vec<f64> = Vec.with_capacity(points.len())
+        for p in points { away.push(sight.geom.norm(sight.geom.sub(p, focus))) }
+        radius = median(mut away)
+    }
+    let ground_h: Option<f64> = .None
+    let ground_c: Option<f64> = .None
+    if est.confidence >= LOW_CONFIDENCE {
+        if ground_height(views, points, up, focus, radius) is .Some(g) {
+            ground_h = .Some(g.0)
+            ground_c = .Some(g.1)
+        }
+    }
+    let low_confidence = est.confidence < LOW_CONFIDENCE
+    if low_confidence {
+        let c = sight.fmt.fixed(est.confidence, 2)
+        notes.push("up is low confidence ($c): check it before relying on it")
+    }
+    let to_upright = upright(up, focus, views)
+    .Some(SceneFrame {
+        up,
+        up_confidence: est.confidence,
+        up_method: est.method.clone(),
+        low_confidence,
+        focus,
+        focus_method,
+        radius,
+        ground_height: ground_h,
+        ground_confidence: ground_c,
+        to_upright,
+        notes: move notes,
+    })
+}
+
+pub fn scene_frame(model: sight.auto_types.SparseModel) -> Option<SceneFrame> {
+    let views: Vec<View> = []
+    for p in model.poses { if p.registered { views.push(View { r_w2c: p.r_w2c, center: p.center() }) } }
+    let points: Vec<[f64; 3]> = Vec.with_capacity(model.tracks.len())
+    for t in model.tracks { points.push(t.xyz) }
+    estimate(views, points)
+}

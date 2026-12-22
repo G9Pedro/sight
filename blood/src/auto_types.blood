@@ -1,0 +1,514 @@
+/// What the automatic pipeline passes from stage to stage, and the records it writes.
+namespace sight.auto_types
+
+@derive(Eq)
+pub struct AutoArgs {
+    input: Option<str> = .None,
+    out: str = "",
+    requests: Option<str> = .None,
+    footprints: Option<str> = .None,
+    masks: Option<str> = .None,
+    intrinsics: Option<str> = .None,
+    video: Option<str> = .None,
+    max_frames: Option<u64> = .None,
+    mesh: bool = false,
+    cad: bool = false,
+    videos: Vec<str> = [],
+    video_height: Option<u32> = .None,
+    video_start_s: Option<f64> = .None,
+    video_end_s: Option<f64> = .None,
+    quality: sight.dense.DenseQuality = .Standard,
+    progress: bool = false,
+    frame_lenses: bool = false,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct FrameEntry {
+    id: str = "",
+    path: str = "",
+    @sight.json.Encode(key: "timestampS", optional: true) timestamp_s: Option<f64> = .None,
+    @sight.json.Encode(optional: true) take: Option<str> = .None,
+    width: u32 = 0,
+    height: u32 = 0,
+    sharpness: f64 = 0.0,
+}
+
+@derive(Eq)
+pub struct MaskImage {
+    width: u32 = 0,
+    height: u32 = 0,
+    foreground: Vec<u8> = [],
+}
+
+pub fn MaskImage.is_foreground(m: MaskImage, x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 || x >= m.width.to_i64() || y >= m.height.to_i64() { return false }
+    m.foreground[y.to_u64() * m.width.to_u64() + x.to_u64()] != 0
+}
+
+pub fn MaskImage.foreground_count(m: MaskImage) -> u64 {
+    let n: u64 = 0
+    for v in m.foreground { if v != 0 { n += 1 } }
+    n
+}
+
+/// Where the mask of a frame may be: named after the whole file name, then after its stem.
+pub fn mask_candidates(masks_dir: str, frame_path: str) -> [str; 2] {
+    let flavor = std.path.host_flavor()
+    let file: str = ""
+    let stem: str = ""
+    if std.path.file_name_view_in(flavor, frame_path) is .Some(name) {
+        file = name.to_owned()
+        stem = name.to_owned()
+        if std.path.extension_view_in(flavor, name) is .Some(ext) {
+            stem = name[0..name.len() - ext.len() - 1].clone()
+        }
+    }
+    [std.path.join(masks_dir, "$file.png"), std.path.join(masks_dir, "$stem.png")]
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct Intrinsics {
+    width: u32 = 0,
+    height: u32 = 0,
+    focal: f64 = 0.0,
+    cx: f64 = 0.0,
+    cy: f64 = 0.0,
+    k1: f64 = 0.0,
+    k2: f64 = 0.0,
+    p1: f64 = 0.0,
+    p2: f64 = 0.0,
+    fixed: bool = false,
+}
+
+/// Absence of a lock allows small, evidence-backed departures from a nominal lens.
+/// Pixel-by-pixel corrections already applied to a video need the original calibration.
+pub fn Intrinsics.allows_drift(contract: sight.json.Value) -> bool fails { sight.Error } {
+    let locked = false
+    if contract.get("fixed") is .Some(value) {
+        let .Some(b) = value.as_bool() else { fail sight.invalid("intrinsics: fixed must be true or false") }
+        locked = b
+    }
+    !locked && contract.get("focalSource").is_none() && contract.get("rollingShutter").is_none()
+}
+
+pub fn Intrinsics.from_contract_json(v: sight.json.Value) -> Intrinsics fails { sight.Error } {
+    let .Some(size_value) = v.get("size") else { fail sight.invalid("intrinsics: missing size [width, height]") }
+    let .Some(size) = size_value.as_array() else { fail sight.invalid("intrinsics: missing size [width, height]") }
+    let .Some(principal_value) = v.get("principal") else { fail sight.invalid("intrinsics: missing principal [cx, cy]") }
+    let .Some(principal) = principal_value.as_array() else { fail sight.invalid("intrinsics: missing principal [cx, cy]") }
+    let width = element(size, 0, "size[0]")?
+    let height = element(size, 1, "size[1]")?
+    let focal = number(member_number(v, "focal"), "focal")?
+    if focal <= 0.0 || width < 1.0 || height < 1.0 { fail sight.invalid("intrinsics: focal and size must be positive") }
+    Intrinsics {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        focal,
+        cx: element(principal, 0, "principal[0]")?,
+        cy: element(principal, 1, "principal[1]")?,
+        k1: coefficient(v, "k1"),
+        k2: coefficient(v, "k2"),
+        p1: coefficient(v, "p1"),
+        p2: coefficient(v, "p2"),
+        fixed: true,
+    }
+}
+
+priv fn number(x: Option<f64>, what: str) -> f64 fails { sight.Error } {
+    if x is .Some(f) && f.is_finite() { return f }
+    fail sight.invalid("intrinsics: missing or invalid $what")
+}
+priv fn member_number(v: sight.json.Value, k: str) -> Option<f64> {
+    match v.get(k) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+priv fn element(a: Vec<sight.json.Value>, i: u64, what: str) -> f64 fails { sight.Error } {
+    let x: Option<f64> = .None
+    if i < a.len() { x = a[i].as_f64() }
+    number(x, what)?
+}
+priv fn coefficient(v: sight.json.Value, k: str) -> f64 {
+    if member_number(v, k) is .Some(f) && f.is_finite() { f } else { 0.0 }
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct GeoLocation {
+    @sight.json.Encode(key: "lngLat", optional: true) lng_lat: Option<[f64; 2]> = .None,
+    @sight.json.Encode(key: "footprintsPath", optional: true) footprints_path: Option<str> = .None,
+    @sight.json.Encode(key: "orthoPath", optional: true) ortho_path: Option<str> = .None,
+    @sight.json.Encode(key: "orthoMeta", optional: true) ortho_meta: Option<sight.json.Value> = .None,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct FootprintPolygon {
+    @sight.json.Encode(optional: true) id: Option<str> = .None,
+    rings: Vec<Vec<[f64; 2]>> = [],
+    @sight.json.Encode(key: "heightM", optional: true) height_m: Option<f64> = .None,
+    @sight.json.Encode(optional: true) kind: Option<str> = .None,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct MeasurementRequest {
+    id: str = "",
+    definition: str = "",
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct ScaleHint {
+    kind: str = "",
+    @sight.json.Encode(key: "valueM") value_m: f64 = 0.0,
+    @sight.json.Encode(key: "sigmaM") sigma_m: f64 = 0.0,
+}
+
+pub struct IngestedPacket {
+    /// Derived data owned by this job. Start a new packet if inputs change.
+    feature_cache: sight.features.FeatureCache,
+    /// Whether to test nominal intrinsics against reserved multiview observations.
+    /// Default packets created by library callers retain their hard calibration.
+    allow_intrinsics_drift: bool = false,
+    /// Optional fixed XMP calibration indexed by frame, in decoded pixels.
+    frame_focals_px: Vec<f64> = [],
+    frames: Vec<FrameEntry> = [],
+    masks: Vec<Option<MaskImage>> = [],
+    intrinsics: Option<Intrinsics> = .None,
+    location: Option<GeoLocation> = .None,
+    footprints: Vec<FootprintPolygon> = [],
+    requests: Vec<MeasurementRequest> = [],
+    scale_hints: Vec<ScaleHint> = [],
+    full_optical: bool = false,
+    has_masks: bool = false,
+    gsd_floor_m: Option<f64> = .None,
+    warnings: Vec<str> = [],
+}
+
+@derive(Eq)
+pub struct Keypoint {
+    x: f32,
+    y: f32,
+    scale: f32,
+    angle: f32,
+    response: f32,
+    descriptor: [f32; 128],
+}
+
+@derive(Eq)
+pub struct FeatureSet {
+    frame_idx: u64 = 0,
+    keypoints: Vec<Keypoint> = [],
+}
+
+@derive(Eq)
+pub struct MatchPair {
+    i: u64 = 0,
+    j: u64 = 0,
+    correspondences: Vec<[u32; 2]> = [],
+    inlier_f: Option<[f64; 9]> = .None,
+    inlier_e: Option<[f64; 9]> = .None,
+}
+
+@derive(Eq)
+pub struct CameraPose {
+    frame_idx: u64 = 0,
+    id: str = "",
+    r_w2c: [f64; 9] = [0.0; 9],
+    t_w2c: [f64; 3] = [0.0; 3],
+    focal: f64 = 0.0,
+    focal_y: f64 = 0.0,
+    cx: f64 = 0.0,
+    cy: f64 = 0.0,
+    k1: f64 = 0.0,
+    k2: f64 = 0.0,
+    p1: f64 = 0.0,
+    p2: f64 = 0.0,
+    cov_center: [f64; 9] = [0.0; 9],
+    registered: bool = false,
+}
+
+@inline
+pub fn CameraPose.fy(c: CameraPose) -> f64 {
+    if c.focal_y > 0.0 && c.focal_y.is_finite() { c.focal_y } else { c.focal }
+}
+
+pub fn CameraPose.center(c: CameraPose) -> [f64; 3] { camera_center_from_w2c(c.r_w2c, c.t_w2c) }
+
+pub fn CameraPose.qxyzw(c: CameraPose) -> [f64; 4] { rot_w2c_to_c2w_qxyzw(c.r_w2c) }
+
+pub fn CameraPose.to_camera(c: CameraPose, xyz: [f64; 3]) -> [f64; 3] { sight.geom.to_camera(c.r_w2c, c.t_w2c, xyz) }
+
+@inline
+pub fn CameraPose.distort_normalized(c: CameraPose, x: f64, y: f64) -> [f64; 2] {
+    sight.ba.distort([c.focal, c.cx, c.cy, c.k1, c.k2, c.p1, c.p2], x, y)
+}
+
+/// Project a world-space point, excluding non-finite and behind-camera samples.
+/// Visibility here refers to depth, not viewport clipping or occlusion.
+pub fn CameraPose.project(c: CameraPose, point: [f64; 3]) -> Option<[f64; 2]> {
+    let .Some(ray) = sight.geom.normalized_ray(c.to_camera(point), 1e-12) else { return .None }
+    let d = c.distort_normalized(ray[0], ray[1])
+    let pixel: [f64; 2] = [c.cx + c.focal * d[0], c.cy + c.fy() * d[1]]
+    if c.focal > 0.0 && pixel[0].is_finite() && pixel[1].is_finite() { .Some(pixel) } else { .None }
+}
+
+@derive(Eq)
+pub struct Track3D {
+    xyz: [f64; 3] = [0.0; 3],
+    rgb: [u8; 3] = [0; 3],
+    cov: [f64; 9] = [0.0; 9],
+    reproj_err_px: f64 = 0.0,
+    obs: Vec<(u64, u64)> = [],
+}
+
+@derive(Copy, Eq, sight.json.Encode, sight.json.Decode)
+pub enum FrameKind {
+    ArbitraryScale
+    Local
+    Reference
+}
+
+pub fn FrameKind.as_str(k: FrameKind) -> str {
+    match k {
+        .ArbitraryScale => "arbitrary_scale",
+        .Local => "local",
+        .Reference => "reference",
+    }
+}
+
+@derive(Eq)
+pub struct SparseModel {
+    poses: Vec<CameraPose> = [],
+    tracks: Vec<Track3D> = [],
+    frame: FrameKind = .ArbitraryScale,
+    mean_reproj_px: f64 = 0.0,
+    inlier_tracks: u64 = 0,
+    notes: Vec<str> = [],
+}
+
+pub fn SparseModel.registered_count(m: SparseModel) -> u64 {
+    let n: u64 = 0
+    for p in m.poses { if p.registered { n += 1 } }
+    n
+}
+
+@derive(Copy, Eq)
+pub struct DensePoint {
+    xyz: [f32; 3] = [0.0; 3],
+    normal: [f32; 3] = [0.0; 3],
+    rgb: [u8; 3] = [0; 3],
+    sigma_m: f32 = 0.0,
+}
+
+@derive(Eq)
+pub struct DenseCloud {
+    points: Vec<DensePoint> = [],
+    faces: Vec<[u32; 3]> = [],
+    kind: str = "",
+}
+
+@derive(Eq)
+pub struct VisualHull {
+    cloud: DenseCloud,
+    silhouette_iou: f64 = 0.0,
+    voxel_size_m: f64 = 0.0,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoCamera {
+    id: str = "",
+    center: [f64; 3] = [0.0; 3],
+    @sight.json.Encode(optional: true, omit: true) qxyzw: Option<[f64; 4]> = .None,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoControl {
+    id: str = "",
+    center: [f64; 3] = [0.0; 3],
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoDimension {
+    id: str = "",
+    @sight.json.Encode(key: "valueM") value_m: f64 = 0.0,
+    @sight.json.Encode(key: "errorM", optional: true, omit: true) error_m: Option<f64> = .None,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoElement {
+    id: str = "",
+    kind: str = "",
+    @sight.json.Encode(key: "centerM") center_m: [f64; 3] = [0.0; 3],
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoGeometry {
+    path: str = "",
+    kind: str = "",
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoMesh {
+    path: str = "",
+    kind: str = "",
+    vertices: u64 = 0,
+    triangles: u64 = 0,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoCost {
+    @sight.json.Encode(key: "wallSeconds", optional: true, omit: true) wall_seconds: Option<f64> = .None,
+    @sight.json.Encode(key: "toolWallSeconds", optional: true, omit: true) tool_wall_seconds: Option<f64> = .None,
+    @sight.json.Encode(key: "guidanceWallSeconds", optional: true, omit: true) guidance_wall_seconds: Option<f64> = .None,
+    @sight.json.Encode(key: "agentTurns", optional: true) agent_turns: Option<u64> = .None,
+    @sight.json.Encode(key: "agentOutputTokens", optional: true) agent_output_tokens: Option<u64> = .None,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoResult {
+    frame: FrameKind = .ArbitraryScale,
+    @sight.json.Encode(optional: true, omit: true) cameras: Option<Vec<AutoCamera>> = .None,
+    @sight.json.Encode(optional: true, omit: true) controls: Option<Vec<AutoControl>> = .None,
+    @sight.json.Encode(optional: true, omit: true) dimensions: Option<Vec<AutoDimension>> = .None,
+    @sight.json.Encode(optional: true, omit: true) elements: Option<Vec<AutoElement>> = .None,
+    @sight.json.Encode(optional: true, omit: true) geometry: Option<AutoGeometry> = .None,
+    @sight.json.Encode(optional: true, omit: true) mesh: Option<AutoMesh> = .None,
+    @sight.json.Encode(optional: true, omit: true) cost: Option<AutoCost> = .None,
+    @sight.json.Encode(key: "measurementProtocol", optional: true, omit: true) measurement_protocol: Option<str> = .None,
+    @sight.json.Encode(key: "fullOptical", optional: true, omit: true) full_optical: Option<bool> = .None,
+    @sight.json.Encode(key: "binarySha256", optional: true, omit: true) binary_sha256: Option<str> = .None,
+    @sight.json.Encode(optional: true, omit: true) warnings: Option<Vec<str>> = .None,
+    @sight.json.Encode(optional: true, omit: true) runtime: Option<sight.json.Value> = .None,
+    @sight.json.Encode(optional: true, omit: true) cad: Option<sight.json.Value> = .None,
+    @sight.json.Encode(optional: true, omit: true) scene: Option<sight.orient.SceneFrame> = .None,
+}
+
+@derive(Eq, sight.json.Encode, sight.json.Decode)
+pub struct AutoUnavailable {
+    status: str = "",
+    reason: str = "",
+    @sight.json.Encode(optional: true, omit: true) cost: Option<AutoCost> = .None,
+    @sight.json.Encode(optional: true, omit: true) runtime: Option<sight.json.Value> = .None,
+}
+
+pub fn AutoUnavailable.new(reason: str) -> AutoUnavailable {
+    AutoUnavailable { status: "unavailable", reason: reason.clone() }
+}
+
+pub fn camera_center_from_w2c(r: [f64; 9], t: [f64; 3]) -> [f64; 3] {
+    [
+        -(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]),
+        -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]),
+        -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2]),
+    ]
+}
+
+/// The camera-to-world quaternion of a world-to-camera rotation, from its largest component.
+pub fn rot_w2c_to_c2w_qxyzw(w: [f64; 9]) -> [f64; 4] {
+    // The camera-to-world matrix is the transpose.
+    let m: [f64; 9] = sight.geom.tr3(w)
+    let trace = m[0] + m[4] + m[8]
+    let decision: [f64; 4] = [m[0], m[4], m[8], trace]
+    let choice: u64 = 0
+    for c in 1..4 { if decision[c] > decision[choice] { choice = c } }
+    let q: [f64; 4] = [0.0; 4]
+    if choice != 3 {
+        let i = choice
+        let j = (i + 1) % 3
+        let k = (j + 1) % 3
+        q[i] = 1.0 - decision[3] + 2.0 * m[4 * i]
+        q[j] = m[3 * j + i] + m[3 * i + j]
+        q[k] = m[3 * k + i] + m[3 * i + k]
+        q[3] = m[3 * k + j] - m[3 * j + k]
+    } else {
+        q[0] = m[7] - m[5]
+        q[1] = m[2] - m[6]
+        q[2] = m[3] - m[1]
+        q[3] = 1.0 + trace
+    }
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    if n <= 0.0 || !n.is_finite() { return [0.0, 0.0, 0.0, 1.0] }
+    [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+}
+
+pub fn qxyzw_to_rot_c2w(qxyzw: [f64; 4]) -> [f64; 9] {
+    let n = (qxyzw[0] * qxyzw[0] + qxyzw[1] * qxyzw[1] + qxyzw[2] * qxyzw[2] + qxyzw[3] * qxyzw[3]).sqrt()
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    let w: f64 = 1.0
+    if n > 0.0 && n.is_finite() {
+        x = qxyzw[0] / n
+        y = qxyzw[1] / n
+        z = qxyzw[2] / n
+        w = qxyzw[3] / n
+    }
+    [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - z * w),
+        2.0 * (x * z + y * w),
+        2.0 * (x * y + z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - x * w),
+        2.0 * (x * z - y * w),
+        2.0 * (y * z + x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    ]
+}
+
+priv fn point_is_finite(p: DensePoint) -> bool { p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite() }
+
+/// A binary little-endian PLY of the finite points and the faces that only use them.
+pub fn write_ply(path: str, points: [DensePoint], faces: [[u32; 3]]) needs { std.sys.Fs } fails { sight.Error } {
+    let buf = ply_bytes(points, faces)
+    let flavor = std.path.host_flavor()
+    if std.path.parent_view_in(flavor, path) is .Some(dir) && dir != "" {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail sight.Error.Io { path: .Some(dir.to_owned()), text: "${e.kind}" } }
+    }
+    try { std.sys.Fs.write(path, buf)? } catch { e => fail sight.Error.Io { path: .Some(path.clone()), text: "${e.kind}" } }
+}
+
+priv fn ply_bytes(points: [DensePoint], faces: [[u32; 3]]) -> Vec<u8> {
+    // The new index of every point, or u32.MAX for a dropped one.
+    let remap: Vec<u32> = Vec.with_capacity(points.len())
+    let kept: u32 = 0
+    for p in points {
+        if point_is_finite(p) {
+            remap.push(kept)
+            kept += 1
+        } else {
+            remap.push(std.u32.MAX)
+        }
+    }
+    let kept_faces: Vec<[u32; 3]> = []
+    for f in faces {
+        let a = remapped(remap, f[0])
+        let b = remapped(remap, f[1])
+        let c = remapped(remap, f[2])
+        if a != std.u32.MAX && b != std.u32.MAX && c != std.u32.MAX { kept_faces.push([a, b, c]) }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("ply\nformat binary_little_endian 1.0\n")
+    buf.push_str("element vertex $kept\n")
+    for name in ["x", "y", "z", "nx", "ny", "nz"] { buf.push_str("property float $name\n") }
+    for name in ["red", "green", "blue"] { buf.push_str("property uchar $name\n") }
+    if kept_faces.len() != 0 {
+        buf.push_str("element face ${kept_faces.len()}\n")
+        buf.push_str("property list uchar int vertex_indices\n")
+    }
+    buf.push_str("end_header\n")
+    for p in points {
+        if !point_is_finite(p) { continue }
+        for v in p.xyz { buf.push_u32_le(v.to_bits()) }
+        for v in p.normal { buf.push_u32_le(if v.is_finite() { v.to_bits() } else { 0 }) }
+        for c in p.rgb { buf.push_byte(c) }
+    }
+    for f in kept_faces {
+        buf.push_byte(3)
+        for v in f { buf.push_u32_le(v) }
+    }
+    buf.into_vec()
+}
+
+priv fn remapped(remap: Vec<u32>, i: u32) -> u32 {
+    if i.to_u64() < remap.len() { remap[i.to_u64()] } else { std.u32.MAX }
+}

@@ -1,0 +1,157 @@
+/// Bundle adjustment: the problem, its robust losses and what every solver shares.
+namespace sight.ba
+
+/// Parameters of one lens: f, cx, cy, k1, k2, p1, p2.
+pub const LENS_PARAMS: u64 = 7
+
+@derive(Copy)
+pub struct BaCamera {
+    r: [f64; 9],
+    t: [f64; 3],
+    lens: u64,
+    fixed: bool = false,
+    fixed_t: [bool; 3] = [false; 3],
+}
+
+/// A lens and its Gaussian prior. `aspect` (fy / fx) is the eighth parameter.
+@derive(Copy)
+pub struct BaLens {
+    p: [f64; 7],
+    free: [bool; 7],
+    prior: [f64; 7],
+    sigma: [f64; 7],
+    aspect: f64,
+    aspect_free: bool,
+    aspect_prior: f64,
+    aspect_sigma: f64,
+}
+
+pub fn BaLens.fixed(p: [f64; 7]) -> BaLens { BaLens.fixed_with_aspect(p, 1.0) }
+
+pub fn BaLens.fixed_with_aspect(p: [f64; 7], aspect: f64) -> BaLens {
+    let a = if aspect > 0.0 && aspect.is_finite() { aspect } else { 1.0 }
+    BaLens {
+        p,
+        free: [false; 7],
+        prior: p,
+        sigma: [0.0; 7],
+        aspect: a,
+        aspect_free: false,
+        aspect_prior: a,
+        aspect_sigma: 0.0,
+    }
+}
+
+@inline pub fn BaLens.fy(l: BaLens) -> f64 { l.p[0] * l.aspect }
+@inline pub fn BaLens.param(l: BaLens, k: u64) -> f64 { if k < 7 { l.p[k] } else { l.aspect } }
+@inline pub fn BaLens.is_free(l: BaLens, k: u64) -> bool { if k < 7 { l.free[k] } else { l.aspect_free } }
+@inline pub fn BaLens.prior_at(l: BaLens, k: u64) -> f64 { if k < 7 { l.prior[k] } else { l.aspect_prior } }
+@inline pub fn BaLens.sigma_at(l: BaLens, k: u64) -> f64 { if k < 7 { l.sigma[k] } else { l.aspect_sigma } }
+
+@derive(Copy)
+pub struct BaObs { cam: u64, point: u64, px: [f64; 2] }
+
+pub struct BaProblem {
+    cameras: Vec<BaCamera> = [],
+    lenses: Vec<BaLens> = [],
+    points: Vec<[f64; 3]> = [],
+    obs: Vec<BaObs> = [],
+}
+
+@derive(Copy)
+pub struct BaOptions {
+    max_iters: u64 = 30,
+    huber_px: f64 = 2.0,
+    rel_tol: f64 = 1e-7,
+}
+
+@derive(Copy)
+pub enum RobustLoss {
+    Huber(f64)
+    Cauchy(f64)
+}
+
+@inline
+priv fn huber_scale(h: f64) -> f64 { std.f64.max(h, 1e-6) }
+
+@inline
+pub fn RobustLoss.scale(l: RobustLoss) -> f64 {
+    match l {
+        .Huber(h) | .Cauchy(h) => huber_scale(h),
+    }
+}
+
+/// The loss of a squared residual.
+@inline
+pub fn RobustLoss.rho(l: RobustLoss, e2: f64) -> f64 {
+    match l {
+        .Huber(width) => {
+            let h = huber_scale(width)
+            let h2 = h * h
+            if e2 <= h2 { e2 } else { 2.0 * h * e2.sqrt() - h2 }
+        },
+        .Cauchy(c) => {
+            let c2 = std.f64.max(c * c, 1e-12)
+            c2 * (1.0 + e2 / c2).ln()
+        },
+    }
+}
+
+/// The reweighting of a squared residual.
+@inline
+pub fn RobustLoss.weight(l: RobustLoss, e2: f64) -> f64 {
+    match l {
+        .Huber(width) => {
+            let h = huber_scale(width)
+            let h2 = h * h
+            if e2 <= h2 { 1.0 } else { h / e2.sqrt() }
+        },
+        .Cauchy(c) => {
+            let c2 = std.f64.max(c * c, 1e-12)
+            1.0 / (1.0 + e2 / c2)
+        },
+    }
+}
+
+@derive(Copy)
+pub struct BaSummary {
+    initial_rms_px: f64 = 0.0,
+    final_rms_px: f64 = 0.0,
+    initial_cost: f64 = 0.0,
+    final_cost: f64 = 0.0,
+    iterations: u64 = 0,
+}
+
+/// Observation indices grouped by point, in observation order.
+pub struct PointCsr { off: Vec<u64>, obs: Vec<u64> }
+
+pub fn build_point_csr(p: BaProblem) -> PointCsr {
+    let np = p.points.len()
+    let off: Vec<u64> = Vec.filled(np + 1, 0)
+    for o in p.obs { off[o.point + 1] += 1 }
+    for i in 0..np { off[i + 1] += off[i] }
+    let obs: Vec<u64> = Vec.filled(p.obs.len(), 0)
+    let cursor = off.clone()
+    for oi in 0..p.obs.len() {
+        let point = p.obs[oi].point
+        obs[cursor[point]] = oi
+        cursor[point] += 1
+    }
+    PointCsr { off: move off, obs: move obs }
+}
+
+/// The inverse of a damped symmetric point block (xx, xy, xz, yy, yz, zz).
+@inline
+pub fn damped_inv_sym3(v: [f64; 6], lambda: f64) -> Option<sight.linalg.landmark.Inverse> {
+    let scale = std.f64.max((v[0] + v[3] + v[5]).abs(), 1e-12)
+    let d00 = v[0] + lambda * std.f64.max(v[0], 1e-9) + 1e-11 * scale
+    let d01 = v[1]
+    let d02 = v[2]
+    let d11 = v[3] + lambda * std.f64.max(v[3], 1e-9) + 1e-11 * scale
+    let d12 = v[4]
+    let d22 = v[5] + lambda * std.f64.max(v[5], 1e-9) + 1e-11 * scale
+    match sight.linalg.invert_point_block([d00, d01, d02, d11, d12, d22], 1e-300) {
+        .Some(u) => .Some(sight.linalg.landmark.Inverse.from_upper(u)),
+        .None => .None,
+    }
+}

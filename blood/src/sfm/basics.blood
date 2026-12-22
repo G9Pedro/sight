@@ -1,0 +1,75 @@
+/// The geometry that features and bundle adjustment share with structure from motion.
+namespace sight.sfm
+
+/// The angle at `x` between the rays to two camera centres, in radians.
+pub fn ray_angle(c1: [f64; 3], c2: [f64; 3], x: [f64; 3]) -> f64 {
+    let a = sight.geom.unit(sight.geom.sub(x, c1))
+    let b = sight.geom.unit(sight.geom.sub(x, c2))
+    let d = sight.geom.dot(a, b)
+    if d < -1.0 { std.f64.PI } else if d > 1.0 { 0.0 } else { d.acos() }
+}
+
+/// The linear least-squares point of `(R, t, normalized image point)` observations.
+pub fn triangulate(obs: [([f64; 9], [f64; 3], [f64; 2])]) -> Option<[f64; 3]> {
+    if obs.len() < 2 { return .None }
+    let ata: Vec<Vec<f64>> = [Vec.filled(4, 0.0), Vec.filled(4, 0.0), Vec.filled(4, 0.0), Vec.filled(4, 0.0)]
+    for o in obs {
+        let r = o.0
+        let t = o.1
+        let x = o.2
+        let p: [[f64; 4]; 3] = [[r[0], r[1], r[2], t[0]], [r[3], r[4], r[5], t[1]], [r[6], r[7], r[8], t[2]]]
+        for axis in 0..2 {
+            let a = x[axis]
+            let row: [f64; 4] = [0.0; 4]
+            for k in 0..4 { row[k] = a * p[2][k] - p[axis][k] }
+            let squares: f64 = -0.0
+            for v in row { squares += v * v }
+            let n = std.f64.max(squares.sqrt(), 1e-300)
+            for i in 0..4 {
+                for j in 0..4 { ata[i][j] += row[i] * row[j] / (n * n) }
+            }
+        }
+    }
+    let (_, vecs) = sight.linalg.sym_eig(ata)
+    let v: view Vec<f64> = vecs[0]
+    if v[3].abs() < 1e-14 { return .None }
+    let x: [f64; 3] = [v[0] / v[3], v[1] / v[3], v[2] / v[3]]
+    if x[0].is_finite() && x[1].is_finite() && x[2].is_finite() { .Some(x) } else { .None }
+}
+
+/// The calibration rescaled to a `w` by `h` image, about pixel centres.
+pub fn lens_from_intrinsics(k: sight.auto_types.Intrinsics, w: u32, h: u32) -> [f64; 7] {
+    let s: f64 = if k.width > 0 && w > 0 { w.to_f64() / k.width.to_f64() } else { 1.0 }
+    let sy: f64 = if k.height > 0 && h > 0 { h.to_f64() / k.height.to_f64() } else { 1.0 }
+    [k.focal * s, (k.cx + 0.5) * s - 0.5, (k.cy + 0.5) * sy - 0.5, k.k1, k.k2, k.p1, k.p2]
+}
+
+/// The starting lens of frame `i`: the calibration, with the frame's own focal when it has one.
+pub fn frame_lens(packet: sight.auto_types.IngestedPacket, k: sight.auto_types.Intrinsics, i: u64) -> [f64; 7] {
+    let frame: view sight.auto_types.FrameEntry = packet.frames[i]
+    let lens = lens_from_intrinsics(k, frame.width, frame.height)
+    if i < packet.frame_focals_px.len() { lens[0] = packet.frame_focals_px[i] }
+    lens
+}
+
+/// The lens each frame shares: one per image size, or one per frame when focals differ.
+pub fn lens_groups(packet: sight.auto_types.IngestedPacket) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(packet.frames.len())
+    if packet.frame_focals_px.len() != 0 {
+        for i in 0..packet.frames.len() { out.push(i) }
+        return out
+    }
+    let keys: Vec<(u32, u32)> = []
+    for f in packet.frames {
+        let at = keys.len()
+        for i in 0..keys.len() {
+            if keys[i].0 == f.width && keys[i].1 == f.height {
+                at = i
+                break
+            }
+        }
+        if at == keys.len() { keys.push((f.width, f.height)) }
+        out.push(at)
+    }
+    out
+}

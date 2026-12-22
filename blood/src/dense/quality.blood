@@ -1,0 +1,58 @@
+/// The stereo quality preset and what each level costs.
+namespace sight.dense
+
+@derive(Copy, Eq)
+pub enum DenseQuality {
+    Draft
+    Standard
+    High
+    Ultra
+}
+
+pub fn DenseQuality.parse(name: str) -> Option<DenseQuality> {
+    match name {
+        "draft" => .Some(.Draft),
+        "standard" => .Some(.Standard),
+        "high" => .Some(.High),
+        "ultra" => .Some(.Ultra),
+        _ => .None,
+    }
+}
+
+pub fn DenseQuality.as_str(q: DenseQuality) -> str {
+    match q {
+        .Draft => "draft",
+        .Standard => "standard",
+        .High => "high",
+        .Ultra => "ultra",
+    }
+}
+
+/// Image widths of the pyramid levels, coarse first.
+pub fn DenseQuality.widths(q: DenseQuality) -> [u64; 3] {
+    match q {
+        .Draft => [120, 240, 480],
+        .Standard => [160, 320, 640],
+        .High => [240, 480, 960],
+        .Ultra => [320, 640, 1280],
+    }
+}
+
+/// `widths` for a single object on a clean background.
+pub fn DenseQuality.specimen_widths(q: DenseQuality) -> [u64; 3] {
+    match q {
+        .Draft => [96, 192, 384],
+        .Standard => [128, 240, 560],
+        .High => [192, 384, 840],
+        .Ultra => [256, 512, 1120],
+    }
+}
+
+pub fn DenseQuality.max_views(q: DenseQuality) -> u64 {
+    match q {
+        .Draft => 16,
+        .Standard => 24,
+        .High => 48,
+        .Ultra => 72,
+    }
+}

@@ -1,0 +1,283 @@
+/// Projection, lens distortion, analytic observation Jacobians and point refinement.
+namespace sight.ba
+
+/// A pixel measurement with the pose and forward distortion that must reproduce it.
+@derive(Copy)
+pub struct TrackObservation {
+    r: [f64; 9],
+    t: [f64; 3],
+    lens: [f64; 7],
+    aspect: f64,
+    pixel: [f64; 2],
+}
+
+pub fn TrackObservation.new(camera: BaCamera, lens: BaLens, pixel: [f64; 2]) -> TrackObservation {
+    TrackObservation { r: camera.r, t: camera.t, lens: lens.p, aspect: aspect_ratio(lens.aspect), pixel }
+}
+
+/// From `(rotation, translation, lens, aspect, pixel)`.
+pub fn TrackObservation.of(o: ([f64; 9], [f64; 3], [f64; 7], f64, [f64; 2])) -> TrackObservation {
+    TrackObservation { r: o.0, t: o.1, lens: o.2, aspect: aspect_ratio(o.3), pixel: o.4 }
+}
+
+pub fn TrackObservation.predict(o: TrackObservation, point: [f64; 3]) -> Option<[f64; 2]> {
+    project(o.r, o.t, o.lens, o.aspect, point)
+}
+
+/// Forward Brown–Conrady map in normalized coordinates. This is distinct from the one-coefficient
+/// inverse radial model used in survey scenes.
+@derive(Copy)
+priv struct LensSample {
+    distorted: [f64; 2],
+    derivative: [[f64; 2]; 2],
+    r2: f64,
+}
+
+/// `ba` picks the grouping of the k2 term: the optimizer and the other solvers round differently,
+/// and that rounding reaches inlier decisions.
+@inline(always)
+priv fn sample(l: [f64; 7], x: f64, y: f64, ba: bool) -> LensSample {
+    let (k1, k2, p1, p2) = (l[3], l[4], l[5], l[6])
+    let r2 = x * x + y * y
+    let radial4 = if ba { k2 * (r2 * r2) } else { k2 * r2 * r2 }
+    let rad = 1.0 + k1 * r2 + radial4
+    let drad = k1 + 2.0 * k2 * r2
+    let a = rad + 2.0 * x * x * drad + 2.0 * p1 * y + 6.0 * p2 * x
+    let b = 2.0 * x * y * drad + 2.0 * p1 * x + 2.0 * p2 * y
+    let d = rad + 2.0 * y * y * drad + 6.0 * p1 * y + 2.0 * p2 * x
+    LensSample {
+        distorted: [
+            x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+            y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
+        ],
+        derivative: [[a, b], [b, d]],
+        r2,
+    }
+}
+
+@inline
+pub fn distort(l: [f64; 7], x: f64, y: f64) -> [f64; 2] { sample(l, x, y, false).distorted }
+
+@inline
+priv fn aspect_ratio(aspect: f64) -> f64 { if aspect > 0.0 && aspect.is_finite() { aspect } else { 1.0 } }
+
+@inline
+priv fn to_pixel(l: [f64; 7], aspect: f64, q: [f64; 2]) -> Option<[f64; 2]> {
+    let px: [f64; 2] = [l[1] + l[0] * q[0], l[2] + l[0] * aspect * q[1]]
+    if l[0] > 0.0 && px[0].is_finite() && px[1].is_finite() { .Some(px) } else { .None }
+}
+
+/// The pixel of a world point in front of the camera; `aspect` is already validated.
+@inline
+priv fn project(r: [f64; 9], t: [f64; 3], l: [f64; 7], aspect: f64, x: [f64; 3]) -> Option<[f64; 2]> {
+    let .Some(ray) = sight.geom.normalized_ray(sight.geom.to_camera(r, t, x), 1e-9) else { return .None }
+    to_pixel(l, aspect, distort(l, ray[0], ray[1]))
+}
+
+@derive(Copy)
+priv struct Projection {
+    pixel: [f64; 2],
+    camera: [[f64; 3]; 2],
+    world: [[f64; 3]; 2],
+    lens: [[f64; 8]; 2],
+}
+
+/// Compose perspective division, the calibrated lens and pose once. The optimizer, photometric
+/// warp and track refiner consume different columns.
+@inline(always)
+priv fn differential(r: [f64; 9], point: [f64; 3], l: [f64; 7], aspect: f64, near: f64, ba: bool) -> Option<Projection> {
+    let (x, y, z) = (point[0], point[1], point[2])
+    if z <= near || !z.is_finite() { return .None }
+    let iz = 1.0 / z
+    let xn = x * iz
+    let yn = y * iz
+    let s = sample(l, xn, yn, ba)
+    let .Some(pixel) = to_pixel(l, aspect, s.distorted) else { return .None }
+    let r2 = s.r2
+    let dxp = s.distorted[0]
+    let dyp = s.distorted[1]
+    let fx = l[0]
+    let fy = fx * aspect
+    let r4 = r2 * r2
+    let dn0: [f64; 3] = [iz, 0.0, -xn * iz]
+    let dn1: [f64; 3] = [0.0, iz, -yn * iz]
+    let camera: [[f64; 3]; 2] = [[0.0; 3]; 2]
+    for row in 0..2 {
+        let a = s.derivative[row][0]
+        let b = s.derivative[row][1]
+        let f = if row == 0 { fx } else { fy }
+        if ba {
+            for i in 0..3 { camera[row][i] = f * (a * dn0[i] + b * dn1[i]) }
+        } else {
+            camera[row] = [f * a * iz, f * b * iz, -f * (a * xn + b * yn) * iz]
+        }
+    }
+    let world = sight.geom.world_jacobian(camera, r)
+    let lens: [[f64; 8]; 2] = [
+        [dxp, 1.0, 0.0, fx * xn * r2, fx * xn * r4, fx * 2.0 * xn * yn, fx * (r2 + 2.0 * xn * xn), 0.0],
+        [
+            aspect * dyp,
+            0.0,
+            1.0,
+            fy * yn * r2,
+            fy * yn * r4,
+            fy * (r2 + 2.0 * yn * yn),
+            fy * 2.0 * xn * yn,
+            fx * dyp,
+        ],
+    ]
+    for row in 0..2 {
+        if !sight.linalg.all_finite(world[row]) || !sight.linalg.all_finite(lens[row]) { return .None }
+    }
+    .Some(Projection { pixel, camera, world, lens })
+}
+
+pub fn undistort_aspect(l: [f64; 7], aspect: f64, px: [f64; 2]) -> [f64; 2] {
+    let fx = l[0]
+    let fy = fx * aspect_ratio(aspect)
+    let xd = (px[0] - l[1]) / fx
+    let yd = (px[1] - l[2]) / fy
+    if l[3] == 0.0 && l[4] == 0.0 && l[5] == 0.0 && l[6] == 0.0 { return [xd, yd] }
+    let x = xd
+    let y = yd
+    for _ in 0..16 {
+        let mapping = sample(l, x, y, false)
+        let fx_v = mapping.distorted[0] - xd
+        let fy_v = mapping.distorted[1] - yd
+        let j00 = mapping.derivative[0][0]
+        let j01 = mapping.derivative[0][1]
+        let j11 = mapping.derivative[1][1]
+        let det = j00 * j11 - j01 * j01
+        if det.abs() < 1e-14 || !det.is_finite() { break }
+        let dx = (j11 * fx_v - j01 * fy_v) / det
+        let dy = (-j01 * fx_v + j00 * fy_v) / det
+        let step = dx.hypot(dy)
+        if step > 0.5 {
+            let s = 0.5 / step
+            dx *= s
+            dy *= s
+        }
+        x -= dx
+        y -= dy
+        if step < 1e-13 { break }
+    }
+    let r2_in = xd * xd + yd * yd
+    let r2_out = x * x + y * y
+    if x.is_finite() && y.is_finite() && r2_out <= 25.0 * (r2_in + 1.0) { [x, y] } else { [xd, yd] }
+}
+
+pub fn undistort(l: [f64; 7], px: [f64; 2]) -> [f64; 2] { undistort_aspect(l, 1.0, px) }
+
+@inline
+pub fn project_px_aspect(r: [f64; 9], t: [f64; 3], l: [f64; 7], aspect: f64, x: [f64; 3]) -> Option<[f64; 2]> {
+    project(r, t, l, aspect_ratio(aspect), x)
+}
+
+@inline
+pub fn project_px(r: [f64; 9], t: [f64; 3], l: [f64; 7], x: [f64; 3]) -> Option<[f64; 2]> {
+    project_px_aspect(r, t, l, 1.0, x)
+}
+
+@inline
+pub fn project_px_lens(r: [f64; 9], t: [f64; 3], l: BaLens, x: [f64; 3]) -> Option<[f64; 2]> {
+    project_px_aspect(r, t, l.p, l.aspect, x)
+}
+
+/// Residual, robust weight and derivative blocks of one observation.
+@derive(Copy)
+pub struct ObservationJacobian {
+    residual: [f64; 2],
+    weight: f64,
+    pose: [[f64; 6]; 2],
+    lens: [[f64; 8]; 2],
+    point: [[f64; 3]; 2],
+}
+
+@inline
+pub fn linearize_obs(cam: BaCamera, lens: BaLens, x: [f64; 3], px: [f64; 2], loss: RobustLoss) -> Option<ObservationJacobian> {
+    let rx = sight.geom.mv3(cam.r, x)
+    let point: [f64; 3] = [rx[0] + cam.t[0], rx[1] + cam.t[1], rx[2] + cam.t[2]]
+    let .Some(prediction) = differential(cam.r, point, lens.p, lens.aspect, 1e-9, true) else { return .None }
+    let res: [f64; 2] = [prediction.pixel[0] - px[0], prediction.pixel[1] - px[1]]
+    let e2 = res[0] * res[0] + res[1] * res[1]
+    if !e2.is_finite() { return .None }
+    let rotation = sight.geom.left_rotation(prediction.camera, rx)
+    let pose: [[f64; 6]; 2] = [[0.0; 6]; 2]
+    for i in 0..2 {
+        let a = rotation[i]
+        let t = prediction.camera[i]
+        pose[i] = [a[0], a[1], a[2], t[0], t[1], t[2]]
+    }
+    .Some(ObservationJacobian { residual: res, weight: loss.weight(e2), pose, lens: prediction.lens, point: prediction.world })
+}
+
+/// The pixel of a point and its derivative by the point.
+pub fn project_jac_point(cam: BaCamera, lens: BaLens, x: [f64; 3]) -> Option<([f64; 2], [[f64; 3]; 2])> {
+    let at = sight.geom.to_camera(cam.r, cam.t, x)
+    let .Some(prediction) = differential(cam.r, at, lens.p, lens.aspect, 1e-6, false) else { return .None }
+    .Some((prediction.pixel, prediction.world))
+}
+
+pub fn refine_point_3d(obs: [([f64; 9], [f64; 3], [f64; 7], f64, [f64; 2])], x: [f64; 3], iters: u64) -> Option<[f64; 3]> {
+    let track: Vec<TrackObservation> = Vec.with_capacity(obs.len())
+    for o in obs { track.push(TrackObservation.of(o)) }
+    refine_track(track, x, iters)
+}
+
+/// The sum of squared pixel errors, `.None` when any view cannot see the point.
+priv fn track_cost(obs: [TrackObservation], pt: [f64; 3]) -> Option<f64> {
+    let s: f64 = 0.0
+    for o in obs {
+        let .Some(q) = o.predict(pt) else { return .None }
+        let du = q[0] - o.pixel[0]
+        let dv = q[1] - o.pixel[1]
+        s += du * du + dv * dv
+    }
+    if s.is_finite() { .Some(s) } else { .None }
+}
+
+/// Damped Gauss–Newton on one point with every camera held.
+pub fn refine_track(obs: [TrackObservation], initial: [f64; 3], iters: u64) -> Option<[f64; 3]> {
+    let x = initial
+    if obs.len() < 2 || !sight.linalg.all_finite(x) { return .None }
+    let .Some(cur) = track_cost(obs, x) else { return .None }
+    let lam: f64 = 1e-4
+    for _ in 0..iters {
+        let h: [f64; 6] = [0.0; 6]
+        let g: [f64; 3] = [0.0; 3]
+        for o in obs {
+            let at = sight.geom.to_camera(o.r, o.t, x)
+            let .Some(prediction) = differential(o.r, at, o.lens, o.aspect, 1e-9, false) else { return .None }
+            let res: [f64; 2] = [prediction.pixel[0] - o.pixel[0], prediction.pixel[1] - o.pixel[1]]
+            let jp0 = prediction.world[0]
+            let jp1 = prediction.world[1]
+            h[0] += jp0[0] * jp0[0] + jp1[0] * jp1[0]
+            h[1] += jp0[0] * jp0[1] + jp1[0] * jp1[1]
+            h[2] += jp0[0] * jp0[2] + jp1[0] * jp1[2]
+            h[3] += jp0[1] * jp0[1] + jp1[1] * jp1[1]
+            h[4] += jp0[1] * jp0[2] + jp1[1] * jp1[2]
+            h[5] += jp0[2] * jp0[2] + jp1[2] * jp1[2]
+            for k in 0..3 { g[k] += jp0[k] * res[0] + jp1[k] * res[1] }
+        }
+        let accepted = false
+        for _ in 0..4 {
+            let .Some(vi) = damped_inv_sym3(h, lam) else {
+                lam *= 10.0
+                continue
+            }
+            let step = vi.apply(g)
+            let nx: [f64; 3] = [x[0] + -step[0], x[1] + -step[1], x[2] + -step[2]]
+            if track_cost(obs, nx) is .Some(c1) && c1 < cur {
+                let rel = (cur - c1) / std.f64.max(cur, 1e-30)
+                x = nx
+                cur = c1
+                lam = std.f64.max(lam * 0.3, 1e-9)
+                accepted = rel > 1e-10
+                break
+            }
+            lam *= 10.0
+        }
+        if !accepted { break }
+    }
+    .Some(x)
+}
