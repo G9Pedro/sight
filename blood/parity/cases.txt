@@ -1,0 +1,81 @@
+# One shell line a case; `sight` is the binary under test, run in a scratch directory holding
+# parity/fixtures and the request files of web/.
+sight
+sight help
+sight -h
+sight --help
+sight version
+sight -V
+sight solve --version
+sight --pretty
+sight qqqqqqqqqq
+sight grabb
+sight rendr --pretty
+sight doctor --strict
+sight priors
+sight priors rail
+sight priors CONTAINER --pretty
+sight priors crate --priors priors.json
+sight priors --priors missing.json
+sight priors --device quantum
+sight priors --device CPU rail
+sight gpu-bench
+sight gpu-bench --device cpu --pretty
+sight gpu-bench --n many
+sight init
+sight init s.json
+sight init s.json --click 2.5 --note "hello there" --pretty
+sight init deep/er/s.json --click=0.5
+sight init s.json --click nan
+sight init points.json
+sight init s.json && sight init s.json
+sight import
+sight import points.json
+sight import points.json scene.json
+sight import points.json out/scene.json --pretty
+sight import bom-scene.json scene.json
+sight import points.json priors.json
+sight import missing.json scene.json
+sight pick missing.json p@a=1,2
+sight view
+sight motion
+sight motion motion.json
+sight motion motion.json --pretty
+sight motion - <motion.json
+sight motion - </dev/null
+sight motion missing.json
+sight motion priors.json
+printf '\377' | sight motion -
+sight prove
+sight map
+sight map draw missing.json
+sight model
+sight mesh
+sight mesh missing.ply
+sight mesh missing.ply --out m.glb
+sight priors --bogus
+# Scene edits, without a solve and where the solve still waits on the frame sizes.
+sight view s.json a --size 640,480 --no-solve
+sight view s.json a --size 640,480 --no-solve
+sight init s.json && sight view s.json a --size 640,480 --no-solve --pretty
+sight init s.json && sight pick s.json p@a=1,2
+sight init s.json && sight view s.json a --frame nowhere.png
+sight init s.json && sight view s.json a --frame nowhere.png && cat s.json
+sight init s.json && sight note s.json "a note" --no-solve && sight rm s.json note --no-solve
+sight init s.json --snap off --pretty
+sight init s.json --snap sideways
+printf 'view a --size 640,480\n# note\npick p@a=1,2 q@a=30,40\n\nbar p q 2.5\ncircle c a 1,1 2,2 3,3 4,4 5,5 --diameter 10in\ncylinder y a 1,1 1,9 5,1 5,9 --sigma 0.01\nshadow p q a 3,4\ncurve w a 1,1 2,2 3,3\nbay b p q p q\nrect r p q p q 1m 2m\ncoplanar p q p\nlevel g p q --z 1.5 --sigma 0.01\nvertical p q\nright p q p\nparallel p q p q\nequal p q p q\nplane g p q p\nhorizon a 1,1 9,9 2,2 8,8\nmeasure distance p q\nmeasure diameter c\n' >b.txt; sight batch s.json b.txt --no-solve && cat s.json
+printf 'view a --size 640,480\npick p@a=1e999,2\n' | sight batch s.json - --no-solve
+printf 'frobnicate x\n' | sight batch s.json - --no-solve
+sight batch s.json missing.txt
+sight solve missing.json
+sight init s.json && sight solve s.json --no-solve
+sight init s.json && sight view s.json a --frame nowhere.png --no-solve && sight explain s.json
+sight init s.json && sight view s.json a --frame nowhere.png --no-solve && sight next s.json
+sight look
+sight look missing.png
+sight look missing.json
+sight edge-pair
+sight edge-pair missing.png 1,2 3,4
+sight grab
+sight grab missing.mp4

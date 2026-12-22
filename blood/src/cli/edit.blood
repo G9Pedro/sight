@@ -1,0 +1,498 @@
+/// The commands that change a scene, one at a time or as a batch.
+namespace sight.cli
+
+priv fn length_value(s: str) -> sight.json.Value fails { sight.Error } {
+    match (try std.num.parse_f64(s)).ok() {
+        .Some(n) if n.is_finite() => .Float(n),
+        .Some(_) => fail sight.invalid("length must be finite"),
+        .None => .String(s.clone()),
+    }
+}
+
+priv fn pixel_value(q: [f64; 2]) -> sight.json.Value { sight.json.Encode.encode(q) }
+
+priv fn optional_length(text: Option<str>) -> Option<sight.json.Value> fails { sight.Error } {
+    let .Some(t) = text else { return .None }
+    .Some(length_value(t)?)
+}
+
+priv fn switched_on(a: Args, key: str) -> Option<bool> fails { sight.Error } {
+    let .Some(text) = a.get(key) else { return .None }
+    .Some(sight.snap.SnapMode.parse(text)? != sight.snap.SnapMode.Off)
+}
+
+priv fn need_view(sc: sight.scene.Scene, view_name: str) fails { sight.Error } {
+    if !sc.views.contains(view_name.clone()) { fail sight.invalid("no view \"$view_name\" (add it with `sight view`)") }
+}
+
+priv fn tail(a: Args, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < a.pos.len() {
+        out.push(a.pos[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn pixels(a: Args, from: u64) -> Vec<[f64; 2]> fails { sight.Error } {
+    let out: Vec<[f64; 2]> = []
+    let i = from
+    while i < a.pos.len() {
+        out.push(xy(a.pos[i])?)
+        i += 1
+    }
+    out
+}
+
+/// `s` cut at every `sep`, empty pieces kept.
+pub fn split_at(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest: str = s.clone()
+    while find_text(rest, sep) is .Some(i) {
+        out.push(rest[0..i].clone())
+        rest = rest[i + sep.len()..].clone()
+    }
+    out.push(move rest)
+    out
+}
+
+/// Applies the command in `a` to `sc` and says what changed.
+pub fn apply(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let cmd = a.need(0, "command")?
+    if cmd == "view" { return apply_view(mut sc, a)? }
+    if cmd == "pick" { return apply_pick(mut sc, a)? }
+    if cmd == "cylinder" { return apply_cylinder(mut sc, a)? }
+    if cmd == "circle" { return apply_circle(mut sc, a)? }
+    if cmd == "level" { return apply_level(mut sc, a)? }
+    if cmd == "rm" { return apply_rm(mut sc, a)? }
+    if cmd == "shadow" {
+        let top = a.need(1, "top point")?
+        let tip = a.need(2, "shadow tip point")?
+        let view_name = a.need(3, "view")?
+        need_view(sc, view_name)?
+        let sigma_deg = a.f("sigma")?
+        let group = a.get("group")
+        sc.shadows.retain(|s: sight.scene.ShadowSpec| !(s.top == top && s.tip == tip && s.view == view_name))
+        let msg = "shadow $top->$tip"
+        sc.shadows.push(sight.scene.ShadowSpec { top: move top, tip: move tip, view: move view_name, sigma_deg, group: move group })
+        return msg
+    }
+    if cmd == "curve" {
+        let kind = a.need(1, "curve kind (parabola|circle|catenary)")?
+        let pts = tail(a, 2)
+        if pts.len() < 4 { fail sight.invalid("curve needs 4 or more point names") }
+        let plane: Option<[str; 3]> = .None
+        if a.get("plane") is .Some(text) {
+            let parts: Vec<str> = []
+            for piece in split_at(text, ",") {
+                let p = trim_space(piece.clone())
+                if p != "" { parts.push(move p) }
+            }
+            if parts.len() != 3 { fail sight.invalid("--plane needs three point names: through,along1,along2") }
+            plane = .Some([parts[0].clone(), parts[1].clone(), parts[2].clone()])
+        }
+        let name = a.get("name")
+        let sigma = a.f("sigma")?
+        let msg = "curve $kind"
+        sc.curves.push(sight.scene.CurveSpec { name: move name, kind: move kind, points: move pts, plane: move plane, sigma })
+        return msg
+    }
+    if cmd == "bay" {
+        let pts = tail(a, 1)
+        if pts.len() < 3 { fail sight.invalid("bay needs 3 or more point names") }
+        let indices: Option<Vec<f64>> = .None
+        if a.get("indices") is .Some(text) {
+            let values: Vec<f64> = []
+            for piece in split_at(text, ",") { values.push(num(trim_space(piece.clone()))?) }
+            indices = .Some(move values)
+        }
+        let name = a.get("name")
+        let pitch = optional_length(a.get("pitch"))?
+        let sigma = a.f("sigma")?
+        sc.bays.push(sight.scene.BaySpec { name: move name, points: move pts, indices: move indices, pitch: move pitch, sigma })
+        return "bay"
+    }
+    if cmd == "bar" {
+        let x = a.need(1, "A")?
+        let y = a.need(2, "B")?
+        let l = a.need(3, "length (meters or OBJECT.DIM)")?
+        sc.bars.retain(|b: sight.scene.BarSpec| !((b.a == x && b.b == y) || (b.a == y && b.b == x)))
+        let name = a.get("name")
+        let length = length_value(l)?
+        let sigma = a.f("sigma")?
+        let msg = "bar $x-$y"
+        sc.bars.push(sight.scene.BarSpec { name: move name, a: move x, b: move y, length: move length, sigma })
+        return msg
+    }
+    if cmd == "rect" {
+        let points: [str; 4] = [a.need(1, "P0")?, a.need(2, "P1")?, a.need(3, "P2")?, a.need(4, "P3")?]
+        let width = length_value(a.need(5, "width")?)?
+        let height = length_value(a.need(6, "height")?)?
+        let orientation: Option<str> = if a.has("vertical") { .Some("vertical") } else { a.get("orientation") }
+        let name = a.get("name")
+        let sigma = a.f("sigma")?
+        sc.rects.push(sight.scene.RectSpec { name: move name, points: move points, width: move width, height: move height, orientation: move orientation, sigma })
+        return "rect"
+    }
+    if cmd == "coplanar" {
+        let pts = tail(a, 1)
+        if pts.len() < 4 { fail sight.invalid("coplanar needs 4 or more point names") }
+        let name = a.get("name")
+        let sigma = a.f("sigma")?
+        sc.coplanar.push(sight.scene.CoplanarSpec { name: move name, points: move pts, sigma })
+        return "coplanar"
+    }
+    if cmd == "vertical" {
+        let points: [str; 2] = [a.need(1, "A")?, a.need(2, "B")?]
+        let msg = "vertical ${points[0]}-${points[1]}"
+        let entry: sight.scene.VerticalSpec = match a.f("sigma")? {
+            .Some(s) => .Full { points: move points, sigma: .Some(s) },
+            .None => .Pair(move points),
+        }
+        sc.vertical.push(move entry)
+        return msg
+    }
+    if cmd == "right" {
+        let tri: [str; 3] = [a.need(1, "A")?, a.need(2, "B")?, a.need(3, "C")?]
+        if a.has("3d") {
+            sc.right_angles_3d.push(move tri)
+            return "right angle 3d"
+        }
+        sc.right_angles.push(move tri)
+        return "right angle"
+    }
+    if cmd == "parallel" || cmd == "equal" {
+        let name = a.get("name")
+        let first: [str; 2] = [a.need(1, "A")?, a.need(2, "B")?]
+        let second: [str; 2] = [a.need(3, "C")?, a.need(4, "D")?]
+        let sigma = a.f("sigma")?
+        let p = sight.scene.PairSpec { name: move name, a: move first, b: move second, sigma }
+        if cmd == "parallel" { sc.parallel.push(move p) } else { sc.equal.push(move p) }
+        return cmd
+    }
+    if cmd == "plane" {
+        let name = a.get("name")
+        let through = a.need(1, "through")?
+        let along: [str; 2] = [a.need(2, "along1")?, a.need(3, "along2")?]
+        let points = tail(a, 4)
+        let sigma = a.f("sigma")?
+        sc.planes.push(sight.scene.PlaneSpec { name: move name, through: move through, along: move along, points: move points, sigma })
+        return "plane"
+    }
+    if cmd == "horizon" { return apply_horizon(mut sc, a)? }
+    if cmd == "measure" {
+        let kind = a.need(1, "kind")?
+        let name = a.get("name")
+        let first = a.need(2, "A")?
+        let second: Option<str> = if a.pos.len() > 3 { .Some(a.pos[3].clone()) } else { .None }
+        let third: Option<str> = if a.pos.len() > 4 { .Some(a.pos[4].clone()) } else { .None }
+        let truth = a.f("truth")?
+        let m = sight.scene.MeasureSpec { name: move name, kind: move kind, a: move first, b: move second, c: move third, truth }
+        let label = m.label()
+        sc.measures.retain(|x: sight.scene.MeasureSpec| x.label() != label)
+        sc.measures.push(move m)
+        return "measure $label"
+    }
+    if cmd == "note" {
+        sc.note = .Some(std.text.join(tail(a, 1), " "))
+        return "note"
+    }
+    fail sight.invalid("unknown command \"$cmd\" (sight help)")
+}
+
+priv fn view_or_default(sc: sight.scene.Scene, name: str) -> sight.scene.ViewSpec {
+    match sc.views.get_view(name.clone()) {
+        .Some(v) => v.to_owned(),
+        .None => std.Default.default(),
+    }
+}
+
+priv fn apply_view(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let name = a.need(1, "view name")?
+    if a.has("rm") {
+        let _ = sc.views.remove(name.clone())
+        return "removed view $name"
+    }
+    // The view is stored even when a later option is refused: the caller drops the scene then.
+    let v = view_or_default(sc, name)
+    if a.get("frame") is .Some(f) { v.frame = .Some(f.clone()) }
+    if a.get("size") is .Some(s) { v.size = .Some(xy(s)?) }
+    if a.f("fov")? is .Some(x) { v.fov_deg = .Some(x) }
+    if a.f("fov-sigma")? is .Some(x) { v.fov_sigma_deg = .Some(x) }
+    if a.f("range")? is .Some(x) { v.range_m = .Some(x) }
+    if a.f("range-sigma")? is .Some(x) { v.range_sigma = .Some(x) }
+    if a.f("tilt")? is .Some(x) { v.tilt_deg = .Some(x) }
+    if a.f("tilt-sigma")? is .Some(x) { v.tilt_sigma_deg = .Some(x) }
+    if a.get("lens") is .Some(x) { v.lens = .Some(x.clone()) }
+    if a.get("video") is .Some(x) { v.video = .Some(x.clone()) }
+    if a.f("t")? is .Some(x) { v.t = .Some(x) }
+    if a.get("utc") is .Some(x) { v.utc = .Some(x.clone()) }
+    if a.get("up") is .Some(u) {
+        let n: Vec<f64> = []
+        for piece in split_at(u, ",") { n.push(num(piece)?) }
+        if n.len() != 4 {
+            fail sight.invalid("--up X1,Y1,X2,Y2: a line in the frame from bottom to top of something vertical")
+        }
+        v.up = .Some([[n[0], n[1]], [n[2], n[3]]])
+    }
+    let msg = "view $name"
+    sc.views.insert(move name, move v)
+    msg
+}
+
+priv fn marks_of(sc: sight.scene.Scene, point: str) -> std.OrderedMap<str, sight.json.Value> {
+    match sc.points.get_view(point.clone()) {
+        .Some(m) => m.to_owned(),
+        .None => std.OrderedMap.new(),
+    }
+}
+
+priv fn only_settings(marks: std.OrderedMap<str, sight.json.Value>) -> bool {
+    for i in 0..marks.len() {
+        let .Some(k) = marks.key_view_at(i) else { break }
+        if k.to_owned() != "sigmaPx" && k.to_owned() != "snap" { return false }
+    }
+    true
+}
+
+priv fn apply_pick(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let sigma = a.f("sigma")?
+    let snap = switched_on(a, "snap")?
+    let n: u64 = 0
+    let i: u64 = 1
+    while i < a.pos.len() {
+        let p = a.pos[i].clone()
+        i += 1
+        let .Some(eq) = find_text(p, "=") else { fail sight.invalid("\"$p\": give point@view=X,Y") }
+        let lhs = p[0..eq].clone()
+        let rhs = p[eq + 1..].clone()
+        let .Some(at) = find_text(lhs, "@") else { fail sight.invalid("\"$p\": give point@view=X,Y") }
+        let point = lhs[0..at].clone()
+        let view_name = lhs[at + 1..].clone()
+        if !sc.views.contains(view_name.clone()) {
+            fail sight.invalid("\"$p\": no view \"$view_name\" (add it with `sight view`)")
+        }
+        if rhs == "-" {
+            if sc.points.contains(point.clone()) {
+                let marks = marks_of(sc, point)
+                let _ = marks.remove(view_name.clone())
+                if only_settings(marks) {
+                    let _ = sc.points.remove(point.clone())
+                } else {
+                    sc.points.insert(move point, move marks)
+                }
+            }
+            continue
+        }
+        let q = xy(rhs)?
+        let marks = marks_of(sc, point)
+        marks.insert(move view_name, pixel_value(q))
+        if sigma is .Some(s) { marks.insert("sigmaPx", .Float(s)) }
+        if snap is .Some(on) { marks.insert("snap", .Bool(on)) }
+        sc.points.insert(move point, move marks)
+        n += 1
+    }
+    "$n picks"
+}
+
+priv fn apply_cylinder(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let name = a.need(1, "cylinder name")?
+    let view_name = a.need(2, "view")?
+    need_view(sc, view_name)?
+    let l0 = xy(a.need(3, "L0 X,Y")?)?
+    let l1 = xy(a.need(4, "L1 X,Y")?)?
+    let r0 = xy(a.need(5, "R0 X,Y")?)?
+    let r1 = xy(a.need(6, "R1 X,Y")?)?
+    let c: sight.scene.CylinderSpec = match sc.cylinders.get_view(name.clone()) {
+        .Some(found) => found.to_owned(),
+        .None => sight.scene.CylinderSpec {
+            limbs: std.OrderedMap.new(), diameter: .None, sigma: .None, axis_point: .None,
+        },
+    }
+    c.limbs.insert(move view_name, [[l0, l1], [r0, r1]])
+    if a.get("diameter") is .Some(d) { c.diameter = .Some(length_value(d)?) }
+    if a.f("sigma")? is .Some(s) { c.sigma = .Some(s) }
+    if a.get("axis") is .Some(ax) { c.axis_point = .Some(ax.clone()) }
+    let msg = "cylinder $name"
+    sc.cylinders.insert(move name, move c)
+    msg
+}
+
+priv fn apply_circle(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let name = a.need(1, "circle name")?
+    let view_name = a.need(2, "view")?
+    let pts = pixels(a, 3)?
+    let c: sight.scene.CircleSpec = match sc.circles.get_view(name.clone()) {
+        .Some(found) => found.to_owned(),
+        .None => sight.scene.CircleSpec {
+            rim: std.OrderedMap.new(), diameter: .None, sigma: .None, orientation: .None,
+        },
+    }
+    if pts.len() != 0 { c.rim.insert(move view_name, move pts) }
+    if a.get("diameter") is .Some(d) { c.diameter = .Some(length_value(d)?) }
+    if a.f("sigma")? is .Some(s) { c.sigma = .Some(s) }
+    if a.has("vertical") {
+        c.orientation = .Some("vertical")
+    } else if a.get("orientation") is .Some(o) {
+        c.orientation = .Some(o.clone())
+    }
+    let msg = "circle $name"
+    sc.circles.insert(move name, move c)
+    msg
+}
+
+priv fn has_text(list: [str], want: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == want { return true }
+    }
+    false
+}
+
+priv fn apply_level(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let group = a.need(1, "group")?
+    let added = tail(a, 2)
+    let sigma = a.f("sigma")?
+    let z = a.f("z")?
+    let z_sigma = a.f("z-sigma")?
+    let level: sight.scene.LevelSpec = match sc.level.get_view(group.clone()) {
+        .Some(found) => found.to_owned(),
+        .None => .List([]),
+    }
+    for p in added {
+        if !has_text(level.points(), p) { level.push_point(p.clone()) }
+    }
+    if sigma.is_some() || z.is_some() || z_sigma.is_some() {
+        let points: Vec<str> = []
+        let old = level.points()
+        for i in 0..old.len() { points.push(old[i].clone()) }
+        let (s0, z0, zs0): (Option<f64>, Option<f64>, Option<f64>) = match level {
+            .Full { sigma, z, z_sigma, .. } => (sigma, z, z_sigma),
+            _ => (.None, .None, .None),
+        }
+        level = .Full { points: move points, sigma: or_else(sigma, s0), z: or_else(z, z0), z_sigma: or_else(z_sigma, zs0) }
+    }
+    let msg = "level $group"
+    sc.level.insert(move group, move level)
+    msg
+}
+
+priv fn or_else(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a.is_some() { a } else { b } }
+
+priv fn apply_horizon(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let view_name = a.need(1, "view")?
+    let pts = pixels(a, 2)?
+    if !sc.views.contains(view_name.clone()) { fail sight.invalid("no view \"$view_name\"") }
+    let v = view_or_default(sc, view_name)
+    v.horizon = .Some(move pts)
+    if a.f("sigma")? is .Some(s) { v.horizon_sigma_deg = .Some(s) }
+    let msg = "horizon $view_name"
+    sc.views.insert(move view_name, move v)
+    msg
+}
+
+priv fn named(name: Option<str>, want: str) -> bool {
+    match name {
+        .Some(n) => n == want,
+        .None => false,
+    }
+}
+
+priv fn apply_rm(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Error } {
+    let kind = a.need(1, "kind")?
+    let name = a.need(2, "name")?
+    if kind == "point" {
+        let _ = sc.points.remove(name.clone())
+    } else if kind == "pick" {
+        let .Some(at) = find_text(name, "@") else { fail sight.invalid("rm pick point@view") }
+        let point = name[0..at].clone()
+        if sc.points.contains(point.clone()) {
+            let marks = marks_of(sc, point)
+            let _ = marks.remove(name[at + 1..].clone())
+            sc.points.insert(move point, move marks)
+        }
+    } else if kind == "view" {
+        let _ = sc.views.remove(name.clone())
+        let points: Vec<str> = sc.points.keys()
+        for point in points {
+            let marks = marks_of(sc, point)
+            let _ = marks.remove(name.clone())
+            sc.points.insert(point.clone(), move marks)
+        }
+    } else if kind == "circle" {
+        let _ = sc.circles.remove(name.clone())
+    } else if kind == "cylinder" {
+        let _ = sc.cylinders.remove(name.clone())
+    } else if kind == "shadow" {
+        sc.shadows.retain(|s: sight.scene.ShadowSpec| "${s.top}-${s.tip}" != name && s.top != name && !named(s.group, name))
+    } else if kind == "curve" {
+        sc.curves.retain(|c: sight.scene.CurveSpec| !named(c.name, name))
+    } else if kind == "bay" {
+        sc.bays.retain(|b: sight.scene.BaySpec| !named(b.name, name))
+    } else if kind == "plane" {
+        sc.planes.retain(|p: sight.scene.PlaneSpec| !named(p.name, name) && p.through != name)
+    } else if kind == "level" {
+        let _ = sc.level.remove(name.clone())
+    } else if kind == "bar" {
+        sc.bars.retain(|b: sight.scene.BarSpec| !named(b.name, name) && "${b.a}-${b.b}" != name && "${b.a} to ${b.b}" != name)
+    } else if kind == "rect" {
+        sc.rects.retain(|r: sight.scene.RectSpec| !named(r.name, name))
+    } else if kind == "coplanar" {
+        sc.coplanar.retain(|c: sight.scene.CoplanarSpec| !named(c.name, name))
+    } else if kind == "measure" {
+        sc.measures.retain(|m: sight.scene.MeasureSpec| m.label() != name)
+    } else {
+        fail sight.invalid("rm kinds: point, pick, view, circle, cylinder, shadow, curve, bay, plane, level, bar, rect, coplanar, measure")
+    }
+    "removed $kind $name"
+}
+
+/// Applies one edit a line, then solves once.
+pub fn batch(ctx: Ctx, path: str, text: str) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let sc: sight.scene.Scene = if file_exists(path) { load(path)? } else { new_scene() }
+    let n: u64 = 0
+    let number: u64 = 0
+    for raw in std.text.split(text, "\n") {
+        number += 1
+        let line: str = trim_space(raw.clone())
+        if line == "" || line.starts_with("#") { continue }
+        try {
+            let _ = apply(mut sc, parse(split_words(line)))?
+        } catch {
+            e => fail sight.invalid("line $number: ${e.message()}"),
+        }
+        n += 1
+    }
+    solve_and_save(ctx, "batch", path, mut sc, .Some("batch of $n"))?
+}
+
+pub fn new_scene() -> sight.scene.Scene {
+    let sc = sight.scene.Scene.default()
+    sc.version = .Some(1)
+    move sc
+}
+
+/// Whether there is something at `path`, as `Path::exists` answers.
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() == .Some(true) }
+
+/// Words of one batch line. Double quotes keep spaces inside a word.
+pub fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    let quoted = false
+    let quote: std.text.Char = '"'
+    for (_, c) in s.char_indices() {
+        if c == quote {
+            quoted = !quoted
+        } else if std.text.is_whitespace(c) && !quoted {
+            if word != "" {
+                out.push(move word)
+                word = ""
+            }
+        } else {
+            word.push_char(c)
+        }
+    }
+    if word != "" { out.push(move word) }
+    out
+}

@@ -189,3 +189,38 @@ pub fn next_step(ctx: Ctx, sc: sight.scene.Scene, path: str, sizes: Option<std.O
     let .Some(found) = sizes else { return "fix what \"waiting\" says, or see the frame: sight look $path $v0" }
     "sight explain $path"
 }
+
+/// Records the change, writes the scene and answers with what it now solves to.
+pub fn solve_and_save(ctx: Ctx, command: str, path: str, mut sc: sight.scene.Scene, changed: Option<str>) -> sight.json.Value
+    needs { std.sys.Fs, sight.Par } fails { sight.Error }
+{
+    if changed is .Some(what) {
+        let state: sight.scene.State = match std.mem.take(mut sc.state) {
+            .Some(s) => s,
+            .None => sight.scene.State.default(),
+        }
+        state.journal.push(what.clone())
+        sc.state = .Some(move state)
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("saved", path.clone())
+    m.set("changed", match changed { .Some(what) => .String(what.clone()), .None => .Null })
+    if ctx.no_solve {
+        save(path, sc)?
+        return .Object(move m)
+    }
+    try {
+        let _ = sizes(sc, path)?
+    } catch {
+        e => {
+            save(path, sc)?
+            m.put("ok", false)
+            m.put("waiting", e.message())
+            m.put("next", next_step(ctx, sc, path, .None))
+            return .Object(move m)
+        },
+    }
+    // Nothing is written: the scene would be saved without the state its solve leaves.
+    fail unported(command, "sight.solve (--no-solve saves the change without it)")
+}

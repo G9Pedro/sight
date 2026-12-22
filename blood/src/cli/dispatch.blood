@@ -20,32 +20,32 @@ pub fn unported(command: str, waiting_for: str) -> sight.Error {
 
 /// The module each command that cannot run yet is waiting for.
 priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 34] = [
+    let waiting: [(str, str); 21] = [
         ("doctor", "sight.inspect"), ("schema", "sight.inspect"), ("guide", "sight.inspect"),
         ("inspect", "sight.inspect"), ("render", "sight.render"), ("query", "sight.query"),
-        ("report", "sight.report"), ("splat", "sight.splat"),
-        ("solve", "sight.solve"), ("explain", "sight.solve"),
-        ("next", "sight.solve"), ("batch", "sight.solve"), ("auto", "sight.auto"),
-        ("grab", "sight.ingest"), ("bench", "sight.bench"), ("cad", "sight.cad"),
-        ("tile", "sight.tiles"), ("eval", "sight.eval"), ("eval-points", "sight.eval"),
-        ("snap", "sight.snap"), ("edge-pair", "sight.look"), ("look", "sight.look"),
-        ("overlay", "sight.look"), ("rectify", "sight.look"), ("ortho", "sight.look"),
-        ("connect", "sight.connect"), ("validate", "sight.connect"), ("predict", "sight.connect"),
-        ("view", "sight.snap and sight.solve"), ("pick", "sight.snap and sight.solve"),
-        ("cylinder", "sight.snap and sight.solve"), ("shadow", "sight.snap and sight.solve"),
-        ("curve", "sight.snap and sight.solve"), ("bay", "sight.snap and sight.solve"),
+        ("report", "sight.report"), ("splat", "sight.splat"), ("auto", "sight.auto"),
+        ("bench", "sight.bench"), ("cad", "sight.cad"), ("tile", "sight.tiles"),
+        ("eval", "sight.eval"), ("eval-points", "sight.eval"), ("snap", "sight.snap.run"),
+        ("overlay", "sight.look.overlay"), ("rectify", "sight.look.rectify_with_options"),
+        ("ortho", "sight.look.ortho_with_options"), ("connect", "sight.connect"),
+        ("validate", "sight.connect"), ("predict", "sight.connect"),
     ]
-    for i in 0..34u64 {
+    for i in 0..21u64 {
         if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
     }
-    let edits: [str; 14] = [
-        "circle", "bar", "rect", "coplanar", "level", "vertical", "right", "parallel", "equal",
-        "plane", "horizon", "measure", "rm", "note",
-    ]
-    for i in 0..14u64 {
-        if edits[i] == cmd { return .Some("sight.snap and sight.solve") }
-    }
     .None
+}
+
+/// The commands that change a scene by one statement.
+priv fn is_edit(cmd: str) -> bool {
+    let edits: [str; 20] = [
+        "view", "pick", "cylinder", "shadow", "curve", "bay", "circle", "bar", "rect", "coplanar",
+        "level", "vertical", "right", "parallel", "equal", "plane", "horizon", "measure", "rm", "note",
+    ]
+    for i in 0..20u64 {
+        if edits[i] == cmd { return true }
+    }
+    false
 }
 
 /// Selects the device `--device` names, before anything else looks at it.
@@ -57,6 +57,9 @@ pub fn choose_device(a: Args) -> () needs { sight.gpu.Gpu } fails { FailureKind 
 pub fn dispatch(a: Args, ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } fails { FailureKind } {
     choose_device(a)?
     let cmd: str = if a.pos.len() == 0 { "help" } else { a.pos[0].clone() }
+    if is_edit(cmd) && a.pos.len() > 1 && !file_exists(a.pos[1].clone()) {
+        fail FailureKind.MissingScene { path: a.pos[1].clone() }
+    }
     let found: Option<sight.json.Value> = try { command(cmd, a, ctx)? } catch { e => fail refused(move e) }
     let .Some(result) = found else { fail FailureKind.UnknownCommand { name: cmd.clone() } }
     result
@@ -66,12 +69,19 @@ pub fn dispatch(a: Args, ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } 
 priv fn command(cmd: str, a: Args, ctx: Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } fails { sight.Error } {
     if cmd == "prove" || cmd == "capture" || cmd == "motion" || cmd == "edge-cad" { return .Some(kernel(cmd, a)?) }
     if waiting_for(cmd) is .Some(module) { fail unported(cmd, module) }
+    if is_edit(cmd) { return .Some(edit(cmd, a, ctx)?) }
     let result: sight.json.Value = match cmd {
         "gpu-bench" => gpu_bench(a)?,
         "map" => sight.geomap.run_map(a.pos, a.flags)?,
         "model" => sight.geomap.run_model(a.pos, a.flags)?,
         "priors" => prior_list(ctx, if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None }),
         "init" => init(a)?,
+        "solve" => solve(a, ctx)?,
+        "explain" | "next" => explain(cmd, a)?,
+        "batch" => run_batch(a, ctx)?,
+        "grab" => sight.ingest.run_grab_cli(a.need(1, "local video file")?, a.flags)?,
+        "look" => look(a, ctx)?,
+        "edge-pair" => edge_pair(a, ctx)?,
         "mesh" => sight.mesh.run_cli(a.need(1, "cloud .ply")?, a.flags)?,
         "import" => import_points(a)?,
         _ => return .None,
@@ -102,15 +112,18 @@ priv fn saved(path: str, next: str) -> sight.json.Value {
 }
 
 priv fn refuse_existing(path: str) -> () needs { std.sys.Fs } fails { sight.Error } {
-    if (try std.sys.Fs.exists(path)).ok() == .Some(true) { fail sight.invalid("$path exists") }
+    if file_exists(path) { fail sight.invalid("$path exists") }
 }
 
 priv fn init(a: Args) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
     let path = a.need(1, "scene path")?
     refuse_existing(path)?
-    if a.get("snap").is_some() { fail unported("init --snap", "sight.snap") }
-    let sc = sight.scene.Scene.default()
-    sc.version = .Some(1)
+    let snap: Option<bool> = match a.get("snap") {
+        .Some(mode) => .Some(sight.snap.SnapMode.parse(mode)? != .Off),
+        .None => .None,
+    }
+    let sc = new_scene()
+    sc.snap = snap
     sc.click_px = a.f("click")?
     sc.note = a.get("note")
     save(path, sc)?
@@ -135,6 +148,48 @@ priv fn rebase_frame(mut sc: sight.scene.Scene, src: str) {
     let view_a = spec.to_owned()
     view_a.frame = .Some(join_path(parent_dir(src), frame.clone()))
     sc.views.insert("a", move view_a)
+}
+
+priv fn edit(cmd: str, a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let sc = load(path)?
+    let rest: Vec<str> = []
+    for i in 0..a.pos.len() {
+        if i != 1 { rest.push(a.pos[i].clone()) }
+    }
+    let message = apply(mut sc, Args { pos: move rest, flags: a.flags.clone(), videos: [] })?
+    solve_and_save(ctx, cmd, path, mut sc, .Some(move message))?
+}
+
+priv fn solve(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let (sc, imported) = read_scene(path)?
+    if a.has("dry") || imported {
+        let _ = sizes(sc, path)?
+        fail unported("solve", "sight.solve")
+    }
+    solve_and_save(ctx, "solve", path, mut sc, .None)?
+}
+
+// Everything up to the answer itself, so that a scene which cannot be read says why.
+priv fn explain(cmd: str, a: Args) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let (sc, _) = sight.snap.auto(load(path)?, path)
+    if cmd == "next" { let _ = a.count("top", 5)? }
+    let _ = sizes(sc, path)?
+    fail unported(cmd, "sight.solve")
+}
+
+priv fn run_batch(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, std.sys.Stdio, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let source = a.need(2, "file or -")?
+    let text: str = if source == "-" {
+        read_stdin()?
+    } else {
+        let raw = try { read_utf8(source)? } catch { e => fail sight.invalid(e.message()) }
+        sight.priors.strip_bom(raw)
+    }
+    batch(ctx, path, text)?
 }
 
 // `prove`, `capture`, `motion` and `edge-cad` take a JSON request and run one solver.

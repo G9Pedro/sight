@@ -1,0 +1,198 @@
+// The commands that draw or measure one view's frame.
+namespace sight.cli
+
+priv fn is_picture(path: str) -> bool {
+    let lower = std.text.lower(path)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+}
+
+/// A scene holding one view of `frame`.
+priv fn scene_of_frame(frame: str) -> sight.scene.Scene {
+    let sc = sight.scene.Scene.default()
+    let spec = sight.scene.ViewSpec.default()
+    spec.frame = .Some(frame.clone())
+    sc.views.insert("a", move spec)
+    move sc
+}
+
+priv fn first_view(sc: sight.scene.Scene) -> Option<str> {
+    let .Some(name) = sc.views.key_view_at(0) else { return .None }
+    .Some(name.to_owned())
+}
+
+priv fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+priv fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+priv fn rounded(p: [f64; 2]) -> sight.json.Value {
+    let q: [f64; 2] = [round2(p[0]), round2(p[1])]
+    sight.json.Encode.encode(q)
+}
+priv fn rounded_pair(p: [[f64; 2]; 2]) -> sight.json.Value {
+    let out: Vec<sight.json.Value> = [rounded(p[0]), rounded(p[1])]
+    .Array(move out)
+}
+
+priv fn neither(token: str, view_name: str) -> sight.Error {
+    sight.invalid("\"$token\" is neither X,Y nor a point picked in view \"$view_name\"")
+}
+
+/// `X,Y`, or the pixel of a point picked in the view and its name.
+priv fn resolve_point(sc: sight.scene.Scene, view_name: str, token: str) -> (Option<str>, [f64; 2]) fails { sight.Error } {
+    if (try xy(token)).ok() is .Some(q) { return (.None, q) }
+    let .Some(q) = sc.point_pixel(token, view_name) else { fail neither(token, view_name) }
+    (.Some(token.clone()), q)
+}
+
+pub fn edge_pair(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let target = a.need(1, "scene or frame")?
+    let picture = is_picture(target)
+    let sc: sight.scene.Scene = if picture { scene_of_frame(target) } else { load(target)? }
+    let view_name: str = "a"
+    let rest: u64 = 2
+    if !picture {
+        if a.pos.len() > 2 && sc.views.contains(a.pos[2].clone()) {
+            view_name = a.pos[2].clone()
+            rest = 3
+        } else {
+            let .Some(first) = first_view(sc) else {
+                fail sight.invalid("the scene has no views: sight view $target a --frame <png|jpg>")
+            }
+            view_name = first
+        }
+    }
+    let token_a = a.need(rest, "first edge point or X,Y")?
+    let token_b = a.need(rest + 1, "second edge point or X,Y")?
+    let (name_a, p0) = resolve_point(sc, view_name, token_a)?
+    let (name_b, p1) = resolve_point(sc, view_name, token_b)?
+    let frame: str = if picture { target.clone() } else { sight.look.frame_path(sc, target, view_name)? }
+    let img = sight.image.load(frame)?
+    let along_px = a.f("along")? ?? 140.0
+    let search_px = a.f("r")? ?? 6.0
+    let polarity: sight.edge_pair.EdgePolarity = match a.get("polarity") {
+        .Some(s) => sight.edge_pair.EdgePolarity.parse(s)?,
+        .None => .Auto,
+    }
+    let fit = sight.edge_pair.edge_pair_from_bar(img, p0, p1, along_px, search_px, polarity)?
+    let mid_a: [f64; 2] = [0.5 * (fit.edge_a[0][0] + fit.edge_a[1][0]), 0.5 * (fit.edge_a[0][1] + fit.edge_a[1][1])]
+    let mid_b: [f64; 2] = [0.5 * (fit.edge_b[0][0] + fit.edge_b[1][0]), 0.5 * (fit.edge_b[0][1] + fit.edge_b[1][1])]
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("view", view_name.clone())
+    m.put("separationPx", round3(fit.separation_px))
+    m.put("sigmaPx", round3(fit.sigma_px))
+    m.put("rmsPx", round3(fit.rms_px))
+    m.put("angleDeg", round2(fit.angle_rad * sight.geom.RAD))
+    m.put("polarity", fit.polarity.as_str())
+    m.set("pointA", rounded(mid_a))
+    m.set("pointB", rounded(mid_b))
+    m.set("edgeA", rounded_pair(fit.edge_a))
+    m.set("edgeB", rounded_pair(fit.edge_b))
+    m.put("inliersA", fit.inliers_a)
+    m.put("inliersB", fit.inliers_b)
+    if !a.has("apply") { return .Object(move m) }
+    let .Some(first) = name_a else { fail sight.invalid("--apply requires two named scene points (not raw X,Y)") }
+    let .Some(second) = name_b else { fail sight.invalid("--apply requires two named scene points (not raw X,Y)") }
+    let two: f64 = 2.0
+    let sigma_each = std.f64.max(fit.sigma_px / two.sqrt(), 0.01)
+    let moved_a = apply_fit(mut sc, first, view_name, p0, mid_a, fit.normal, sigma_each)
+    m.set("pointA", rounded(moved_a))
+    let moved_b = apply_fit(mut sc, second, view_name, p1, mid_b, fit.normal, sigma_each)
+    m.set("pointB", rounded(moved_b))
+    let applied: Vec<str> = ["$first@$view_name", "$second@$view_name"]
+    m.put("applied", applied)
+    let solved = solve_and_save(ctx, "edge-pair --apply", target, mut sc, .Some("edge-pair $first-$second"))?
+    m.set("solve", move solved)
+    .Object(move m)
+}
+
+/// Moves one pick onto its fitted edge and answers with where it went.
+priv fn apply_fit(mut sc: sight.scene.Scene, name: str, view_name: str, original: [f64; 2], mid: [f64; 2], normal: [f64; 2], sigma: f64) -> [f64; 2] {
+    let pick = sight.scene.EdgePick.from_fit(original, mid, normal, sigma)
+    let marks: std.OrderedMap<str, sight.json.Value> = match sc.points.get_view(name.clone()) {
+        .Some(e) => e.to_owned(),
+        .None => std.OrderedMap.new(),
+    }
+    marks.insert(view_name.clone(), sight.json.Encode.encode(pick))
+    sc.points.insert(name.clone(), move marks)
+    pick.xy
+}
+
+/// The absolute path of a picture named on the command line.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { sight.Error } {
+    // `resolve` accepts a name with nothing behind it, which `canonicalize` refuses.
+    if !file_exists(path) { fail sight.invalid("$path: No such file or directory (os error 2)") }
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        e => fail sight.invalid("$path: ${sight.codec.os_text(e)}"),
+    }
+}
+
+pub fn look(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let target = a.need(1, "scene or frame")?
+    let picture = is_picture(target)
+    let sc: sight.scene.Scene = if picture { scene_of_frame(absolute(target)?) } else { load(target)? }
+    let view_name: str = "a"
+    let rest: u64 = 2
+    if !picture {
+        rest = 3
+        if a.pos.len() > 2 {
+            view_name = a.pos[2].clone()
+        } else {
+            let .Some(first) = first_view(sc) else {
+                fail sight.invalid("the scene has no views: sight view <scene> a --frame <png|jpg>")
+            }
+            view_name = first
+        }
+    }
+    if a.has("svg") { return svg(sc, target, view_name, a, !picture)? }
+    if a.has("plate") || a.pos.len() > rest + 1 { return plate(sc, target, view_name, a, rest)? }
+    let at: Option<[f64; 2]> = .None
+    if rest < a.pos.len() {
+        let token: str = a.pos[rest].clone()
+        if (try xy(token)).ok() is .Some(q) {
+            at = .Some(q)
+        } else {
+            let .Some(q) = sc.point_pixel(token, view_name) else {
+                fail sight.invalid("\"$token\" is neither X,Y nor a point in view \"$view_name\"")
+            }
+            at = .Some(q)
+        }
+    }
+    sight.look.look(sc, target, view_name, at, a.f("r")?, a.get("out"))?
+}
+
+// The blueprint of a scene that solves carries the solve, which needs `sight.solve`.
+priv fn svg(sc: sight.scene.Scene, path: str, view_name: str, a: Args, solve_scene: bool) -> sight.json.Value
+    needs { std.sys.Fs, sight.Par } fails { sight.Error }
+{
+    if solve_scene && (try sizes(sc, path)).ok().is_some() { fail unported("look <scene> --svg", "sight.solve") }
+    let .Some(written) = sight.look.write_svg_if_requested(sc, path, view_name, .None, a)? else {
+        fail sight.invalid("missing SVG output")
+    }
+    written
+}
+
+priv fn plate(sc: sight.scene.Scene, path: str, view_name: str, a: Args, rest: u64) -> sight.json.Value
+    needs { std.sys.Fs, sight.Par } fails { sight.Error }
+{
+    let targets: Vec<(str, [f64; 2])> = []
+    let i = rest
+    while i < a.pos.len() {
+        let token: str = a.pos[i].clone()
+        if (try xy(token)).ok() is .Some(q) {
+            targets.push(("${sight.fmt.fixed(q[0], 0)},${sight.fmt.fixed(q[1], 0)}", q))
+        } else {
+            let .Some(q) = sc.point_pixel(token, view_name) else { fail neither(token, view_name) }
+            targets.push((token.clone(), q))
+        }
+        i += 1
+    }
+    if targets.len() == 0 {
+        for j in 0..sc.points.len() {
+            let .Some(name) = sc.points.key_view_at(j) else { continue }
+            if sc.point_pixel(name, view_name) is .Some(q) { targets.push((name.to_owned(), q)) }
+        }
+    }
+    let radius = a.f("r")? ?? 28.0
+    sight.look.look_plate(sc, path, view_name, targets, radius, a.get("out"))?
+}

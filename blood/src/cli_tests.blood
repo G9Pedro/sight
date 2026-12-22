@@ -84,3 +84,18 @@ test "a misspelt command is answered with the one meant" {
     assert suggest_command("qury") == .Some("query")
     assert suggest_command("insepct") == .Some("inspect")
 }
+
+test "failed numeric edits never write null coordinates" {
+    let scene = sight.scene.Scene.default()
+    let _ = apply(mut scene, parse(["view", "main", "--size", "640,480"]))?
+    for point in ["p@main=NaN,10", "p@main=1e999,10", "p@main=10,-inf"] {
+        let refused = try {
+            let _ = apply(mut scene, parse(["pick", point.clone()]))?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+    assert scene.points.len() == 0
+    let _ = apply(mut scene, parse(["pick", "p@main=12.5,10"]))?
+    assert scene.point_pixel("p", "main") == .Some([12.5, 10.0])
+}
