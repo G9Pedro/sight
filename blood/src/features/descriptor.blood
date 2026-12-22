@@ -110,11 +110,11 @@ pub fn orientations(g: Gray, field: Gradients, x: f32, y: f32, sigma: f32) -> Ve
 }
 
 /// The RootSIFT descriptor of the window of scale `sigma` at `(x, y)`, turned by `angle`.
-pub fn descriptor(g: Gray, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 128] {
+pub fn rootsift_desc(g: Gray, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 128] {
     describe(g, Gradients.new(g, false), x, y, sigma, angle)
 }
 
-/// `descriptor` over gradients the caller keeps for many windows.
+/// `rootsift_desc` over gradients the caller keeps for many windows.
 pub fn describe(g: Gray, field: Gradients, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 128] {
     let hw = 3.0 * sigma
     // Half of a diagonal of five cells of width hw, clipped to the image diagonal.

@@ -1,0 +1,501 @@
+/// Filtering pair proposals by appearance, local motion and epipolar geometry.
+namespace sight.features
+
+/// A tentative match: keypoint `i` of one view, `j` of the other, and their similarity.
+@derive(Copy)
+struct Tentative { i: u64, j: u64, sim: f32 }
+
+/// Two views and their keypoint positions.
+struct ViewPair {
+    i: u64,
+    j: u64,
+    pa: Vec<[f64; 2]>,
+    pb: Vec<[f64; 2]>,
+}
+
+priv fn ViewPair.new(i: u64, j: u64, ka: [sight.auto_types.Keypoint], kb: [sight.auto_types.Keypoint]) -> ViewPair {
+    ViewPair { i, j, pa: positions(ka), pb: positions(kb) }
+}
+
+priv fn positions(kps: [sight.auto_types.Keypoint]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(kps.len())
+    for i in 0..kps.len() { out.push([kps[i].x.to_f64(), kps[i].y.to_f64()]) }
+    out
+}
+
+priv fn wrap_angle(a: f32) -> f32 {
+    let v = a
+    while v > std.f32.PI { v -= 2.0 * std.f32.PI }
+    while v < -std.f32.PI { v += 2.0 * std.f32.PI }
+    v
+}
+
+priv fn log2_32(x: f32) -> f32 { std.f64.log2(x.to_f64()).to_f32() }
+
+priv fn radians32(degrees: f32) -> f32 { degrees * (std.f32.PI / 180.0) }
+
+priv fn turn(ka: [sight.auto_types.Keypoint], kb: [sight.auto_types.Keypoint], c: Tentative) -> f32 {
+    wrap_angle(kb[c.j].angle - ka[c.i].angle)
+}
+
+/// Keeps the matches that agree on one rotation and one change of scale. Returns that rotation,
+/// that scale and the survivors.
+priv fn dominant_ori_scale(
+    ka: [sight.auto_types.Keypoint],
+    kb: [sight.auto_types.Keypoint],
+    cands: [Tentative],
+    ang_tol: f32,
+    scale_tol: f32,
+) -> (f32, f32, Vec<Tentative>) {
+    let kept: Vec<Tentative> = []
+    if cands.is_empty() { return (0.0, 1.0, kept) }
+    let bins: [u64; 36] = [0; 36]
+    for n in 0..cands.len() {
+        let da = turn(ka, kb, cands[n])
+        let b = ((da + std.f32.PI) / (2.0 * std.f32.PI) * 36.0).floor().to_i64()
+        bins[((b % 36 + 36) % 36).to_u64()] += 1
+    }
+    let best_bin: u64 = 0
+    let best_sum: u64 = 0
+    for b in 0..36 {
+        let s = bins[(b + 35) % 36] + bins[b] + bins[(b + 1) % 36]
+        if s > best_sum {
+            best_sum = s
+            best_bin = b
+        }
+    }
+    let a0 = (best_bin.to_f32() + 0.5) / 36.0 * 2.0 * std.f32.PI - std.f32.PI
+    let logs: Vec<f32> = []
+    for n in 0..cands.len() {
+        let c = cands[n]
+        if !(wrap_angle(kb[c.j].angle - ka[c.i].angle - a0).abs() <= ang_tol) { continue }
+        let sa = ka[c.i].scale
+        let sb = kb[c.j].scale
+        if sa > 1e-4 && sb > 1e-4 { logs.push(log2_32(sb / sa)) }
+    }
+    logs.sort_by(|a, b| sight.linalg.total_order(a.to_f64(), b.to_f64()))
+    let ls0: f32 = if logs.is_empty() { 0.0 } else { logs[logs.len() / 2] }
+    for n in 0..cands.len() {
+        let c = cands[n]
+        let da = wrap_angle(kb[c.j].angle - ka[c.i].angle - a0).abs()
+        let sa = std.f32.max(ka[c.i].scale, 1e-4)
+        let sb = std.f32.max(kb[c.j].scale, 1e-4)
+        let ls = log2_32(sb / sa)
+        if da <= ang_tol && (ls - ls0).abs() <= scale_tol { kept.push(c) }
+    }
+    (a0, std.f64.pow(2.0, ls0.to_f64()).to_f32(), kept)
+}
+
+/// Whether the points cover an area of the picture and not a line or a spot.
+priv fn spread_ok(pts: [[f64; 2]], diag: f64) -> bool {
+    if pts.len() < 4 { return false }
+    let n = pts.len().to_f64()
+    let sum_x: f64 = -0.0
+    let sum_y: f64 = -0.0
+    for i in 0..pts.len() {
+        sum_x += pts[i][0]
+        sum_y += pts[i][1]
+    }
+    let mx = sum_x / n
+    let my = sum_y / n
+    let cxx: f64 = 0.0
+    let cxy: f64 = 0.0
+    let cyy: f64 = 0.0
+    let minx: f64 = std.f64.INFINITY
+    let maxx: f64 = std.f64.NEG_INFINITY
+    let miny: f64 = std.f64.INFINITY
+    let maxy: f64 = std.f64.NEG_INFINITY
+    for i in 0..pts.len() {
+        let p = pts[i]
+        minx = std.f64.min(minx, p[0])
+        maxx = std.f64.max(maxx, p[0])
+        miny = std.f64.min(miny, p[1])
+        maxy = std.f64.max(maxy, p[1])
+        let dx = p[0] - mx
+        let dy = p[1] - my
+        cxx += dx * dx / n
+        cxy += dx * dy / n
+        cyy += dy * dy / n
+    }
+    if (maxx - minx).hypot(maxy - miny) < 0.12 * diag { return false }
+    let tr = cxx + cyy
+    let gap = cxx - cyy
+    let disc = (gap * gap + 4.0 * cxy * cxy).sqrt()
+    let lam_min = 0.5 * std.f64.max(tr - disc, 0.0)
+    lam_min.sqrt() >= 0.015 * diag
+}
+
+@inline
+priv fn square_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    dx * dx + dy * dy
+}
+
+/// Keeps the matches that at least `min_nb` neighbors move like.
+priv fn local_motion_filter(
+    pair: ViewPair, cands: [Tentative], a0: f32, sc0: f32, diag: f64, min_nb: u64,
+) -> Vec<Tentative> {
+    let ca = a0.to_f64().cos()
+    let sa = a0.to_f64().sin()
+    let sc = sc0.to_f64()
+    let pts1: Vec<[f64; 2]> = Vec.with_capacity(cands.len())
+    let pts2: Vec<[f64; 2]> = Vec.with_capacity(cands.len())
+    let shifts: Vec<[f64; 2]> = Vec.with_capacity(cands.len())
+    for n in 0..cands.len() {
+        let a = pair.pa[cands[n].i]
+        let b = pair.pb[cands[n].j]
+        let rx = sc * (ca * a[0] - sa * a[1])
+        let ry = sc * (sa * a[0] + ca * a[1])
+        pts1.push(a)
+        pts2.push(b)
+        shifts.push([b[0] - rx, b[1] - ry])
+    }
+    let rad = 0.18 * diag
+    let rad2 = rad * rad
+    let tol = 0.045 * diag
+    let tol2 = tol * tol
+    let min_sep2: f64 = 9.0
+    let kept: Vec<Tentative> = []
+    for i in 0..cands.len() {
+        let agree: u64 = 0
+        for j in 0..cands.len() {
+            if i == j { continue }
+            let d1 = square_dist(pts1[i], pts1[j])
+            let d2 = square_dist(pts2[i], pts2[j])
+            if d1 <= min_sep2 || d2 <= min_sep2 || d1 > rad2 { continue }
+            if square_dist(shifts[i], shifts[j]) <= tol2 {
+                agree += 1
+                if agree >= min_nb { break }
+            }
+        }
+        if agree >= min_nb { kept.push(cands[i]) }
+    }
+    kept
+}
+
+/// The pairs worth verifying: all of them for a small set, else neighbors in capture order and
+/// the best preview matches of every view.
+pub fn select_pairs(
+    packet: sight.auto_types.IngestedPacket, n: u64, previews: Vec<Vec<f32>>,
+) -> Vec<(u64, u64)> needs { sight.Par } {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..n { for j in i + 1..n { all.push((i, j)) } }
+    if n <= 40 { return all }
+    let counts: Vec<u64> = sight.scheduler.map_dynamic(all.len(), 1, |k| {
+        let (i, j) = all[k]
+        mutual_ratio_matches(previews[i], previews[j], 0.82).len()
+    })
+    let set: Vec<(u64, u64)> = []
+    let per: Vec<Vec<(u64, u64)>> = Vec.with_capacity(n)
+    let per_cross: Vec<Vec<(u64, u64)>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        per.push([])
+        per_cross.push([])
+    }
+    for k in 0..all.len() {
+        let (i, j) = all[k]
+        let count = counts[k]
+        if j - i <= 8 { set.push((i, j)) }
+        per[i].push((count, j))
+        per[j].push((count, i))
+        if take_of(packet, i) != take_of(packet, j) {
+            per_cross[i].push((count, j))
+            per_cross[j].push((count, i))
+        }
+    }
+    for i in 0..n {
+        per[i].sort_by(|a, b| best_first(a, b))
+        for k in 0..std.num.min(per[i].len(), 16) {
+            let j = per[i][k].1
+            set.push((std.num.min(i, j), std.num.max(i, j)))
+        }
+        per_cross[i].sort_by(|a, b| best_first(a, b))
+        for k in 0..std.num.min(per_cross[i].len(), 6) {
+            let (c, j) = per_cross[i][k]
+            if c >= 4 { set.push((std.num.min(i, j), std.num.max(i, j))) }
+        }
+    }
+    set.sort_by(|a, b| pair_order(a, b))
+    let out: Vec<(u64, u64)> = []
+    for k in 0..set.len() {
+        if k == 0 || pair_order(set[k - 1], set[k]) != .Equal { out.push(set[k]) }
+    }
+    out
+}
+
+priv fn best_first(a: (u64, u64), b: (u64, u64)) -> std.Ordering {
+    if a.0 != b.0 { return b.0.cmp(a.0) }
+    a.1.cmp(b.1)
+}
+
+pub fn pair_order(a: (u64, u64), b: (u64, u64)) -> std.Ordering {
+    if a.0 != b.0 { return a.0.cmp(b.0) }
+    a.1.cmp(b.1)
+}
+
+/// The take of frame `i`; empty for a frame without one or out of range.
+priv fn take_of(packet: sight.auto_types.IngestedPacket, i: u64) -> Option<str> {
+    if i >= packet.frames.len() { return .None }
+    packet.frames[i].take.clone()
+}
+
+/// The fundamental matrix of an essential one under the two lenses, at unit norm.
+priv fn f_from_e(e: [f64; 9], la: [f64; 7], lb: [f64; 7]) -> [f64; 9] {
+    let ka = inverse_camera(la)
+    let kb = inverse_camera(lb)
+    let f = sight.geom.mul3(sight.geom.mul3(sight.geom.tr3(kb), e), ka)
+    sight.sfm.frob_normalize(f)
+}
+
+priv fn inverse_camera(l: [f64; 7]) -> [f64; 9] {
+    [1.0 / l[0], 0.0, -l[1] / l[0], 0.0, 1.0 / l[0], -l[2] / l[0], 0.0, 0.0, 1.0]
+}
+
+priv fn pixels_of(pair: ViewPair, corr: [[u32; 2]]) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    let a: Vec<[f64; 2]> = Vec.with_capacity(corr.len())
+    let b: Vec<[f64; 2]> = Vec.with_capacity(corr.len())
+    for n in 0..corr.len() {
+        a.push(pair.pa[corr[n][0].to_u64()])
+        b.push(pair.pb[corr[n][1].to_u64()])
+    }
+    (a, b)
+}
+
+priv fn undistort_all(l: [f64; 7], px: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(px.len())
+    for i in 0..px.len() { out.push(sight.ba.undistort(l, px[i])) }
+    out
+}
+
+priv fn count_within(f: [f64; 9], a: [[f64; 2]], b: [[f64; 2]], limit: f64) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() { if sight.sfm.sampson2(f, a[i], b[i]) < limit { n += 1 } }
+    n
+}
+
+priv fn flagged(corr: [[u32; 2]], keep: [bool]) -> Vec<[u32; 2]> {
+    let out: Vec<[u32; 2]> = []
+    for n in 0..std.num.min(corr.len(), keep.len()) { if keep[n] { out.push(corr[n]) } }
+    out
+}
+
+/// Refits the fundamental matrix on the survivors and, with a calibration, keeps what a
+/// calibrated essential matrix explains.
+priv fn finalize_unmasked_pair(
+    packet: sight.auto_types.IngestedPacket,
+    pair: ViewPair,
+    move corr: Vec<[u32; 2]>,
+    fm: [f64; 9],
+    thr: f64,
+    seed: u64,
+) -> Option<sight.auto_types.MatchPair> {
+    let sorted = move corr
+    sorted.sort_by(|a, b| {
+        if a[0] != b[0] { return a[0].cmp(b[0]) }
+        a[1].cmp(b[1])
+    })
+    let (c1, c2) = pixels_of(pair, sorted)
+    let fundamental = fm
+    if sight.sfm.eight_point(c1, c2, false) is .Some(f) && count_within(f, c1, c2, thr * thr) >= sorted.len() {
+        fundamental = f
+    }
+    let out = sight.auto_types.MatchPair {
+        i: pair.i, j: pair.j, correspondences: sorted, inlier_f: .Some(fundamental), inlier_e: .None,
+    }
+    if packet.intrinsics is .Some(k) {
+        let la = sight.sfm.frame_lens(packet, k, pair.i)
+        let lb = sight.sfm.frame_lens(packet, k, pair.j)
+        let (p1, p2) = pixels_of(pair, out.correspondences)
+        let n1 = undistort_all(la, p1)
+        let n2 = undistort_all(lb, p2)
+        let f = 0.5 * (la[0] + lb[0])
+        if sight.sfm.ransac_epipolar(n1, n2, thr / f, seed ^ 0xe, true, 1000) is .Some(es) {
+            if es.count < 15 { return .None }
+            let kept = flagged(out.correspondences, es.inliers)
+            out.correspondences = move kept
+            out.inlier_e = .Some(es.model)
+            out.inlier_f = .Some(f_from_e(es.model, la, lb))
+        }
+    }
+    .Some(move out)
+}
+
+/// A second attempt over very similar descriptors only, for a pair the strict test refused.
+priv fn verify_high_sim_fallback(
+    packet: sight.auto_types.IngestedPacket,
+    ka: [sight.auto_types.Keypoint],
+    kb: [sight.auto_types.Keypoint],
+    pair: ViewPair,
+    rows: [RowBest],
+    cols: [RowBest],
+    seed: u64,
+) -> Option<sight.auto_types.MatchPair> {
+    let muts: Vec<Tentative> = []
+    for u in 0..rows.len() {
+        let r = rows[u]
+        let v = r.j.to_u64()
+        if cols[v].j.to_u64() == u && r.s1 >= 0.84 { muts.push(Tentative { i: u, j: v, sim: r.s1 }) }
+    }
+    if muts.len() < 16 { return .None }
+    let (a0, sc0, filt) = dominant_ori_scale(ka, kb, muts, radians32(32.0), 1.2)
+    if filt.len() < 16 { return .None }
+    let width = packet.frames[pair.i].width
+    let height = packet.frames[pair.i].height
+    let d = std.num.max(width, height).to_f64()
+    let diag = width.to_f64().hypot(height.to_f64())
+    let coherent = local_motion_filter(pair, filt, a0, sc0, diag, 4)
+    if coherent.len() < 16 { return .None }
+    coherent.sort_by(|a, b| {
+        match sight.linalg.total_order(b.sim.to_f64(), a.sim.to_f64()) {
+            .Equal => a.i.cmp(b.i),
+            other => other,
+        }
+    })
+    let p1: Vec<[f64; 2]> = []
+    let p2: Vec<[f64; 2]> = []
+    for n in 0..std.num.min(coherent.len(), 260) {
+        p1.push(pair.pa[coherent[n].i])
+        p2.push(pair.pb[coherent[n].j])
+    }
+    let thr = std.f64.max(0.0035 * d, 1.5)
+    let thr2 = thr * thr
+    let found = false
+    let fm: [f64; 9] = [0.0; 9]
+    let support: u64 = 0
+    let caps: [u64; 2] = [std.num.min(p1.len(), 60), p1.len()]
+    for k in 0..2 {
+        let cap = caps[k]
+        if cap < 16 { continue }
+        if sight.sfm.ransac_epipolar(p1[0..cap], p2[0..cap], thr, seed ^ cap.wrapping_mul(0x9e37), false, 2500)
+            is .Some(rs)
+        {
+            let cnt = count_within(rs.model, p1, p2, thr2)
+            if !found || cnt > support {
+                found = true
+                fm = rs.model
+                support = cnt
+            }
+        }
+    }
+    if !found { return .None }
+    let inl_epi: Vec<Tentative> = []
+    for n in 0..coherent.len() {
+        let c = coherent[n]
+        if sight.sfm.sampson2(fm, pair.pa[c.i], pair.pb[c.j]) < thr2 { inl_epi.push(c) }
+    }
+    let inl = local_motion_filter(pair, inl_epi, a0, sc0, diag, 3)
+    if inl.len() < 16 { return .None }
+    inl.sort_by(|a, b| {
+        match sight.linalg.total_order(a.sim.to_f64(), b.sim.to_f64()) {
+            .Equal => a.i.cmp(b.i),
+            other => other,
+        }
+    })
+    if inl[inl.len() / 2].sim < 0.87 { return .None }
+    let corr: Vec<[u32; 2]> = Vec.with_capacity(inl.len())
+    for n in 0..inl.len() { corr.push([inl[n].i.to_u32(), inl[n].j.to_u32()]) }
+    let (c1, c2) = pixels_of(pair, corr)
+    if !spread_ok(c1, diag) || !spread_ok(c2, diag) { return .None }
+    finalize_unmasked_pair(packet, pair, move corr, fm, thr, seed ^ 0x22)
+}
+
+priv fn has_mask(packet: sight.auto_types.IngestedPacket, v: u64) -> bool {
+    v < packet.masks.len() && packet.masks[v].is_some()
+}
+
+priv fn pair_is_masked(packet: sight.auto_types.IngestedPacket, i: u64, j: u64) -> bool {
+    packet.has_masks && has_mask(packet, i) && has_mask(packet, j)
+}
+
+priv fn pair_seed(i: u64, j: u64) -> u64 { 0x5eed ^ (i << 32) ^ j }
+
+/// Verifies a pair from its nearest-neighbor tables: ratio test, then RANSAC.
+pub fn verify_pair_strict_with_tables(
+    packet: sight.auto_types.IngestedPacket,
+    feats: Vec<sight.auto_types.FeatureSet>,
+    rows: [RowBest],
+    cols: [RowBest],
+    i: u64,
+    j: u64,
+) -> Option<sight.auto_types.MatchPair> {
+    let masked = pair_is_masked(packet, i, j)
+    if rows.is_empty() || cols.is_empty() { return .None }
+    let ratio: f32 = if masked { 0.84 } else { 0.80 }
+    let r2 = ratio * ratio
+    let nb = cols.len()
+    let tent: Vec<[u32; 2]> = []
+    for u in 0..rows.len() {
+        let r = rows[u]
+        let v = r.j.to_u64()
+        if cols[v].j.to_u64() != u { continue }
+        let d1a = std.f32.max(2.0 - 2.0 * r.s1, 0.0)
+        let d2a = std.f32.max(2.0 - 2.0 * r.s2, 0.0)
+        if nb == 1 || d1a < r2 * d2a { tent.push([u.to_u32(), r.j]) }
+    }
+    if tent.len() < 15 { return .None }
+    let pair = ViewPair.new(i, j, feats[i].keypoints, feats[j].keypoints)
+    let d = std.num.max(packet.frames[i].width, packet.frames[i].height).to_f64()
+    let thr = std.f64.max(0.005 * d, 2.0)
+    let seed = pair_seed(i, j)
+    let (t1, t2) = pixels_of(pair, tent)
+    if masked && packet.intrinsics is .Some(k) {
+        let la = sight.sfm.frame_lens(packet, k, i)
+        let lb = sight.sfm.frame_lens(packet, k, j)
+        let n1 = undistort_all(la, t1)
+        let n2 = undistort_all(lb, t2)
+        let .Some(es) = sight.sfm.ransac_epipolar(n1, n2, 1.5 / std.f64.max(la[0], lb[0]), seed, true, 2500)
+        else { return .None }
+        if es.count < 15 { return .None }
+        return .Some(sight.auto_types.MatchPair {
+            i,
+            j,
+            correspondences: flagged(tent, es.inliers),
+            inlier_f: .Some(f_from_e(es.model, la, lb)),
+            inlier_e: .Some(es.model),
+        })
+    }
+    let .Some(rs) = sight.sfm.ransac_epipolar(t1, t2, thr, seed, false, 2000) else { return .None }
+    if rs.count < 15 { return .None }
+    let corr = flagged(tent, rs.inliers)
+    if !masked && corr.len() < 22 && !consistent(feats, pair, corr, rs.model, thr) { return .None }
+    finalize_unmasked_pair(packet, pair, move corr, rs.model, thr, seed)
+}
+
+/// The extra test for a thin unmasked pair: the features must also agree on a rotation, and ten
+/// of them fit tightly.
+priv fn consistent(
+    feats: Vec<sight.auto_types.FeatureSet>, pair: ViewPair, corr: [[u32; 2]], model: [f64; 9], thr: f64,
+) -> bool {
+    let cands: Vec<Tentative> = []
+    for n in 0..corr.len() { cands.push(Tentative { i: corr[n][0].to_u64(), j: corr[n][1].to_u64(), sim: 1.0 }) }
+    let (_, _, ori_ok) = dominant_ori_scale(feats[pair.i].keypoints, feats[pair.j].keypoints, cands, radians32(40.0), 1.5)
+    let (a, b) = pixels_of(pair, corr)
+    let tight = count_within(model, a, b, 0.25 * thr * thr)
+    !(ori_ok.len() * 2 < corr.len() || tight < 10)
+}
+
+pub fn verify_pair_strict(
+    packet: sight.auto_types.IngestedPacket,
+    feats: Vec<sight.auto_types.FeatureSet>,
+    descs: Vec<Vec<f32>>,
+    i: u64,
+    j: u64,
+) -> Option<sight.auto_types.MatchPair> {
+    let (rows, cols) = match_tables(descs[i], descs[j])
+    verify_pair_strict_with_tables(packet, feats, rows, cols, i, j)
+}
+
+pub fn verify_pair_fallback(
+    packet: sight.auto_types.IngestedPacket,
+    feats: Vec<sight.auto_types.FeatureSet>,
+    descs: Vec<Vec<f32>>,
+    i: u64,
+    j: u64,
+) -> Option<sight.auto_types.MatchPair> {
+    if pair_is_masked(packet, i, j) { return .None }
+    let (rows, cols) = match_tables(descs[i], descs[j])
+    if rows.is_empty() || cols.is_empty() { return .None }
+    let pair = ViewPair.new(i, j, feats[i].keypoints, feats[j].keypoints)
+    verify_high_sim_fallback(packet, feats[i].keypoints, feats[j].keypoints, pair, rows, cols, pair_seed(i, j))
+}
