@@ -1,0 +1,151 @@
+/// The test of `src/render/tests.rs` and the pictures of `oracle/render.rs`, byte for byte.
+namespace sight.render
+
+const RESULT: str = r#"{"frame":"local","runtime":{"denseQuality":"standard","meanReprojPx":0.4375},"geometry":{"path":"main.ply"},"scene":{"toUpright":{"rotation":[1,0,0,0,0,1,0,-1,0],"translation":[0.25,0,0]},"focus":[0.1,0,0.1],"radius":0.7},"cameras":[{"id":"a","center":[1,-1,0.6],"qxyzw":[0.5,0.5,0.5,0.5]},{"id":"b","center":[-1,-1.2,0.5]},{"center":[0.2,1.3,0.9],"qxyzw":[0.1,0.7,0.2,0.3]}]}"#
+
+const CAD: str = r#"{"units":"mm","primitives":[{"id":"b","type":"box","center":[0,0,0],"axes":[[1,0,0],[0,1,0],[0,0,1]],"size":[0.8,0.6,0.4]},{"type":"cylinder","base":[0.2,0.2,-0.3],"top":[0.2,0.2,0.4],"axis":[0,0,1],"radius":0.2},{"type":"sphere","center":[-0.3,0,0.2],"radius":0.25},{"type":"plane","outline3d":{"outer":[[-0.6,-0.6,-0.5],[0.6,-0.6,-0.5],[0.6,0.6,-0.5]]},"color":[10,200,90]},{"type":"plane","partOf":"b","outline3d":{"outer":[[0,0,0],[1,0,0],[1,1,0]]}}],"dimensions":[{"value":0.8,"sigma":0.0021,"line":[[-0.4,-0.3,0.2],[0.4,-0.3,0.2]]},{"value":1.25,"line":[[0,0,0],[0,0,1]]}]}"#
+
+const RUST: str = r##"case 0 {"ok":true,"layout":"sheet","color":"shaded","out":"run/render-sheet.png","outputs":["run/render-sheet.png"],"points":1200,"cameras":3,"cadOverlays":6,"hasNormals":true,"frame":"local","units":"m","size":[1.0,1.0,1.0],"panels":[{"panel":"PERSPECTIVE HERO","coverage":0.208},{"panel":"TOP-DOWN PLAN (ORTHO)","coverage":0.13},{"panel":"FRONT ELEVATION (ORTHO)","coverage":0.13},{"panel":"SIDE ELEVATION (ORTHO)","coverage":0.13}],"seconds":0}
+hash run/render-sheet.png 63419 1186847097316134747
+case 1 {"ok":true,"layout":"modes","color":"shaded","out":"run/render-modes.png","outputs":["run/render-modes.png"],"points":1200,"cameras":3,"cadOverlays":6,"hasNormals":true,"frame":"local","units":"m","size":[1.0,1.0,1.0],"panels":[{"panel":"SHADED RGB","coverage":0.225},{"panel":"ELEVATION HEATMAP","coverage":0.225},{"panel":"SURFACE NORMALS","coverage":0.225},{"panel":"CAD PRIMITIVES + CAMERAS","coverage":0.225}],"seconds":0}
+hash run/render-modes.png 69693 2389216225333282100
+case 2 {"ok":true,"layout":"hero","color":"cad","out":"run/render-hero.png","outputs":["run/render-hero.png"],"points":1200,"cameras":3,"cadOverlays":6,"hasNormals":true,"frame":"local","units":"m","size":[1.0,1.0,1.0],"panels":[{"panel":"PERSPECTIVE  AZ -72  EL 89","coverage":0.037}],"seconds":0}
+hash run/render-hero.png 146606 1535174826366513738
+case 3 {"ok":true,"layout":"top","color":"height","out":"run/render-top.png","outputs":["run/render-top.png"],"points":1200,"cameras":3,"cadOverlays":6,"hasNormals":true,"frame":"local","units":"m","size":[1.0,1.0,1.0],"panels":[{"panel":"TOP-DOWN PLAN (ORTHO)","coverage":0.081}],"seconds":0}
+hash run/render-top.png 23768 14947268637960962045
+case 4 {"ok":true,"layout":"front","color":"normal","out":"run/render-front.png","outputs":["run/render-front.png"],"points":1200,"cameras":3,"cadOverlays":6,"hasNormals":true,"frame":"local","units":"m","size":[1.0,1.0,1.0],"panels":[{"panel":"FRONT ELEVATION (ORTHO)","coverage":0.123}],"seconds":0}
+hash run/render-front.png 14924 2565240293698778618
+case 5 {"ok":true,"layout":"side","color":"rgb","out":"run/render-side.png","outputs":["run/render-side.png"],"points":1200,"cameras":3,"cadOverlays":6,"hasNormals":true,"frame":"local","units":"m","size":[1.0,1.0,1.0],"panels":[{"panel":"SIDE ELEVATION (ORTHO)","coverage":0.003}],"seconds":0}
+hash run/render-side.png 10866 15341343040408256537
+case 6 {"ok":true,"layout":"turntable","color":"shaded","out":"run/turntable/frame-00.png","outputs":["run/turntable/frame-00.png","run/turntable/frame-01.png","run/turntable/frame-02.png","run/turntable/turntable-sheet.png"],"points":1200,"cameras":3,"cadOverlays":6,"hasNormals":true,"frame":"local","units":"m","size":[1.0,1.0,1.0],"panels":[{"frame":0,"azDeg":38.0,"coverage":0.259},{"frame":1,"azDeg":158.0,"coverage":0.329},{"frame":2,"azDeg":278.0,"coverage":0.301}],"seconds":0}
+hash run/turntable/frame-00.png 25642 6147629939293831250
+hash run/turntable/frame-01.png 31744 3446710261576897916
+hash run/turntable/frame-02.png 25035 11867982508006181088
+hash run/turntable/turntable-sheet.png 262225 13877831738665619241
+case 7 {"ok":true,"layout":"sheet","color":"shaded","out":"bare/box-sheet.png","outputs":["bare/box-sheet.png"],"points":58800,"cameras":0,"cadOverlays":0,"hasNormals":false,"frame":"unknown","units":"u","size":[1.0,1.0,1.0],"panels":[{"panel":"PERSPECTIVE HERO","coverage":0.217},{"panel":"TOP-DOWN PLAN (ORTHO)","coverage":0.162},{"panel":"FRONT ELEVATION (ORTHO)","coverage":0.162},{"panel":"SIDE ELEVATION (ORTHO)","coverage":0.162}],"seconds":0}
+hash bare/box-sheet.png 31973 16013282546774112680
+case 8 {"ok":true,"layout":"hero","color":"height","out":"bare/box-hero.png","outputs":["bare/box-hero.png"],"points":58800,"cameras":0,"cadOverlays":0,"hasNormals":false,"frame":"unknown","units":"u","size":[1.0,1.0,1.0],"panels":[{"panel":"PERSPECTIVE  AZ 38  EL 26","coverage":0.245}],"seconds":0}
+hash bare/box-hero.png 21141 1135739802582429080
+error --views "x": use sheet, modes, hero, top, front, side, or turntable
+error --color "y": use shaded, rgb, height, normal, or cad
+error --width "nan" is not a number
+error --splat "1.5" is not an integer
+error sight render: give <cloud.ply | auto-dir> --out <png | dir>
+error nothing: no such file or directory
+error bare: no PLY cloud found in directory
+"##
+
+priv fn sheet_cloud(n: u64, normals: bool) -> Vec<sight.auto_types.DensePoint> {
+    let out: Vec<sight.auto_types.DensePoint> = []
+    let k: f32 = if normals { 1.0f32 } else { 0.0f32 }
+    for i in 0..n {
+        for j in 0..n {
+            let u = i.to_f32() / (n - 1).to_f32() - 0.5f32
+            let v = j.to_f32() / (n - 1).to_f32() - 0.5f32
+            out.push(sight.auto_types.DensePoint { xyz: [u, v, 0.5], normal: [0.0, 0.0, k], rgb: [90, 180, 240], sigma_m: 0.002 })
+            out.push(sight.auto_types.DensePoint { xyz: [u, 0.5, v], normal: [0.0, k, 0.0], rgb: [230, 160, 80], sigma_m: 0.002 })
+            out.push(sight.auto_types.DensePoint { xyz: [0.5, u, v], normal: [k, 0.0, 0.0], rgb: [110, 220, 130], sigma_m: 0.002 })
+        }
+    }
+    out
+}
+
+priv fn flag_map(text: str) -> std.OrderedMap<str, Option<str>> {
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    for pair in std.text.split(text, ";") {
+        if pair.len() == 0 { continue }
+        if sight.cli.find_text(pair, "=") is .Some(at) {
+            flags.insert(pair[0..at].clone(), .Some(pair[at + 1..].clone()))
+        } else {
+            flags.insert(pair.clone(), .None)
+        }
+    }
+    flags
+}
+
+priv fn file_hash(path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let h: u64 = 14695981039346656037
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    (bytes.len(), h)
+}
+
+priv fn case_report(index: u64, input: str, flags: str) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error, std.sys.IoError } {
+    let args = parse_args(["render", input.clone()], flag_map(flags))?
+    let result = run_render(args)?
+    result.put("seconds", 0u64)
+    let shown = result.compact()?
+    let out: str = "case $index $shown\n"
+    let .Some(list) = result.get("outputs") else { return out }
+    let .Some(files) = list.as_array() else { return out }
+    for i in 0..files.len() {
+        let .Some(path) = files[i].as_str() else { continue }
+        let (size, hash) = file_hash(path.to_owned())?
+        out.push("hash $path $size $hash\n")
+    }
+    out
+}
+
+priv fn refusal(input: str, flags: str) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } {
+    let words: Vec<str> = ["render"]
+    if input.len() > 0 { words.push(input.clone()) }
+    try {
+        let args = parse_args(words, flag_map(flags))?
+        let _ = run_render(args)?
+        ""
+    } catch { e => {
+        let text = sight.Error.message(e)
+        "error $text\n"
+    } }
+}
+
+priv fn render_fixture() needs { std.sys.Fs } fails { sight.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("run")?
+    std.sys.Fs.make_dir_all("bare")?
+    sight.auto_types.write_ply("run/main.ply", sheet_cloud(20, true), [])?
+    sight.auto_types.write_ply("run/dense.ply", sheet_cloud(4, true), [])?
+    std.sys.Fs.write("run/result.json", std.bytes.of_str(RESULT))?
+    std.sys.Fs.write("run/cad.json", std.bytes.of_str(CAD))?
+    sight.auto_types.write_ply("bare/box.ply", sheet_cloud(140, false), [])?
+}
+
+test "sheets and modes render from a synthetic PLY" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs, std.sys.Clock.Live } {
+        sight.auto_types.write_ply("t/box.ply", sheet_cloud(20, true), [])?
+        let flags = flag_map("width=640;height=460;az=35;el=25;splat=2;frames=4;title=test-cube;out=t/sheet.png")
+        let result = run_render(parse_args(["render", "t/box.ply"], flags)?)?
+        assert result.compact()?.contains("\"ok\":true")
+        let (size, _) = file_hash("t/sheet.png")?
+        assert size > 2000
+        let .Some(cover) = result.pointer("/panels/0/coverage") else { assert false; return }
+        assert (cover.as_f64() ?? 0.0) > 0.01
+        let modes = flag_map("views=modes;width=640;height=460;splat=2;title=test-cube;out=t/modes.png")
+        let second = run_render(parse_args(["render", "t/box.ply"], modes)?)?
+        assert second.compact()?.contains("\"ok\":true")
+        assert sight.ingest.is_file("t/modes.png")
+    }
+}
+
+test "every layout and colour draws the bytes Rust draws" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs, std.sys.Clock.Live } {
+        render_fixture()?
+        let report: str = ""
+        report.push(case_report(0, "run", "width=640;height=460;splat=2")?)
+        report.push(case_report(1, "run", "views=modes;width=700;height=500")?)
+        report.push(case_report(2, "run", "views=hero;color=cad;az=-71.5;el=89")?)
+        report.push(case_report(3, "run", "views=top;color=height;width=400;height=300;zoom=2.5")?)
+        report.push(case_report(4, "run", "views=front;color=normal;width=400;height=300")?)
+        report.push(case_report(5, "run", "views=side;color=rgb;width=400;height=300;splat=0")?)
+        report.push(case_report(6, "run", "views=turntable;width=320;height=240;frames=3")?)
+        report.push(case_report(7, "bare/box.ply", "width=640;height=480")?)
+        report.push(case_report(8, "bare/box.ply", "views=hero;color=height;width=321;height=241;no-grid;title=plain ß")?)
+        report.push(refusal("run", "views=x"))
+        report.push(refusal("run", "color=y"))
+        report.push(refusal("run", "width=nan"))
+        report.push(refusal("run", "splat=1.5"))
+        report.push(refusal("", ""))
+        report.push(refusal("nothing", ""))
+        report.push(refusal("bare", ""))
+        assert report == RUST
+    }
+}

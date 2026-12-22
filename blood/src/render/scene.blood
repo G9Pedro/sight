@@ -1,0 +1,398 @@
+/// The point cloud, camera poses and CAD overlays of a run, turned upright.
+namespace sight.render
+
+pub struct LoadedCamera {
+    pub id: str,
+    pub center: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub forward: [f64; 3],
+}
+
+pub enum CadOverlay {
+    Box { center: [f64; 3], axes: [[f64; 3]; 3], size: [f64; 3], color: [u8; 3] },
+    Cylinder { base: [f64; 3], top: [f64; 3], axis: [f64; 3], radius: f64, color: [u8; 3] },
+    Sphere { center: [f64; 3], radius: f64, color: [u8; 3] },
+    Plane { outer: Vec<[f64; 3]>, color: [u8; 3] },
+    Dimension { label: str, a: [f64; 3], b: [f64; 3] },
+}
+
+pub struct RenderScene {
+    pub points: Vec<sight.auto_types.DensePoint>,
+    pub raw_point_count: u64,
+    pub cameras: Vec<LoadedCamera>,
+    pub cad: Vec<CadOverlay>,
+    pub upright_rot: [f64; 9],
+    pub upright_trans: [f64; 3],
+    pub units: str,
+    pub frame_kind: str,
+    pub source_label: str,
+    pub bmin: [f64; 3],
+    pub bmax: [f64; 3],
+    pub focus: [f64; 3],
+    pub radius: f64,
+    pub ground_y: f64,
+    pub has_normals: bool,
+    pub quality: Option<str>,
+    pub mean_reproj_px: Option<f64>,
+}
+
+/// One snapshot of a run's files, so camera poses and report metrics stay consistent.
+pub struct SceneFiles {
+    pub ply_path: str,
+    pub run_dir: Option<str>,
+    pub result_json: Option<sight.json.Value>,
+    pub cad_json: Option<sight.json.Value>,
+}
+
+/// A JSON file of the run; one that cannot be read or parsed is as good as absent.
+priv fn optional_metadata(dir: str, name: str) -> Option<sight.json.Value> needs { std.sys.Fs } {
+    let .Some(text) = (try sight.ingest.read_text_file(std.path.join(dir, name))).ok() else { return .None }
+    (try sight.json.parse(text)).ok()
+}
+
+/// Finds the cloud of `input`, a PLY file or a run directory, and the metadata beside it.
+pub fn SceneFiles.open(input: str) -> SceneFiles needs { std.sys.Fs } fails { sight.Error } {
+    let folder = sight.ingest.is_dir(input)
+    let run_dir: Option<str> = .None
+    if folder {
+        run_dir = .Some(input.clone())
+    } else if sight.ingest.is_file(input) {
+        let parent = parent_dir(input)
+        if sight.ingest.is_file(std.path.join(parent, "result.json")) || sight.ingest.is_file(std.path.join(parent, "cad.json")) {
+            run_dir = .Some(parent.clone())
+        }
+    } else {
+        fail sight.invalid("$input: no such file or directory")
+    }
+    let result_json: Option<sight.json.Value> = .None
+    let cad_json: Option<sight.json.Value> = .None
+    if run_dir is .Some(dir) {
+        // `""` is the working directory, which `join` keeps as such.
+        result_json = optional_metadata(dir, "result.json")
+        cad_json = optional_metadata(dir, "cad.json")
+    }
+    let ply_path: str = input.clone()
+    if folder {
+        let names: Vec<str> = []
+        if result_json is .Some(v) && v.pointer("/geometry/path") is .Some(p) && p.as_str() is .Some(s) {
+            names.push(s.to_owned())
+        }
+        names.push("dense.ply")
+        names.push("sparse.ply")
+        names.push("cad-segments.ply")
+        let found: Option<str> = .None
+        for name in names {
+            let path = std.path.join(input, name)
+            if sight.ingest.is_file(path) {
+                found = .Some(path.clone())
+                break
+            }
+        }
+        let .Some(path) = found else { fail sight.invalid("$input: no PLY cloud found in directory") }
+        ply_path = path.clone()
+    }
+    SceneFiles { ply_path: ply_path.clone(), run_dir, result_json, cad_json }
+}
+
+pub fn resolve_cloud_and_dir(input: str) -> (str, Option<str>) needs { std.sys.Fs } fails { sight.Error } {
+    let files = SceneFiles.open(input)?
+    (files.ply_path.clone(), files.run_dir.clone())
+}
+
+priv fn read_v3(v: sight.json.Value) -> Option<[f64; 3]> {
+    let .Some(a) = v.as_array() else { return .None }
+    if a.len() < 3 { return .None }
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let .Some(x) = a[i].as_f64() else { return .None }
+        if !x.is_finite() { return .None }
+        out[i] = x
+    }
+    .Some(out)
+}
+
+priv fn field_v3(v: sight.json.Value, key: str) -> Option<[f64; 3]> {
+    let .Some(x) = v.get(key) else { return .None }
+    read_v3(x)
+}
+
+priv fn read_m3(v: sight.json.Value) -> Option<[f64; 9]> {
+    let .Some(a) = v.as_array() else { return .None }
+    if a.len() != 9 { return .None }
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..9u64 {
+        let .Some(x) = a[i].as_f64() else { return .None }
+        if !x.is_finite() { return .None }
+        out[i] = x
+    }
+    .Some(out)
+}
+
+priv fn read_rgb(v: sight.json.Value, fallback: [u8; 3]) -> [u8; 3] {
+    let .Some(a) = v.as_array() else { return fallback }
+    if a.len() < 3 { return fallback }
+    let out: [u8; 3] = [0; 3]
+    for i in 0..3u64 {
+        let .Some(x) = a[i].as_u64() else { return fallback }
+        out[i] = (x & 255).to_u8()
+    }
+    out
+}
+
+priv fn number_at(v: sight.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = v.get(key) else { return .None }
+    x.as_f64()
+}
+
+priv fn text_at(v: sight.json.Value, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if v.get(key) is .Some(x) && x.as_str() is .Some(s) { out = .Some(s.to_owned()) }
+    out
+}
+
+priv fn transform_point(rot: [f64; 9], trans: [f64; 3], p: [f64; 3]) -> [f64; 3] {
+    let r = sight.geom.mv3(rot, p)
+    [r[0] + trans[0], r[1] + trans[1], r[2] + trans[2]]
+}
+
+/// The value at quantile `q` of the `total_cmp` order.
+priv fn percentile_of(sorted: Vec<f64>, q: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    sorted[((sorted.len() - 1).to_f64() * q).round().to_u64()]
+}
+
+priv fn axis_values(points: Vec<sight.auto_types.DensePoint>, k: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(points.len())
+    for p in points { out.push(p.xyz[k].to_f64()) }
+    out.sort_by_key(|v| sight.video.total_key(v))
+    out
+}
+
+pub fn load_render_scene(input: str, title: Option<str>) -> RenderScene needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let files = SceneFiles.open(input)?
+    render_scene(files, input, title)?
+}
+
+pub fn render_scene(files: SceneFiles, input: str, title: Option<str>) -> RenderScene needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let cloud = sight.mesh_io.read_ply(files.ply_path)?
+    if cloud.points.len() == 0 { fail sight.invalid("${files.ply_path}: point cloud is empty") }
+    let raw_point_count = cloud.points.len()
+
+    let frame_kind: str = "unknown"
+    let quality: Option<str> = .None
+    let mean_reproj_px: Option<f64> = .None
+    // By default Z-up clouds are turned to Y-up for drawing.
+    let rot: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+    let trans: [f64; 3] = [0.0; 3]
+    if files.result_json is .Some(v) {
+        if text_at(v, "frame") is .Some(s) { frame_kind = s.clone() }
+        if v.pointer("/runtime/denseQuality") is .Some(x) && x.as_str() is .Some(s) { quality = .Some(s.to_owned()) }
+        if v.pointer("/runtime/meanReprojPx") is .Some(x) { mean_reproj_px = x.as_f64() }
+        if v.pointer("/scene/toUpright") is .Some(tu) {
+            let r: Option<[f64; 9]> = match tu.get("rotation") {
+                .Some(x) => read_m3(x),
+                .None => .None,
+            }
+            if r is .Some(m) && field_v3(tu, "translation") is .Some(t) {
+                rot = m
+                trans = t
+            }
+        }
+    }
+    let units: str = "u"
+    if frame_kind == "local" || frame_kind == "reference" {
+        units = "m"
+    } else if files.cad_json is .Some(c) && text_at(c, "units") is .Some(u) {
+        units = u.clone()
+    }
+
+    let has_normals = false
+    let points: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(cloud.points.len())
+    for p in cloud.points {
+        if !(p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite()) { continue }
+        let q = transform_point(rot, trans, [p.xyz[0].to_f64(), p.xyz[1].to_f64(), p.xyz[2].to_f64()])
+        let raw: [f64; 3] = [p.normal[0].to_f64(), p.normal[1].to_f64(), p.normal[2].to_f64()]
+        let nl = sight.geom.norm(raw)
+        let normal: [f32; 3] = [0.0f32; 3]
+        if nl > 1e-4 && nl.is_finite() {
+            has_normals = true
+            let n = sight.geom.mv3(rot, [raw[0] / nl, raw[1] / nl, raw[2] / nl])
+            normal = [n[0].to_f32(), n[1].to_f32(), n[2].to_f32()]
+        }
+        points.push(sight.auto_types.DensePoint {
+            xyz: [q[0].to_f32(), q[1].to_f32(), q[2].to_f32()],
+            normal,
+            rgb: p.rgb,
+            sigma_m: p.sigma_m,
+        })
+    }
+    if points.len() == 0 { fail sight.invalid("${files.ply_path}: no finite points") }
+
+    // Percentiles frame the picture; the full range goes into the header.
+    let bmin: [f64; 3] = [std.f64.INFINITY; 3]
+    let bmax: [f64; 3] = [-std.f64.INFINITY; 3]
+    for p in points {
+        for k in 0..3u64 {
+            let v = p.xyz[k].to_f64()
+            if v < bmin[k] { bmin[k] = v }
+            if v > bmax[k] { bmax[k] = v }
+        }
+    }
+    let p_lo: [f64; 3] = [0.0; 3]
+    let p_hi: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let values = axis_values(points, k)
+        p_lo[k] = percentile_of(values, 0.015)
+        p_hi[k] = percentile_of(values, 0.985)
+    }
+    let given: Option<([f64; 3], f64)> = .None
+    if files.result_json is .Some(v) && v.get("scene") is .Some(sc) {
+        if field_v3(sc, "focus") is .Some(f) && number_at(sc, "radius") is .Some(r) && r.is_finite() && r > 1e-4 {
+            given = .Some((f, r))
+        }
+    }
+    let focus: [f64; 3] = [0.0; 3]
+    let radius: f64 = 0.0
+    if given is .Some(g) {
+        focus = transform_point(rot, trans, g.0)
+        radius = g.1 * 1.15
+    } else {
+        focus = [0.5 * (p_lo[0] + p_hi[0]), 0.5 * (p_lo[1] + p_hi[1]), 0.5 * (p_lo[2] + p_hi[2])]
+        let span: [f64; 3] = [p_hi[0] - p_lo[0], p_hi[1] - p_lo[1], p_hi[2] - p_lo[2]]
+        radius = std.f64.max(0.5 * sight.geom.norm(span), 1e-3)
+    }
+    let ground_y = p_lo[1]
+
+    let cameras: Vec<LoadedCamera> = []
+    if files.result_json is .Some(v) && v.get("cameras") is .Some(list) && list.as_array() is .Some(arr) {
+        for i in 0..arr.len() {
+            let c = arr[i].clone()
+            let .Some(raw) = field_v3(c, "center") else { continue }
+            cameras.push(loaded_camera(c, rot, trans, focus, transform_point(rot, trans, raw)))
+        }
+    }
+
+    let cad: Vec<CadOverlay> = []
+    if files.cad_json is .Some(cj) {
+        if cj.get("primitives") is .Some(list) && list.as_array() is .Some(prims) {
+            for i in 0..prims.len() { add_primitive(mut cad, prims[i], rot, trans) }
+        }
+        if cj.get("dimensions") is .Some(list) && list.as_array() is .Some(dims) {
+            for i in 0..std.num.min(dims.len(), 12) { add_dimension(mut cad, dims[i], rot, trans, units) }
+        }
+    }
+
+    let source_label: str = "sight"
+    if title is .Some(t) {
+        source_label = t.clone()
+    } else if rust_file_name(input) is .Some(name) {
+        source_label = name.clone()
+    }
+
+    RenderScene {
+        points,
+        raw_point_count,
+        cameras,
+        cad,
+        upright_rot: rot,
+        upright_trans: trans,
+        units: units.clone(),
+        frame_kind: frame_kind.clone(),
+        source_label: source_label.clone(),
+        bmin,
+        bmax,
+        focus,
+        radius,
+        ground_y,
+        has_normals,
+        quality,
+        mean_reproj_px,
+    }
+}
+
+priv fn loaded_camera(c: sight.json.Value, rot: [f64; 9], trans: [f64; 3], focus: [f64; 3], center: [f64; 3]) -> LoadedCamera {
+    let right: [f64; 3] = [1.0, 0.0, 0.0]
+    let up: [f64; 3] = [0.0, 1.0, 0.0]
+    let forward = sight.geom.unit(sight.geom.sub(focus, center))
+    if c.get("qxyzw") is .Some(q) && q.as_array() is .Some(a) && a.len() == 4 {
+        if a[0].as_f64() is .Some(q0) && a[1].as_f64() is .Some(q1) && a[2].as_f64() is .Some(q2) && a[3].as_f64() is .Some(q3) {
+            let m = sight.auto_types.qxyzw_to_rot_c2w([q0, q1, q2, q3])
+            right = sight.geom.unit(sight.geom.mv3(rot, [m[0], m[3], m[6]]))
+            up = sight.geom.unit(sight.geom.mv3(rot, [-m[1], -m[4], -m[7]]))
+            forward = sight.geom.unit(sight.geom.mv3(rot, [m[2], m[5], m[8]]))
+        }
+    }
+    let id: str = "cam"
+    if text_at(c, "id") is .Some(s) { id = s.clone() }
+    LoadedCamera { id: id.clone(), center, right, up, forward }
+}
+
+priv fn add_primitive(mut cad: Vec<CadOverlay>, pr: sight.json.Value, rot: [f64; 9], trans: [f64; 3]) {
+    let kind: str = ""
+    if text_at(pr, "type") is .Some(s) { kind = s.clone() }
+    if kind == "box" {
+        let .Some(c) = field_v3(pr, "center") else { return }
+        let .Some(list) = pr.get("axes") else { return }
+        let .Some(ax) = list.as_array() else { return }
+        let .Some(size) = field_v3(pr, "size") else { return }
+        if ax.len() != 3 { return }
+        let axes: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        for i in 0..3u64 {
+            let .Some(a) = read_v3(ax[i]) else { return }
+            axes[i] = sight.geom.unit(sight.geom.mv3(rot, a))
+        }
+        cad.push(.Box { center: transform_point(rot, trans, c), axes, size, color: [56, 232, 255] })
+    } else if kind == "cylinder" {
+        let .Some(base) = field_v3(pr, "base") else { return }
+        let .Some(top) = field_v3(pr, "top") else { return }
+        let .Some(axis) = field_v3(pr, "axis") else { return }
+        let .Some(radius) = number_at(pr, "radius") else { return }
+        cad.push(.Cylinder {
+            base: transform_point(rot, trans, base),
+            top: transform_point(rot, trans, top),
+            axis: sight.geom.unit(sight.geom.mv3(rot, axis)),
+            radius,
+            color: [255, 196, 61],
+        })
+    } else if kind == "sphere" {
+        let .Some(c) = field_v3(pr, "center") else { return }
+        let .Some(radius) = number_at(pr, "radius") else { return }
+        cad.push(.Sphere { center: transform_point(rot, trans, c), radius, color: [192, 132, 252] })
+    } else if kind == "plane" && text_at(pr, "partOf").is_none() {
+        let .Some(outer) = pr.pointer("/outline3d/outer") else { return }
+        let .Some(corners) = outer.as_array() else { return }
+        let points: Vec<[f64; 3]> = []
+        for i in 0..corners.len() {
+            let corner = corners[i].clone()
+            if read_v3(corner) is .Some(q) { points.push(transform_point(rot, trans, q)) }
+        }
+        if points.len() < 3 { return }
+        let col: [u8; 3] = [74, 222, 128]
+        if pr.get("color") is .Some(x) { col = read_rgb(x, col) }
+        // Brightened so the wireframe stays crisp on the dark background.
+        let bright: [u8; 3] = [
+            std.num.min((col[0].to_u64() + 180) / 2, 255).to_u8(),
+            std.num.min((col[1].to_u64() + 240) / 2, 255).to_u8(),
+            std.num.min((col[2].to_u64() + 180) / 2, 255).to_u8(),
+        ]
+        cad.push(.Plane { outer: move points, color: bright })
+    }
+}
+
+priv fn add_dimension(mut cad: Vec<CadOverlay>, d: sight.json.Value, rot: [f64; 9], trans: [f64; 3], units: str) {
+    let .Some(value) = number_at(d, "value") else { return }
+    let .Some(line) = d.get("line") else { return }
+    let .Some(ends) = line.as_array() else { return }
+    if ends.len() != 2 { return }
+    let .Some(a) = read_v3(ends[0]) else { return }
+    let .Some(b) = read_v3(ends[1]) else { return }
+    let u: str = if units == "m" { "m" } else { "u" }
+    let shown = sight.fmt.fixed(value, 3)
+    let label: str = "$shown$u"
+    if number_at(d, "sigma") is .Some(s) && s.is_finite() {
+        let sigma = sight.fmt.fixed(s, 3)
+        label = "$shown+/-$sigma$u"
+    }
+    cad.push(.Dimension { label: label.clone(), a: transform_point(rot, trans, a), b: transform_point(rot, trans, b) })
+}

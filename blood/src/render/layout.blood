@@ -1,0 +1,108 @@
+/// Inspection sheets and the diagnostic colour panels.
+namespace sight.render
+
+priv fn put_pixel(mut img: sight.image.Img, at: u64, c: [u8; 3]) {
+    img.px[3 * at] = c[0]
+    img.px[3 * at + 1] = c[1]
+    img.px[3 * at + 2] = c[2]
+}
+
+pub fn blit(mut dst: sight.image.Img, src: sight.image.Img, ox: u64, oy: u64) {
+    for y in 0..src.h {
+        if oy + y >= dst.h { break }
+        let copy = std.num.min(src.w, if dst.w > ox { dst.w - ox } else { 0 })
+        let to = ((oy + y) * dst.w + ox) * 3
+        let from = y * src.w * 3
+        for i in 0..copy * 3 { dst.px[to + i] = src.px[from + i] }
+    }
+}
+
+pub fn draw_header(mut canvas: sight.image.Img, scene: RenderScene, subtitle: str) {
+    let header_h: i64 = 56
+    let w = canvas.w
+    let right = w.to_i64() - 1
+    sight.image.rect_fill(mut canvas, 0, 0, right, header_h - 1, [15, 23, 42], 1.0)
+    let rule = (header_h - 1).to_f64()
+    sight.image.line(mut canvas, [0.0, rule], [(w - 1).to_f64(), rule], [56, 189, 248], 1.0)
+    let name = std.text.upper(scene.source_label)
+    sight.image.text(mut canvas, 16, 12, "SIGHT 3D  //  $name", 2, [248, 250, 252], [15, 23, 42])
+    sight.image.text(mut canvas, 16, 36, subtitle, 1, [148, 163, 184], [15, 23, 42])
+
+    let span = sight.geom.sub(scene.bmax, scene.bmin)
+    let u: str = if scene.units == "m" { "m" } else { "u" }
+    let x = sight.fmt.fixed(span[0], 2)
+    let y = sight.fmt.fixed(span[2], 2)
+    let z = sight.fmt.fixed(span[1], 2)
+    let stats = "PTS: ${scene.raw_point_count}   CAMS: ${scene.cameras.len()}   SIZE: $x x $y x $z $u"
+    if scene.cad.len() > 0 { stats.push("   CAD: ${scene.cad.len()}") }
+    if scene.mean_reproj_px is .Some(err) {
+        let shown = sight.fmt.fixed(err, 2)
+        stats.push("   REPROJ: ${shown}PX")
+    }
+    let sx = std.num.max(w.to_i64() - sight.image.text_width(stats, 1) - 16, 16)
+    sight.image.text(mut canvas, sx, 22, stats, 1, [56, 189, 248], [15, 23, 42])
+}
+
+/// Four panels under the header, and what each one covers.
+priv fn assemble(
+    scene: RenderScene, subtitle: str, pw: u64, ph: u64,
+    move shots: Vec<(sight.image.Img, f64)>, names: [str],
+) -> (sight.image.Img, Vec<sight.json.Value>) {
+    let header_h: u64 = 56
+    let canvas = sight.image.Img.new(pw * 2, header_h + ph * 2, [11, 15, 23])
+    draw_header(mut canvas, scene, subtitle)
+    let meta: Vec<sight.json.Value> = []
+    for i in 0..4u64 {
+        blit(mut canvas, shots[i].0, (i % 2) * pw, header_h + (i / 2) * ph)
+        meta.push(panel_entry(names[i], shots[i].1))
+    }
+    (canvas, meta)
+}
+
+pub fn render_sheet(scene: RenderScene, args: RenderArgs) -> (sight.image.Img, Vec<sight.json.Value>) needs { sight.Par } {
+    let pw = args.width / 2
+    let ph = (if args.height > 56 { args.height - 56 } else { 0 }) / 2
+    let names: [str; 4] = [
+        "PERSPECTIVE HERO", "TOP-DOWN PLAN (ORTHO)", "FRONT ELEVATION (ORTHO)", "SIDE ELEVATION (ORTHO)",
+    ]
+    let views: [CamView; 4] = [
+        CamView.perspective(scene.focus, scene.radius, args.az_deg, args.el_deg, args.zoom, pw, ph),
+        CamView.orthographic(scene.focus, scene.radius, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], args.zoom, pw, ph),
+        CamView.orthographic(scene.focus, scene.radius, [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], args.zoom, pw, ph),
+        CamView.orthographic(scene.focus, scene.radius, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], args.zoom, pw, ph),
+    ]
+    let shots = sight.scheduler.map(4, |i: u64| -> (sight.image.Img, f64) {
+        let layers = PanelLayers {
+            splat_override: args.splat,
+            show_cameras: i < 2 && args.show_cameras,
+            show_cad: args.show_cad,
+            show_grid: args.show_grid,
+        }
+        draw_panel(scene, views[i], args.color, layers, names[i])
+    })
+    let quality: str = "n/a"
+    if scene.quality is .Some(q) { quality = q.clone() }
+    let color = args.color.name()
+    let subtitle = "ENGINEERING CONTACT SHEET  |  FRAME: ${scene.frame_kind}  |  COLOR: $color  |  QUALITY: $quality"
+    assemble(scene, subtitle, pw, ph, move shots, names)
+}
+
+pub fn render_modes(scene: RenderScene, args: RenderArgs) -> (sight.image.Img, Vec<sight.json.Value>) needs { sight.Par } {
+    let pw = args.width / 2
+    let ph = (if args.height > 56 { args.height - 56 } else { 0 }) / 2
+    let cam = CamView.perspective(scene.focus, scene.radius, args.az_deg, args.el_deg, args.zoom, pw, ph)
+    let names: [str; 4] = ["SHADED RGB", "ELEVATION HEATMAP", "SURFACE NORMALS", "CAD PRIMITIVES + CAMERAS"]
+    let modes: [ColorMode; 4] = [.Shaded, .Height, .Normal, .Cad]
+    let shots = sight.scheduler.map(4, |i: u64| -> (sight.image.Img, f64) {
+        let layers = PanelLayers {
+            splat_override: args.splat,
+            show_cameras: i == 3,
+            show_cad: i == 3,
+            show_grid: args.show_grid,
+        }
+        draw_panel(scene, cam, modes[i], layers, names[i])
+    })
+    let az = sight.fmt.fixed(args.az_deg, 0)
+    let el = sight.fmt.fixed(args.el_deg, 0)
+    assemble(scene, "4-MODE DIAGNOSTIC SUITE  |  AZ $az DEG  EL $el DEG", pw, ph, move shots, names)
+}

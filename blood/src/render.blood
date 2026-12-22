@@ -1,0 +1,329 @@
+/// Single views, inspection sheets and turntables of a cloud, drawn on the CPU.
+namespace sight.render
+
+pub enum ColorMode { Shaded, Rgb, Height, Normal, Cad }
+
+pub fn ColorMode.parse(s: str) -> ColorMode fails { sight.Error } {
+    let l = std.text.lower(s)
+    if l == "shaded" || l == "lit" { return .Shaded }
+    if l == "rgb" || l == "color" { return .Rgb }
+    if l == "height" || l == "elevation" || l == "z" { return .Height }
+    if l == "normal" || l == "normals" { return .Normal }
+    if l == "cad" { return .Cad }
+    fail sight.invalid("--color \"$s\": use shaded, rgb, height, normal, or cad")
+}
+
+pub fn ColorMode.name(c: ColorMode) -> str {
+    match c {
+        .Shaded => "shaded",
+        .Rgb => "rgb",
+        .Height => "height",
+        .Normal => "normal",
+        .Cad => "cad",
+    }
+}
+
+pub enum ViewLayout { Sheet, Modes, Hero, Top, Front, Side, Turntable }
+
+pub fn ViewLayout.parse(s: str) -> ViewLayout fails { sight.Error } {
+    let l = std.text.lower(s)
+    if l == "sheet" || l == "quad" || l == "contact" { return .Sheet }
+    if l == "modes" || l == "diagnostic" || l == "diag" { return .Modes }
+    if l == "hero" || l == "persp" || l == "perspective" { return .Hero }
+    if l == "top" || l == "plan" { return .Top }
+    if l == "front" { return .Front }
+    if l == "side" || l == "right" { return .Side }
+    if l == "turntable" || l == "orbit" { return .Turntable }
+    fail sight.invalid("--views \"$s\": use sheet, modes, hero, top, front, side, or turntable")
+}
+
+pub fn ViewLayout.name(v: ViewLayout) -> str {
+    match v {
+        .Sheet => "sheet",
+        .Modes => "modes",
+        .Hero => "hero",
+        .Top => "top",
+        .Front => "front",
+        .Side => "side",
+        .Turntable => "turntable",
+    }
+}
+
+pub struct RenderArgs {
+    pub input: str,
+    pub out: str,
+    pub layout: ViewLayout,
+    pub color: ColorMode,
+    pub width: u64,
+    pub height: u64,
+    pub az_deg: f64,
+    pub el_deg: f64,
+    pub zoom: f64,
+    pub splat: Option<i64>,
+    pub show_cameras: bool,
+    pub show_cad: bool,
+    pub show_grid: bool,
+    pub frames: u64,
+    pub title: Option<str>,
+}
+
+priv fn option_text(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if flags.get_view(key.clone()) is .Some(v) && v is .Some(text) { out = .Some(text.clone()) }
+    out
+}
+
+priv fn number_flag(flags: std.OrderedMap<str, Option<str>>, key: str, fallback: f64) -> f64 fails { sight.Error } {
+    let .Some(s) = option_text(flags, key) else { return fallback }
+    if (try std.num.parse_f64(s)).ok() is .Some(n) && n.is_finite() { return n }
+    fail sight.invalid("--$key \"$s\" is not a number")
+}
+
+/// A float as a size, as Rust's saturating `as usize` reads it.
+priv fn size_of(x: f64) -> u64 {
+    if !(x > 0.0) { 0 } else if x >= 1e18 { 1000000000000000000 } else { x.to_u64() }
+}
+
+priv fn integer_flag(s: str) -> Option<i64> {
+    let digits: str = if s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if s.starts_with("+") && (digits.starts_with("-") || digits.starts_with("+")) { return .None }
+    let .Some(n) = (try std.num.parse_i64(digits)).ok() else { return .None }
+    if n < -2147483648 || n > 2147483647 { return .None }
+    .Some(n)
+}
+
+/// `render`'s options from its positional arguments and flags.
+pub fn parse_args(pos: [str], flags: std.OrderedMap<str, Option<str>>) -> RenderArgs needs { std.sys.Fs } fails { sight.Error } {
+    let input: str = ""
+    if pos.len() > 1 {
+        input = pos[1].clone()
+    } else if option_text(flags, "input") is .Some(s) {
+        input = s.clone()
+    } else {
+        fail sight.invalid("sight render: give <cloud.ply | auto-dir> --out <png | dir>")
+    }
+    let layout: ViewLayout = .Sheet
+    if option_text(flags, "views") is .Some(s) { layout = ViewLayout.parse(s)? }
+    let out: str = ""
+    if option_text(flags, "out") is .Some(s) {
+        out = s.clone()
+    } else {
+        let name = layout.name()
+        if layout is .Turntable {
+            out = if sight.ingest.is_dir(input) { std.path.join(input, "turntable") } else { "turntable" }
+        } else if sight.ingest.is_dir(input) {
+            out = std.path.join(input, "render-$name.png")
+        } else {
+            let stem: str = "cloud"
+            let parent: str = ""
+            if rust_file_name(input) is .Some(file) {
+                stem = sight.ingest.stem_of(file)
+                parent = parent_dir(input)
+            }
+            let fresh = "$stem-$name.png"
+            out = if parent.len() == 0 { fresh.clone() } else { std.path.join(parent, fresh) }
+        }
+    }
+    let color: ColorMode = .Shaded
+    if option_text(flags, "color") is .Some(s) { color = ColorMode.parse(s)? }
+    let def_w: f64 = 1280.0
+    let def_h: f64 = 840.0
+    if layout is .Sheet {
+        def_w = 1600.0
+        def_h = 1040.0
+    } else if layout is .Modes {
+        def_w = 1600.0
+        def_h = 960.0
+    } else if layout is .Turntable {
+        def_w = 960.0
+        def_h = 720.0
+    }
+    let width = std.num.clamp(size_of(number_flag(flags, "width", def_w)?), 320, 4096)
+    let height = std.num.clamp(size_of(number_flag(flags, "height", def_h)?), 240, 4096)
+    let az_deg = number_flag(flags, "az", 38.0)?
+    let el_deg = number_flag(flags, "el", 26.0)?
+    let zoom = std.num.clamp(number_flag(flags, "zoom", 1.0)?, 0.25, 8.0)
+    let splat: Option<i64> = .None
+    if option_text(flags, "splat") is .Some(s) {
+        let .Some(n) = integer_flag(s) else { fail sight.invalid("--splat \"$s\" is not an integer") }
+        splat = .Some(std.num.clamp(n, 0, 6))
+    }
+    let frames = std.num.clamp(size_of(number_flag(flags, "frames", 8.0)?), 2, 36)
+    RenderArgs {
+        input: input.clone(),
+        out: out.clone(),
+        layout,
+        color,
+        width,
+        height,
+        az_deg,
+        el_deg,
+        zoom,
+        splat,
+        show_cameras: !flags.contains("no-cameras"),
+        show_cad: !flags.contains("no-cad"),
+        show_grid: !flags.contains("no-grid"),
+        frames,
+        title: option_text(flags, "title"),
+    }
+}
+
+/// The last component of a path as Rust's `Path::file_name` gives it: none for a root or a
+/// final `..`.
+pub fn rust_file_name(p: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for part in std.text.split(p, "/") {
+        if part.len() > 0 && part != "." { parts.push(part.clone()) }
+    }
+    if parts.len() == 0 { return .None }
+    let last = parts[parts.len() - 1].clone()
+    if last == ".." { return .None }
+    .Some(last)
+}
+
+/// The directory a path lies in, `""` for a bare name.
+pub fn parent_dir(p: str) -> str {
+    let out: str = ""
+    if std.path.parent_view_in(std.path.host_flavor(), p) is .Some(d) { out = d.to_owned() }
+    out
+}
+
+priv fn rounded(x: f64, scale: f64) -> f64 { (x * scale).round() / scale }
+
+priv fn panel_entry(name: str, coverage: f64) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("panel", name)
+    m.put("coverage", rounded(coverage, 1000.0))
+    .Object(move m)
+}
+
+/// Draws the requested layout, writes its pictures and describes them.
+pub fn run_render(args: RenderArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let composite = args.layout is .Sheet | .Modes
+    if args.width == 0 || args.height == 0 || (composite && (args.width < 2 || args.height < 58)) {
+        fail sight.invalid("render: layout requires nonempty panels")
+    }
+    if args.layout is .Turntable && args.frames == 0 {
+        fail sight.invalid("render: turntable frame count must be positive")
+    }
+    if !(args.az_deg.is_finite() && args.el_deg.is_finite() && args.zoom.is_finite()) {
+        fail sight.invalid("render: camera angles and zoom must be finite")
+    }
+    let t0 = std.sys.Clock.now()
+    let scene = load_render_scene(args.input, args.title)?
+    let outputs: Vec<str> = []
+    let panels: Vec<sight.json.Value> = []
+    if composite {
+        let (img, meta) = if args.layout is .Sheet { render_sheet(scene, args) } else { render_modes(scene, args) }
+        sight.image.save_png(img, args.out)?
+        outputs.push(args.out.clone())
+        panels = meta
+    } else if args.layout is .Turntable {
+        try { std.sys.Fs.make_dir_all(args.out)? } catch {
+            e => fail sight.Error.Io { path: .Some(args.out.clone()), text: sight.codec.os_text(e) },
+        }
+        let n = args.frames
+        let shots = sight.scheduler.map(n, |i: u64| -> (sight.image.Img, f64) {
+            let az = args.az_deg + 360.0 * i.to_f64() / n.to_f64()
+            let cam = CamView.perspective(scene.focus, scene.radius, az, args.el_deg, args.zoom, args.width, args.height)
+            let number = two_digits(i + 1)
+            let total = two_digits(n)
+            let turn = sight.fmt.fixed(az % 360.0, 0)
+            let layers = PanelLayers {
+                splat_override: args.splat,
+                show_cameras: args.show_cameras,
+                show_cad: args.show_cad,
+                show_grid: args.show_grid,
+            }
+            draw_panel(scene, cam, args.color, layers, "ORBIT $number/$total  AZ $turn DEG")
+        })
+        for i in 0..n {
+            let number = two_digits(i)
+            let path = std.path.join(args.out, "frame-$number.png")
+            sight.image.save_png(shots[i].0, path)?
+            outputs.push(path.clone())
+            let az = args.az_deg + 360.0 * i.to_f64() / n.to_f64()
+            let m = sight.json.Map.new()
+            m.put("frame", i)
+            m.put("azDeg", (az % 360.0).round())
+            m.put("coverage", rounded(shots[i].1, 1000.0))
+            panels.push(.Object(move m))
+        }
+        // A cols x rows contact sheet of the turntable.
+        let cols = size_of(n.to_f64().sqrt().ceil())
+        let rows = (n + cols - 1) / cols
+        let tw: u64 = 400
+        let th = std.num.max(400 * args.height / std.num.max(args.width, 1), 220)
+        let header_h: u64 = 56
+        let sheet = sight.image.Img.new(cols * tw, header_h + rows * th, [11, 15, 23])
+        draw_header(mut sheet, scene, "TURNTABLE CONTACT SHEET  |  $n ORBIT VIEWS")
+        for index in 0..n {
+            let thumb = sight.image.Img.new(tw, th, [11, 15, 23])
+            for y in 0..th {
+                let sy = y.to_f64() * (shots[index].0.h - 1).to_f64() / std.num.max(th - 1, 1).to_f64()
+                for x in 0..tw {
+                    let sx = x.to_f64() * (shots[index].0.w - 1).to_f64() / std.num.max(tw - 1, 1).to_f64()
+                    put_pixel(mut thumb, y * tw + x, shots[index].0.sample(sx, sy))
+                }
+            }
+            blit(mut sheet, thumb, (index % cols) * tw, header_h + (index / cols) * th)
+        }
+        let sheet_path = std.path.join(args.out, "turntable-sheet.png")
+        sight.image.save_png(sheet, sheet_path)?
+        outputs.push(sheet_path.clone())
+    } else {
+        let az = sight.fmt.fixed(args.az_deg, 0)
+        let el = sight.fmt.fixed(args.el_deg, 0)
+        let (label, cam) = match args.layout {
+            .Hero => (
+                "PERSPECTIVE  AZ $az  EL $el",
+                CamView.perspective(scene.focus, scene.radius, args.az_deg, args.el_deg, args.zoom, args.width, args.height),
+            ),
+            .Top => (
+                "TOP-DOWN PLAN (ORTHO)",
+                CamView.orthographic(scene.focus, scene.radius, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], args.zoom, args.width, args.height),
+            ),
+            .Front => (
+                "FRONT ELEVATION (ORTHO)",
+                CamView.orthographic(scene.focus, scene.radius, [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], args.zoom, args.width, args.height),
+            ),
+            _ => (
+                "SIDE ELEVATION (ORTHO)",
+                CamView.orthographic(scene.focus, scene.radius, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], args.zoom, args.width, args.height),
+            ),
+        }
+        let layers = PanelLayers {
+            splat_override: args.splat,
+            show_cameras: args.show_cameras,
+            show_cad: args.show_cad,
+            show_grid: args.show_grid,
+        }
+        let (img, coverage) = draw_panel(scene, cam, args.color, layers, label)
+        sight.image.save_png(img, args.out)?
+        outputs.push(args.out.clone())
+        panels.push(panel_entry(label, coverage))
+    }
+
+    let span = sight.geom.sub(scene.bmax, scene.bmin)
+    let size: [f64; 3] = [rounded(span[0], 10000.0), rounded(span[2], 10000.0), rounded(span[1], 10000.0)]
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("layout", args.layout.name())
+    out.put("color", args.color.name())
+    if outputs.len() > 0 { out.put("out", outputs[0]) } else { out.set("out", .Null) }
+    out.put("outputs", outputs)
+    out.put("points", scene.raw_point_count)
+    out.put("cameras", scene.cameras.len())
+    out.put("cadOverlays", scene.cad.len())
+    out.put("hasNormals", scene.has_normals)
+    out.put("frame", scene.frame_kind)
+    out.put("units", scene.units)
+    out.put("size", size)
+    out.set("panels", .Array(move panels))
+    out.put("seconds", rounded((std.sys.Clock.now() - t0).to_f64() / 1e9, 1000.0))
+    .Object(move out)
+}
+
+priv fn two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
