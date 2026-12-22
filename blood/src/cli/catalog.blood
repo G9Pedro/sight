@@ -16,13 +16,15 @@ priv fn command_names() -> Vec<str> {
     for i in 0..14u64 { names.push(first[i].clone()) }
     names.push("cad")
     for i in 0..11u64 { names.push(second[i].clone()) }
-    for tool in sight.command_spec.kernel_tools() {
+    let tools: Vec<sight.json.Value> = sight.command_spec.kernel_tools()
+    for tool in tools {
         if tool.get("name") is .Some(name) && name.as_str() is .Some(full) && full.starts_with("sight_") {
             let short: str = full[6..].clone()
             names.push(if short == "edge_cad" { "edge-cad" } else { short })
         }
     }
-    for row in sight.command_spec.positional() {
+    let rows: Vec<sight.json.Value> = sight.command_spec.positional()
+    for row in rows {
         if row.get("name") is .Some(name) && name.as_str() is .Some(text) { names.push(text.to_owned()) }
     }
     names
