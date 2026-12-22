@@ -39,8 +39,11 @@ fn main() {
     if args[1].ends_with(".mp4") {
         let mut movie = Movie::from_bytes(&data[..]).unwrap();
         part(&mut out, &movie.video.config.clone());
-        for s in movie.video.samples.clone() {
-            part(&mut out, &movie.sample_data(&s).unwrap());
+        // `samples` is in presentation order; the parts go in decode order.
+        let samples = movie.video.samples.clone();
+        for j in 0..samples.len() {
+            let k = movie.presentation.iter().position(|&p| p == j).unwrap();
+            part(&mut out, &movie.sample_data(&samples[k]).unwrap());
         }
     } else {
         let all = nals(&data);

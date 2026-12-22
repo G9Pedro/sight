@@ -1,0 +1,233 @@
+// Adapted from Sight's hevc.rs. The block, parameter and slice routines in hevc/ (except
+// dpb.blood) are adapted under MIT from Rust Motion 1.3.0, crates/hevc/src, revision
+// 7277aabc44d51789ba3c1f5607fce4894dbb4668, https://github.com/sjkim1127/rust-motion.
+// See hevc/LICENSE-MIT.
+
+/// HEVC access units in ISO BMFF. Each sample owns a single picture, even with multiple
+/// independent or dependent slice segments. It is reconstructed in decode order, and a cropped
+/// raster is made only for the requested samples.
+namespace sight.video.hevc
+
+/// The decoder of one HEVC track, with the references it keeps between access units.
+pub struct Decoder {
+    /// Bytes of each NAL length prefix.
+    length: u64,
+    sets: ParamSets,
+    refs: RefBuffer,
+    /// The decoded picture buffer; `refs` says which slots are in use.
+    frames: Vec<Frame>,
+    /// Pictures since the start of the coded video sequence.
+    pictures: u32,
+    skip_rasl: bool,
+}
+
+/// What every slice of a picture shares.
+struct Access {
+    jobs: Vec<SliceJob>,
+    sps: Option<Sps>,
+    pps: Option<Pps>,
+    poc: i32,
+    skipped: bool,
+}
+
+/// A decoder set up from an `hvcC` box.
+pub fn Decoder.new(config: [u8]) -> Decoder fails { sight.Error } {
+    ensure(config.len() >= 23 && config[0] == 1, "invalid hvcC")?
+    let d = Decoder {
+        length: (config[21] & 3).to_u64() + 1,
+        sets: ParamSets.new(),
+        refs: RefBuffer.new(),
+        frames: [],
+        pictures: 0,
+        skip_rasl: false,
+    }
+    ensure(d.length != 3, "reserved NAL length size")?
+    let p: u64 = 23
+    for _ in 0..config[22] {
+        let kind = (sight.video.u8at(config, p)? & 63).to_u64()
+        let count = sight.video.u16at(config, p + 1)?
+        p += 3
+        for _ in 0..count {
+            let n = sight.video.u16at(config, p)?.to_u64()
+            p += 2
+            if p + n > config.len() { fail sight.invalid("truncated hvcC unit") }
+            let nal = config[p..p + n]
+            let header = NalHeader.parse(nal)?
+            ensure(!header.is_vcl() && header.nal_type == kind, "invalid hvcC array type")?
+            d.parameter(header, nal)?
+            p += n
+        }
+    }
+    ensure(p == config.len(), "trailing hvcC data")?
+    d
+}
+
+priv fn Decoder.parameter(mut d: Decoder, header: NalHeader, nal: [u8]) fails { sight.Error } {
+    if header.nal_type == NAL_EOS || header.nal_type == NAL_EOB {
+        d.pictures = 0
+    } else {
+        d.sets.store(header.nal_type, nal)?
+    }
+}
+
+/// Parses one slice NAL unit of the access unit.
+priv fn Decoder.slice(mut d: Decoder, mut a: Access, header: NalHeader, nal: [u8], mut set: RefSet) fails { sight.Error } {
+    let payload = rbsp(nal)?
+    let prev: Vec<SliceHeader> = []
+    if a.jobs.len() > 0 { prev.push(a.jobs[a.jobs.len() - 1].sh.clone()) }
+    let sh = SliceHeader.parse(payload[0..payload.len()], header, d.sets, prev[0..prev.len()])?
+    let sps_id = d.sets.sps_of(sh.pps_id)?
+    let .Some(pps) = d.sets.pps[sh.pps_id] else { fail sight.invalid("missing HEVC PPS") }
+    let .Some(sps) = d.sets.sps[sps_id] else { fail sight.invalid("missing HEVC SPS") }
+    ensure(a.jobs.len() < 4096, "too many slices")?
+    if a.jobs.len() > 0 {
+        let same_sets = if a.pps is .Some(p) { p.serial == pps.serial } else { false }
+        let same_sps = if a.sps is .Some(s) { s.serial == sps.serial } else { false }
+        let poc_matches = sh.poc_lsb == a.jobs[0].sh.poc_lsb
+        let first = a.jobs[0].sh.nal
+        ensure(
+            !sh.first_slice_segment_in_pic && same_sets && same_sps && poc_matches && sh.nal.nal_type == first.nal_type && sh.nal.layer_id == first.layer_id && sh.nal.temporal_id == first.temporal_id,
+            "inconsistent slices in access unit",
+        )?
+    } else {
+        ensure(sh.first_slice_segment_in_pic && (d.pictures > 0 || header.is_irap()), "missing initial IRAP or slice")?
+        if header.is_irap() { d.skip_rasl = d.pictures == 0 || header.is_idr() || header.is_bla() }
+        let (poc, started) = d.refs.start(sh, sps.max_poc_lsb(), header.is_irap() && d.skip_rasl)?
+        a.poc = poc
+        set = started
+        a.sps = .Some(sps.clone())
+        a.pps = .Some(pps.clone())
+    }
+    let lists = set.lists(sh)?
+    for l in 0..2u64 {
+        for r in lists[l] {
+            ensure(
+                d.frames[r.slot].width == sps.width && d.frames[r.slot].height == sps.height && d.frames[r.slot].bit_depth == sps.bit_depth_luma.to_i32(),
+                "incompatible reference picture",
+            )?
+        }
+    }
+    a.jobs.push(SliceJob { sh, rbsp: payload, refs: lists })
+}
+
+/// Decodes the next access unit. The picture comes back only when `export` asks for it.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], export: bool) -> Option<sight.video.Yuv420> fails { sight.Error } {
+    let a = Access { jobs: [], sps: .None, pps: .None, poc: 0, skipped: false }
+    let set = RefSet.new()
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < d.length { fail sight.invalid("truncated HEVC length") }
+        let n: u64 = 0
+        for i in at..at + d.length { n = (n << 8) | data[i].to_u64() }
+        at += d.length
+        if n > data.len() - at { fail sight.invalid("truncated HEVC NAL") }
+        let nal = data[at..at + n]
+        at += n
+        let header = NalHeader.parse(nal)?
+        ensure(header.layer_id == 0, "unsupported multilayer stream")?
+        if !header.is_vcl() {
+            d.parameter(header, nal)?
+            continue
+        }
+        ensure(header.nal_type <= 9 || (header.nal_type >= 16 && header.nal_type <= 21), "reserved VCL NAL type")?
+        if header.is_rasl() && d.skip_rasl {
+            a.skipped = true
+            continue
+        }
+        d.slice(mut a, header, nal, mut set)?
+    }
+    if a.skipped && !export && a.jobs.len() == 0 { return .None }
+    if a.jobs.len() == 0 { fail sight.invalid("HEVC sample has no decodable picture") }
+    let .Some(sps) = a.sps else { fail sight.invalid("HEVC sample has no decodable picture") }
+    let .Some(pps) = a.pps else { fail sight.invalid("missing HEVC PPS") }
+    d.pictures += 1
+    d.picture(sps, pps, a.jobs[0..a.jobs.len()], a.poc, export)?
+}
+
+/// The scaling factors [sizeId * 6 + matrixId] of the picture; empty without scaling lists.
+priv fn scaling_factors(sps: Sps, pps: Pps) -> Vec<Vec<u8>> fails { sight.Error } {
+    let out: Vec<Vec<u8>> = []
+    if sps.scaling_list_enabled {
+        let list = if pps.scaling_list is .Some(l) {
+            l
+        } else {
+            let .Some(l) = sps.scaling_list else { fail sight.invalid("missing HEVC scaling list") }
+            l
+        }
+        for i in 0..24u64 { out.push(list.factor(i / 6, i % 6)) }
+    }
+    out
+}
+
+/// The `width` x `height` window at (x, y) of a plane, rounded to 8 bits.
+priv fn cropped(plane: [i16], stride: u64, x: u64, y: u64, width: u64, height: u64, shift: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height)
+    let round = (1i32 << shift) >> 1
+    for row in y..y + height {
+        for v in plane[row * stride + x..row * stride + x + width] {
+            out.push(std.num.min((v.to_i32() + round) >> shift, 255).to_u8())
+        }
+    }
+    out
+}
+
+/// A free slot of the decoded picture buffer.
+priv fn free_slot(refs: RefBuffer, len: u64) -> u64 {
+    for slot in 0..len {
+        let used = false
+        for r in refs.pictures { if r.slot == slot { used = true } }
+        if !used { return slot }
+    }
+    len
+}
+
+/// Reconstructs the picture of `jobs`, exports it and keeps it for reference.
+priv fn Decoder.picture(mut d: Decoder, sps: Sps, pps: Pps, jobs: [SliceJob], poc: i32, export: bool) -> Option<sight.video.Yuv420> fails { sight.Error } {
+    let layout = Layout.new(sps, pps)?
+    let scaling = scaling_factors(sps, pps)?
+    let limit = sps.max_dec_pic_buffering
+    let crop = sps.crop_rect()
+    let full_range = false
+    let matrix: u64 = 2
+    if sps.vui is .Some(v) {
+        full_range = v.full_range
+        matrix = v.matrix_coefficients
+    }
+    let pic = PicState.new(sps.clone(), pps.clone(), move layout, move scaling, d.pictures, poc)
+    for i in 0..jobs.len() { decode_slice(mut pic, jobs[i], d.frames[0..d.frames.len()])? }
+    sight.video.check(pic.rows_complete == pic.hctb, "incomplete HEVC picture")?
+    finish_filters(mut pic)
+    let out: Option<sight.video.Yuv420> = .None
+    if export {
+        let shift = pic.bd_y - 8
+        let luma = cropped(pic.out[0][0..pic.out[0].len()], pic.width, crop.x, crop.y, crop.width, crop.height, shift)
+        let cb = cropped(pic.out[1][0..pic.out[1].len()], pic.cwidth, crop.x / 2, crop.y / 2, crop.width / 2, crop.height / 2, shift)
+        let cr = cropped(pic.out[2][0..pic.out[2].len()], pic.cwidth, crop.x / 2, crop.y / 2, crop.width / 2, crop.height / 2, shift)
+        ensure(luma.len() == crop.width * crop.height && cb.len() == crop.width * crop.height / 4 && cr.len() == cb.len(), "incomplete HEVC raster")?
+        out = .Some(sight.video.Yuv420 {
+            width: crop.width,
+            height: crop.height,
+            planes: [move luma, move cb, move cr],
+            full_range,
+            matrix_coefficients: matrix,
+        })
+    }
+    if !jobs[0].sh.nal.is_sub_layer_non_ref() {
+        let slot = free_slot(d.refs, d.frames.len())
+        d.refs.store(RefPic { id: d.pictures, slot, poc, long_term: false }, limit)?
+        let frame = Frame {
+            id: d.pictures,
+            poc,
+            width: pic.width,
+            height: pic.height,
+            cwidth: pic.cwidth,
+            cheight: pic.cheight,
+            bit_depth: pic.bd_y,
+            bit_depth_c: pic.bd_c,
+            planes: [std.mem.take(mut pic.out[0]), std.mem.take(mut pic.out[1]), std.mem.take(mut pic.out[2])],
+            col: std.mem.take(mut pic.col),
+        }
+        if slot == d.frames.len() { d.frames.push(move frame) } else { d.frames[slot] = move frame }
+    }
+    out
+}

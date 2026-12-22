@@ -1,0 +1,186 @@
+/// Whole pictures against `oracle/hevc_frames.rs`: every fixture, damaged copies of its access
+/// units and damaged `hvcC` records.
+namespace sight.video.hevc
+
+priv fn decoded_text(mut d: Decoder, data: [u8]) -> str {
+    try {
+        let out = d.decode(data, true)?
+        if out is .Some(f) {
+            let h = DIGEST_SEED
+            for c in 0..3u64 {
+                for v in f.planes[c] { h = fold(h, v.to_i64()) }
+            }
+            let full: u64 = if f.full_range { 1 } else { 0 }
+            "${f.width}x${f.height} $full ${f.matrix_coefficients} $h"
+        } else {
+            "none"
+        }
+    } catch {
+        e => e.message()
+    }
+}
+
+/// The planes of the last picture kept for reference, at their own bit depth.
+priv fn deep(d: Decoder) -> u64 {
+    if d.refs.pictures.len() == 0 { return 0 }
+    let slot = d.refs.pictures[d.refs.pictures.len() - 1].slot
+    let h = DIGEST_SEED
+    for c in 0..3u64 {
+        for v in d.frames[slot].planes[c] { h = fold(h, v.to_i64()) }
+    }
+    h
+}
+
+struct Digests {
+    first: str,
+    pictures: u64,
+    wide: u64,
+    damaged: u64,
+    records: u64,
+}
+
+priv fn pictures_of(name: str) -> Digests needs { std.sys.Fs } fails { sight.Error } {
+    let all = fixture(name)?
+    let config = copy_of(all[0][0..all[0].len()])
+    let d = Decoder.new(config[0..config.len()])?
+    let h = DIGEST_SEED
+    let wide = DIGEST_SEED
+    let first = ""
+    for i in 1..all.len() {
+        let s = decoded_text(mut d, all[i][0..all[i].len()])
+        if i == 1 { first = s.clone() }
+        h = mix(h, s)
+        if name == "ten" || name == "fades" { wide = fold(wide, deep(d).to_i64()) }
+    }
+    // damaged access units after a clean prefix, then the next clean one
+    let rng = Rng { state: 0x9e3779b97f4a7c15 }
+    let bad = DIGEST_SEED
+    for _ in 0..250 {
+        let k = rng.next() % (all.len() - 1)
+        let damaged = damage(mut rng, all[1 + k][0..all[1 + k].len()])
+        let fresh = Decoder.new(config[0..config.len()])?
+        for i in 1..1 + k { let _ = decoded_text(mut fresh, all[i][0..all[i].len()]) }
+        bad = mix(bad, decoded_text(mut fresh, damaged[0..damaged.len()]))
+        if k + 2 < all.len() { bad = mix(bad, decoded_text(mut fresh, all[2 + k][0..all[2 + k].len()])) }
+    }
+    let records = DIGEST_SEED
+    for _ in 0..1000 {
+        let damaged = damage(mut rng, config[0..config.len()])
+        let s = try {
+            let _ = Decoder.new(damaged[0..damaged.len()])?
+            "ok"
+        } catch {
+            e => e.message()
+        }
+        records = mix(records, s)
+    }
+    Digests { first, pictures: h, wide, damaged: bad, records }
+}
+
+priv fn matches_rust(name: str, first: str, pictures: u64, wide: u64, damaged: u64, records: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let got = (try pictures_of(name)).ok()
+    if got is .Some(g) {
+        let ok = g.first == first && g.pictures == pictures && g.wide == wide && g.damaged == damaged && g.records == records
+        if !ok { std.sys.Stdio.eprintln("$name got [${g.first}] ${g.pictures} ${g.wide} ${g.damaged} ${g.records}") }
+        ok
+    } else {
+        std.sys.Stdio.eprintln("$name failed")
+        false
+    }
+}
+
+test "seek decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("seek", "32x32 0 2 9969402004751881248", 13294534185063633151, 14695981039346656037, 5062242993391122288, 7184346044791990997) }
+}
+test "bframes decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("bframes", "128x96 0 2 14306741501334635686", 12852406754327298214, 14695981039346656037, 1085683879443924695, 5003484016795851535) }
+}
+test "ten decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("ten", "96x64 0 2 482772619880615506", 9281963088538366775, 2606595065661656585, 14401120138412926837, 11826637484450282698) }
+}
+test "slices decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("slices", "130x98 1 1 14587274452861097804", 2721708976467942058, 14695981039346656037, 17989861130673242218, 278363754888991385) }
+}
+test "lossless decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("lossless", "64x64 0 2 5143405599707469413", 2318146284017714982, 14695981039346656037, 16045596875107129714, 18333071695265178894) }
+}
+test "lists decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("lists", "96x64 0 2 2060073203315493697", 2200977275908843094, 14695981039346656037, 17480189508863738665, 7606575336345323359) }
+}
+test "fades decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("fades", "96x64 0 2 16204769533991845976", 6872194739523589184, 12480230503509731780, 2659182162292377638, 8243146036080551168) }
+}
+test "intra decodes as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("intra", "64x64 0 2 6645380809640578825", 2978562305534095814, 14695981039346656037, 2807569935776725123, 12110200263690030632) }
+}
+test "full is refused as in the Rust release" {
+    provide { std.sys.Host } { assert matches_rust("full", "HEVC: unsupported chroma_format_idc 3 (only 4:2:0)", 17446207559355403481, 14695981039346656037, 6246278787249679177, 14733008404436304928) }
+}
+
+// The two tests of the Rust decoder. `seek` holds the samples of its clip, testsrc2=32x32 with
+// five pictures and three B frames; the checksums cover all three planes of FFmpeg's raw output,
+// in decode order here (presentation order is [0, 3, 2, 4, 1]).
+@overflow(wrap)
+priv fn times_31(a: u64, v: u8) -> u64 { a * 31 + v.to_u64() }
+
+priv fn clip_planes() -> bool needs { std.sys.Fs } fails { sight.Error } {
+    let all = fixture("seek")?
+    let d = Decoder.new(all[0][0..all[0].len()])?
+    let presentation: [u64; 5] = [0, 3, 2, 4, 1]
+    let expected: [u64; 5] = [
+        15664607154632278063,
+        1078687668179341737,
+        7425167075659828986,
+        15510616428190822538,
+        9395563557785237061,
+    ]
+    let found = [false; 5]
+    for i in 1..all.len() {
+        let .Some(f) = d.decode(all[i][0..all[i].len()], true)? else { return false }
+        let h: u64 = 0
+        for c in 0..3u64 {
+            for v in f.planes[c] { h = times_31(h, v) }
+        }
+        for k in 0..5u64 {
+            if h == expected[k] && presentation[k] == i - 1 { found[k] = true }
+        }
+    }
+    found[0] && found[1] && found[2] && found[3] && found[4]
+}
+
+priv fn refused(config: [u8], data: [u8]) -> bool {
+    let out = (try {
+        let d = Decoder.new(config)?
+        let _ = d.decode(data, true)?
+        true
+    }).ok()
+    out is .None
+}
+
+priv fn truncations_refused() -> bool needs { std.sys.Fs } fails { sight.Error } {
+    let all = fixture("seek")?
+    let config = copy_of(all[0][0..all[0].len()])
+    let sync = copy_of(all[1][0..all[1].len()])
+    let inter = copy_of(all[2][0..all[2].len()])
+    for end in 0..config.len() {
+        let out = (try Decoder.new(config[0..end])).ok()
+        if out is .Some(_) { return false }
+    }
+    let ends: [u64; 6] = [0, 1, 4, 6, sync.len() / 2, sync.len() - 1]
+    for end in ends {
+        if !refused(config[0..config.len()], sync[0..end]) { return false }
+    }
+    if !refused(config[0..config.len()], inter[0..inter.len()]) { return false }
+    let half = copy_of(sync[0..sync.len() / 2])
+    let len = half.len() - 4
+    for i in 0..4u64 { half[i] = ((len >> (24 - 8 * i)) & 255).to_u8() }
+    refused(config[0..config.len()], half[0..half.len()])
+}
+
+test "the five pictures of the reordered B clip match FFmpeg" {
+    provide { std.sys.Host } { assert (try clip_planes()).ok() is .Some(true) }
+}
+
+test "truncation and missing references are refused" {
+    provide { std.sys.Host } { assert (try truncations_refused()).ok() is .Some(true) }
+}

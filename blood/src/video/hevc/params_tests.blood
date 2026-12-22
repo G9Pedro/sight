@@ -258,7 +258,7 @@ priv fn same(name: str, slices: u64, parsed: u64, damaged: u64) -> bool needs { 
 
 test "headers parse, and damaged ones are refused, as the Rust decoder does: 8 bit" {
     provide { std.sys.Host } {
-        assert same("seek", 5, 6191740515196111653, 11377249328578634133)
+        assert same("seek", 5, 4373347631415490845, 17916073149616112263)
         assert same("bframes", 8, 5198906605651860954, 5801226580885455583)
         assert same("slices", 18, 736375272939603919, 5706181086938321604)
         assert same("full", 0, 4919647109248002186, 17607297449111987516)
