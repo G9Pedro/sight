@@ -97,3 +97,12 @@ sight cad cloud.ply --out c --step --dxf --section z:0 --section x:0.5
 sight edge-cad
 sight edge-cad prove.json
 sight edge-cad points.json
+sight query
+sight query stats cloud.ply
+sight query cloud.ply --pretty
+sight query nearest cloud.ply --at 1,0,0 --k 3
+sight query slice cloud.ply --axis z --at 0 --thickness 0.1 --out s.ply
+sight query crop cloud.ply --min -1,-1,0 --max 1,1,1 --out c.ply
+sight query measure cloud.ply --from 0,0,1 --to 0,0,-1
+sight query frobnicate cloud.ply
+sight query stats missing.ply

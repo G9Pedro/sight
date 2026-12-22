@@ -20,9 +20,9 @@ pub fn unported(command: str, waiting_for: str) -> sight.Error {
 
 /// The module each command that cannot run yet is waiting for.
 priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 18] = [
+    let waiting: [(str, str); 17] = [
         ("doctor", "sight.inspect"), ("schema", "sight.inspect"), ("guide", "sight.inspect"),
-        ("inspect", "sight.inspect"), ("query", "sight.query"),
+        ("inspect", "sight.inspect"),
         ("report", "sight.report"), ("splat", "sight.splat"), ("auto", "sight.auto"),
         ("bench", "sight.bench"),
         ("eval", "sight.eval"), ("eval-points", "sight.eval"), ("snap", "sight.snap.run"),
@@ -30,7 +30,7 @@ priv fn waiting_for(cmd: str) -> Option<str> {
         ("ortho", "sight.look.ortho_with_options"), ("connect", "sight.connect"),
         ("validate", "sight.connect"), ("predict", "sight.connect"),
     ]
-    for i in 0..18u64 {
+    for i in 0..17u64 {
         if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
     }
     .None
@@ -77,6 +77,7 @@ priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.V
         "render" => sight.render.run_render(sight.render.parse_args(a.pos, a.flags)?)?,
         "tile" => sight.tiles.tile(sight.tiles.parse_args(a.flags)?)?,
         "cad" => sight.cad.run(sight.cad.parse_args(a.pos, a.flags, argv)?)?,
+        "query" => sight.query.run(a.pos, a.flags, ctx.priors.clone())?,
         "priors" => prior_list(ctx, if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None }),
         "init" => init(a)?,
         "solve" => solve(a, ctx)?,
