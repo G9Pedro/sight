@@ -1,8 +1,5 @@
 /// Fit the silhouette of a rectangular extrusion, with optional centered through bore, directly
-/// in calibrated images. No point cloud is involved.
-///
-/// The STEP solid belongs to `sight.cad`: [[measure]] fits the part, the caller writes and checks
-/// the solid from [[Fitted]], and [[Fitted.publish]] stores it and answers.
+/// in calibrated images, and write it as a STEP solid. No point cloud is involved.
 namespace sight.edge_cad
 
 @derive(sight.json.Decode)
@@ -33,7 +30,7 @@ struct Qc {
 }
 
 /// A resolved fit that still needs its solid. The part is an axis aligned box with a bore along Z.
-pub struct Fitted {
+struct Fitted {
     pub center: [f64; 3]
     pub size: [f64; 3]
     pub bore_radius: Option<f64>
@@ -51,7 +48,7 @@ pub struct Fitted {
     qc: Option<Qc>
 }
 
-pub enum Outcome {
+enum Outcome {
     Unavailable { report: sight.json.Value }
     Fitted { part: Box<Fitted> }
 }
@@ -360,7 +357,7 @@ priv fn unavailable(reason: str) -> Outcome {
 }
 
 /// Fits the request. An unresolved fit is an answer, not a failure.
-pub fn measure(move req: Request) -> Outcome needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+priv fn measure(move req: Request) -> Outcome needs { std.sys.Fs, sight.Par } fails { sight.Error } {
     let x: Vec<f64> = []
     for v in req.center_m { x.push(v) }
     for v in req.size_m { x.push(v) }
@@ -423,10 +420,9 @@ priv fn dimension(f: Fitted, i: u64) -> sight.json.Value {
     .Object(move m)
 }
 
-/// Takes the solid written for this part and what checking it counted, stores it when asked,
-/// and reports the measurement.
-pub fn Fitted.publish(f: Fitted, solid: str, solids: u64, open_shells: u64, faces: u64) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
-    if solids != 1 || open_shells != 0 || faces != f.x.len() { fail sight.invalid("unexpected STEP topology") }
+/// Stores the checked solid when asked and reports the measurement.
+priv fn Fitted.publish(f: Fitted, solid: str, check: sight.cad.step.StepCheck) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    if check.solids != 1 || check.open_shells != 0 || check.faces != f.x.len() { fail sight.invalid("unexpected STEP topology") }
     if f.step_path is .Some(path) { write_new(path, std.bytes.of_str(solid))? }
     let dimensions: Vec<sight.json.Value> = []
     for i in 3..f.x.len() { dimensions.push(dimension(f, i)) }
@@ -438,8 +434,8 @@ pub fn Fitted.publish(f: Fitted, solid: str, solids: u64, open_shells: u64, face
     m.set("dimensions", .Array(move dimensions))
     m.put("boreDiameterM", bore)
     m.put("stepPath", f.step_path)
-    m.put("closedSolids", solids)
-    m.put("faces", faces)
+    m.put("closedSolids", check.solids)
+    m.put("faces", check.faces)
     m.put("samples", f.inliers)
     m.put("supportedContours", f.groups)
     m.put("rmsPx", f.rms_px)
@@ -447,4 +443,38 @@ pub fn Fitted.publish(f: Fitted, solid: str, solids: u64, open_shells: u64, face
     m.put("scaleSigmaRel", f.scale_sigma_rel)
     m.put("conditionalOn", "Fixed cameras except supplied scale uncertainty, axes, extrusion topology, correct edge identity and pixel noise. No manufacturing certification.")
     .Object(move m)
+}
+
+priv fn Fitted.solid(f: Fitted) -> sight.cad.BoxPrim {
+    sight.cad.BoxPrim {
+        id: "edge-fit",
+        inliers: f.inliers,
+        source_points: 0,
+        rms: 0.0,
+        color: [160, 160, 160],
+        center: f.center,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        size: f.size,
+        faces: [],
+        bounds: [["", ""], ["", ""], ["", ""]],
+        squareness_deg: 0.0,
+        sigma: sight.cad.BoxSigma { size: f.sigma_size, center: f.sigma_center, axes_deg: 0.0 },
+    }
+}
+
+pub fn solve_request(move request: Request) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    match measure(move request)? {
+        .Unavailable(report) => report.clone(),
+        .Fitted(part) => {
+            let solid = sight.cad.step.write_edge_box(part.view().solid(), part.view().bore_radius)
+            let check = sight.cad.step.check_step(solid)?
+            part.view().publish(solid, check)?
+        },
+    }
+}
+
+/// [[solve_request]] for a request that has not been decoded yet.
+pub fn run(input: sight.json.Value) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let request: Request = sight.json.Decode.decode(input)?
+    solve_request(move request)?
 }

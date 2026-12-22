@@ -109,17 +109,9 @@ priv fn scene(dir: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.E
     base
 }
 
-/// What a request answers once the solid is taken as written and sound.
-priv fn answer(input: sight.json.Value) -> str needs { std.sys.Fs, sight.Par } {
-    try {
-        let request: Request = sight.json.Decode.decode(input)?
-        let faces: u64 = if request.bore_diameter_m is .Some(_) { 7 } else { 6 }
-        let report = match measure(move request)? {
-            .Unavailable(report) => report.clone(),
-            .Fitted(part) => part.view().publish("solid", 1, 0, faces)?,
-        }
-        report.compact()?
-    } catch { e => "error: ${e.message()}" }
+/// What a request answers, as one line.
+priv fn answer(input: sight.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } {
+    try { run(input)?.compact()? } catch { e => "error: ${e.message()}" }
 }
 
 priv fn same(got: str, want: str) -> bool {
@@ -157,11 +149,14 @@ priv fn view_member(base: sight.json.Value, at: u64, key: str) -> str fails { si
 }
 
 test "a bored extrusion is measured from pixels and judged as the Rust release does" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
         let base = scene(DIR)?
         assert same(answer(base), FULL)
         assert answer(base) == AGAIN
-        assert std.sys.Fs.read("$DIR/fit.step")?.len() == 5
+        let written = sight.cli.read_utf8("$DIR/fit.step")?
+        let check = sight.cad.step.check_step(written)?
+        assert check.solids == 1 && check.faces == 7
+        assert written.contains("CYLINDRICAL_SURFACE")
         assert same(answer(with(base, "scaleSigmaRel", "0.03")?), UNCERTAIN)
         assert same(answer(with(base, "scaleSigmaRel", "0.6")?), DOMINATED)
         assert same(answer(with(base, "sigmaPx", "0.1")?), TIGHT)
@@ -175,7 +170,7 @@ test "a bored extrusion is measured from pixels and judged as the Rust release d
 }
 
 test "requests are refused as the Rust release refuses them" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
         let dir = "${DIR}_refused"
         let base = scene(dir)?
         assert answer(with(base, "scaleSigmaRel", "1.0")?) == SCALE_RANGE
