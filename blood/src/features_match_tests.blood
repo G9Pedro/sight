@@ -1,0 +1,231 @@
+namespace sight.features
+
+// Replays `oracle/features_match.rs`; every expected number is what the Rust release printed.
+
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(1099511628211) }
+
+priv fn unit_descriptor(mut v: [f32; 128]) {
+    let s: f32 = -0.0
+    for i in 0..128 { s += v[i] * v[i] }
+    let n = s.sqrt()
+    for i in 0..128 { v[i] = v[i] / n }
+}
+
+priv fn random_descriptor(mut rng: sight.geom.Rng) -> [f32; 128] {
+    let d: [f32; 128] = [0.0f32; 128]
+    for i in 0..128 { d[i] = rng.next_f64().to_f32() }
+    unit_descriptor(mut d)
+    d
+}
+
+struct Point { at: [f64; 3], descriptor: [f32; 128], scale: f32, angle: f32 }
+
+/// Four views of one cloud of points; a quarter of each view's features are clutter.
+priv fn views(seed: u64, points: u64, noise: f64) -> Vec<sight.auto_types.FeatureSet> {
+    let rng = sight.geom.Rng.new(seed)
+    let cloud: Vec<Point> = []
+    for _ in 0..points {
+        let x = rng.range(-3.0, 3.0)
+        let y = rng.range(-2.0, 2.0)
+        let z = rng.range(6.0, 11.0)
+        let descriptor = random_descriptor(mut rng)
+        let scale = 1.6 + rng.next_f64().to_f32() * 3.0
+        let angle = rng.next_f64().to_f32() * 3.0 - 1.5
+        cloud.push(Point { at: [x, y, z], descriptor, scale, angle })
+    }
+    let sets: Vec<sight.auto_types.FeatureSet> = []
+    for view in 0..4u64 {
+        let k = view.to_f64() - 1.5
+        let s = k * 0.09
+        let c = (1.0 - s * s).sqrt()
+        let t: [f64; 3] = [-k * 0.9, k * 0.05, 0.1 * view.to_f64()]
+        let keypoints: Vec<sight.auto_types.Keypoint> = []
+        for n in 0..cloud.len() {
+            let p = cloud[n].at
+            let xc = c * p[0] + s * p[2] + t[0]
+            let yc = p[1] + t[1]
+            let zc = -s * p[0] + c * p[2] + t[2]
+            let x = 576.0 * xc / zc + 320.0 + rng.range(-0.4, 0.4)
+            let y = 576.0 * yc / zc + 240.0 + rng.range(-0.4, 0.4)
+            if rng.next_f64() < 0.25 {
+                x = rng.range(0.0, 640.0)
+                y = rng.range(0.0, 480.0)
+            }
+            if rng.next_f64() < 0.15 || x < 0.0 || y < 0.0 || x >= 640.0 || y >= 480.0 { continue }
+            let descriptor = cloud[n].descriptor
+            for i in 0..128 { descriptor[i] += rng.range(-noise, noise).to_f32() }
+            unit_descriptor(mut descriptor)
+            keypoints.push(sight.auto_types.Keypoint {
+                x: x.to_f32(),
+                y: y.to_f32(),
+                scale: cloud[n].scale * (1.0 + 0.03 * view.to_f32()),
+                angle: cloud[n].angle + 0.02 * view.to_f32() + rng.next_f64().to_f32() * 0.05,
+                response: 1.0,
+                descriptor,
+            })
+        }
+        sets.push(sight.auto_types.FeatureSet { frame_idx: view, keypoints })
+    }
+    sets
+}
+
+priv fn packet_of(n: u64, takes: bool) -> sight.auto_types.IngestedPacket {
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    for i in 0..n {
+        let take: Option<str> = if takes { .Some("t${i / 15}") } else { .None }
+        frames.push(sight.auto_types.FrameEntry { id: "f$i", take, width: 640, height: 480 })
+    }
+    sight.auto_types.IngestedPacket { feature_cache: FeatureCache.new(), frames }
+}
+
+priv fn add_lens(mut p: sight.auto_types.IngestedPacket) {
+    p.intrinsics = .Some(sight.auto_types.Intrinsics { width: 640, height: 480, focal: 576.0, cx: 320.0, cy: 240.0, k1: 0.01 })
+}
+
+priv fn add_masks(mut p: sight.auto_types.IngestedPacket) {
+    p.has_masks = true
+    for _ in 0..4 {
+        let foreground: Vec<u8> = Vec.filled(640 * 480, 255u8)
+        p.masks.push(.Some(sight.auto_types.MaskImage { width: 640, height: 480, foreground }))
+    }
+}
+
+/// Rust's line per pair: the views, the correspondence count and digests of them and of F and E.
+priv fn check_pairs(out: Vec<sight.auto_types.MatchPair>, want: [(u64, u64, u64, u64, u64)]) needs { std.test.Asserts } {
+    std.test.assert_eq("pair count", "${out.len()}", "${want.len()}")
+    for k in 0..std.num.min(out.len(), want.len()) {
+        let c: u64 = 14695981039346656037
+        for n in 0..out[k].correspondences.len() {
+            c = mix(c, out[k].correspondences[n][0].to_u64())
+            c = mix(c, out[k].correspondences[n][1].to_u64())
+        }
+        let f: u64 = 14695981039346656037
+        if out[k].inlier_f is .Some(m) { for x in m { f = mix(f, x.to_bits()) } }
+        if out[k].inlier_e is .Some(m) { for x in m { f = mix(f, x.to_bits()) } }
+        let (i, j, n, corr, models) = want[k]
+        std.test.assert_eq(
+            "pair $k",
+            "${out[k].i} ${out[k].j} ${out[k].correspondences.len()} $c $f",
+            "$i $j $n $corr $models",
+        )
+    }
+}
+
+test "clean views verify into Rust's pairs, models included" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let feats = views(9, 260, 0.01)
+        let p = packet_of(4, false)
+        check_pairs(match_features(p, feats), [
+            (0, 1, 98, 18043694511622181087, 11931729233227055427),
+            (0, 2, 103, 4922954026736766682, 16467262827950510966),
+            (0, 3, 91, 7521787538425651170, 6149431810133749222),
+            (1, 2, 103, 8271350753893514671, 15728727620622335799),
+            (1, 3, 91, 10860919223355574816, 18270497575608824541),
+            (2, 3, 101, 2129448432785006903, 17781076556460411749),
+        ])
+        add_lens(mut p)
+        check_pairs(match_features(p, feats), [
+            (0, 1, 96, 2115619168315639960, 893436765134130474),
+            (0, 2, 101, 8378045052577857708, 14684375895982272300),
+            (0, 3, 90, 15426024654395706733, 11094238754294491418),
+            (1, 2, 102, 3926589864082593802, 5177441070368292807),
+            (1, 3, 89, 3321948598959452010, 4811713582875467950),
+            (2, 3, 100, 9649643936825421302, 696937437453110951),
+        ])
+        add_masks(mut p)
+        check_pairs(match_features(p, feats), [
+            (0, 1, 63, 3469152514772893924, 4238814958762344260),
+            (0, 2, 76, 16168130035633195010, 10203024766783827601),
+            (0, 3, 88, 4168453231407896938, 17182530091607232411),
+            (1, 2, 103, 17880090296987039608, 8159255956788433443),
+            (1, 3, 49, 5523615954477596496, 12480319089177690282),
+            (2, 3, 72, 13222325636561217212, 5222252892009821008),
+        ])
+    }
+}
+
+test "noisy views verify into Rust's pairs, models included" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let feats = views(21, 90, 0.04)
+        let p = packet_of(4, false)
+        check_pairs(match_features(p, feats), [
+            (0, 1, 37, 14390258693810576690, 9421851569417389468),
+            (0, 2, 45, 16252417517324481400, 5278700410153457179),
+            (0, 3, 40, 10441387206446897362, 1459258116425115921),
+            (1, 2, 33, 18146727535207691965, 13842000553111254466),
+            (1, 3, 35, 1232436324518728826, 3351011438152125631),
+            (2, 3, 44, 10888085333742671056, 12226140709542005118),
+        ])
+        add_lens(mut p)
+        check_pairs(match_features(p, feats), [
+            (0, 1, 37, 14390258693810576690, 5781752390059872229),
+            (0, 2, 41, 17519888554109020004, 7593907485843744728),
+            (0, 3, 40, 10441387206446897362, 9889986168709861786),
+            (1, 2, 31, 1385781271294130473, 4918097246911204988),
+            (1, 3, 33, 7080691616786067832, 1389598231481080785),
+            (2, 3, 44, 10888085333742671056, 9285365866939911192),
+        ])
+        add_masks(mut p)
+        check_pairs(match_features(p, feats), [
+            (0, 1, 36, 12104760535213764463, 14667984587099536202),
+            (0, 2, 43, 6843704586344286857, 15277853263588578932),
+            (0, 3, 22, 11083382618727554885, 17291231497346653199),
+            (1, 2, 33, 15929394533718275604, 18382029782316774701),
+            (1, 3, 30, 3369545157827786474, 1602501018971536438),
+            (2, 3, 44, 10888085333742671056, 18286919128520411898),
+        ])
+    }
+}
+
+test "pair selection and the epipolar estimators match Rust" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(31)
+        let base: Vec<[f32; 128]> = []
+        for _ in 0..60 { base.push(random_descriptor(mut rng)) }
+        let previews: Vec<Vec<f32>> = []
+        for _ in 0..45 {
+            let flat: Vec<f32> = []
+            for _ in 0..12 {
+                let d = base[(rng.next_f64() * 60.0).to_u64()]
+                for x in d { flat.push(x) }
+            }
+            previews.push(move flat)
+        }
+        let pairs = select_pairs(packet_of(45, true), 45, previews)
+        let h: u64 = 14695981039346656037
+        for k in 0..pairs.len() {
+            h = mix(h, pairs[k].0)
+            h = mix(h, pairs[k].1)
+        }
+        assert(pairs.len() == 618)
+        assert(h == 4749446080899379630)
+        let p1: Vec<[f64; 2]> = []
+        for _ in 0..60 {
+            let x = rng.range(0.0, 640.0)
+            p1.push([x, rng.range(0.0, 480.0)])
+        }
+        let p2: Vec<[f64; 2]> = []
+        for k in 0..60 {
+            let x = p1[k][0] * 0.98 + 12.0 + rng.range(-0.5, 0.5)
+            p2.push([x, p1[k][1] * 1.01 - 4.0 + rng.range(-0.5, 0.5)])
+        }
+        let .Some(fundamental) = sight.sfm.eight_point(p1, p2, false) else {
+            assert(false)
+            return
+        }
+        assert(fundamental == [-7.448577064381294e-9, -0.00020717212837788286, 0.12115037445480038, 0.00020082235665604437, -9.528638922140456e-7, 0.13554374271707495, -0.11789757236578624, -0.1338565517450534, -0.9670227418804944])
+        assert(sight.sfm.sampson2(fundamental, p1[3], p2[3]) == 0.0786387817585309)
+        let .Some(essential) = sight.sfm.eight_point(p1, p2, true) else {
+            assert(false)
+            return
+        }
+        assert(essential == [-0.2918138719492401, -0.3356897346188647, 0.16502089987772411, -0.3222384223796322, -0.37069098582990145, 0.18351134589927162, -0.1625517073434077, -0.18570199430897746, -0.6626394635512178])
+        assert(sight.sfm.sampson2(essential, p1[3], p2[3]) == 52828.5924460955)
+        let .Some(rs) = sight.sfm.ransac_epipolar(p1, p2, 1.0, 17, false, 500) else {
+            assert(false)
+            return
+        }
+        assert(rs.count == 60)
+        assert(rs.model == [-7.448577064381294e-9, -0.00020717212837788286, 0.12115037445480038, 0.00020082235665604437, -9.528638922140456e-7, 0.13554374271707495, -0.11789757236578624, -0.1338565517450534, -0.9670227418804944])
+    }
+}
