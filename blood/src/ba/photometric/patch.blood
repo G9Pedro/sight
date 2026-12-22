@@ -1,0 +1,275 @@
+/// Normalized 7 by 7 patch sampling and inverse-compositional Lucas-Kanade updates. Patches are
+/// row major.
+///
+/// The Rust release samples with AVX2 on x86-64. That path keeps the operation order of the scalar
+/// bicubic sampler and returns the same bits, so the scalar form is the only one here.
+namespace sight.ba
+
+/// A template, its gradients, the packed inverse Hessian (xx, xy, yy) and the pixel weights.
+@derive(Copy)
+pub struct TemplateGradients {
+    tmpl: [f64; 49],
+    gx: [f64; 49],
+    gy: [f64; 49],
+    inv_h: [f64; 3],
+    w: [f64; 49],
+}
+
+@derive(Copy)
+pub struct AlignmentLimits {
+    max_shift: f64,
+    min_zncc0: f64,
+    min_zncc_final: f64,
+    iters: u64,
+    check_peak: bool,
+}
+
+@derive(Copy)
+struct PatchTemplate {
+    tmpl: [f64; 49],
+    gx: [f64; 49],
+    gy: [f64; 49],
+    inv_h: [f64; 3],
+}
+
+/// Gaussian window of sigma 2, summing to one.
+pub fn patch_weights() -> [f64; 49] {
+    let w: [f64; 49] = [0.0; 49]
+    let sum: f64 = 0.0
+    for k in 0..49 {
+        let dx = (k % 7).to_i64() - 3
+        let dy = (k / 7).to_i64() - 3
+        let v = (-((dx * dx + dy * dy).to_f64()) / (2.0 * 2.0 * 2.0)).exp()
+        w[k] = v
+        sum += v
+    }
+    for k in 0..49 { w[k] = w[k] / sum }
+    w
+}
+
+/// Weighted dot product of a template and a sample.
+pub fn patch_zncc(w: [f64; 49], tmpl: [f64; 49], s: [f64; 49]) -> f64 {
+    let z: f64 = 0.0
+    for k in 0..49 { z += w[k] * tmpl[k] * s[k] }
+    z
+}
+
+priv struct Projected {
+    gx: [f64; 49],
+    gy: [f64; 49],
+    h00: f64,
+    h01: f64,
+    h11: f64,
+}
+
+/// Removes the mean and the template component from the gradients and forms their Hessian.
+priv fn orthogonal_grads(tmpl: [f64; 49], gx_in: [f64; 49], gy_in: [f64; 49], w: [f64; 49]) -> Projected {
+    let mgx: f64 = 0.0
+    let mgy: f64 = 0.0
+    let tgx: f64 = 0.0
+    let tgy: f64 = 0.0
+    for k in 0..49 {
+        mgx += w[k] * gx_in[k]
+        mgy += w[k] * gy_in[k]
+        tgx += w[k] * gx_in[k] * tmpl[k]
+        tgy += w[k] * gy_in[k] * tmpl[k]
+    }
+    let out = Projected { gx: [0.0; 49], gy: [0.0; 49], h00: 0.0, h01: 0.0, h11: 0.0 }
+    for k in 0..49 {
+        let vx = gx_in[k] - mgx - tgx * tmpl[k]
+        let vy = gy_in[k] - mgy - tgy * tmpl[k]
+        out.gx[k] = vx
+        out.gy[k] = vy
+        out.h00 += w[k] * vx * vx
+        out.h01 += w[k] * vx * vy
+        out.h11 += w[k] * vy * vy
+    }
+    out
+}
+
+/// Gradients and inverse Hessian of a template given as is; `None` when the Hessian is flat or
+/// strongly anisotropic.
+pub fn project_template_grads(
+    tmpl: [f64; 49], gx_in: [f64; 49], gy_in: [f64; 49], w: [f64; 49],
+) -> Option<TemplateGradients> {
+    let p = orthogonal_grads(tmpl, gx_in, gy_in, w)
+    let det = p.h00 * p.h11 - p.h01 * p.h01
+    let tr = p.h00 + p.h11
+    if det <= 1e-5 || !det.is_finite() || tr * tr > 18.0 * det { return .None }
+    .Some(TemplateGradients { tmpl, gx: p.gx, gy: p.gy, inv_h: [p.h11 / det, -p.h01 / det, p.h00 / det], w })
+}
+
+priv fn dense_image(g: sight.features.Gray) -> bool {
+    match try { g.w.checked_mul(g.h)? } {
+        .Ok(n) => n == g.v.len(),
+        .Err(_) => false,
+    }
+}
+
+/// The normalized template around `u` sampled every `stride` pixels, with its gradients.
+pub fn extract_patch_template_stride(
+    g: sight.features.Gray, u: [f64; 2], stride: f64, w: [f64; 49],
+) -> Option<PatchTemplate> {
+    if !dense_image(g) || !stride.is_finite() || stride <= 0.0 || !u[0].is_finite() || !u[1].is_finite() {
+        return .None
+    }
+    let margin = 3.0 * stride + 2.0
+    if u[0] < margin || u[1] < margin || u[0] > g.w.to_f64() - 1.0 - margin || u[1] > g.h.to_f64() - 1.0 - margin {
+        return .None
+    }
+    let vals: [f64; 49] = [0.0; 49]
+    let raw_gx: [f64; 49] = [0.0; 49]
+    let raw_gy: [f64; 49] = [0.0; 49]
+    let mu: f64 = 0.0
+    for k in 0..49 {
+        let dx = (k % 7).to_i64() - 3
+        let dy = (k / 7).to_i64() - 3
+        let (v, gx, gy) = g.sample_bicubic_with_grad(u[0] + dx.to_f64() * stride, u[1] + dy.to_f64() * stride)
+        vals[k] = v
+        raw_gx[k] = gx
+        raw_gy[k] = gy
+        mu += w[k] * v
+    }
+    let spread: f64 = 0.0
+    for k in 0..49 {
+        let d = vals[k] - mu
+        vals[k] = d
+        spread += w[k] * d * d
+    }
+    let dev = spread.sqrt()
+    if dev < 0.012 || !dev.is_finite() { return .None }
+    let inv_s = 1.0 / dev
+    let tmpl: [f64; 49] = [0.0; 49]
+    for k in 0..49 {
+        tmpl[k] = vals[k] * inv_s
+        raw_gx[k] *= inv_s
+        raw_gy[k] *= inv_s
+    }
+    let p = orthogonal_grads(tmpl, raw_gx, raw_gy, w)
+    let det = p.h00 * p.h11 - p.h01 * p.h01
+    let tr = p.h00 + p.h11
+    let aniso = if stride <= 1.1 { 16.0 } else { 22.0 }
+    if det <= 1e-5 || !det.is_finite() || tr * tr > aniso * det { return .None }
+    .Some(PatchTemplate { tmpl, gx: p.gx, gy: p.gy, inv_h: [p.h11 / det, -p.h01 / det, p.h00 / det] })
+}
+
+/// The normalized patch around `u` under the warp `a` (row major 2 by 2).
+pub fn sample_warped_patch_norm(
+    g: sight.features.Gray, u: [f64; 2], a: [f64; 4], stride: f64, w: [f64; 49],
+) -> Option<[f64; 49]> {
+    let rx = 3.0 * stride * (a[0].abs() + a[1].abs()) + 2.0
+    let ry = 3.0 * stride * (a[2].abs() + a[3].abs()) + 2.0
+    // Positive comparisons reject NaN, infinity and a non-finite warped footprint.
+    if !(stride > 0.0 && u[0] >= rx && u[1] >= ry && u[0] <= g.w.to_f64() - 1.0 - rx
+        && u[1] <= g.h.to_f64() - 1.0 - ry && dense_image(g))
+    {
+        return .None
+    }
+    let s: [f64; 49] = [0.0; 49]
+    let k: u64 = 0
+    for row in 0..7 {
+        let dfy = (row.to_i64() - 3).to_f64() * stride
+        for col in 0..7 {
+            let dfx = (col.to_i64() - 3).to_f64() * stride
+            s[k] = g.sample_bicubic(u[0] + a[0] * dfx + a[1] * dfy, u[1] + a[2] * dfx + a[3] * dfy)
+            k += 1
+        }
+    }
+    let mu: f64 = 0.0
+    for k in 0..49 { mu += w[k] * s[k] }
+    let spread: f64 = 0.0
+    for k in 0..49 {
+        let d = s[k] - mu
+        s[k] = d
+        spread += w[k] * d * d
+    }
+    let dev = spread.sqrt()
+    if dev < 0.010 || !dev.is_finite() { return .None }
+    let inv_s = 1.0 / dev
+    for k in 0..49 { s[k] *= inv_s }
+    .Some(s)
+}
+
+/// Where the patch matching the template lies, its samples and its correlation.
+@derive(Copy)
+pub struct Alignment {
+    uv: [f64; 2],
+    s: [f64; 49],
+    z: f64,
+}
+
+/// Inverse-compositional alignment from `u_init`, staying within `max_shift` of `u_anchor`.
+pub fn align_patch(
+    g: sight.features.Gray, u_anchor: [f64; 2], u_init: [f64; 2], a: [f64; 4], stride: f64,
+    t: TemplateGradients, limits: AlignmentLimits,
+) -> Option<Alignment> {
+    let w = t.w
+    let cur_s = sample_warped_patch_norm(g, u_init, a, stride, w)?
+    let cur_z = patch_zncc(w, t.tmpl, cur_s)
+    if cur_z < limits.min_zncc0 { return .None }
+    let z0 = cur_z
+    let u = u_init
+    for _ in 0..limits.iters {
+        let bx: f64 = 0.0
+        let by: f64 = 0.0
+        for k in 0..49 {
+            let r = cur_s[k] - t.tmpl[k]
+            bx += w[k] * t.gx[k] * r
+            by += w[k] * t.gy[k] * r
+        }
+        let dpr0 = t.inv_h[0] * bx + t.inv_h[1] * by
+        let dpr1 = t.inv_h[1] * bx + t.inv_h[2] * by
+        let du0 = a[0] * dpr0 + a[1] * dpr1
+        let du1 = a[2] * dpr0 + a[3] * dpr1
+        let step = du0.hypot(du1)
+        if !step.is_finite() || step < 5e-4 { break }
+        if step > 0.5 * stride {
+            let sc = 0.5 * stride / step
+            du0 *= sc
+            du1 *= sc
+        }
+        let improved = false
+        let alphas: [f64; 3] = [1.0, 0.5, 0.25]
+        for alpha in alphas {
+            let cand: [f64; 2] = [u[0] - alpha * du0, u[1] - alpha * du1]
+            if (cand[0] - u_anchor[0]).hypot(cand[1] - u_anchor[1]) > limits.max_shift { continue }
+            if sample_warped_patch_norm(g, cand, a, stride, w) is .Some(ns) {
+                let nz = patch_zncc(w, t.tmpl, ns)
+                if nz > cur_z + 1e-7 {
+                    u = cand
+                    cur_s = ns
+                    cur_z = nz
+                    improved = true
+                    break
+                }
+            }
+        }
+        if !improved { break }
+    }
+    if cur_z < limits.min_zncc_final || cur_z < z0 - 1e-6 { return .None }
+    if limits.check_peak {
+        let probe = 1.5 * stride
+        let max_nbr = std.f64.NEG_INFINITY
+        let offsets: [[f64; 2]; 4] = [[probe, 0.0], [-probe, 0.0], [0.0, probe], [0.0, -probe]]
+        for off in offsets {
+            let ns = sample_warped_patch_norm(g, [u[0] + off[0], u[1] + off[1]], a, stride, w)?
+            let nz = patch_zncc(w, t.tmpl, ns)
+            if nz > max_nbr { max_nbr = nz }
+        }
+        if cur_z - max_nbr < 0.022 { return .None }
+    }
+    .Some(Alignment { uv: u, s: cur_s, z: cur_z })
+}
+
+/// Positional form of `align_patch`.
+pub fn align_patch_iclk(
+    g: sight.features.Gray, u_anchor: [f64; 2], u_init: [f64; 2], a: [f64; 4], stride: f64,
+    tmpl: [f64; 49], gx: [f64; 49], gy: [f64; 49], inv_h: [f64; 3], w: [f64; 49],
+    max_shift: f64, min_zncc0: f64, min_zncc_final: f64, iters: u64, check_peak: bool,
+) -> Option<Alignment> {
+    align_patch(
+        g, u_anchor, u_init, a, stride,
+        TemplateGradients { tmpl, gx, gy, inv_h, w },
+        AlignmentLimits { max_shift, min_zncc0, min_zncc_final, iters, check_peak },
+    )
+}

@@ -1,0 +1,579 @@
+/// Multi-view patch selection, tangent-plane warps and track consistency.
+namespace sight.ba
+
+priv fn tangent_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let a: [f64; 3] = if n[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let e1 = sight.geom.unit(sight.geom.cross(n, a))
+    let e2 = sight.geom.cross(n, e1)
+    (e1, e2)
+}
+
+priv fn along(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// The patch warp from the reference view to another through the tangent plane spanned by `e1`,
+/// `e2`, from the two projection Jacobians. `None` when it is degenerate or too strong.
+priv fn local_affine_warp(
+    jr: [[f64; 3]; 2], jv: [[f64; 3]; 2], e1: [f64; 3], e2: [f64; 3],
+) -> Option<[f64; 4]> {
+    let mr00 = along(jr[0], e1)
+    let mr01 = along(jr[0], e2)
+    let mr10 = along(jr[1], e1)
+    let mr11 = along(jr[1], e2)
+    let det_r = mr00 * mr11 - mr01 * mr10
+    if !(det_r.abs() > 1e-12) || !det_r.is_finite() { return .None }
+    let id = 1.0 / det_r
+    let ir00 = mr11 * id
+    let ir01 = -mr01 * id
+    let ir10 = -mr10 * id
+    let ir11 = mr00 * id
+    let mv00 = along(jv[0], e1)
+    let mv01 = along(jv[0], e2)
+    let mv10 = along(jv[1], e1)
+    let mv11 = along(jv[1], e2)
+    let a00 = mv00 * ir00 + mv01 * ir10
+    let a01 = mv00 * ir01 + mv01 * ir11
+    let a10 = mv10 * ir00 + mv11 * ir10
+    let a11 = mv10 * ir01 + mv11 * ir11
+    let det_a = (a00 * a11 - a01 * a10).abs()
+    let s2 = a00 * a00 + a01 * a01 + a10 * a10 + a11 * a11
+    let disc = std.f64.max(s2 * s2 - 4.0 * det_a * det_a, 0.0).sqrt()
+    let sv_max = (0.5 * (s2 + disc)).sqrt()
+    let sv_min = (0.5 * std.f64.max(s2 - disc, 0.0)).sqrt()
+    if !sv_max.is_finite() || sv_min < 0.42 || sv_max > 2.4 || det_a < 0.18 { return .None }
+    .Some([a00, a01, a10, a11])
+}
+
+/// A point near another: squared distance and index.
+@derive(Copy)
+priv struct Near { d2: f64, j: u64 }
+
+priv fn closer(a: Near, b: Near) -> bool { a.d2 < b.d2 }
+
+priv fn exchange(mut v: [Near], a: u64, b: u64) {
+    let held = v[a]
+    v[a] = v[b]
+    v[b] = held
+}
+
+priv fn insertion_sort(mut v: [Near], lo: u64, hi: u64) {
+    for i in lo + 1..hi {
+        let x = v[i]
+        let j = i
+        while j > lo && closer(x, v[j - 1]) {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+priv fn median3(v: [Near], a: u64, b: u64, c: u64) -> u64 {
+    let x = closer(v[a], v[b])
+    let y = closer(v[a], v[c])
+    if x != y { return a }
+    let z = closer(v[b], v[c])
+    if z != x { c } else { b }
+}
+
+priv fn median3_rec(v: [Near], a: u64, b: u64, c: u64, n: u64) -> u64 {
+    let pa = a
+    let pb = b
+    let pc = c
+    if n * 8 >= 64 {
+        let n8 = n / 8
+        pa = median3_rec(v, a, a + n8 * 4, a + n8 * 7, n8)
+        pb = median3_rec(v, b, b + n8 * 4, b + n8 * 7, n8)
+        pc = median3_rec(v, c, c + n8 * 4, c + n8 * 7, n8)
+    }
+    median3(v, pa, pb, pc)
+}
+
+/// Rust's cyclic Lomuto partition of `v[lo..hi]` around `v[pivot]`; returns the pivot's offset
+/// from `lo`. `reversed` partitions by "not greater than the pivot".
+priv fn partition(mut v: [Near], lo: u64, hi: u64, pivot: u64, reversed: bool) -> u64 {
+    exchange(mut v, lo, pivot)
+    let p = v[lo]
+    let start = lo + 1
+    let count: u64 = 0
+    if start < hi {
+        let gap_value = v[start]
+        let gap = start
+        for right in start + 1..hi {
+            let below = if reversed { !closer(p, v[right]) } else { closer(v[right], p) }
+            v[gap] = v[start + count]
+            v[start + count] = v[right]
+            gap = right
+            if below { count += 1 }
+        }
+        let below = if reversed { !closer(p, gap_value) } else { closer(gap_value, p) }
+        v[gap] = v[start + count]
+        v[start + count] = gap_value
+        if below { count += 1 }
+    }
+    exchange(mut v, lo, lo + count)
+    count
+}
+
+/// Puts the `index + 1` nearest first, in the order Rust's `select_nth_unstable_by` leaves them:
+/// the later sums depend on it. Its median-of-medians fallback, reached after sixteen unlucky
+/// pivots, is a plain sort here.
+priv fn select_nearest(mut v: [Near], index: u64) {
+    let lo: u64 = 0
+    let hi = v.len()
+    let want = index
+    let ancestor: Option<Near> = .None
+    let limit: u64 = 16
+    loop {
+        let len = hi - lo
+        if len <= 16 || limit == 0 {
+            insertion_sort(mut v, lo, hi)
+            return
+        }
+        limit -= 1
+        let eighth = len / 8
+        let a = lo
+        let b = lo + eighth * 4
+        let c = lo + eighth * 7
+        let pivot = if len < 64 { median3(v, a, b, c) } else { median3_rec(v, a, b, c, eighth) }
+        if ancestor is .Some(p) && !closer(p, v[pivot]) {
+            let mid = partition(mut v, lo, hi, pivot, true) + 1
+            if mid > want { return }
+            lo += mid
+            want -= mid
+            ancestor = .None
+            continue
+        }
+        let mid = partition(mut v, lo, hi, pivot, false)
+        if mid < want {
+            ancestor = .Some(v[lo + mid])
+            lo += mid + 1
+            want -= mid + 1
+        } else if mid > want {
+            hi = lo + mid
+        } else {
+            return
+        }
+    }
+}
+
+priv fn finite_point(p: [f64; 3]) -> bool { p[0].is_finite() && p[1].is_finite() && p[2].is_finite() }
+
+priv fn cell_of(p: [f64; 3], inv_c: f64) -> (i32, i32, i32) {
+    (
+        std.f64.clamp((p[0] * inv_c).floor(), -1e7, 1e7).to_i32(),
+        std.f64.clamp((p[1] * inv_c).floor(), -1e7, 1e7).to_i32(),
+        std.f64.clamp((p[2] * inv_c).floor(), -1e7, 1e7).to_i32(),
+    )
+}
+
+priv fn point_normal(
+    points: [[f64; 3]], grid: std.Map<(i32, i32, i32), Vec<u64>>, inv_c: f64, i: u64,
+) -> Option<[f64; 3]> {
+    let p = points[i]
+    if !finite_point(p) { return .None }
+    let (gx, gy, gz) = cell_of(p, inv_c)
+    let nbrs: Vec<Near> = Vec.with_capacity(32)
+    let steps: [i32; 3] = [-1, 0, 1]
+    for dz in steps {
+        for dy in steps {
+            for dx in steps {
+                if grid.get_view((gx + dx, gy + dy, gz + dz)) is .Some(bucket) {
+                    for k in 0..bucket.len() {
+                        let j = bucket[k]
+                        if j == i { continue }
+                        let q = points[j]
+                        let ex = q[0] - p[0]
+                        let ey = q[1] - p[1]
+                        let ez = q[2] - p[2]
+                        nbrs.push(Near { d2: ex * ex + ey * ey + ez * ez, j })
+                    }
+                }
+            }
+        }
+    }
+    if nbrs.len() < 6 { return .None }
+    if nbrs.len() > 16 {
+        select_nearest(mut nbrs, 15)
+        nbrs.truncate(16)
+    }
+    let mean = p
+    for n in nbrs {
+        mean[0] += points[n.j][0]
+        mean[1] += points[n.j][1]
+        mean[2] += points[n.j][2]
+    }
+    let cnt = (nbrs.len() + 1).to_f64()
+    mean[0] /= cnt
+    mean[1] /= cnt
+    mean[2] /= cnt
+    let cov: [f64; 6] = [0.0; 6]
+    for k in 0..nbrs.len() + 1 {
+        let idx = if k == 0 { i } else { nbrs[k - 1].j }
+        let dx = points[idx][0] - mean[0]
+        let dy = points[idx][1] - mean[1]
+        let dz = points[idx][2] - mean[2]
+        cov[0] += dx * dx
+        cov[1] += dx * dy
+        cov[2] += dx * dz
+        cov[3] += dy * dy
+        cov[4] += dy * dz
+        cov[5] += dz * dz
+    }
+    let (evals, nvec) = sym3_eigenvalues_and_min_vec(cov)
+    if evals[1] > 1e-18 && evals[0] / evals[1] < 0.25 { .Some(nvec) } else { .None }
+}
+
+priv fn no_normals(n: u64) -> Vec<Option<[f64; 3]>> {
+    let none: Option<[f64; 3]> = .None
+    Vec.filled(n, none)
+}
+
+/// The normal of the plane through each point's sixteen nearest neighbours, where it is flat.
+priv fn estimate_point_normals(points: [[f64; 3]]) -> Vec<Option<[f64; 3]>> needs { sight.Par } {
+    let np = points.len()
+    if np < 12 { return no_normals(np) }
+    let xs: Vec<f64> = Vec.with_capacity(np)
+    let ys: Vec<f64> = Vec.with_capacity(np)
+    let zs: Vec<f64> = Vec.with_capacity(np)
+    for p in points {
+        if !finite_point(p) { continue }
+        xs.push(p[0])
+        ys.push(p[1])
+        zs.push(p[2])
+    }
+    if xs.len() < 12 { return no_normals(np) }
+    sort_values(mut xs)
+    sort_values(mut ys)
+    sort_values(mut zs)
+    let span_x = xs[(xs.len() * 85) / 100] - xs[(xs.len() * 15) / 100]
+    let span_y = ys[(ys.len() * 85) / 100] - ys[(ys.len() * 15) / 100]
+    let span_z = zs[(zs.len() * 85) / 100] - zs[(zs.len() * 15) / 100]
+    let diag = std.f64.max((span_x * span_x + span_y * span_y + span_z * span_z).sqrt(), 1e-6)
+    let cell = std.f64.max(diag / std.f64.max(std.f64.pow(np.to_f64(), 0.38), 4.0), 1e-5)
+    let inv_c = 1.0 / cell
+    let grid: std.Map<(i32, i32, i32), Vec<u64>> = std.Map.new()
+    for i in 0..np {
+        if !finite_point(points[i]) { continue }
+        let key = cell_of(points[i], inv_c)
+        let bucket: Vec<u64> = match grid.remove(key) {
+            .Some(b) => b,
+            .None => [],
+        }
+        bucket.push(i)
+        grid.insert(key, move bucket)
+    }
+    sight.scheduler.map_min<Option<[f64; 3]>>(np, 64, |i| point_normal(points, grid, inv_c, i))
+}
+
+/// One observation moved to the pixel its patch aligned to.
+@derive(Copy)
+priv struct PixelUpdate { oi: u64, uv: [f64; 2], shift: f64 }
+
+@derive(Copy)
+priv struct Seen { uv: [f64; 2], j: [[f64; 3]; 2] }
+
+@derive(Copy)
+priv struct RefCandidate { idx: u64, score: f64, j: [[f64; 3]; 2] }
+
+@derive(Copy)
+priv struct Matched { uv: [f64; 2], s: [f64; 49], z: f64, level: u64 }
+
+/// What every point shares.
+priv struct PolishContext {
+    w: [f64; 49],
+    centers: Vec<[f64; 3]>,
+    normals: Vec<Option<[f64; 3]>>,
+}
+
+priv fn image_at(grays: [Option<sight.features.Gray>], cam: u64) -> bool {
+    cam < grays.len() && grays[cam].is_some()
+}
+
+priv fn warped_score(
+    g: sight.features.Gray, u: [f64; 2], a: [f64; 4], stride: f64, w: [f64; 49], tmpl: [f64; 49],
+) -> f64 {
+    match sample_warped_patch_norm(g, u, a, stride, w) {
+        .Some(s) => patch_zncc(w, tmpl, s),
+        .None => -2.0,
+    }
+}
+
+priv fn gradients(t: PatchTemplate, w: [f64; 49]) -> TemplateGradients {
+    TemplateGradients { tmpl: t.tmpl, gx: t.gx, gy: t.gy, inv_h: t.inv_h, w }
+}
+
+/// Aligns one non-reference view: a coarse step at stride 2, then the finest stride that passes.
+priv fn match_view(
+    g: sight.features.Gray, px: [f64; 2], anchor: [f64; 2], proj: [f64; 2], a: [f64; 4],
+    levels: [Option<PatchTemplate>; 4], primary: u64, w: [f64; 49],
+) -> Option<Matched> {
+    let use_proj_seed = (proj[0] - anchor[0]).hypot(proj[1] - anchor[1]) <= 1.85
+    let u_coarse = px
+    if levels[2] is .Some(t) {
+        let seed = px
+        if use_proj_seed {
+            let z_o = warped_score(g, px, a, 2.0, w, t.tmpl)
+            let z_p = warped_score(g, proj, a, 2.0, w, t.tmpl)
+            if z_p > z_o + 0.02 { seed = proj }
+        }
+        let limits = AlignmentLimits { max_shift: 2.1, min_zncc0: 0.40, min_zncc_final: 0.62, iters: 6, check_peak: false }
+        if align_patch(g, anchor, seed, a, 2.0, gradients(t, w), limits) is .Some(hit) { u_coarse = hit.uv }
+    }
+    let strides: [f64; 4] = [1.0, 1.5, 2.0, 2.5]
+    for li in primary..4 {
+        let .Some(t) = levels[li] else { continue }
+        let st = strides[li]
+        let seed = u_coarse
+        if use_proj_seed {
+            let z_c = warped_score(g, u_coarse, a, st, w, t.tmpl)
+            let z_p = warped_score(g, proj, a, st, w, t.tmpl)
+            if z_p > z_c + 0.02 { seed = proj }
+        }
+        let min_zf = if li == 0 { 0.76 } else if li == 1 { 0.78 } else if li == 2 { 0.80 } else { 0.82 }
+        let limits = AlignmentLimits { max_shift: 2.1, min_zncc0: 0.42, min_zncc_final: min_zf, iters: 12, check_peak: true }
+        if align_patch(g, anchor, seed, a, st, gradients(t, w), limits) is .Some(hit) {
+            return .Some(Matched { uv: hit.uv, s: hit.s, z: hit.z, level: li })
+        }
+    }
+    .None
+}
+
+/// Replaces the reference template by the normalized mean of the views that agree with it and
+/// realigns against that.
+priv fn realign_to_consensus(
+    prob: BaProblem, anchors: [[f64; 2]], grays: [Option<sight.features.Gray>], track: [u64],
+    warps: [Option<[f64; 4]>], mut aligned: [Option<Matched>], primary: PatchTemplate, primary_li: u64,
+    w: [f64; 49],
+) {
+    let mean_t: [f64; 49] = [0.0; 49]
+    let cnt: f64 = 0.0
+    for slot in aligned {
+        if slot is .Some(m) && m.level == primary_li && m.z >= 0.80 {
+            for k in 0..49 { mean_t[k] += m.s[k] }
+            cnt += 1.0
+        }
+    }
+    if !(cnt >= 3.0) { return }
+    let mu: f64 = 0.0
+    for k in 0..49 {
+        mean_t[k] /= cnt
+        mu += w[k] * mean_t[k]
+    }
+    let spread: f64 = 0.0
+    for k in 0..49 {
+        mean_t[k] -= mu
+        spread += w[k] * mean_t[k] * mean_t[k]
+    }
+    let dev = spread.sqrt()
+    if !(dev > 0.25 && dev.is_finite()) { return }
+    for k in 0..49 { mean_t[k] /= dev }
+    let .Some(mean) = project_template_grads(mean_t, primary.gx, primary.gy, w) else { return }
+    let strides: [f64; 4] = [1.0, 1.5, 2.0, 2.5]
+    let limits = AlignmentLimits { max_shift: 2.1, min_zncc0: 0.72, min_zncc_final: 0.80, iters: 6, check_peak: true }
+    for idx in 0..track.len() {
+        let .Some(a) = warps[idx] else { continue }
+        let .Some(prev) = aligned[idx] else { continue }
+        if prev.level != primary_li { continue }
+        let cam = prob.obs[track[idx]].cam
+        if grays[cam] is .Some(g) {
+            if align_patch(g, anchors[track[idx]], prev.uv, a, strides[primary_li], mean, limits) is .Some(hit) {
+                aligned[idx] = .Some(Matched { uv: hit.uv, s: hit.s, z: hit.z, level: prev.level })
+            }
+        }
+    }
+}
+
+/// The new pixels of one track, or nothing when no other view confirms a reference patch.
+priv fn polish_point(
+    prob: BaProblem, anchors: [[f64; 2]], grays: [Option<sight.features.Gray>], csr: PointCsr,
+    ctx: PolishContext, pi: u64,
+) -> Vec<PixelUpdate> {
+    let lo = csr.off[pi]
+    let n = csr.off[pi + 1] - lo
+    if n < 2 { return [] }
+    let track: Vec<u64> = Vec.with_capacity(n)
+    for k in 0..n { track.push(csr.obs[lo + k]) }
+    let x = prob.points[pi]
+    let n_acc: [f64; 3] = [0.0; 3]
+    let valid_dirs: u64 = 0
+    for oi in track {
+        let d = sight.geom.sub(ctx.centers[prob.obs[oi].cam], x)
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        if l > 1e-9 {
+            n_acc[0] += d[0] / l
+            n_acc[1] += d[1] / l
+            n_acc[2] += d[2] / l
+            valid_dirs += 1
+        }
+    }
+    if valid_dirs < 2 { return [] }
+    let n_norm = (n_acc[0] * n_acc[0] + n_acc[1] * n_acc[1] + n_acc[2] * n_acc[2]).sqrt()
+    if n_norm.is_nan() || n_norm <= 1e-6 { return [] }
+    let n_view: [f64; 3] = [n_acc[0] / n_norm, n_acc[1] / n_norm, n_acc[2] / n_norm]
+    let n_hat = n_view
+    if ctx.normals[pi] is .Some(local) {
+        let dp = local[0] * n_view[0] + local[1] * n_view[1] + local[2] * n_view[2]
+        if dp.abs() >= 0.25 {
+            n_hat = if dp < 0.0 { [-local[0], -local[1], -local[2]] } else { local }
+        }
+    }
+    let (e1, e2) = tangent_basis(n_hat)
+
+    let ref_cands: Vec<RefCandidate> = Vec.with_capacity(n)
+    let seen: Vec<Option<Seen>> = Vec.with_capacity(n)
+    for idx in 0..n {
+        let o = prob.obs[track[idx]]
+        if !image_at(grays, o.cam) {
+            seen.push(.None)
+            continue
+        }
+        if grays[o.cam] is .Some(g) {
+            if o.px[0] < 6.0 || o.px[1] < 6.0 || o.px[0] > g.w.to_f64() - 7.0 || o.px[1] > g.h.to_f64() - 7.0 {
+                seen.push(.None)
+                continue
+            }
+        }
+        let cam = prob.cameras[o.cam]
+        let lens = prob.lenses[cam.lens]
+        let .Some((uv, jp)) = project_jac_point(cam, lens, x) else {
+            seen.push(.None)
+            continue
+        }
+        seen.push(.Some(Seen { uv, j: jp }))
+        let z = cam.r[6] * x[0] + cam.r[7] * x[1] + cam.r[8] * x[2] + cam.t[2]
+        let d = sight.geom.unit(sight.geom.sub(ctx.centers[o.cam], x))
+        let cos_a = std.f64.clamp(d[0] * n_view[0] + d[1] * n_view[1] + d[2] * n_view[2], 0.15, 1.0)
+        let score = z / (std.f64.max(lens.p[0], 1.0) * cos_a * cos_a)
+        ref_cands.push(RefCandidate { idx, score, j: jp })
+    }
+    if ref_cands.is_empty() { return [] }
+    std.slice.sort_by(mut ref_cands, |a, b| sight.linalg.partial_order(a.score, b.score))
+    let strides: [f64; 4] = [1.0, 1.5, 2.0, 2.5]
+    for c in 0..std.num.min(ref_cands.len(), 2) {
+        let reference = ref_cands[c]
+        let r_idx = reference.idx
+        let r_o = prob.obs[track[r_idx]]
+        let levels: [Option<PatchTemplate>; 4] = [.None, .None, .None, .None]
+        if grays[r_o.cam] is .Some(g_r) {
+            for li in 0..4 { levels[li] = extract_patch_template_stride(g_r, r_o.px, strides[li], ctx.w) }
+        }
+        let primary_li: u64 = 0
+        while primary_li < 4 && levels[primary_li].is_none() { primary_li += 1 }
+        if primary_li == 4 { continue }
+        let .Some(primary) = levels[primary_li] else { continue }
+
+        let no_warp: Option<[f64; 4]> = .None
+        let no_match: Option<Matched> = .None
+        let warps: Vec<Option<[f64; 4]>> = Vec.filled(n, no_warp)
+        let aligned: Vec<Option<Matched>> = Vec.filled(n, no_match)
+        warps[r_idx] = .Some([1.0, 0.0, 0.0, 1.0])
+        aligned[r_idx] = .Some(Matched { uv: r_o.px, s: primary.tmpl, z: 1.0, level: primary_li })
+        let other_aligned: u64 = 0
+        let good_consensus: u64 = 1
+        for idx in 0..n {
+            if idx == r_idx { continue }
+            let .Some(view) = seen[idx] else { continue }
+            let .Some(a) = local_affine_warp(reference.j, view.j, e1, e2) else { continue }
+            let oi = track[idx]
+            let o = prob.obs[oi]
+            if grays[o.cam] is .Some(g_v) {
+                warps[idx] = .Some(a)
+                if match_view(g_v, o.px, anchors[oi], view.uv, a, levels, primary_li, ctx.w) is .Some(m) {
+                    other_aligned += 1
+                    if m.level == primary_li && m.z >= 0.80 { good_consensus += 1 }
+                    aligned[idx] = .Some(m)
+                }
+            }
+        }
+        if other_aligned == 0 { continue }
+
+        if good_consensus >= 3 {
+            realign_to_consensus(prob, anchors, grays, track, warps, mut aligned, primary, primary_li, ctx.w)
+        }
+
+        let gn_obs: Vec<TrackObservation> = Vec.with_capacity(n)
+        let old_errs: Vec<f64> = Vec.with_capacity(n)
+        for idx in 0..n {
+            let o = prob.obs[track[idx]]
+            let cam = prob.cameras[o.cam]
+            let lens = prob.lenses[cam.lens]
+            let uv = if aligned[idx] is .Some(m) { m.uv } else { o.px }
+            let eo = if seen[idx] is .Some(q) { (q.uv[0] - o.px[0]).hypot(q.uv[1] - o.px[1]) } else { std.f64.INFINITY }
+            old_errs.push(eo)
+            gn_obs.push(TrackObservation.new(cam, lens, uv))
+        }
+        let x_check = match refine_track(gn_obs, x, 4) {
+            .Some(refined) => refined,
+            .None => x,
+        }
+
+        let out: Vec<PixelUpdate> = []
+        let accepted_non_ref: u64 = 0
+        for idx in 0..n {
+            let .Some(m) = aligned[idx] else { continue }
+            let oi = track[idx]
+            let o = prob.obs[oi]
+            let anc = anchors[oi]
+            if (m.uv[0] - anc[0]).hypot(m.uv[1] - anc[1]) > 2.1 { continue }
+            let cam = prob.cameras[o.cam]
+            let en = match project_px_lens(cam.r, cam.t, prob.lenses[cam.lens], x_check) {
+                .Some(q) => (q[0] - m.uv[0]).hypot(q[1] - m.uv[1]),
+                .None => std.f64.INFINITY,
+            }
+            if idx != r_idx && en > 0.55 && en > old_errs[idx] + 0.18 { continue }
+            if idx != r_idx { accepted_non_ref += 1 }
+            out.push(PixelUpdate { oi, uv: m.uv, shift: (m.uv[0] - o.px[0]).hypot(m.uv[1] - o.px[1]) })
+        }
+        if accepted_non_ref > 0 { return out }
+    }
+    []
+}
+
+/// How many observations moved, the median shift, and which observations were placed by a patch.
+pub struct Polish {
+    moved: u64,
+    median: f64,
+    mask: Vec<bool>,
+}
+
+/// Moves every confirmed observation to its aligned pixel. `anchors` bound how far each may go.
+pub fn polish_problem_photometric_anchored(
+    mut prob: BaProblem, anchors: [[f64; 2]], grays: [Option<sight.features.Gray>],
+) -> Polish needs { sight.Par } {
+    let mask: Vec<bool> = Vec.filled(prob.obs.len(), false)
+    let no_images = true
+    for i in 0..grays.len() { if grays[i].is_some() { no_images = false } }
+    if prob.points.is_empty() || prob.obs.is_empty() || no_images { return Polish { moved: 0, median: 0.0, mask } }
+    let csr = build_point_csr(prob)
+    let centers: Vec<[f64; 3]> = Vec.with_capacity(prob.cameras.len())
+    for c in prob.cameras { centers.push(sight.auto_types.camera_center_from_w2c(c.r, c.t)) }
+    let ctx = PolishContext { w: patch_weights(), centers, normals: estimate_point_normals(prob.points) }
+    let updates = sight.scheduler.map_dynamic<Vec<PixelUpdate>>(
+        prob.points.len(), 16, |pi| polish_point(prob, anchors, grays, csr, ctx, pi),
+    )
+    let shifts: Vec<f64> = []
+    for chunk in updates {
+        for u in chunk {
+            prob.obs[u.oi].px = u.uv
+            mask[u.oi] = true
+            if u.shift > 1e-6 { shifts.push(u.shift) }
+        }
+    }
+    if shifts.is_empty() { return Polish { moved: 0, median: 0.0, mask } }
+    sort_values(mut shifts)
+    Polish { moved: shifts.len(), median: shifts[shifts.len() / 2], mask }
+}
+
+pub fn polish_problem_photometric_detailed(
+    mut prob: BaProblem, grays: [Option<sight.features.Gray>],
+) -> Polish needs { sight.Par } {
+    let anchors: Vec<[f64; 2]> = Vec.with_capacity(prob.obs.len())
+    for o in prob.obs { anchors.push(o.px) }
+    polish_problem_photometric_anchored(mut prob, anchors, grays)
+}
+
+/// The number of observations moved and their median shift.
+pub fn polish_problem_photometric(mut prob: BaProblem, grays: [Option<sight.features.Gray>]) -> (u64, f64) needs { sight.Par } {
+    let p = polish_problem_photometric_detailed(mut prob, grays)
+    (p.moved, p.median)
+}

@@ -1,0 +1,228 @@
+namespace sight.ba
+
+priv struct Synthetic {
+    p: BaProblem,
+    truth: Vec<BaLens>,
+}
+
+priv fn synthetic(variable: bool) -> Synthetic {
+    let p = BaProblem {}
+    let base = BaLens.fixed([900.0, 640.0, 480.0, 0.0, 0.0, 0.0, 0.0])
+    for k in 0..3 { base.free[k] = true }
+    base.sigma[0] = 100.0
+    base.sigma[1] = 20.0
+    base.sigma[2] = 20.0
+    p.lenses.push(base)
+    let truth: Vec<BaLens> = []
+    for i in 0..8 {
+        let theta = std.f64.TAU * i.to_f64() / 8.0
+        let cam = sight.geom.Camera.look_at(
+            [7.0 * theta.cos(), 7.0 * theta.sin(), 2.0 + 1.1 * (2.0 * theta).sin()], [0.0; 3], 900.0, 640.0, 480.0,
+        )
+        p.cameras.push(BaCamera { r: cam.r, t: cam.t, lens: 0 })
+        let lens = base
+        if variable {
+            lens.p[0] += if i % 2 == 0 { 27.0 } else { -27.0 }
+            lens.p[1] += 9.0 * (3.0 * theta).cos()
+            lens.p[2] += 8.0 * (3.0 * theta).sin()
+        }
+        truth.push(lens)
+    }
+    let rng = sight.geom.Rng.new(2843)
+    for point in 0..144 {
+        let a = rng.range(-2.0, 2.0)
+        let b = rng.range(-2.0, 2.0)
+        let c = rng.range(-1.5, 1.5)
+        let x: [f64; 3] = [a, b, c]
+        p.points.push(x)
+        for cam in 0..p.cameras.len() {
+            if project_px_lens(p.cameras[cam].r, p.cameras[cam].t, truth[cam], x) is .Some(px) {
+                p.obs.push(BaObs { cam, point, px })
+            } else {
+                assert false
+            }
+        }
+    }
+    fix_gauge(mut p, 0)
+    Synthetic { p, truth }
+}
+
+priv fn no_values() -> Vec<f64> { [] }
+priv fn no_hints() -> Vec<Option<f64>> { [] }
+
+priv fn refusal(move r: Result<LensChoice, sight.Error>) -> str {
+    match move r {
+        .Ok(_) => "accepted".clone(),
+        .Err(e) => e.message(),
+    }
+}
+
+priv fn drift(p: BaProblem) -> Result<LensChoice, sight.Error> needs { sight.Par } {
+    try { refine_drift(p, .None, no_values(), no_values())? }
+}
+
+priv fn selection(p: BaProblem, fixed: bool) -> Result<LensChoice, sight.Error> needs { sight.Par } {
+    try { select_frame_lenses(p, fixed, no_hints())? }
+}
+
+test "isolated drift uses only supported parameters" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let Synthetic { p: shared, truth } = synthetic(true)
+        let kinds: [bool; 2] = [false, true]
+        for focus in kinds {
+            let p = shared.clone()
+            p.lenses[0].free = [false; 7]
+            for i in 0..p.obs.len() {
+                let o = p.obs[i]
+                let cam = p.cameras[o.cam]
+                let varied = truth[o.cam]
+                if focus {
+                    varied.p[1] = p.lenses[0].p[1]
+                    varied.p[2] = p.lenses[0].p[2]
+                } else {
+                    varied.p[0] = p.lenses[0].p[0]
+                }
+                let .Some(px) = project_px_lens(cam.r, cam.t, varied, p.points[o.point]) else { assert false; return }
+                p.obs[i].px = px
+            }
+            match drift(p) {
+                .Err(e) => assert false,
+                .Ok(chosen) => {
+                    for lens in chosen.problem.lenses {
+                        assert lens.free[0] == focus
+                        assert lens.free[1] == !focus
+                        assert lens.free[2] == !focus
+                        for k in 3..7 { assert !lens.free[k] }
+                    }
+                    assert chosen.problem.obs.len() == p.obs.len()
+                },
+            }
+        }
+        let Synthetic { p: constant, truth: _ } = synthetic(false)
+        assert drift(constant).is_err()
+    }
+}
+
+priv fn errors(model: BaProblem, truth: [BaLens]) -> (f64, f64) {
+    let f: f64 = 0.0
+    let c: f64 = 0.0
+    for i in 0..model.cameras.len() {
+        let l = model.lenses[model.cameras[i].lens]
+        f += (l.p[0] - truth[i].p[0]).abs()
+        c += (l.p[1] - truth[i].p[1]).hypot(l.p[2] - truth[i].p[2])
+    }
+    (f / truth.len().to_f64(), c / truth.len().to_f64())
+}
+
+test "recovers breathing and principal shifts on registered views" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let Synthetic { p, truth } = synthetic(true)
+        match selection(p, false) {
+            .Err(e) => assert false,
+            .Ok(candidate) => {
+                let shared = p.clone()
+                solve(mut shared, BaOptions {})
+                let (rf, rc) = errors(shared, truth)
+                let (f, c) = errors(candidate.problem, truth)
+                assert f < rf * 0.25 && c < rc * 0.5
+                assert candidate.problem.obs.len() == p.obs.len()
+                assert candidate.problem.lenses.len() == p.cameras.len()
+                for i in 0..candidate.problem.cameras.len() {
+                    assert candidate.problem.cameras[i].lens == i
+                    for k in 0..7 { assert candidate.problem.lenses[i].free[k] == (k < 3) }
+                }
+            },
+        }
+    }
+}
+
+priv fn fixed_pixels(p: BaProblem, focal: [f64]) -> Result<LensChoice, sight.Error> needs { sight.Par } {
+    try { calibrated_frame_lenses(p, focal)? }
+}
+
+test "fixed pixel calibration must predict reserved observations" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let Synthetic { p, truth: _ } = synthetic(false)
+        let focal: Vec<f64> = []
+        for i in 0..p.cameras.len() { focal.push(if i % 2 == 0 { 882.0 } else { 918.0 }) }
+        assert fixed_pixels(p, focal).is_err()
+        assert fixed_pixels(p, focal[1..focal.len()]).is_err()
+        for i in 0..p.obs.len() {
+            let o = p.obs[i]
+            let c = p.cameras[o.cam]
+            let lens = p.lenses[0]
+            lens.p[0] = focal[o.cam]
+            let .Some(px) = project_px_lens(c.r, c.t, lens, p.points[o.point]) else { assert false; return }
+            p.obs[i].px = px
+        }
+        match fixed_pixels(p, focal) {
+            .Err(e) => assert false,
+            .Ok(chosen) => {
+                assert std.text.contains(chosen.evidence, "fixed pixel metadata")
+                for i in 0..focal.len() {
+                    assert chosen.problem.lenses[i].p[0] == focal[i]
+                    for k in 0..7 { assert !chosen.problem.lenses[i].free[k] }
+                }
+            },
+        }
+    }
+}
+
+test "refuses constant lens fixed calibration planarity and pure rotation" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let Synthetic { p, truth: _ } = synthetic(false)
+        assert std.text.contains(refusal(selection(p, true)), "fixed")
+        assert std.text.contains(refusal(selection(p, false)), "insufficient predictive")
+        let turned = p.clone()
+        for i in 0..turned.cameras.len() { turned.cameras[i].t = [0.0; 3] }
+        assert std.text.contains(refusal(selection(turned, false)), "parallax")
+        let flat = p.clone()
+        for i in 0..flat.points.len() { flat.points[i][2] = 0.0 }
+        assert std.text.contains(refusal(selection(flat, false)), "depth variation")
+    }
+}
+
+priv fn parts_of(p: BaProblem) -> Result<(u64, u64), sight.Error> {
+    try {
+        let parts = split(p)?
+        for point in 0..p.points.len() {
+            let n: u64 = 0
+            for o in parts.train.obs { if o.point == point { n += 1 } }
+            assert n == 6
+        }
+        (parts.train.obs.len(), parts.held.len())
+    }
+}
+
+test "reserves every camera and rejects unsupported or unsafe splits" {
+    let Synthetic { p, truth: _ } = synthetic(true)
+    match parts_of(p) {
+        .Err(e) => assert false,
+        .Ok((train, held)) => {
+            assert held == 2 * p.points.len()
+            assert train + held == p.obs.len()
+        },
+    }
+    separate(mut p)
+    assert bounded(p)
+    p.lenses[0].p[0] *= 1.1
+    assert !bounded(p)
+    p.obs.truncate(12)
+    assert parts_of(p).is_err()
+}
+
+test "rejects invalid warped patch storage and geometry" {
+    let w = patch_weights()
+    let identity: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+    let v: Vec<f32> = Vec.filled(17 * 17 - 1, 0.0f32)
+    let g = sight.features.Gray { w: 17, h: 17, v }
+    assert sample_warped_patch_norm(g, [8.0; 2], identity, 1.0, w).is_none()
+    g.v.push(0.0f32)
+    let bad: [f64; 5] = [0.0, -1.0, std.f64.INFINITY, std.f64.NAN, 1.7976931348623157e308]
+    for b in bad {
+        assert sample_warped_patch_norm(g, [8.0; 2], identity, b, w).is_none()
+        assert sample_warped_patch_norm(g, [b; 2], identity, 1.0, w).is_none()
+    }
+    g.w = std.u64.MAX
+    assert sample_warped_patch_norm(g, [8.0; 2], identity, 1.0, w).is_none()
+}

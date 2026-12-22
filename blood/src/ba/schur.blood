@@ -1,0 +1,303 @@
+/// Compact parameter layout and point-parallel assembly of the normal equations.
+namespace sight.ba
+
+priv const LENS_FULL: u64 = 8
+/// Points are cut into this many chunks, whatever the lane count, so rounding never changes.
+priv const BA_CHUNKS: u64 = 32
+/// Above this many free parameters the reduced system is solved sparsely.
+priv const DENSE_LIMIT: u64 = 640
+
+/// The reduced-system column of every free camera and lens parameter.
+struct CompactLayout {
+    n_free: u64,
+    /// `u64.MAX` marks a parameter that is held.
+    cam_col: Vec<[u64; 6]>,
+    lens_col: Vec<[u64; 8]>,
+    block_of_col: Vec<u64>,
+    block_dims: Vec<u64>,
+    col_in_block: Vec<u64>,
+}
+
+fn compact_layout(p: BaProblem) -> CompactLayout {
+    let none = std.u64.MAX
+    let cam_col: Vec<[u64; 6]> = Vec.filled(p.cameras.len(), [none; 6])
+    let lens_col: Vec<[u64; 8]> = Vec.filled(p.lenses.len(), [none; 8])
+    let block_dims: Vec<u64> = []
+    let block_of_col: Vec<u64> = []
+    let col_in_block: Vec<u64> = []
+    let cur: u64 = 0
+    for ci in 0..p.cameras.len() {
+        let c = p.cameras[ci]
+        if c.fixed { continue }
+        let bi = block_dims.len()
+        let d: u64 = 0
+        for k in 0..6 {
+            if k >= 3 && c.fixed_t[k - 3] { continue }
+            cam_col[ci][k] = cur
+            block_of_col.push(bi)
+            col_in_block.push(d)
+            cur += 1
+            d += 1
+        }
+        if d > 0 { block_dims.push(d) }
+    }
+    for li in 0..p.lenses.len() {
+        let l = p.lenses[li]
+        let bi = block_dims.len()
+        let d: u64 = 0
+        for k in 0..LENS_FULL {
+            if !l.is_free(k) { continue }
+            lens_col[li][k] = cur
+            block_of_col.push(bi)
+            col_in_block.push(d)
+            cur += 1
+            d += 1
+        }
+        if d > 0 { block_dims.push(d) }
+    }
+    CompactLayout { n_free: cur, cam_col, lens_col, block_of_col, block_dims, col_in_block }
+}
+
+/// One landmark's block, gradient and couplings to the reduced system.
+struct PointLin {
+    v: [f64; 6] = [0.0; 6],
+    g: [f64; 3] = [0.0; 3],
+    cols: Vec<u64> = [],
+    w: Vec<[f64; 3]> = [],
+}
+
+/// What one chunk of points assembles. It is kept between iterations, so later rounds reuse
+/// every buffer.
+struct ChunkLin {
+    u_cc: Vec<[f64; 36]> = [],
+    u_cl: Vec<[f64; 48]> = [],
+    u_ll: Vec<[f64; 64]> = [],
+    g_c: Vec<f64> = [],
+    points: Vec<PointLin> = [],
+    /// How many of `points` this round filled.
+    len: u64 = 0,
+    /// This chunk's dense elimination, valid when `has_part`.
+    s: Vec<f64> = [],
+    b: Vec<f64> = [],
+    has_part: bool = false,
+    slots: Vec<u64> = [],
+    valid_obs: u64 = 0,
+    weighted_sq: f64 = 0.0,
+}
+
+struct LinearizedSystem {
+    damping: f64 = 0.0,
+    chunk: u64 = 1,
+    chunks: Vec<ChunkLin> = [],
+    u_cc: Vec<[f64; 36]> = [],
+    u_cl: Vec<[f64; 48]> = [],
+    u_ll: Vec<[f64; 64]> = [],
+    g_c: Vec<f64> = [],
+    diag_c: Vec<f64> = [],
+    valid_obs: u64 = 0,
+    weighted_sq: f64 = 0.0,
+}
+
+priv fn zeroed<T: std.Clone>(mut v: Vec<T>, n: u64, value: T) {
+    v.clear()
+    for _ in 0..n { v.push(value.clone()) }
+}
+
+/// Assemble the normal equations of `p` at damping `lambda` into `lin`. An empty `weights`
+/// weighs every observation 1.
+fn linearize(
+    mut lin: LinearizedSystem, p: BaProblem, lay: CompactLayout, csr: PointCsr, loss: RobustLoss,
+    weights: [f64], lambda: f64,
+) needs { sight.Par } {
+    let np = p.points.len()
+    let chunk = std.num.max((np + BA_CHUNKS - 1) / BA_CHUNKS, 1)
+    let count = (np + chunk - 1) / chunk
+    lin.chunk = chunk
+    while lin.chunks.len() < count { lin.chunks.push(ChunkLin {}) }
+    sight.scheduler.chunks_mut<ChunkLin>(mut lin.chunks, 1, |i, mut one| {
+        let start = i * chunk
+        assemble_chunk(mut one[0], p, lay, csr, loss, weights, lambda, start, std.num.min(start + chunk, np))
+    })
+    merge_chunks(mut lin, p, lay)
+    lin.damping = lambda
+}
+
+priv fn assemble_chunk(
+    mut out: ChunkLin, p: BaProblem, lay: CompactLayout, csr: PointCsr, loss: RobustLoss,
+    weights: [f64], lambda: f64, start: u64, end: u64,
+) {
+    let nf = lay.n_free
+    let zero_cc: [f64; 36] = [0.0; 36]
+    let zero_cl: [f64; 48] = [0.0; 48]
+    let zero_ll: [f64; 64] = [0.0; 64]
+    zeroed<[f64; 36]>(mut out.u_cc, p.cameras.len(), zero_cc)
+    zeroed<[f64; 48]>(mut out.u_cl, p.cameras.len(), zero_cl)
+    zeroed<[f64; 64]>(mut out.u_ll, p.lenses.len(), zero_ll)
+    zeroed<f64>(mut out.g_c, nf, 0.0)
+    // The slot from an earlier point is valid only if this point has already inserted the same
+    // column there. Keeps first-seen order.
+    zeroed<u64>(mut out.slots, nf, std.u64.MAX)
+    while out.points.len() < end - start { out.points.push(PointLin {}) }
+    out.len = end - start
+    out.valid_obs = 0
+    out.weighted_sq = 0.0
+    for offset in 0..end - start {
+        assemble_point(mut out, offset, start + offset, p, lay, csr, loss, weights)
+    }
+    // Fuse the first dense elimination with assembly.
+    out.has_part = false
+    if nf >= 1 && nf <= DENSE_LIMIT { dense_part(mut out, end - start, nf, lambda) }
+}
+
+priv fn assemble_point(
+    mut out: ChunkLin, offset: u64, pt: u64, p: BaProblem, lay: CompactLayout, csr: PointCsr,
+    loss: RobustLoss, weights: [f64],
+) {
+    let none = std.u64.MAX
+    let v: [f64; 6] = [0.0; 6]
+    let g: [f64; 3] = [0.0; 3]
+    out.points[offset].cols.clear()
+    out.points[offset].w.clear()
+    let x = p.points[pt]
+    for at in csr.off[pt]..csr.off[pt + 1] {
+        let oi = csr.obs[at]
+        let o = p.obs[oi]
+        let cam = p.cameras[o.cam]
+        let lens = p.lenses[cam.lens]
+        let .Some(j) = linearize_obs(cam, lens, x, o.px, loss) else { continue }
+        let res = j.residual
+        let jc = j.pose
+        let jl = j.lens
+        let jp = j.point
+        let ow = if oi < weights.len() { weights[oi] } else { 1.0 }
+        let w = ow * j.weight
+        out.valid_obs += 1
+        out.weighted_sq += w * (res[0] * res[0] + res[1] * res[1])
+
+        v[0] += w * (jp[0][0] * jp[0][0] + jp[1][0] * jp[1][0])
+        v[1] += w * (jp[0][0] * jp[0][1] + jp[1][0] * jp[1][1])
+        v[2] += w * (jp[0][0] * jp[0][2] + jp[1][0] * jp[1][2])
+        v[3] += w * (jp[0][1] * jp[0][1] + jp[1][1] * jp[1][1])
+        v[4] += w * (jp[0][1] * jp[0][2] + jp[1][1] * jp[1][2])
+        v[5] += w * (jp[0][2] * jp[0][2] + jp[1][2] * jp[1][2])
+        for a in 0..3 { g[a] += w * (jp[0][a] * res[0] + jp[1][a] * res[1]) }
+
+        let cc = lay.cam_col[o.cam]
+        let lc = lay.lens_col[cam.lens]
+
+        for a in 0..6 {
+            let ga = cc[a]
+            if ga == none { continue }
+            let j0a = jc[0][a]
+            let j1a = jc[1][a]
+            out.g_c[ga] += w * (j0a * res[0] + j1a * res[1])
+            for b in a..6 {
+                if cc[b] == none { continue }
+                let val = w * (j0a * jc[0][b] + j1a * jc[1][b])
+                out.u_cc[o.cam][a * 6 + b] += val
+                if a != b { out.u_cc[o.cam][b * 6 + a] += val }
+            }
+            for b in 0..LENS_FULL {
+                if lc[b] != none { out.u_cl[o.cam][a * LENS_FULL + b] += w * (j0a * jl[0][b] + j1a * jl[1][b]) }
+            }
+            let row: [f64; 3] = [
+                w * (j0a * jp[0][0] + j1a * jp[1][0]),
+                w * (j0a * jp[0][1] + j1a * jp[1][1]),
+                w * (j0a * jp[0][2] + j1a * jp[1][2]),
+            ]
+            couple(mut out.points[offset], mut out.slots, ga, row)
+        }
+
+        for a in 0..LENS_FULL {
+            let ga = lc[a]
+            if ga == none { continue }
+            let j0a = jl[0][a]
+            let j1a = jl[1][a]
+            out.g_c[ga] += w * (j0a * res[0] + j1a * res[1])
+            for b in a..LENS_FULL {
+                if lc[b] == none { continue }
+                let val = w * (j0a * jl[0][b] + j1a * jl[1][b])
+                out.u_ll[cam.lens][a * LENS_FULL + b] += val
+                if a != b { out.u_ll[cam.lens][b * LENS_FULL + a] += val }
+            }
+            let row: [f64; 3] = [
+                w * (j0a * jp[0][0] + j1a * jp[1][0]),
+                w * (j0a * jp[0][1] + j1a * jp[1][1]),
+                w * (j0a * jp[0][2] + j1a * jp[1][2]),
+            ]
+            couple(mut out.points[offset], mut out.slots, ga, row)
+        }
+    }
+    out.points[offset].v = v
+    out.points[offset].g = g
+}
+
+/// Add `row` to the point's coupling with column `ga`.
+@inline
+priv fn couple(mut point: PointLin, mut slots: [u64], ga: u64, row: [f64; 3]) {
+    let pos = slots[ga]
+    if pos < point.cols.len() && point.cols[pos] == ga {
+        point.w[pos][0] += row[0]
+        point.w[pos][1] += row[1]
+        point.w[pos][2] += row[2]
+    } else {
+        slots[ga] = point.cols.len()
+        point.cols.push(ga)
+        point.w.push(row)
+    }
+}
+
+/// Sum the chunks in order, then add the lens priors.
+priv fn merge_chunks(mut lin: LinearizedSystem, p: BaProblem, lay: CompactLayout) {
+    let none = std.u64.MAX
+    let nf = lay.n_free
+    let zero_cc: [f64; 36] = [0.0; 36]
+    let zero_cl: [f64; 48] = [0.0; 48]
+    let zero_ll: [f64; 64] = [0.0; 64]
+    zeroed<[f64; 36]>(mut lin.u_cc, p.cameras.len(), zero_cc)
+    zeroed<[f64; 48]>(mut lin.u_cl, p.cameras.len(), zero_cl)
+    zeroed<[f64; 64]>(mut lin.u_ll, p.lenses.len(), zero_ll)
+    zeroed<f64>(mut lin.g_c, nf, 0.0)
+    lin.valid_obs = 0
+    lin.weighted_sq = 0.0
+    let count = (p.points.len() + lin.chunk - 1) / lin.chunk
+    for i in 0..count {
+        for c in 0..p.cameras.len() {
+            for k in 0..36 { lin.u_cc[c][k] += lin.chunks[i].u_cc[c][k] }
+            for k in 0..48 { lin.u_cl[c][k] += lin.chunks[i].u_cl[c][k] }
+        }
+        for l in 0..p.lenses.len() {
+            for k in 0..64 { lin.u_ll[l][k] += lin.chunks[i].u_ll[l][k] }
+        }
+        for k in 0..nf { lin.g_c[k] += lin.chunks[i].g_c[k] }
+        lin.valid_obs += lin.chunks[i].valid_obs
+        lin.weighted_sq += lin.chunks[i].weighted_sq
+    }
+
+    for li in 0..p.lenses.len() {
+        let lens = p.lenses[li]
+        for k in 0..LENS_FULL {
+            let ga = lay.lens_col[li][k]
+            let sig = lens.sigma_at(k)
+            if ga != none && sig > 0.0 {
+                let w = 1.0 / (sig * sig)
+                lin.u_ll[li][k * LENS_FULL + k] += w
+                lin.g_c[ga] += w * (lens.param(k) - lens.prior_at(k))
+            }
+        }
+    }
+
+    zeroed<f64>(mut lin.diag_c, nf, 0.0)
+    for ci in 0..p.cameras.len() {
+        for a in 0..6 {
+            let ga = lay.cam_col[ci][a]
+            if ga != none { lin.diag_c[ga] = lin.u_cc[ci][a * 6 + a] }
+        }
+    }
+    for li in 0..p.lenses.len() {
+        for a in 0..LENS_FULL {
+            let ga = lay.lens_col[li][a]
+            if ga != none { lin.diag_c[ga] = lin.u_ll[li][a * LENS_FULL + a] }
+        }
+    }
+}

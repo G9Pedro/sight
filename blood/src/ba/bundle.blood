@@ -1,0 +1,493 @@
+/// Adapt registered frames and tracks to BA, refine and publish the updated sparse model.
+namespace sight.ba
+
+/// Triangulates and refines again every point one of whose observations is far off.
+priv fn retriangulated(p: BaProblem, csr: PointCsr, thr: f64, pi: u64) -> [f64; 3] {
+    let lo = csr.off[pi]
+    let n = csr.off[pi + 1] - lo
+    let cur = p.points[pi]
+    if n < 2 { return cur }
+    let max_e: f64 = 0.0
+    let dlt_obs: Vec<([f64; 9], [f64; 3], [f64; 2])> = Vec.with_capacity(n)
+    let gn_obs: Vec<([f64; 9], [f64; 3], [f64; 7], f64, [f64; 2])> = Vec.with_capacity(n)
+    for k in 0..n {
+        let o = p.obs[csr.obs[lo + k]]
+        let c = p.cameras[o.cam]
+        let l = p.lenses[c.lens]
+        let e = match project_px_lens(c.r, c.t, l, cur) {
+            .Some(q) => (q[0] - o.px[0]).hypot(q[1] - o.px[1]),
+            .None => std.f64.INFINITY,
+        }
+        if e > max_e { max_e = e }
+        dlt_obs.push((c.r, c.t, undistort_aspect(l.p, l.aspect, o.px)))
+        gn_obs.push((c.r, c.t, l.p, l.aspect, o.px))
+    }
+    if max_e <= 0.6 * thr && max_e.is_finite() { return cur }
+    let seed = if max_e.is_finite() && max_e <= 3.0 * thr {
+        cur
+    } else {
+        match sight.sfm.triangulate(dlt_obs) {
+            .Some(x) => x,
+            .None => cur,
+        }
+    }
+    let .Some(cand) = refine_point_3d(gn_obs, seed, 6) else { return cur }
+    if squared_error(gn_obs, cand) < squared_error(gn_obs, cur) { cand } else { cur }
+}
+
+priv fn squared_error(obs: [([f64; 9], [f64; 3], [f64; 7], f64, [f64; 2])], pt: [f64; 3]) -> f64 {
+    let s: f64 = 0.0
+    for (r, t, l, asp, px) in obs {
+        let .Some(q) = project_px_aspect(r, t, l, asp, pt) else { return std.f64.INFINITY }
+        let dx = q[0] - px[0]
+        let dy = q[1] - px[1]
+        s += dx * dx
+        s += dy * dy
+    }
+    s
+}
+
+priv fn retriangulate_problem_points(mut p: BaProblem, thr: f64) needs { sight.Par } {
+    let csr = build_point_csr(p)
+    let updated = sight.scheduler.map_min<[f64; 3]>(p.points.len(), 64, |pi| retriangulated(p, csr, thr, pi))
+    p.points = move updated
+}
+
+pub fn bundle_adjust(
+    mut packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel,
+) -> () needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    bundle_adjust_with_frame_lenses(mut packet, mut model, false)?
+}
+
+priv fn finite_sorted(errs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(errs.len())
+    for i in 0..errs.len() { if errs[i].is_finite() { out.push(errs[i]) } }
+    sort_values(mut out)
+    out
+}
+
+priv fn within(errs: [f64], gate: f64) -> Vec<bool> {
+    let keep: Vec<bool> = Vec.with_capacity(errs.len())
+    for i in 0..errs.len() { keep.push(errs[i].is_finite() && errs[i] <= gate) }
+    keep
+}
+
+priv fn kept_per_point(p: BaProblem, keep: [bool]) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.filled(p.points.len(), 0)
+    for i in 0..p.obs.len() { if keep[i] { counts[p.obs[i].point] += 1 } }
+    counts
+}
+
+/// What rides along with the observations when some are dropped.
+priv struct Outlier {
+    anchors: Vec<[f64; 2]>,
+    mask: Vec<bool>,
+    track_of_point: Vec<u64>,
+}
+
+/// Keeps the flagged observations of points that still have two, and renumbers the points.
+priv fn prune(mut p: BaProblem, keep: [bool], counts: [u64], side: Outlier) -> Outlier {
+    let remap: Vec<u64> = Vec.filled(p.points.len(), std.u64.MAX)
+    let points: Vec<[f64; 3]> = Vec.with_capacity(p.points.len())
+    let tracks: Vec<u64> = Vec.with_capacity(side.track_of_point.len())
+    for i in 0..counts.len() {
+        if counts[i] >= 2 {
+            remap[i] = points.len()
+            points.push(p.points[i])
+            tracks.push(side.track_of_point[i])
+        }
+    }
+    let obs: Vec<BaObs> = Vec.with_capacity(p.obs.len())
+    let mask: Vec<bool> = Vec.with_capacity(side.mask.len())
+    let anchors: Vec<[f64; 2]> = Vec.with_capacity(side.anchors.len())
+    for i in 0..p.obs.len() {
+        let o = p.obs[i]
+        if keep[i] && remap[o.point] != std.u64.MAX {
+            obs.push(BaObs { cam: o.cam, point: remap[o.point], px: o.px })
+            if !side.mask.is_empty() { mask.push(side.mask[i]) }
+            if !side.anchors.is_empty() { anchors.push(side.anchors[i]) }
+        }
+    }
+    p.obs = move obs
+    p.points = move points
+    Outlier { anchors, mask, track_of_point: tracks }
+}
+
+/// Weight 1 for the observations a patch placed, `rest` for the others.
+priv fn patch_weighting(mask: [bool], rest: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(mask.len())
+    for i in 0..mask.len() { out.push(if mask[i] { 1.0 } else { rest }) }
+    out
+}
+
+/// One shared lens per resolution group, calibrated from what its registered views can show.
+priv fn group_lens(
+    packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel, reg: [u64], lens_ids: [u64],
+    group: u64, pose: sight.auto_types.CameraPose, thickness: f64, total_obs: u64,
+) -> BaLens {
+    let width: u32 = 0
+    let height: u32 = 0
+    if pose.frame_idx < packet.frames.len() {
+        width = packet.frames[pose.frame_idx].width
+        height = packet.frames[pose.frame_idx].height
+    }
+    let rots: Vec<[f64; 9]> = []
+    for j in reg {
+        let f = model.poses[j].frame_idx
+        let g = if f < lens_ids.len() { lens_ids[f] } else { 0 }
+        if g == group { rots.push(model.poses[j].r_w2c) }
+    }
+    let span = rot_span_rad(rots)
+    let roll = roll_span_rad(rots)
+    if packet.intrinsics is .Some(k) && k.fixed {
+        return BaLens.fixed_with_aspect(lens_params(pose), lens_aspect(pose))
+    }
+    let evidence = CalibrationEvidence { registered: rots.len(), rot_span: span, roll_span: roll, thickness, n_obs: total_obs }
+    let l = calibrate_lens(
+        lens_params(pose), std.num.max(width, 1).to_f64(), std.num.max(height, 1).to_f64(), evidence,
+    )
+    if l.aspect_free { l.aspect = lens_aspect(pose) }
+    if span < 12.0 * (std.f64.PI / 180.0) {
+        let d = std.num.max(std.num.max(width, height), 1).to_f64()
+        l.prior[0] = d
+        l.sigma[0] = 0.30 * d
+    }
+    l
+}
+
+priv fn calibrated_focals(
+    packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel, reg: [u64],
+) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(reg.len())
+    for i in reg {
+        match packet.calibrated_focal(model.poses[i].frame_idx) {
+            .Some(f) => out.push(f),
+            .None => return [],
+        }
+    }
+    out
+}
+
+/// Replaces the shared lens by one per camera when the reserved observations prefer it.
+priv fn try_frame_lenses(
+    packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel, reg: [u64],
+    mut prob: BaProblem,
+) -> bool needs { sight.Par } {
+    let fixed = if packet.intrinsics is .Some(k) { k.fixed } else { false }
+    let hints: Vec<Option<f64>> = Vec.with_capacity(reg.len())
+    for i in reg { hints.push(packet.focal_hint(model.poses[i].frame_idx)) }
+    let calibrated = calibrated_focals(packet, model, reg)
+    let selected: Option<LensChoice> = .None
+    if !calibrated.is_empty() && !fixed {
+        match try { calibrated_frame_lenses(prob, calibrated)? } {
+            .Ok(fit) => selected = .Some(move fit),
+            .Err(reason) => model.notes.push("pixel calibration skipped: ${reason.message()}"),
+        }
+    }
+    let variable = false
+    if selected.is_none() {
+        match try { select_frame_lenses(prob, fixed, hints)? } {
+            .Ok(fit) => selected = .Some(move fit),
+            .Err(reason) => model.notes.push("frame lenses skipped: ${reason.message()}"),
+        }
+    }
+    if move selected is .Some(choice) {
+        let LensChoice { problem, evidence } = move choice
+        prob = move problem
+        variable = true
+        model.notes.push("frame lenses selected: $evidence")
+    }
+    model.notes.push("frame lenses use a global shutter per image. Rolling shutter and non-rigid stabilization remain unmodeled.")
+    variable
+}
+
+pub struct PolishCount { moved: u64, median: f64 }
+
+/// Lets independently measured or held-out-proven optical drift replace the shared lens.
+priv fn try_drift(
+    packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel, reg: [u64],
+    mut prob: BaProblem, anchors: [[f64; 2]], grays: [Option<sight.features.Gray>], weights: [f64],
+    mut mask: Vec<bool>, mut polished: PolishCount,
+) needs { sight.Par } fails { sight.Error } {
+    let f = model.poses[reg[0]].frame_idx
+    if f >= packet.frames.len() { fail sight.invalid("registered camera lacks a frame") }
+    let center: Option<[f64; 2]> = if packet.intrinsics.is_none() {
+        .Some([(packet.frames[f].width.to_f64() - 1.0) * 0.5, (packet.frames[f].height.to_f64() - 1.0) * 0.5])
+    } else {
+        .None
+    }
+    let calibrated = calibrated_focals(packet, model, reg)
+    let choice = match try { refine_drift(prob, center, calibrated, weights)? } {
+        .Ok(c) => c,
+        .Err(reason) => {
+            model.notes.push("optical drift skipped: ${reason.message()}")
+            return
+        }
+    }
+    let LensChoice { problem: candidate, evidence } = move choice
+    // Re-align only with an independently supplied calibration. Otherwise a third image warp can
+    // reinforce focal-depth ambiguity.
+    let realigned = Polish { moved: 0, median: 0.0, mask: [] }
+    if center.is_none() {
+        realigned = polish_problem_photometric_anchored(mut candidate, anchors, grays)
+    }
+    if realigned.moved > 0 {
+        let w: Vec<f64> = Vec.with_capacity(mask.len())
+        for i in 0..std.num.min(mask.len(), realigned.mask.len()) {
+            w.push(if realigned.mask[i] || mask[i] { 1.0 } else { 0.25 })
+        }
+        let options = BaOptions { max_iters: 40, huber_px: 0.35, rel_tol: 1e-11 }
+        solve_robust_weighted(mut candidate, options, .Huber(0.35), w)
+    }
+    if bounded(candidate) {
+        if realigned.moved > 0 {
+            polished.moved = realigned.moved
+            polished.median = realigned.median
+            for i in 0..std.num.min(mask.len(), realigned.mask.len()) { mask[i] = mask[i] || realigned.mask[i] }
+        }
+        model.notes.push(evidence.clone())
+        model.notes.push(summary(candidate))
+        prob = move candidate
+    } else {
+        model.notes.push("optical drift reverted: final fit exceeded calibration bounds")
+    }
+}
+
+/// Compare a regularized per-camera lens model against the shared-lens fit. A fixed calibration
+/// takes precedence over the opt-in flag.
+pub fn bundle_adjust_with_frame_lenses(
+    mut packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel, frame_lenses: bool,
+) -> () needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let reg: Vec<u64> = []
+    for i in 0..model.poses.len() { if model.poses[i].registered { reg.push(i) } }
+    if reg.len() < 2 {
+        let n = reg.len()
+        fail sight.geometry("only $n registered cameras")
+    }
+    let cam_of: Vec<u64> = Vec.filled(model.poses.len(), std.u64.MAX)
+    let lens_ids = sight.sfm.lens_groups(packet)
+    let lens_of_group: Vec<(u64, u64)> = []
+    let prob = BaProblem {}
+    let track_pts: Vec<[f64; 3]> = Vec.with_capacity(model.tracks.len())
+    let total_raw_obs: u64 = 0
+    for i in 0..model.tracks.len() {
+        track_pts.push(model.tracks[i].xyz)
+        total_raw_obs += model.tracks[i].obs.len()
+    }
+    let thickness = point_cloud_thickness(track_pts)
+    for i in reg {
+        let f = model.poses[i].frame_idx
+        let g = if f < lens_ids.len() { lens_ids[f] } else { 0 }
+        let li: Option<u64> = .None
+        for (gg, at) in lens_of_group { if gg == g && li.is_none() { li = .Some(at) } }
+        let lens_index = match li {
+            .Some(at) => at,
+            .None => {
+                let lens = group_lens(packet, model, reg, lens_ids, g, model.poses[i], thickness, total_raw_obs)
+                prob.lenses.push(lens)
+                lens_of_group.push((g, prob.lenses.len() - 1))
+                prob.lenses.len() - 1
+            },
+        }
+        cam_of[i] = prob.cameras.len()
+        prob.cameras.push(BaCamera { r: model.poses[i].r_w2c, t: model.poses[i].t_w2c, lens: lens_index })
+    }
+    let pose_of_frame: std.Map<u64, u64> = std.Map.new()
+    for i in 0..model.poses.len() { pose_of_frame.insert(model.poses[i].frame_idx, i) }
+    let samples: std.Map<u64, sight.features.FrameSamples> = std.Map.new()
+    let track_of_point: Vec<u64> = []
+    for ti in 0..model.tracks.len() {
+        let obs: Vec<BaObs> = []
+        for k in 0..model.tracks[ti].obs.len() {
+            let (frame, kp) = model.tracks[ti].obs[k]
+            let .Some(pi) = pose_of_frame.get_view(frame) else { continue }
+            let at = pi.to_owned()
+            if cam_of[at] == std.u64.MAX { continue }
+            if samples.get_view(frame).is_none() {
+                let s = sight.features.frame_samples(mut packet, frame)?
+                samples.insert(frame, move s)
+            }
+            let .Some(s) = samples.get_view(frame) else { continue }
+            if kp >= s.xy.len() { continue }
+            let xy = s.xy[kp]
+            obs.push(BaObs { cam: cam_of[at], point: prob.points.len(), px: [xy[0].to_f64(), xy[1].to_f64()] })
+        }
+        let xyz = model.tracks[ti].xyz
+        if obs.len() >= 2 && xyz[0].is_finite() && xyz[1].is_finite() && xyz[2].is_finite() {
+            for o in obs { prob.obs.push(o) }
+            prob.points.push(xyz)
+            track_of_point.push(ti)
+        }
+    }
+    if prob.points.is_empty() { fail sight.invalid("no tracks with two registered observations") }
+    // Frame order is pose order, so the first camera is the earliest registered one.
+    fix_gauge(mut prob, 0)
+    let variable = false
+    if frame_lenses { variable = try_frame_lenses(packet, mut model, reg, mut prob) }
+    let first = solve_robust(mut prob, BaOptions { max_iters: 45, huber_px: 1.5, rel_tol: 1e-8 }, .Cauchy(1.5))
+    let errs = obs_errors(prob)
+    let sorted = finite_sorted(errs)
+    let med = if sorted.is_empty() { 1.0 } else { sorted[sorted.len() / 2] }
+    let thr = std.f64.clamp(3.5 * 1.4826 * med, 1.8, 3.8)
+    let keep = within(errs, thr)
+    let counts = kept_per_point(prob, keep)
+    let side = prune(mut prob, keep, counts, Outlier { anchors: [], mask: [], track_of_point })
+    let Outlier { anchors: _, mask: _, track_of_point: kept_tracks } = move side
+    retriangulate_problem_points(mut prob, thr)
+    let grays: Vec<Option<sight.features.Gray>> = Vec.with_capacity(reg.len())
+    for pi in reg { grays.push(packet.frame_gray(model.poses[pi].frame_idx)) }
+    let raw_anchors: Vec<[f64; 2]> = Vec.with_capacity(prob.obs.len())
+    for o in prob.obs { raw_anchors.push(o.px) }
+    let first_polish = polish_problem_photometric_anchored(mut prob, raw_anchors, grays)
+    let Polish { moved, median, mask } = move first_polish
+    let polished = PolishCount { moved, median }
+    let polished_mask = move mask
+    let obs_weights1: Vec<f64> = []
+    if polished.moved > 0 {
+        retriangulate_problem_points(mut prob, thr)
+        obs_weights1 = patch_weighting(polished_mask, 0.30)
+    }
+    solve_robust_weighted(mut prob, BaOptions { max_iters: 45, huber_px: 0.55, rel_tol: 1e-10 }, .Huber(0.55), obs_weights1)
+    if polished.moved > 0 {
+        let again = polish_problem_photometric_anchored(mut prob, raw_anchors, grays)
+        if again.moved > 0 {
+            polished.moved = again.moved
+            polished.median = again.median
+            for i in 0..std.num.min(polished_mask.len(), again.mask.len()) {
+                polished_mask[i] = polished_mask[i] || again.mask[i]
+            }
+            retriangulate_problem_points(mut prob, thr)
+        }
+    }
+    let side = Outlier { anchors: move raw_anchors, mask: move polished_mask, track_of_point: move kept_tracks }
+    if prob.obs.len() >= 200 {
+        let errs2 = obs_errors(prob)
+        let s2 = finite_sorted(errs2)
+        let med2 = if s2.is_empty() { 0.5 } else { s2[s2.len() / 2] }
+        let thr2 = std.f64.clamp(2.8 * 1.4826 * med2, 0.95, 1.65)
+        let p92 = if s2.is_empty() { thr2 } else { s2[(s2.len() * 92) / 100] }
+        let gate2 = std.f64.max(thr2, p92)
+        let keep2 = within(errs2, gate2)
+        let cnt2 = kept_per_point(prob, keep2)
+        let kept_obs2: u64 = 0
+        for i in 0..prob.obs.len() { if keep2[i] && cnt2[prob.obs[i].point] >= 2 { kept_obs2 += 1 } }
+        if kept_obs2 * 100 >= prob.obs.len() * 90 && kept_obs2 < prob.obs.len() {
+            let pruned = prune(mut prob, keep2, cnt2, side)
+            side = move pruned
+        }
+    }
+    let Outlier { anchors, mask: final_mask, track_of_point: final_tracks } = move side
+    let obs_weights2: Vec<f64> = []
+    if polished.moved > 0 { obs_weights2 = patch_weighting(final_mask, 0.25) }
+    let second = solve_robust_weighted(
+        mut prob, BaOptions { max_iters: 35, huber_px: 0.5, rel_tol: 1e-10 }, .Huber(0.5), obs_weights2,
+    )
+    if variable {
+        if !bounded(prob) {
+            model.notes.push("frame lenses reverted: final fit lost support or exceeded calibration bounds")
+            bundle_adjust(mut packet, mut model)?
+            return
+        }
+        model.notes.push(summary(prob))
+    }
+    if !variable && packet.allow_intrinsics_drift && !packet.has_masks {
+        try_drift(packet, mut model, reg, mut prob, anchors, grays, obs_weights2, mut final_mask, mut polished)?
+    }
+    publish(mut model, reg, prob, final_mask, final_tracks, polished, first.initial_rms_px, second.final_rms_px, thr, thickness)
+}
+
+/// Writes the refined poses, covariances and tracks back into the model.
+priv fn publish(
+    mut model: sight.auto_types.SparseModel, reg: [u64], prob: BaProblem, mask: [bool], track_of_point: [u64],
+    polished: PolishCount, initial_rms: f64, final_rms: f64, thr: f64, thickness: f64,
+) needs { sight.Par } {
+    let cov = covariances(prob, 0.5)
+    let errs = obs_errors(prob)
+    let pol_sum: f64 = 0.0
+    let pol_cnt: u64 = 0
+    let unpol_sum: f64 = 0.0
+    let unpol_cnt: u64 = 0
+    for i in 0..std.num.min(errs.len(), mask.len()) {
+        let e = errs[i]
+        if !e.is_finite() { continue }
+        if mask[i] {
+            pol_sum += e
+            pol_cnt += 1
+        } else {
+            unpol_sum += e
+            unpol_cnt += 1
+        }
+    }
+    let pol_mean = if pol_cnt > 0 { pol_sum / pol_cnt.to_f64() } else { 0.0 }
+    let unpol_mean = if unpol_cnt > 0 { unpol_sum / unpol_cnt.to_f64() } else { 0.0 }
+    for k in 0..std.num.min(reg.len(), prob.cameras.len()) {
+        let cam = prob.cameras[k]
+        let lens = prob.lenses[cam.lens]
+        let l = lens.p
+        let i = reg[k]
+        model.poses[i].r_w2c = cam.r
+        model.poses[i].t_w2c = cam.t
+        model.poses[i].focal = l[0]
+        model.poses[i].focal_y = lens.fy()
+        model.poses[i].cx = l[1]
+        model.poses[i].cy = l[2]
+        model.poses[i].k1 = l[3]
+        model.poses[i].k2 = l[4]
+        model.poses[i].p1 = l[5]
+        model.poses[i].p2 = l[6]
+    }
+    if cov is .Some(c) {
+        for k in 0..reg.len() { model.poses[reg[k]].cov_center = c.centers[k] }
+    }
+    let frame_of_cam: Vec<u64> = Vec.with_capacity(reg.len())
+    for i in reg { frame_of_cam.push(model.poses[i].frame_idx) }
+    let kp_lookup: std.Map<(u64, u64), u64> = std.Map.new()
+    for pi in 0..track_of_point.len() {
+        let ti = track_of_point[pi]
+        for j in 0..model.tracks[ti].obs.len() {
+            let (f, k) = model.tracks[ti].obs[j]
+            kp_lookup.insert((pi, f), k)
+        }
+    }
+    let csr = build_point_csr(prob)
+    let tracks: Vec<sight.auto_types.Track3D> = Vec.with_capacity(track_of_point.len())
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for pi in 0..track_of_point.len() {
+        let obs: Vec<(u64, u64)> = []
+        let total: f64 = -0.0
+        let n: u64 = 0
+        for j in csr.off[pi]..csr.off[pi + 1] {
+            let oi = csr.obs[j]
+            let frame = frame_of_cam[prob.obs[oi].cam]
+            if kp_lookup.get_view((pi, frame)) is .Some(k) { obs.push((frame, k.to_owned())) }
+            if errs[oi].is_finite() {
+                total += errs[oi]
+                n += 1
+            }
+        }
+        let mean = if n == 0 { std.f64.NAN } else { total / n.to_f64() }
+        sum += total
+        count += n
+        let point_cov: [f64; 9] = [0.0; 9]
+        if cov is .Some(c) { point_cov = c.points[pi] }
+        tracks.push(sight.auto_types.Track3D {
+            xyz: prob.points[pi], rgb: model.tracks[track_of_point[pi]].rgb, cov: point_cov,
+            reproj_err_px: mean, obs,
+        })
+    }
+    model.tracks = move tracks
+    model.inlier_tracks = model.tracks.len()
+    model.mean_reproj_px = if count > 0 { sum / count.to_f64() } else { std.f64.NAN }
+    let l0 = prob.lenses[0]
+    let observations = count
+    let moved = polished.moved
+    let note = "bundle adjustment: rms ${sight.fmt.fixed(initial_rms, 3)} -> ${sight.fmt.fixed(final_rms, 3)} px, "
+    note.push("outlier gate ${sight.fmt.fixed(thr, 2)} px, polished $moved obs (med ${sight.fmt.fixed(polished.median, 3)} px, ")
+    note.push("pol ${sight.fmt.fixed(pol_mean, 3)} over $pol_cnt / unpol ${sight.fmt.fixed(unpol_mean, 3)} over $unpol_cnt), ")
+    note.push("thickness ${sight.fmt.fixed(thickness, 3)}, mean reprojection ${sight.fmt.fixed(model.mean_reproj_px, 3)} px ")
+    note.push("over $observations observations, focal ${sight.fmt.fixed(l0.p[0], 1)}/${sight.fmt.fixed(l0.fy(), 1)} px, ")
+    note.push("k1 ${sight.fmt.fixed(l0.p[3], 4)}, k2 ${sight.fmt.fixed(l0.p[4], 4)}, ")
+    note.push("p1 ${sight.fmt.fixed(l0.p[5], 5)}, p2 ${sight.fmt.fixed(l0.p[6], 5)}")
+    model.notes.push(move note)
+}

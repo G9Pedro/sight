@@ -1,0 +1,136 @@
+/// Test low-dimensional optical drift after subpixel alignment. A single shared lens can transfer
+/// autofocus to camera translation or EIS to yaw, so focal and principal point hypotheses compete
+/// separately. The reserved observations are conditional on the existing tracks and alignment, not
+/// an independent estimate of metric error.
+namespace sight.ba
+
+@derive(Copy)
+priv enum DriftModel {
+    Measured
+    Breathing
+    Stabilization
+    Uncalibrated
+}
+
+priv fn DriftModel.name(m: DriftModel) -> str {
+    match m {
+        .Measured => "calibrated focal metadata",
+        .Breathing => "focal length",
+        .Stabilization => "principal point",
+        .Uncalibrated => "joint focal length and principal point",
+    }
+}
+
+priv fn DriftModel.configure(m: DriftModel, mut candidate: BaProblem, center: Option<[f64; 2]>, measured: [f64]) {
+    if center is .Some(c) {
+        // Without a calibration contract, do not bake the shared fit's spurious radial terms into
+        // the competing pinhole hypothesis.
+        let f = candidate.lenses[0].p[0]
+        candidate.lenses[0] = BaLens.fixed([f, c[0], c[1], 0.0, 0.0, 0.0, 0.0])
+    }
+    separate(mut candidate)
+    for i in 0..candidate.lenses.len() {
+        candidate.lenses[i].free = [false; 7]
+        match m {
+            .Measured => candidate.lenses[i].p[0] = measured[i],
+            .Breathing => candidate.lenses[i].free[0] = true,
+            .Stabilization => {
+                candidate.lenses[i].free[1] = true
+                candidate.lenses[i].free[2] = true
+            },
+            .Uncalibrated => {
+                for k in 0..3 { candidate.lenses[i].free[k] = true }
+            },
+        }
+    }
+}
+
+priv fn spread(lenses: [BaLens], index: u64) -> f64 {
+    let top = std.f64.NEG_INFINITY
+    let bottom = std.f64.INFINITY
+    for i in 0..lenses.len() {
+        top = std.f64.max(top, lenses[i].p[index])
+        bottom = std.f64.min(bottom, lenses[i].p[index])
+    }
+    top - bottom
+}
+
+/// Requires a change between frames: better shared calibration alone cannot justify declaring
+/// time-varying optics.
+priv fn DriftModel.varies(m: DriftModel, candidate: BaProblem) -> bool {
+    let f = candidate.lenses[0].prior[0]
+    match m {
+        .Stabilization => spread(candidate.lenses, 1).hypot(spread(candidate.lenses, 2)) > 0.005 * f,
+        .Measured | .Breathing | .Uncalibrated => spread(candidate.lenses, 0) > 0.005 * f,
+    }
+}
+
+priv fn improves(before: [f64], after: [f64]) -> bool {
+    let wins: u64 = 0
+    let held = true
+    for i in 0..before.len() {
+        if after[i] < before[i] { wins += 1 }
+        if !(after[i] <= before[i] * 1.25 + 0.05) { held = false }
+    }
+    let gain = mean_of(before) - mean_of(after)
+    gain >= std.f64.max(0.01, 0.10 * mean_of(before)) && 3 * wins >= 2 * before.len() && held
+}
+
+priv fn usable_focals(calibrated: [f64], n: u64) -> bool {
+    if calibrated.len() != n { return false }
+    for x in calibrated { if !(x.is_finite() && x > 1.0) { return false } }
+    true
+}
+
+/// A replacement only after the held-out comparison and a bounded production refit; `original` is
+/// never touched. Empty `calibrated` and `weights` mean none.
+pub fn refine_drift(
+    original: BaProblem, center: Option<[f64; 2]>, calibrated: [f64], weights: [f64],
+) -> LensChoice needs { sight.Par } fails { sight.Error } {
+    supported(original)?
+    let parts = split(original)?
+    let shared = parts.train.clone()
+    let options = BaOptions { max_iters: 50, huber_px: 0.5, rel_tol: 1e-11 }
+    solve(mut shared, options)
+    let before = scores(shared, parts.held)?
+    let error = mean_of(before)
+    let best: Option<(BaProblem, DriftModel)> = .None
+    // With no nominal lens the shared optical centre can be biased too. Simultaneous corrections
+    // are permitted only when the centre is unknown.
+    let models: Vec<DriftModel> = []
+    if usable_focals(calibrated, shared.cameras.len()) { models.push(.Measured) }
+    models.push(.Breathing)
+    models.push(.Stabilization)
+    if center.is_some() { models.push(.Uncalibrated) }
+    for model in models {
+        let candidate = shared.clone()
+        model.configure(mut candidate, center, calibrated)
+        if !bounded(candidate) { continue }
+        solve(mut candidate, options)
+        if !bounded(candidate) || !model.varies(candidate) { continue }
+        let after = match try { scores(candidate, parts.held)? } {
+            .Ok(a) => a,
+            .Err(_) => continue,
+        }
+        if improves(before, after) && mean_of(after) < error {
+            error = mean_of(after)
+            best = .Some((move candidate, model))
+            // An independently measured focal series adds no per-view fitted parameters.
+            if model is .Measured { break }
+        }
+    }
+    let shared_error = sight.fmt.fixed(mean_of(before), 4)
+    let .Some((revised, model)) = move best else {
+        fail sight.geometry("no predictive gain over shared fit ($shared_error px)")
+    }
+    revised.obs = original.obs.clone()
+    let full = BaOptions { max_iters: 65, huber_px: options.huber_px, rel_tol: options.rel_tol }
+    solve_robust_weighted(mut revised, full, .Huber(full.huber_px), weights)
+    if !bounded(revised) || !model.varies(revised) {
+        fail sight.geometry("optical drift refit lost support or exceeded prior bounds")
+    }
+    let n = parts.held.len()
+    let name = model.name()
+    let evidence = "optical drift: $name selected, $n reserved observations, view-balanced mean $shared_error -> ${sight.fmt.fixed(error, 4)} px"
+    LensChoice { problem: move revised, evidence }
+}

@@ -1,0 +1,328 @@
+/// Dense or sparse Schur elimination and back-substitution into point updates.
+namespace sight.ba
+
+/// Set the chunk's dense elimination: the lower triangle of `-W V⁻¹ Wᵀ` over its points in `s`,
+/// and `-W V⁻¹ g` in `b`.
+fn dense_part(mut c: ChunkLin, points: u64, nf: u64, lambda: f64) {
+    zeroed_floats(mut c.s, nf * nf)
+    zeroed_floats(mut c.b, nf)
+    for p in 0..points { eliminate_point(c.points[p], nf, lambda, mut c.s, mut c.b) }
+    c.has_part = true
+}
+
+priv fn zeroed_floats(mut v: Vec<f64>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0.0) }
+}
+
+priv fn eliminate_point(pt: PointLin, nf: u64, lambda: f64, mut s: [f64], mut b: [f64]) {
+    let n = pt.cols.len()
+    if n == 0 { return }
+    let .Some(vi) = damped_inv_sym3(pt.v, lambda) else { return }
+    // Consecutive columns map to a contiguous lower-triangle row. Keeps the i, j orientation even
+    // for unsorted tracks.
+    let run: u64 = 0
+    for i in 0..n {
+        let gi = pt.cols[i]
+        let row = vi.weight(pt.w[i])
+        b[gi] -= sight.linalg.landmark.dot3(row, pt.g)
+        if i > 0 && pt.cols[i - 1] + 1 != gi { run = i }
+        for j in 0..run {
+            let gj = pt.cols[j]
+            let idx = std.num.max(gi, gj) * nf + std.num.min(gi, gj)
+            s[idx] -= sight.linalg.landmark.dot3(row, pt.w[j])
+        }
+        let base = gi * nf + pt.cols[run]
+        for k in 0..i - run + 1 { s[base + k] -= sight.linalg.landmark.dot3(row, pt.w[run + k]) }
+    }
+}
+
+/// The damped reduced system over the free camera and lens parameters, and its right-hand side.
+fn build_dense_schur(
+    p: BaProblem, lay: CompactLayout, mut lin: LinearizedSystem, lambda: f64,
+) -> (Vec<f64>, Vec<f64>) needs { sight.Par } {
+    let nf = lay.n_free
+    let none = std.u64.MAX
+    let built = lin.chunks.len() > 0 && lin.chunks[0].has_part
+    if !built || lin.damping != lambda {
+        // A retry changes the inverse point blocks.
+        sight.scheduler.chunks_mut<ChunkLin>(mut lin.chunks, 1, |_, mut one| {
+            let n = one[0].len
+            dense_part(mut one[0], n, nf, lambda)
+        })
+        lin.damping = lambda
+    }
+
+    let s: Vec<f64> = Vec.filled(nf * nf, 0.0)
+    let b = lin.g_c.clone()
+
+    for ci in 0..p.cameras.len() {
+        let cc = lay.cam_col[ci]
+        let lc = lay.lens_col[p.cameras[ci].lens]
+        for a in 0..6 {
+            let ga = cc[a]
+            if ga == none { continue }
+            for bb in 0..a + 1 {
+                let gb = cc[bb]
+                if gb != none { s[std.num.max(ga, gb) * nf + std.num.min(ga, gb)] += lin.u_cc[ci][a * 6 + bb] }
+            }
+            for bb in 0..LENS_FULL {
+                let gb = lc[bb]
+                if gb != none { s[std.num.max(ga, gb) * nf + std.num.min(ga, gb)] += lin.u_cl[ci][a * LENS_FULL + bb] }
+            }
+        }
+    }
+    for li in 0..p.lenses.len() {
+        let lc = lay.lens_col[li]
+        for a in 0..LENS_FULL {
+            let ga = lc[a]
+            if ga == none { continue }
+            for bb in 0..a + 1 {
+                let gb = lc[bb]
+                if gb != none { s[std.num.max(ga, gb) * nf + std.num.min(ga, gb)] += lin.u_ll[li][a * LENS_FULL + bb] }
+            }
+        }
+    }
+
+    for part in 0..lin.chunks.len() { add_part(mut s, mut b, lin.chunks[part].s, lin.chunks[part].b, nf) }
+
+    for i in 0..nf {
+        let d = std.f64.max(lin.diag_c[i], 1e-12)
+        s[i * nf + i] += lambda * d + 1e-12
+        for j in 0..i { s[j * nf + i] = s[i * nf + j] }
+    }
+    (s, b)
+}
+
+priv fn add_part(mut s: [f64], mut b: [f64], ps: [f64], pb: [f64], nf: u64) {
+    for i in 0..nf {
+        b[i] += pb[i]
+        let base = i * nf
+        for k in 0..i + 1 { s[base + k] += ps[base + k] }
+    }
+}
+
+/// Upper-triangle blocks being summed, addressed by `(row block, column block)`.
+priv struct BlockSum {
+    index: Map<(u64, u64), u64>,
+    keys: Vec<(u64, u64)> = [],
+    values: Vec<Vec<f64>> = [],
+}
+
+priv fn BlockSum.at(mut sum: BlockSum, key: (u64, u64), len: u64) -> u64 {
+    if sum.index.get_view(key) is .Some(i) { return i.to_owned() }
+    let i = sum.values.len()
+    sum.values.push(Vec.filled(len, 0.0))
+    sum.keys.push(key)
+    sum.index.insert(key, i)
+    i
+}
+
+priv fn first_block(cols: [u64], block_of_col: [u64]) -> Option<u64> {
+    for c in cols {
+        if c != std.u64.MAX { return .Some(block_of_col[c]) }
+    }
+    .None
+}
+
+priv fn solve_sparse_schur_pcg(
+    p: BaProblem, lay: CompactLayout, lin: LinearizedSystem, lambda: f64,
+) -> Option<Vec<f64>> needs { sight.Par } {
+    let nf = lay.n_free
+    let none = std.u64.MAX
+    let sum = BlockSum { index: Map.new() }
+    let b = lin.g_c.clone()
+
+    for ci in 0..p.cameras.len() {
+        let cc = lay.cam_col[ci]
+        let lc = lay.lens_col[p.cameras[ci].lens]
+        let .Some(bi) = first_block(cc, lay.block_of_col) else { continue }
+        let di = lay.block_dims[bi]
+        let at = sum.at((bi, bi), di * di)
+        for a in 0..6 {
+            let ga = cc[a]
+            if ga == none { continue }
+            let ra = lay.col_in_block[ga]
+            for bb in 0..6 {
+                let gb = cc[bb]
+                if gb != none { sum.values[at][ra * di + lay.col_in_block[gb]] += lin.u_cc[ci][a * 6 + bb] }
+            }
+        }
+        let .Some(bl) = first_block(lc, lay.block_of_col) else { continue }
+        // Camera blocks precede lens blocks, so this one is above the diagonal.
+        let dl = lay.block_dims[bl]
+        let at = sum.at((bi, bl), di * dl)
+        for a in 0..6 {
+            let ga = cc[a]
+            if ga == none { continue }
+            let ra = lay.col_in_block[ga]
+            for bb in 0..LENS_FULL {
+                let gb = lc[bb]
+                if gb != none { sum.values[at][ra * dl + lay.col_in_block[gb]] += lin.u_cl[ci][a * LENS_FULL + bb] }
+            }
+        }
+    }
+    for li in 0..p.lenses.len() {
+        let lc = lay.lens_col[li]
+        let .Some(bl) = first_block(lc, lay.block_of_col) else { continue }
+        let dl = lay.block_dims[bl]
+        let at = sum.at((bl, bl), dl * dl)
+        for a in 0..LENS_FULL {
+            let ga = lc[a]
+            if ga == none { continue }
+            let ra = lay.col_in_block[ga]
+            for bb in 0..LENS_FULL {
+                let gb = lc[bb]
+                if gb != none { sum.values[at][ra * dl + lay.col_in_block[gb]] += lin.u_ll[li][a * LENS_FULL + bb] }
+            }
+        }
+    }
+
+    for c in 0..lin.chunks.len() {
+        for i in 0..lin.chunks[c].len {
+            subtract_point(mut sum, mut b, lin.chunks[c].points[i], lay, lambda)
+        }
+    }
+
+    for i in 0..nf {
+        let bi = lay.block_of_col[i]
+        let ri = lay.col_in_block[i]
+        let di = lay.block_dims[bi]
+        let d = std.f64.max(lin.diag_c[i], 1e-12)
+        let at = sum.at((bi, bi), di * di)
+        sum.values[at][ri * di + ri] += lambda * d + 1e-12
+    }
+
+    let sp = sight.linalg.SparseBlockSym.new(lay.block_dims)
+    for i in 0..sum.keys.len() {
+        let (bi, bj) = sum.keys[i]
+        sp.add_block(bi, bj, sum.values[i])
+    }
+    let neg_b: Vec<f64> = Vec.with_capacity(nf)
+    for v in b { neg_b.push(-v) }
+    sp.pcg_solve(neg_b, 350, 1e-8)
+}
+
+priv fn subtract_point(mut sum: BlockSum, mut b: [f64], pt: PointLin, lay: CompactLayout, lambda: f64) {
+    let n = pt.cols.len()
+    if n == 0 { return }
+    let .Some(vi) = damped_inv_sym3(pt.v, lambda) else { return }
+    for i in 0..n {
+        let gi = pt.cols[i]
+        let row = vi.weight(pt.w[i])
+        b[gi] -= sight.linalg.landmark.dot3(row, pt.g)
+        let bi = lay.block_of_col[gi]
+        let ri = lay.col_in_block[gi]
+        let di = lay.block_dims[bi]
+        for k in 0..n {
+            let gj = pt.cols[k]
+            let bj = lay.block_of_col[gj]
+            if bi > bj { continue }
+            let cj = lay.col_in_block[gj]
+            let dj = lay.block_dims[bj]
+            let at = sum.at((bi, bj), di * dj)
+            sum.values[at][ri * dj + cj] -= sight.linalg.landmark.dot3(row, pt.w[k])
+        }
+    }
+}
+
+priv fn every_finite(v: [f64]) -> bool {
+    for x in v { if !x.is_finite() { return false } }
+    true
+}
+
+/// The camera and lens step, or `.None` when the reduced system cannot be solved.
+fn solve_step(
+    p: BaProblem, lay: CompactLayout, mut lin: LinearizedSystem, lambda: f64,
+) -> Option<Vec<f64>> needs { sight.Par } {
+    let nf = lay.n_free
+    if nf == 0 { return .Some([]) }
+    if nf > DENSE_LIMIT { return solve_sparse_schur_pcg(p, lay, lin, lambda) }
+    let (s, b) = build_dense_schur(p, lay, mut lin, lambda)
+    let neg_b: Vec<f64> = Vec.with_capacity(nf)
+    for v in b { neg_b.push(-v) }
+    if sight.linalg.cholesky_lower_inplace(nf, mut s) {
+        let dc = sight.linalg.chol_solve_lower(nf, s, neg_b)
+        return if every_finite(dc) { .Some(move dc) } else { .None }
+    }
+    let (s2, _) = build_dense_schur(p, lay, mut lin, lambda)
+    let .Some((l, _)) = sight.linalg.cholesky_ridged(sight.linalg.Mat { n: nf, a: move s2 }) else { return .None }
+    let dc = sight.linalg.chol_solve(l, neg_b)
+    if every_finite(dc) { .Some(move dc) } else { .None }
+}
+
+priv struct PointStep { dp: [f64; 3], pred: f64, ok: bool }
+
+priv fn point_step(pt: PointLin, dc: [f64], lambda: f64) -> PointStep {
+    let none = PointStep { dp: [0.0; 3], pred: 0.0, ok: false }
+    let .Some(vi) = damped_inv_sym3(pt.v, lambda) else { return none }
+    let r: [f64; 3] = [-pt.g[0], -pt.g[1], -pt.g[2]]
+    for i in 0..pt.cols.len() {
+        let delta = dc[pt.cols[i]]
+        for k in 0..3 { r[k] -= pt.w[i][k] * delta }
+    }
+    let dp = vi.apply(r)
+    if !dp[0].is_finite() || !dp[1].is_finite() || !dp[2].is_finite() { return none }
+    let scale = std.f64.max((pt.v[0] + pt.v[3] + pt.v[5]).abs(), 1e-12)
+    let d0 = lambda * std.f64.max(pt.v[0], 1e-9) + 1e-11 * scale
+    let d1 = lambda * std.f64.max(pt.v[3], 1e-9) + 1e-11 * scale
+    let d2 = lambda * std.f64.max(pt.v[5], 1e-9) + 1e-11 * scale
+    let pred = dp[0] * (d0 * dp[0] - pt.g[0]) + dp[1] * (d1 * dp[1] - pt.g[1]) + dp[2] * (d2 * dp[2] - pt.g[2])
+    PointStep { dp, pred, ok: true }
+}
+
+/// A trial state: the parameters after a step and the decrease the model predicts for it.
+struct Candidate {
+    cameras: Vec<BaCamera>,
+    lenses: Vec<BaLens>,
+    points: Vec<[f64; 3]>,
+    pred: f64,
+}
+
+fn apply_compact_step(
+    p: BaProblem, lay: CompactLayout, lin: LinearizedSystem, dc: [f64], lambda: f64,
+) -> Candidate needs { sight.Par } {
+    let none = std.u64.MAX
+    let cameras = p.cameras.clone()
+    for ci in 0..cameras.len() {
+        if cameras[ci].fixed { continue }
+        let cc = lay.cam_col[ci]
+        let w: [f64; 3] = [
+            if cc[0] != none { dc[cc[0]] } else { 0.0 },
+            if cc[1] != none { dc[cc[1]] } else { 0.0 },
+            if cc[2] != none { dc[cc[2]] } else { 0.0 },
+        ]
+        cameras[ci].r = sight.geom.mul3(sight.geom.rodrigues(w), cameras[ci].r)
+        for k in 0..3 {
+            if cc[3 + k] != none { cameras[ci].t[k] += dc[cc[3 + k]] }
+        }
+    }
+    let lenses = p.lenses.clone()
+    for li in 0..lenses.len() {
+        let lc = lay.lens_col[li]
+        for k in 0..7 {
+            if lc[k] != none { lenses[li].p[k] += dc[lc[k]] }
+        }
+        if lc[7] != none { lenses[li].aspect = std.f64.clamp(lenses[li].aspect + dc[lc[7]], 0.5, 2.0) }
+        if lenses[li].p[0].is_nan() || lenses[li].p[0] <= 1.0 { lenses[li].p[0] = p.lenses[li].p[0] }
+    }
+
+    let pred: f64 = 0.0
+    for i in 0..lay.n_free {
+        let increment = dc[i]
+        let d = std.f64.max(lin.diag_c[i], 1e-12)
+        pred += increment * ((lambda * d + 1e-12) * increment - lin.g_c[i])
+    }
+
+    let chunk = lin.chunk
+    let steps = sight.scheduler.map_min<PointStep>(p.points.len(), 1024, |i| point_step(lin.chunks[i / chunk].points[i % chunk], dc, lambda))
+
+    let points = p.points.clone()
+    for i in 0..points.len() {
+        let step = steps[i]
+        if !step.ok { continue }
+        for k in 0..3 { points[i][k] += step.dp[k] }
+        pred += step.pred
+    }
+    Candidate { cameras, lenses, points, pred }
+}

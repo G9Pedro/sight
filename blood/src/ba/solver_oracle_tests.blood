@@ -1,0 +1,18 @@
+namespace sight.ba
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol * (1.0 + b.abs()) }
+
+/// Replays `oracle/ba_solver.rs`.
+test "a full bundle adjustment follows the Rust steps and costs" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let Recovery { prob } = brown_conrady_problem()
+        assert prob.obs.len() == 9278
+        assert prob.points.len() == 650
+        let p = prob.clone()
+        let s = solve_robust(mut p, BaOptions { max_iters: 1, huber_px: 1.5, rel_tol: 1e-9 }, .Cauchy(1.5))
+        assert close(s.initial_rms_px, 20.443919725595507, 1e-9)
+        assert close(s.initial_cost, 98704.55649633004, 1e-9)
+        assert close(s.final_cost, 12395.848332441845, 1e-9)
+        assert close(s.final_rms_px, 4.043149164531016, 1e-9)
+    }
+}

@@ -1,0 +1,171 @@
+/// Robust costs, gauge constraints and Levenberg-Marquardt acceptance.
+namespace sight.ba
+
+/// Cost of an observation that does not project, in squared loss scales.
+priv const BEHIND_PENALTY: f64 = 1e4
+
+/// The reprojection error of every observation; infinite behind the camera.
+pub fn obs_errors(p: BaProblem) -> Vec<f64> needs { sight.Par } {
+    sight.scheduler.map_min<f64>(p.obs.len(), 4096, |i| {
+        let o = p.obs[i]
+        let c = p.cameras[o.cam]
+        match project_px_lens(c.r, c.t, p.lenses[c.lens], p.points[o.point]) {
+            .Some(q) => (q[0] - o.px[0]).hypot(q[1] - o.px[1]),
+            .None => std.f64.INFINITY,
+        }
+    })
+}
+
+priv fn prior_cost(lenses: [BaLens]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..lenses.len() {
+        let l = lenses[i]
+        for k in 0..8 {
+            let sig = l.sigma_at(k)
+            if l.is_free(k) && sig > 0.0 {
+                let d = (l.param(k) - l.prior_at(k)) / sig
+                s += d * d
+            }
+        }
+    }
+    s
+}
+
+/// The weighted robust cost with the priors, and the unweighted rms of what projects.
+priv fn total_cost_weighted(
+    obs: [BaObs], cameras: [BaCamera], lenses: [BaLens], points: [[f64; 3]], loss: RobustLoss, weights: [f64],
+) -> (f64, f64) needs { sight.Par } {
+    let s2 = loss.scale() * loss.scale()
+    let terms = sight.scheduler.map_min<(f64, f64, f64)>(obs.len(), 4096, |oi| {
+        let o = obs[oi]
+        let ow = if oi < weights.len() { weights[oi] } else { 1.0 }
+        let cam = cameras[o.cam]
+        match project_px_lens(cam.r, cam.t, lenses[cam.lens], points[o.point]) {
+            .Some(q) => {
+                let dx = q[0] - o.px[0]
+                let dy = q[1] - o.px[1]
+                let e2 = dx * dx + dy * dy
+                if e2.is_finite() { (ow * loss.rho(e2), e2, 1.0) } else { (ow * BEHIND_PENALTY * s2, 0.0, 0.0) }
+            },
+            .None => (ow * BEHIND_PENALTY * s2, 0.0, 0.0),
+        }
+    })
+    let c: f64 = 0.0
+    let sq: f64 = 0.0
+    let n: f64 = 0.0
+    for t in terms {
+        c += t.0
+        sq += t.1
+        n += t.2
+    }
+    (c + prior_cost(lenses), if n > 0.0 { (sq / n).sqrt() } else { 0.0 })
+}
+
+/// Levenberg-Marquardt over poses, lenses and points. `weights` scales each observation; an empty
+/// slice weighs every one 1.
+pub fn solve_robust_weighted(
+    mut p: BaProblem, o: BaOptions, loss: RobustLoss, weights: [f64],
+) -> BaSummary needs { sight.Par } {
+    let (c0, rms0) = total_cost_weighted(p.obs, p.cameras, p.lenses, p.points, loss, weights)
+    let summary = BaSummary {
+        initial_rms_px: rms0,
+        final_rms_px: rms0,
+        initial_cost: c0,
+        final_cost: c0,
+        iterations: 0,
+    }
+    if p.obs.is_empty() || p.points.is_empty() { return summary }
+    let lay = compact_layout(p)
+    let csr = build_point_csr(p)
+    let lin = LinearizedSystem {}
+    let lambda: f64 = 1e-4
+    let nu: f64 = 2.0
+    let cost = c0
+    for it in 0..o.max_iters {
+        summary.iterations = it + 1
+        linearize(mut lin, p, lay, csr, loss, weights, lambda)
+        let improved = false
+        for _ in 0..10 {
+            let .Some(dc) = solve_step(p, lay, mut lin, lambda) else {
+                lambda = std.f64.min(lambda * nu, 1e10)
+                nu = std.f64.min(nu * 2.0, 64.0)
+                continue
+            }
+            let q = apply_compact_step(p, lay, lin, dc, lambda)
+            let (c1, _) = total_cost_weighted(p.obs, q.cameras, q.lenses, q.points, loss, weights)
+            if c1.is_finite() && c1 < cost {
+                let gain = cost - c1
+                let rel = gain / std.f64.max(cost, 1e-300)
+                let rho_tr = if q.pred > 1e-30 { gain / q.pred } else { 1.0 }
+                p.cameras = q.cameras.clone()
+                p.lenses = q.lenses.clone()
+                p.points = q.points.clone()
+                cost = c1
+                let t = 2.0 * rho_tr - 1.0
+                let fac = std.f64.max(1.0 / 3.0, 1.0 - t * t * t)
+                lambda = std.f64.clamp(lambda * fac, 1e-10, 1e10)
+                nu = 2.0
+                improved = true
+                if rel < o.rel_tol {
+                    let (c, rms) = total_cost_weighted(p.obs, p.cameras, p.lenses, p.points, loss, weights)
+                    summary.final_cost = c
+                    summary.final_rms_px = rms
+                    return summary
+                }
+                break
+            }
+            lambda = std.f64.min(lambda * nu, 1e10)
+            nu = std.f64.min(nu * 2.0, 64.0)
+        }
+        if !improved { break }
+    }
+    let (c, rms) = total_cost_weighted(p.obs, p.cameras, p.lenses, p.points, loss, weights)
+    summary.final_cost = c
+    summary.final_rms_px = rms
+    summary
+}
+
+pub fn solve_robust(mut p: BaProblem, o: BaOptions, loss: RobustLoss) -> BaSummary needs { sight.Par } {
+    let unweighted: Vec<f64> = []
+    solve_robust_weighted(mut p, o, loss, unweighted)
+}
+
+/// `solve_robust` with the Huber width of the options.
+pub fn solve(mut p: BaProblem, o: BaOptions) -> BaSummary needs { sight.Par } {
+    solve_robust(mut p, o, .Huber(o.huber_px))
+}
+
+/// Hold the anchor camera, and one translation axis of the farthest camera to set the scale.
+pub fn fix_gauge(mut p: BaProblem, anchor: u64) {
+    if p.cameras.is_empty() { return }
+    let anchor = std.num.min(anchor, p.cameras.len() - 1)
+    p.cameras[anchor].fixed = true
+    let fixed_count: u64 = 0
+    for c in p.cameras { if c.fixed { fixed_count += 1 } }
+    if fixed_count >= 2 { return }
+    let ca = sight.auto_types.camera_center_from_w2c(p.cameras[anchor].r, p.cameras[anchor].t)
+    let best: Option<(u64, f64)> = .None
+    for i in 0..p.cameras.len() {
+        let c = p.cameras[i]
+        if c.fixed { continue }
+        let cc = sight.auto_types.camera_center_from_w2c(c.r, c.t)
+        let dx = cc[0] - ca[0]
+        let dy = cc[1] - ca[1]
+        let dz = cc[2] - ca[2]
+        let d = (dx * dx + dy * dy + dz * dz).sqrt()
+        let farther = match best {
+            .Some(b) => d > b.1,
+            .None => true,
+        }
+        if farther { best = .Some((i, d)) }
+    }
+    if best is .Some((i, _)) {
+        let c = p.cameras[i]
+        let cc = sight.auto_types.camera_center_from_w2c(c.r, c.t)
+        let rd = sight.geom.mv3(c.r, [cc[0] - ca[0], cc[1] - ca[1], cc[2] - ca[2]])
+        let k: u64 = 0
+        for a in 1..3 { if !(rd[a].abs() < rd[k].abs()) { k = a } }
+        p.cameras[i].fixed_t = [false; 3]
+        p.cameras[i].fixed_t[k] = true
+    }
+}

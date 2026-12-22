@@ -1,0 +1,238 @@
+/// Compare shared calibration to one regularized focal length and principal point per frame.
+/// Reserved observations come from the same SfM tracks, so this is a BA model selection check, not
+/// an independent accuracy benchmark.
+namespace sight.ba
+
+priv const MIN_TRAIN: u64 = 40
+priv const MIN_TEST: u64 = 8
+priv const MIN_VIEWS: u64 = 5
+priv const FOCAL_SIGMA: f64 = 0.03
+priv const CENTER_SIGMA: f64 = 0.015
+
+/// A chosen replacement problem and the sentence that justifies it.
+pub struct LensChoice {
+    problem: BaProblem,
+    evidence: str,
+}
+
+/// The problem without its reserved observations, and those observations.
+priv struct Split {
+    train: BaProblem,
+    held: Vec<BaObs>,
+}
+
+priv fn split(p: BaProblem) -> Split fails { sight.Error } {
+    let csr = build_point_csr(p)
+    let reserved: Vec<bool> = Vec.filled(p.obs.len(), false)
+    for i in 0..p.points.len() {
+        let lo = csr.off[i]
+        let len = csr.off[i + 1] - lo
+        // Leave at least three observations of each validation point for BA.
+        if len < 4 { continue }
+        let cameras: Vec<u64> = Vec.with_capacity(len)
+        for k in 0..len { cameras.push(p.obs[csr.obs[lo + k]].cam) }
+        cameras.sort()
+        for k in 1..len {
+            if cameras[k - 1] == cameras[k] { fail sight.invalid("duplicate camera on a validation track") }
+        }
+        let count = (len + 6) / 7
+        for j in 0..count {
+            let slot = (i + j * len / count) % len
+            reserved[csr.obs[lo + slot]] = true
+        }
+    }
+    let train = p.clone()
+    let held: Vec<BaObs> = []
+    let counts: Vec<u64> = Vec.filled(p.cameras.len(), 0)
+    let support: Vec<[u64; 4]> = Vec.filled(p.cameras.len(), [0; 4])
+    train.obs.clear()
+    for i in 0..p.obs.len() {
+        let o = p.obs[i]
+        if reserved[i] {
+            held.push(o)
+            counts[o.cam] += 1
+        } else {
+            let l = p.lenses[p.cameras[o.cam].lens].p
+            let quadrant: u64 = (if o.px[0] >= l[1] { 1 } else { 0 }) + (if o.px[1] >= l[2] { 2 } else { 0 })
+            support[o.cam][quadrant] += 1
+            train.obs.push(o)
+        }
+    }
+    for i in 0..support.len() {
+        let q = support[i]
+        let total = q[0] + q[1] + q[2] + q[3]
+        if counts[i] < MIN_TEST || total < MIN_TRAIN || q[0] < 3 || q[1] < 3 || q[2] < 3 || q[3] < 3 {
+            fail sight.geometry("camera $i needs $MIN_TRAIN training picks across all quadrants and $MIN_TEST reserved observations")
+        }
+    }
+    Split { train, held }
+}
+
+/// One lens per camera, free in focal length and principal point around the shared start.
+priv fn separate(mut p: BaProblem) {
+    let source = p.lenses.clone()
+    p.lenses.clear()
+    for i in 0..p.cameras.len() {
+        let base = source[p.cameras[i].lens]
+        let lens = BaLens.fixed_with_aspect(base.p, base.aspect)
+        let f = base.p[0]
+        for k in 0..3 { lens.free[k] = true }
+        lens.sigma[0] = FOCAL_SIGMA * f
+        lens.sigma[1] = CENTER_SIGMA * f
+        lens.sigma[2] = CENTER_SIGMA * f
+        p.cameras[i].lens = i
+        p.lenses.push(lens)
+    }
+}
+
+/// Every camera keeps its support and every lens stays within three sigma of its prior.
+fn bounded(p: BaProblem) -> bool {
+    // Production outlier removal can invalidate an initially supported camera.
+    let observations: Vec<u64> = Vec.filled(p.cameras.len(), 0)
+    for o in p.obs { observations[o.cam] += 1 }
+    for n in observations { if n < MIN_TRAIN { return false } }
+    for i in 0..p.lenses.len() {
+        let lens = p.lenses[i]
+        for k in 0..3 {
+            if !((lens.p[k] - lens.prior[k]).abs() <= 3.0 * lens.sigma[k]) { return false }
+        }
+        if !(lens.p[0] > 1.0) { return false }
+    }
+    true
+}
+
+fn summary(p: BaProblem) -> str {
+    let focus: f64 = 0.0
+    let shift: f64 = 0.0
+    for i in 0..p.lenses.len() {
+        let l = p.lenses[i]
+        focus = std.f64.max(focus, (l.p[0] / l.prior[0] - 1.0).abs())
+        shift = std.f64.max(shift, (l.p[1] - l.prior[1]).hypot(l.p[2] - l.prior[2]))
+    }
+    let n = p.cameras.len()
+    "frame lenses: $n cameras, max focal deviation ${sight.fmt.fixed(100.0 * focus, 3)}%, max principal shift ${sight.fmt.fixed(shift, 3)} px from shared initialization"
+}
+
+/// The capped mean reprojection error of the reserved observations in each view. Invalid rays veto
+/// the comparison instead of disappearing from one model's denominator.
+priv fn scores(p: BaProblem, reserved: [BaObs]) -> Vec<f64> fails { sight.Error } {
+    let sums: Vec<f64> = Vec.filled(p.cameras.len(), 0.0)
+    let counts: Vec<u64> = Vec.filled(p.cameras.len(), 0)
+    for o in reserved {
+        let c = p.cameras[o.cam]
+        let .Some(q) = project_px_lens(c.r, c.t, p.lenses[c.lens], p.points[o.point]) else {
+            fail sight.invalid("reserved point behind camera")
+        }
+        let e = (q[0] - o.px[0]).hypot(q[1] - o.px[1])
+        if !e.is_finite() { fail sight.invalid("non-finite reserved projection") }
+        sums[o.cam] += std.f64.min(e, 8.0)
+        counts[o.cam] += 1
+    }
+    for i in 0..sums.len() { sums[i] = sums[i] / counts[i].to_f64() }
+    sums
+}
+
+priv fn mean_of(values: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for v in values { s += v }
+    s / values.len().to_f64()
+}
+
+/// Pixel calibrations offer a lower-dimensional hypothesis. The optical centre and distortion stay
+/// shared, and no new parameters are fitted to the validation points. Rounded 35mm equivalents
+/// cannot select this model.
+pub fn calibrated_frame_lenses(p: BaProblem, focals: [f64]) -> LensChoice needs { sight.Par } fails { sight.Error } {
+    let constant = true
+    for i in 1..focals.len() { if focals[i - 1] != focals[i] { constant = false } }
+    if focals.len() != p.cameras.len() || constant { fail sight.invalid("need a calibrated focal range") }
+    let no_hints: Vec<Option<f64>> = []
+    choose(p, false, no_hints, focals)?
+}
+
+/// Per-frame focal length and principal point, when held-out observations prefer them. `hints`
+/// only seed the fit.
+pub fn select_frame_lenses(
+    p: BaProblem, fixed: bool, hints: [Option<f64>],
+) -> LensChoice needs { sight.Par } fails { sight.Error } {
+    let estimated: Vec<f64> = []
+    choose(p, fixed, hints, estimated)?
+}
+
+priv fn supported(p: BaProblem) -> () needs { sight.Par } fails { sight.Error } {
+    if p.cameras.len() < MIN_VIEWS || p.lenses.len() != 1 {
+        fail sight.geometry("need at least $MIN_VIEWS cameras sharing one resolution")
+    }
+    if point_cloud_thickness(p.points) < 0.04 { fail sight.invalid("insufficient depth variation") }
+    // Reject pure rotation and very short baselines, including when bad triangulation has made an
+    // otherwise flat cloud look three-dimensional.
+    let centers: Vec<[f64; 3]> = Vec.with_capacity(p.cameras.len())
+    for c in p.cameras { centers.push(sight.auto_types.camera_center_from_w2c(c.r, c.t)) }
+    let angles: Vec<f64> = Vec.with_capacity(p.points.len())
+    let csr = build_point_csr(p)
+    for point in 0..p.points.len() {
+        let lo = csr.off[point]
+        let hi = csr.off[point + 1]
+        if hi - lo < 4 { continue }
+        let a = centers[p.obs[csr.obs[lo]].cam]
+        let angle: f64 = 0.0
+        for j in lo + 1..hi {
+            angle = std.f64.max(angle, sight.sfm.ray_angle(a, centers[p.obs[csr.obs[j]].cam], p.points[point]))
+        }
+        angles.push(angle)
+    }
+    std.slice.sort_by(mut angles, |a, b| sight.linalg.total_order(a, b))
+    if angles.is_empty() || angles[angles.len() / 2] < 3.0 * (std.f64.PI / 180.0) {
+        fail sight.invalid("insufficient multiview parallax")
+    }
+}
+
+/// An empty `calibration` estimates the focal lengths.
+priv fn choose(
+    p: BaProblem, fixed: bool, hints: [Option<f64>], calibration: [f64],
+) -> LensChoice needs { sight.Par } fails { sight.Error } {
+    if fixed { fail sight.invalid("fixed intrinsics") }
+    supported(p)?
+    let parts = split(p)?
+    let shared = parts.train.clone()
+    let candidate = shared.clone()
+    separate(mut candidate)
+    if !calibration.is_empty() {
+        for i in 0..std.num.min(candidate.lenses.len(), calibration.len()) {
+            candidate.lenses[i].p[0] = calibration[i]
+            candidate.lenses[i].free = [false; 7]
+        }
+        if !bounded(candidate) { fail sight.invalid("calibrated focal outside shared bounds") }
+    }
+    // Uncalibrated metadata initializes only. The shared prior, bounds and held-out improvement
+    // requirements still apply to every camera.
+    for i in 0..std.num.min(candidate.lenses.len(), hints.len()) {
+        if hints[i] is .Some(f) {
+            let lens = candidate.lenses[i]
+            if (f - lens.prior[0]).abs() <= 3.0 * lens.sigma[0] { candidate.lenses[i].p[0] = f }
+        }
+    }
+    let options = BaOptions { max_iters: 35, huber_px: 1.5, rel_tol: 1e-9 }
+    solve(mut shared, options)
+    solve(mut candidate, options)
+    if !bounded(candidate) { fail sight.invalid("insufficient support or calibration outside 3-sigma prior bounds") }
+    let before = scores(shared, parts.held)?
+    let after = scores(candidate, parts.held)?
+    let a = mean_of(before)
+    let b = mean_of(after)
+    let wins: u64 = 0
+    let regressed = false
+    for i in 0..before.len() {
+        if after[i] < before[i] { wins += 1 }
+        if after[i] > before[i] * 1.25 + 0.15 { regressed = true }
+    }
+    let kind = if calibration.is_empty() { "estimated" } else { "fixed pixel metadata" }
+    let n = parts.held.len()
+    let views = before.len()
+    let evidence = "$kind, $n reserved observations, view-balanced 8 px capped mean error ${sight.fmt.fixed(a, 4)} -> ${sight.fmt.fixed(b, 4)} px, $wins/$views views improved"
+    if a - b < 0.02 || b > 0.9 * a || wins * 2 <= before.len() || regressed {
+        fail sight.geometry("insufficient predictive improvement: $evidence")
+    }
+    // Reintroduce all observations in original order for production refinement.
+    candidate.obs = p.obs.clone()
+    LensChoice { problem: move candidate, evidence }
+}

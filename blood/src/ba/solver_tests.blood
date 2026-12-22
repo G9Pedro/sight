@@ -1,0 +1,195 @@
+namespace sight.ba
+
+priv fn lens500() -> [f64; 7] { [500.0, (640.0 - 1.0) / 2.0, (480.0 - 1.0) / 2.0, 0.0, 0.0, 0.0, 0.0] }
+
+priv fn view(eye: [f64; 3], target: [f64; 3]) -> sight.geom.Camera { sight.geom.Camera.look_at(eye, target, 1.0, 0.0, 0.0) }
+
+priv fn triple(mut rng: sight.geom.Rng, lo: f64, hi: f64) -> [f64; 3] {
+    let a = rng.range(lo, hi)
+    let b = rng.range(lo, hi)
+    let c = rng.range(lo, hi)
+    [a, b, c]
+}
+
+priv fn moved(p: [f64; 3], d: [f64; 3]) -> [f64; 3] { [p[0] + d[0], p[1] + d[1], p[2] + d[2]] }
+
+test "bundle adjustment reduces error" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let cams: Vec<sight.geom.Camera> = []
+        for i in 0..6 {
+            let a = 0.9 * i.to_f64() / 6.0 * std.f64.PI
+            cams.push(view([4.0 * a.cos(), 4.0 * a.sin(), 0.8 + 0.3 * (i % 3).to_f64()], [0.0; 3]))
+        }
+        let gen = sight.geom.Rng.new(11)
+        let points: Vec<[f64; 3]> = []
+        for _ in 0..200 { points.push(triple(mut gen, -1.0, 1.0)) }
+        let rng = sight.geom.Rng.new(12)
+        let l = lens500()
+        let prob = BaProblem {}
+        prob.lenses.push(BaLens.fixed(l))
+        for i in 0..cams.len() {
+            let r = cams[i].r
+            let t = cams[i].t
+            if i > 0 {
+                r = sight.geom.mul3(sight.geom.rodrigues(triple(mut rng, -0.01, 0.01)), r)
+                t = moved(t, triple(mut rng, -0.05, 0.05))
+            }
+            prob.cameras.push(BaCamera { r, t, lens: 0 })
+        }
+        for pi in 0..points.len() {
+            let x = points[pi]
+            prob.points.push(moved(x, triple(mut rng, -0.05, 0.05)))
+            for ci in 0..cams.len() {
+                let .Some(q) = project_px(cams[ci].r, cams[ci].t, l, x) else { assert false; return }
+                let u = q[0] + 0.3 * rng.gauss()
+                let v = q[1] + 0.3 * rng.gauss()
+                prob.obs.push(BaObs { cam: ci, point: pi, px: [u, v] })
+            }
+        }
+        fix_gauge(mut prob, 0)
+        let s = solve(mut prob, BaOptions { max_iters: 50, huber_px: 2.0, rel_tol: 1e-10 })
+        assert s.initial_rms_px > 5.0
+        assert s.final_rms_px < 0.4
+        let .Some(cov) = covariances(prob, 2.0) else { assert false; return }
+        for c in cov.centers { for v in c { assert v.is_finite() } }
+    }
+}
+
+priv fn rodrigues_z(angle: f64) -> [f64; 9] { sight.geom.rodrigues([0.0, 0.0, angle]) }
+
+priv struct Recovery {
+    prob: BaProblem,
+}
+
+priv fn brown_conrady_problem() -> Recovery {
+    let rng = sight.geom.Rng.new(801)
+    let w = 640.0
+    let h = 480.0
+    let true_fx = 535.4
+    let true_fy = 539.8
+    let true_aspect = true_fy / true_fx
+    let true_p: [f64; 7] = [true_fx, 316.2, 244.7, 0.18, -0.35, -0.004, 0.003]
+    let cams: Vec<([f64; 9], [f64; 3])> = []
+    for i in 0..16 {
+        let a = i.to_f64() * 0.22 - 1.5
+        let elev = 0.6 + 0.55 * (i.to_f64() * 0.9).sin()
+        let rad = 3.8 + 0.4 * (i.to_f64() * 0.6).cos()
+        let base = view([rad * a.cos(), rad * a.sin(), elev], [0.05 * (i % 3).to_f64(), -0.05, 0.0])
+        let r = sight.geom.mul3(rodrigues_z(0.25 * (i.to_f64() * 1.1).sin()), base.r)
+        let c = sight.auto_types.camera_center_from_w2c(base.r, base.t)
+        let v = sight.geom.mv3(r, c)
+        cams.push((r, [-v[0], -v[1], -v[2]]))
+    }
+    let points: Vec<[f64; 3]> = []
+    for _ in 0..650 {
+        let x = rng.range(-1.8, 1.8)
+        let y = rng.range(-1.8, 1.8)
+        let z = rng.range(-1.4, 1.4)
+        points.push([x, y, z])
+    }
+    let prob = BaProblem {}
+    prob.lenses.push(self_calibration_lens_with_diversity([600.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0], w, h, cams.len(), 1.5))
+    for ci in 0..cams.len() {
+        let (r, t) = cams[ci]
+        if ci > 0 {
+            r = sight.geom.mul3(sight.geom.rodrigues(triple(mut rng, -0.015, 0.015)), r)
+            t = moved(t, triple(mut rng, -0.04, 0.04))
+        }
+        prob.cameras.push(BaCamera { r, t, lens: 0 })
+    }
+    for x in points {
+        let obs: Vec<BaObs> = []
+        for ci in 0..cams.len() {
+            let (r, t) = cams[ci]
+            if project_px_aspect(r, t, true_p, true_aspect, x) is .Some(q) {
+                if q[0] >= 5.0 && q[1] >= 5.0 && q[0] < w - 5.0 && q[1] < h - 5.0 {
+                    let outlier = rng.next_f64() < 0.04
+                    let noise = if outlier { 14.0 } else { 0.12 }
+                    let u = q[0] + noise * rng.gauss()
+                    let v = q[1] + noise * rng.gauss()
+                    obs.push(BaObs { cam: ci, point: prob.points.len(), px: [u, v] })
+                }
+            }
+        }
+        if obs.len() >= 3 {
+            for o in obs { prob.obs.push(o) }
+            prob.points.push(moved(x, triple(mut rng, -0.04, 0.04)))
+        }
+    }
+    fix_gauge(mut prob, 0)
+    Recovery { prob }
+}
+
+test "sparse schur BA recovers full 8 parameter brown conrady lens and poses" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let Recovery { prob } = brown_conrady_problem()
+        solve_robust(mut prob, BaOptions { max_iters: 50, huber_px: 1.5, rel_tol: 1e-9 }, .Cauchy(1.5))
+        let errs = obs_errors(prob)
+        let kept: Vec<BaObs> = []
+        for i in 0..errs.len() { if errs[i] < 2.0 { kept.push(prob.obs[i]) } }
+        prob.obs = move kept
+        let fin = solve_robust(mut prob, BaOptions { max_iters: 50, huber_px: 0.8, rel_tol: 1e-10 }, .Huber(0.8))
+        let l = prob.lenses[0]
+        assert fin.final_rms_px < 0.22
+        assert (l.p[0] - 535.4).abs() < 1.2
+        assert (l.fy() - 539.8).abs() < 1.2
+        assert (l.aspect - 539.8 / 535.4).abs() < 0.002
+        assert (l.p[1] - 316.2).abs() < 1.5
+        assert (l.p[2] - 244.7).abs() < 1.5
+        assert (l.p[3] - 0.18).abs() < 0.025
+        assert (l.p[4] + 0.35).abs() < 0.07
+        assert (l.p[5] + 0.004).abs() < 0.002
+        assert (l.p[6] - 0.003).abs() < 0.002
+    }
+}
+
+priv fn threaded_problem() -> BaProblem {
+    let rng = sight.geom.Rng.new(877)
+    let lens: [f64; 7] = [520.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0]
+    let prob = BaProblem {}
+    prob.lenses.push(self_calibration_lens_with_diversity(lens, 640.0, 480.0, 10, 1.5))
+    for i in 0..10 {
+        let a = i.to_f64() * 0.2 - 0.9
+        let c = view([4.0 * a.sin(), -4.0 * a.cos(), 0.4 * a], [0.0; 3])
+        prob.cameras.push(BaCamera { r: c.r, t: c.t, lens: 0 })
+    }
+    for _ in 0..600 {
+        let x = triple(mut rng, -1.0, 1.0)
+        for cam in 0..prob.cameras.len() {
+            let pose = prob.cameras[cam]
+            let .Some(q) = project_px(pose.r, pose.t, lens, x) else { continue }
+            let u = q[0] + 0.4 * rng.gauss()
+            let v = q[1] + 0.4 * rng.gauss()
+            prob.obs.push(BaObs { cam, point: prob.points.len(), px: [u, v] })
+        }
+        let d = triple(mut rng, -0.03, 0.03)
+        prob.points.push(moved(x, d))
+    }
+    fix_gauge(mut prob, 0)
+    prob
+}
+
+priv fn solved_bits(prob: BaProblem) -> Vec<u64> needs { sight.Par } {
+    let p = prob.clone()
+    let summary = solve_robust(mut p, BaOptions { max_iters: 12, huber_px: 0.8, rel_tol: 1e-12 }, .Huber(0.8))
+    let bits: Vec<u64> = [summary.final_cost.to_bits(), summary.final_rms_px.to_bits()]
+    for x in p.points { for v in x { bits.push(v.to_bits()) } }
+    for c in p.cameras {
+        for v in c.r { bits.push(v.to_bits()) }
+        for v in c.t { bits.push(v.to_bits()) }
+    }
+    bits
+}
+
+test "bundle adjustment is bit identical across thread counts" {
+    let prob = threaded_problem()
+    provide { std.tasks.PoolTasks } {
+        let single = provide { sight.scheduler.Lanes.Of(1) } { solved_bits(prob) }
+        let counts: [u64; 5] = [2, 7, 8, 8, 8]
+        for threads in counts {
+            let many = provide { sight.scheduler.Lanes.Of(threads) } { solved_bits(prob) }
+            assert many.len() == single.len()
+            for i in 0..many.len() { assert many[i] == single[i] }
+        }
+    }
+}
