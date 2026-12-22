@@ -1,0 +1,8 @@
+/// Frame extraction, keypoint observations and pair matching entry points.
+namespace sight.features
+
+/// Where a frame's keypoints are and the colour under each.
+pub struct FrameSamples {
+    xy: Vec<[f32; 2]>,
+    rgb: Vec<[u8; 3]>,
+}

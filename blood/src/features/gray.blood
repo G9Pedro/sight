@@ -1,0 +1,242 @@
+/// Grayscale interpolation, contrast equalization and scale changes.
+namespace sight.features
+
+/// Luminance in `0..1`, row major.
+pub struct Gray { w: u64, h: u64, v: Vec<f32> }
+
+pub fn Gray.new(w: u64, h: u64) -> Gray { Gray { w, h, v: Vec.filled(w * h, 0.0f32) } }
+
+@inline
+pub fn Gray.at(g: Gray, x: i64, y: i64) -> f32 {
+    let cx = std.num.clamp(x, 0, g.w.to_i64() - 1).to_u64()
+    let cy = std.num.clamp(y, 0, g.h.to_i64() - 1).to_u64()
+    g.v[cy * g.w + cx]
+}
+
+@inline
+pub fn Gray.sample_bilinear(g: Gray, x: f32, y: f32) -> f32 {
+    let cx = std.f32.clamp(x, 0.0, (g.w - 1).to_f32())
+    let cy = std.f32.clamp(y, 0.0, (g.h - 1).to_f32())
+    let x0 = cx.floor().to_u64()
+    let y0 = cy.floor().to_u64()
+    let x1 = std.num.min(x0 + 1, g.w - 1)
+    let y1 = std.num.min(y0 + 1, g.h - 1)
+    let fx = cx - x0.to_f32()
+    let fy = cy - y0.to_f32()
+    let a = g.v[y0 * g.w + x0] * (1.0 - fx) + g.v[y0 * g.w + x1] * fx
+    let b = g.v[y1 * g.w + x0] * (1.0 - fx) + g.v[y1 * g.w + x1] * fx
+    a * (1.0 - fy) + b * fy
+}
+
+/// The Catmull-Rom weights of the four samples around a fraction `f`.
+@inline
+priv fn cubic_weights(f: f64) -> [f64; 4] {
+    let f2 = f * f
+    let f3 = f2 * f
+    [
+        -0.5 * f + f2 - 0.5 * f3,
+        1.0 - 2.5 * f2 + 1.5 * f3,
+        0.5 * f + 2.0 * f2 - 1.5 * f3,
+        -0.5 * f2 + 0.5 * f3,
+    ]
+}
+/// Their derivatives.
+@inline
+priv fn cubic_slopes(f: f64) -> [f64; 4] {
+    let f2 = f * f
+    [-0.5 + 2.0 * f - 1.5 * f2, -5.0 * f + 4.5 * f2, 0.5 + 4.0 * f - 4.5 * f2, -f + 1.5 * f2]
+}
+
+/// The four columns and rows a bicubic sample reads, clamped to the image.
+@derive(Copy)
+struct Taps { x: [u64; 4], row: [u64; 4] }
+@inline
+priv fn Gray.taps(g: Gray, xi: i64, yi: i64) -> Taps {
+    let w = g.w.to_i64()
+    let h = g.h.to_i64()
+    if xi >= 1 && yi >= 1 && xi + 2 < w && yi + 2 < h {
+        let x0 = (xi - 1).to_u64()
+        let r0 = (yi - 1).to_u64() * g.w
+        return Taps { x: [x0, x0 + 1, x0 + 2, x0 + 3], row: [r0, r0 + g.w, r0 + 2 * g.w, r0 + 3 * g.w] }
+    }
+    let t = Taps { x: [0; 4], row: [0; 4] }
+    for i in 0..4 {
+        let d = i.to_i64() - 1
+        t.x[i] = std.num.clamp(std.num.clamp(xi, -4, w + 4) + d, 0, w - 1).to_u64()
+        t.row[i] = std.num.clamp(std.num.clamp(yi, -4, h + 4) + d, 0, h - 1).to_u64() * g.w
+    }
+    t
+}
+
+@inline
+pub fn Gray.sample_bicubic(g: Gray, x: f64, y: f64) -> f64 {
+    let xi = x.floor().to_i64()
+    let yi = y.floor().to_i64()
+    let wx = cubic_weights(x - xi.to_f64())
+    let wy = cubic_weights(y - yi.to_f64())
+    let t = g.taps(xi, yi)
+    let acc: f64 = 0.0
+    for j in 0..4 {
+        let r = t.row[j]
+        let row = wx[0] * g.v[r + t.x[0]].to_f64()
+            + wx[1] * g.v[r + t.x[1]].to_f64()
+            + wx[2] * g.v[r + t.x[2]].to_f64()
+            + wx[3] * g.v[r + t.x[3]].to_f64()
+        acc += wy[j] * row
+    }
+    acc
+}
+
+/// Value, x derivative and y derivative of the bicubic surface.
+@inline
+pub fn Gray.sample_bicubic_with_grad(g: Gray, x: f64, y: f64) -> (f64, f64, f64) {
+    let xi = x.floor().to_i64()
+    let yi = y.floor().to_i64()
+    let fx = x - xi.to_f64()
+    let fy = y - yi.to_f64()
+    let wx = cubic_weights(fx)
+    let dwx = cubic_slopes(fx)
+    let wy = cubic_weights(fy)
+    let dwy = cubic_slopes(fy)
+    let t = g.taps(xi, yi)
+    let val: f64 = 0.0
+    let gx: f64 = 0.0
+    let gy: f64 = 0.0
+    for j in 0..4 {
+        let r = t.row[j]
+        let p0 = g.v[r + t.x[0]].to_f64()
+        let p1 = g.v[r + t.x[1]].to_f64()
+        let p2 = g.v[r + t.x[2]].to_f64()
+        let p3 = g.v[r + t.x[3]].to_f64()
+        let rv = wx[0] * p0 + wx[1] * p1 + wx[2] * p2 + wx[3] * p3
+        let rgx = dwx[0] * p0 + dwx[1] * p1 + dwx[2] * p2 + dwx[3] * p3
+        val += wy[j] * rv
+        gx += wy[j] * rgx
+        gy += dwy[j] * rv
+    }
+    (val, gx, gy)
+}
+
+/// Normalized Gaussian taps for `-r..=r`. `exp` is taken in `f64` and rounded once, which gives
+/// the bits of the correctly rounded `expf` the reference links.
+priv fn gaussian_kernel(sigma: f32, r: u64) -> Vec<f32> {
+    let k: Vec<f32> = Vec.with_capacity(2 * r + 1)
+    for n in 0..2 * r + 1 {
+        let i = n.to_i64() - r.to_i64()
+        let arg = (-(i * i)).to_f32() / (2.0 * sigma * sigma)
+        k.push(std.f64.exp(arg.to_f64()).to_f32())
+    }
+    let s: f32 = -0.0
+    for v in k { s += v }
+    for i in 0..k.len() { k[i] = k[i] / s }
+    k
+}
+
+/// `dst[at + x] += kv * src[from + x]` for `x < n`.
+@inline
+priv fn add_scaled(mut dst: [f32], at: u64, src: [f32], from: u64, n: u64, kv: f32) {
+    let x: u64 = 0
+    let kvs = std.simd.f32x8.splat(kv)
+    while x + 8 <= n {
+        let v = std.simd.f32x8.load_slice(dst, at + x) + kvs * std.simd.f32x8.load_slice(src, from + x)
+        std.simd.f32x8.store_slice(v, mut dst, at + x)
+        x += 8
+    }
+    while x < n {
+        dst[at + x] += kv * src[from + x]
+        x += 1
+    }
+}
+
+/// Separable Gaussian blur with clamped borders.
+pub fn blur(g: Gray, sigma: f32) -> Gray {
+    if sigma < 0.05 { return g.clone() }
+    let r = std.f32.max((3.0 * sigma).ceil(), 1.0).to_u64()
+    let k = gaussian_kernel(sigma, r)
+    let w = g.w
+    let h = g.h
+    let start = std.num.min(r, w)
+    let end = std.num.max(w.saturating_sub(r), start)
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..start { tmp[row + x] = edge_tap(g.v, row, w, x, k) }
+        for x in end..w { tmp[row + x] = edge_tap(g.v, row, w, x, k) }
+        if start < end {
+            for i in 0..k.len() { add_scaled(mut tmp, row + start, g.v, row + i, end - start, k[i]) }
+        }
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        for i in 0..k.len() {
+            let yy = std.num.min((y + i).saturating_sub(r), h - 1)
+            add_scaled(mut out, y * w, tmp, yy * w, w, k[i])
+        }
+    }
+    Gray { w, h, v: out }
+}
+priv fn edge_tap(v: [f32], row: u64, w: u64, x: u64, k: [f32]) -> f32 {
+    let r = k.len() / 2
+    let acc: f32 = 0.0
+    for i in 0..k.len() { acc += k[i] * v[row + std.num.min((x + i).saturating_sub(r), w - 1)] }
+    acc
+}
+
+/// Every second pixel of every second row.
+pub fn downsample(g: Gray) -> Gray {
+    let w = std.num.max(g.w / 2, 1)
+    let h = std.num.max(g.h / 2, 1)
+    let v: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let sy = std.num.min(2 * y, g.h - 1) * g.w
+        for x in 0..w { v.push(g.v[sy + std.num.min(2 * x, g.w - 1)]) }
+    }
+    Gray { w, h, v }
+}
+
+@inline
+priv fn midpoint(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    std.f32.clamp((-a + 9.0 * b + 9.0 * c - d) * 0.0625, 0.0, 1.0)
+}
+
+pub fn upsample_bicubic(g: Gray) -> Gray {
+    let sw = g.w
+    let sh = g.h
+    let w = sw * 2
+    let h = sh * 2
+    let tmp: Vec<f32> = Vec.filled(w * sh, 0.0f32)
+    for y in 0..sh {
+        let src = y * sw
+        let dst = y * w
+        for x in 0..sw {
+            tmp[dst + 2 * x] = g.v[src + x]
+            let xm1 = x.saturating_sub(1)
+            let xp1 = std.num.min(x + 1, sw - 1)
+            let xp2 = std.num.min(x + 2, sw - 1)
+            tmp[dst + 2 * x + 1] = midpoint(g.v[src + xm1], g.v[src + x], g.v[src + xp1], g.v[src + xp2])
+        }
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..sh {
+        let rm1 = y.saturating_sub(1) * w
+        let r0 = y * w
+        let r1 = std.num.min(y + 1, sh - 1) * w
+        let r2 = std.num.min(y + 2, sh - 1) * w
+        for x in 0..w {
+            out[2 * y * w + x] = tmp[r0 + x]
+            out[(2 * y + 1) * w + x] = midpoint(tmp[rm1 + x], tmp[r0 + x], tmp[r1 + x], tmp[r2 + x])
+        }
+    }
+    Gray { w, h, v: out }
+}
+
+/// Luminance of decoded video pixels, keeping the sub-byte precision.
+pub fn video_gray(img: sight.image.Img) -> Gray {
+    let n = img.w * img.h
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = 3 * i
+        v.push((0.299 * img.px[at].to_f32() + 0.587 * img.px[at + 1].to_f32() + 0.114 * img.px[at + 2].to_f32()) / 255.0)
+    }
+    Gray { w: img.w, h: img.h, v }
+}

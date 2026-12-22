@@ -1,0 +1,49 @@
+/// Runtime-only copies of pixels and feature observations. An ingested packet is one immutable
+/// input snapshot: the cache never changes what an answer is, only whether pixels are decoded
+/// again. Filling it takes `mut`, so parallel readers share it freely.
+namespace sight.features
+
+priv struct Entry {
+    path: str = "",
+    rgb: Option<sight.image.Img> = .None,
+    gray: Option<Gray> = .None,
+    focal_px: Option<sight.image.FocalHint> = .None,
+    samples: Option<FrameSamples> = .None,
+}
+
+priv struct Source {
+    rgb: sight.image.Img,
+    luma: Option<Gray>,
+}
+
+/// Frame indices distinguish masks even when two entries point to one file. `sources` holds
+/// decoded video frames by path: video input is immutable, unlike the derived data.
+pub struct FeatureCache {
+    priv entries: Map<u64, Entry>,
+    priv sources: Map<str, Source>,
+}
+
+pub fn FeatureCache.new() -> FeatureCache { FeatureCache { entries: Map.new(), sources: Map.new() } }
+
+/// What a copy of a packet starts with: the video frames, and nothing derived, so that reusing a
+/// path cannot carry stale file contents.
+pub fn FeatureCache.cold(c: FeatureCache) -> FeatureCache {
+    FeatureCache { entries: Map.new(), sources: c.sources.clone() }
+}
+
+/// Keeps a small still-image packet hot from ingestion through stereo.
+pub fn FeatureCache.remember_still(
+    mut c: FeatureCache,
+    index: u64,
+    path: str,
+    move rgb: sight.image.Img,
+    move v: Vec<f32>,
+    focal_px: Option<sight.image.FocalHint>,
+) {
+    let gray = Gray { w: rgb.w, h: rgb.h, v: move v }
+    c.entries.insert(index, Entry { path: path.clone(), rgb: .Some(move rgb), gray: .Some(move gray), focal_px })
+}
+
+pub fn FeatureCache.insert_source(mut c: FeatureCache, path: str, move img: sight.image.Img, move luma: Option<Gray>) {
+    c.sources.insert(path.clone(), Source { rgb: move img, luma: move luma })
+}
