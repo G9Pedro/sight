@@ -1,0 +1,983 @@
+/// One immutable input snapshot: the frames of a directory or of local videos, with the masks,
+/// lens, footprints, requests and scale hints that came with them.
+namespace sight.ingest
+
+pub const DEFAULT_VIDEO_FRAMES: u64 = 72
+pub const DEFAULT_VIDEO_HEIGHT: u32 = 1080
+const THUMB_W: u64 = 64
+
+/// What `inputs.json` says about one file.
+struct FrameMeta {
+    id: Option<str>,
+    timestamp_s: Option<f64>,
+    take: Option<str>,
+}
+
+priv fn no_meta() -> FrameMeta { FrameMeta { id: .None, timestamp_s: .None, take: .None } }
+
+priv struct MetaTable {
+    keys: Vec<str>,
+    entries: Map<str, FrameMeta>,
+}
+
+priv fn MetaTable.put(mut t: MetaTable, key: str, move m: FrameMeta) {
+    if !t.entries.contains(key) { t.keys.push(key.clone()) }
+    t.entries.insert(key.clone(), move m)
+}
+
+/// The lower-case extension of the file name, as Rust's `Path::extension` reads it.
+priv fn extension_of(p: str) -> str {
+    if std.path.extension_view_in(std.path.host_flavor(), p) is .Some(e) {
+        return std.text.ascii_lower_str(e.to_owned())
+    }
+    ""
+}
+
+pub fn is_image(p: str) -> bool {
+    let e = extension_of(p)
+    e == "png" || e == "jpg" || e == "jpeg"
+}
+
+pub fn is_video(p: str) -> bool {
+    let e = extension_of(p)
+    e == "mp4" || e == "mov" || e == "m4v"
+}
+
+/// The kind of what `p` names, following symbolic links.
+pub fn file_kind(p: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(p)).ok() else { return .None }
+    if !(st.kind is .Symlink) { return .Some(st.kind) }
+    let .Some(real) = (try std.sys.Fs.resolve(p)).ok() else { return .None }
+    let .Some(target) = (try std.sys.Fs.stat(real)).ok() else { return .None }
+    .Some(target.kind)
+}
+
+pub fn is_file(p: str) -> bool needs { std.sys.Fs } {
+    if file_kind(p) is .Some(k) && k is .File { return true }
+    false
+}
+
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } {
+    if file_kind(p) is .Some(k) && k is .Dir { return true }
+    false
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> sight.Error {
+    .Io { path: .Some(path.clone()), text: sight.codec.os_text(e) }
+}
+
+/// The whole of a text file.
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail io_error(path, e) }
+    let text = try { std.text.from_utf8_slice(bytes)? } catch {
+        _ => fail sight.Error.Io { path: .Some(path.clone()), text: "stream did not contain valid UTF-8" },
+    }
+    text
+}
+
+priv fn strip_boms(s: str) -> str {
+    let out: str = s.clone()
+    while out.starts_with("\u{feff}") { out = out[3..].clone() }
+    out
+}
+
+/// The JSON document at `path`, or nothing when there is no such file.
+pub fn read_json_file(path: str) -> Option<sight.json.Value> needs { std.sys.Fs } fails { sight.Error } {
+    if !is_file(path) { return .None }
+    let text = strip_boms(read_text_file(path)?)
+    let value = try { sight.json.parse(text)? } catch { e => fail sight.invalid("$path: ${e.message()}") }
+    .Some(move value)
+}
+
+priv fn norm_key(p: str) -> str {
+    let s = std.text.replace(p, "\\", "/")
+    while s.starts_with("./") { s = s[2..].clone() }
+    s
+}
+
+priv fn file_name_key(p: str) -> str {
+    let s = norm_key(p)
+    let from: u64 = 0
+    for (at, c) in s.char_indices() { if c == '/' { from = at + 1 } }
+    s[from..].clone()
+}
+
+pub fn stem_of(p: str) -> str {
+    let name = file_name_key(p)
+    let dot: u64 = 0
+    for (at, c) in name.char_indices() { if c == '.' { dot = at } }
+    if dot > 0 { name[0..dot].clone() } else { name }
+}
+
+/// `s` without leading or trailing Unicode whitespace.
+pub fn trim_unicode(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    for (at, c) in s.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        start = std.num.min(start, at)
+        let width: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        end = at + width
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+
+priv fn str_field(v: sight.json.Value, k: str) -> Option<str> {
+    let .Some(x) = v.get(k) else { return .None }
+    if x.as_str() is .Some(s) {
+        let t = trim_unicode(s.to_owned())
+        return if t.len() == 0 { .None } else { .Some(t) }
+    }
+    if x.is_number() { return (try x.compact()).ok() }
+    .None
+}
+
+priv fn num_field(v: sight.json.Value, k: str) -> Option<f64> {
+    let .Some(x) = v.get(k) else { return .None }
+    let found: Option<f64> = if x.as_str() is .Some(s) {
+        (try std.num.parse_f64(trim_unicode(s.to_owned()))).ok()
+    } else if x.is_number() {
+        x.as_f64()
+    } else {
+        .None
+    }
+    if found is .Some(f) && f.is_finite() { return .Some(f) }
+    .None
+}
+
+priv fn with_take_prefix(stem: str, take: Option<str>) -> str {
+    if take is .Some(t) && t.len() > 0 && !stem.starts_with(t) { return "$t-$stem" }
+    stem.clone()
+}
+
+/// A listed frame: a file name, or an object naming it under `file` or `path`.
+priv fn listed_file(f: sight.json.Value) -> Option<str> {
+    if f.as_str() is .Some(s) { return .Some(s.to_owned()) }
+    if !f.is_object() { return .None }
+    let file = str_field(f, "file")
+    if file.is_some() { return file }
+    str_field(f, "path")
+}
+
+priv fn frame_metadata(meta: Option<sight.json.Value>) -> MetaTable {
+    let out = MetaTable { keys: [], entries: Map.new() }
+    let .Some(doc) = meta else { return out }
+    if doc.get("clips") is .Some(list) && list.as_array() is .Some(clips) {
+        for i in 0..clips.len() {
+            let clip: view sight.json.Value = clips[i]
+            let take = str_field(clip, "take")
+            let start = num_field(clip, "startS")
+            let fps: Option<f64> = .None
+            if num_field(clip, "sampleFramesPerSecond") is .Some(f) && f > 0.0 { fps = .Some(f) }
+            let .Some(fv) = clip.get("frames") else { continue }
+            let .Some(frames) = fv.as_array() else { continue }
+            for k in 0..frames.len() {
+                let f: view sight.json.Value = frames[k]
+                let .Some(file) = listed_file(f) else { continue }
+                let id: Option<str> = .None
+                let ts: Option<f64> = .None
+                if f.is_object() {
+                    id = str_field(f, "id")
+                    ts = num_field(f, "timestampS")
+                }
+                if ts is .None && start is .Some(s) && fps is .Some(r) { ts = .Some(s + k.to_f64() / r) }
+                let name = id ?? with_take_prefix(stem_of(file), take.clone())
+                out.put(norm_key(file), FrameMeta { id: .Some(name), timestamp_s: ts, take: take.clone() })
+            }
+        }
+    }
+    if doc.get("frames") is .Some(list) && list.as_array() is .Some(frames) {
+        for i in 0..frames.len() {
+            let f: view sight.json.Value = frames[i]
+            let .Some(file) = listed_file(f) else { continue }
+            let id: Option<str> = .None
+            let ts: Option<f64> = .None
+            let take: Option<str> = .None
+            if f.is_object() {
+                id = str_field(f, "id")
+                ts = num_field(f, "timestampS")
+                if ts is .None { ts = num_field(f, "timestamp") }
+                take = str_field(f, "take")
+            }
+            let key = norm_key(file)
+            if out.entries.get_view(key) is .Some(prev) {
+                if take is .None { take = prev.take.clone() }
+                if id is .None { id = prev.id.clone() }
+                if ts is .None { ts = prev.timestamp_s }
+            }
+            let name = id ?? with_take_prefix(stem_of(file), take.clone())
+            out.put(key, FrameMeta { id: .Some(name), timestamp_s: ts, take: take.clone() })
+        }
+    }
+    out
+}
+
+/// A key under which byte order is the order of Rust's paths: component by component.
+priv fn path_key(p: str) -> str {
+    let out: str = if p.starts_with("/") { "/" } else { "" }
+    let first = true
+    for part in std.text.split(p, "/") {
+        if part.len() == 0 || part == "." { continue }
+        if !first { std.text.push_byte(mut out, 0) }
+        std.text.push(mut out, part)
+        first = false
+    }
+    out
+}
+
+/// The paths of a directory's entries, in name order; nothing when it cannot be read.
+pub fn list_paths(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+        for e in entries { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for name in names { out.push(std.path.join(dir, name)) }
+    out
+}
+
+priv fn walk_images(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for p in list_paths(dir) {
+        if is_dir(p) {
+            walk_images(p, mut out)
+        } else if is_image(p) {
+            out.push(p.clone())
+        }
+    }
+}
+
+priv fn relative_name(root: str, p: str) -> str {
+    let base = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if p.starts_with(base) { return norm_key(p[base.len()..].clone()) }
+    norm_key(p)
+}
+
+/// The id a file gets from where it lies under the root.
+priv fn id_from_path(rel: str, take: Option<str>) -> str {
+    let inner: str = if rel.starts_with("frames/") { rel[7..].clone() } else { rel.clone() }
+    let parts: Vec<str> = []
+    for part in std.text.split(inner, "/") { parts.push(part.clone()) }
+    if parts.len() > 0 {
+        let last = parts.len() - 1
+        parts[last] = stem_of(parts[last])
+    } else {
+        parts.push("")
+    }
+    let joined: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { std.text.push(mut joined, "-") }
+        std.text.push(mut joined, parts[i])
+    }
+    with_take_prefix(joined, take)
+}
+
+priv struct Found {
+    path: str,
+    meta: FrameMeta,
+}
+
+priv fn copy_meta(m: FrameMeta) -> FrameMeta {
+    FrameMeta { id: m.id.clone(), timestamp_s: m.timestamp_s, take: m.take.clone() }
+}
+
+/// The frame files of an input directory: `frames/`, what `inputs.json` lists, else the top level.
+priv fn discover_frames(root: str, meta: MetaTable) -> Vec<Found> needs { std.sys.Fs } {
+    let frames_dir = std.path.join(root, "frames")
+    let files: Vec<str> = []
+    if is_dir(frames_dir) { walk_images(frames_dir, mut files) }
+    let seen: Map<str, bool> = Map.new()
+    for f in files { seen.insert(path_key(f), true) }
+    let listed: Vec<str> = meta.keys.clone()
+    listed.sort()
+    for key in listed {
+        let p = std.path.join(root, key)
+        if is_file(p) && is_image(p) && !seen.contains(path_key(p)) {
+            seen.insert(path_key(p), true)
+            files.push(move p)
+        }
+    }
+    if files.len() == 0 {
+        for p in list_paths(root) {
+            if is_file(p) && is_image(p) { files.push(p.clone()) }
+        }
+    }
+    let by_name: Map<str, str> = Map.new()
+    for key in listed { by_name.insert(file_name_key(key), key.clone()) }
+    let out: Vec<Found> = Vec.with_capacity(files.len())
+    for p in files {
+        let rel = relative_name(root, p)
+        let m = no_meta()
+        if meta.entries.get_view(rel) is .Some(found) {
+            m = copy_meta(found)
+        } else if by_name.get_view(file_name_key(rel)) is .Some(key) && meta.entries.get_view(key) is .Some(found) {
+            m = copy_meta(found)
+        }
+        if m.id is .None { m.id = .Some(id_from_path(rel, m.take.clone())) }
+        out.push(Found { path: p.clone(), meta: move m })
+    }
+    out.sort_by_key(|f| path_key(f.path))
+    out
+}
+
+/// Rec. 601 luminance on the 0 to 255 scale.
+priv fn gray_of(img: sight.image.Img) -> Vec<f32> {
+    let n = img.px.len() / 3
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r: f32 = img.px[3 * i].to_f32()
+        let g: f32 = img.px[3 * i + 1].to_f32()
+        let b: f32 = img.px[3 * i + 2].to_f32()
+        out.push(0.299 * r + 0.587 * g + 0.114 * b)
+    }
+    out
+}
+
+priv fn widen(bytes: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(bytes.len())
+    for v in bytes { out.push(v.to_f32()) }
+    out
+}
+
+/// The variance of the 4-neighbour Laplacian over the interior: small for a blurred picture.
+pub fn laplacian_variance(gray: [f32], w: u64, h: u64) -> f64 needs { sight.Par } {
+    if w < 3 || h < 3 { return 0.0 }
+    let rows = sight.scheduler.map<(f64, f64)>(h - 2, |k| {
+        let y = k + 1
+        let s: f64 = 0.0
+        let s2: f64 = 0.0
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let c: f32 = gray[i]
+            let l = (gray[i - 1] + gray[i + 1] + gray[i - w] + gray[i + w] - 4.0 * c).to_f64()
+            s += l
+            s2 += l * l
+        }
+        (s, s2)
+    })
+    let sum: f64 = 0.0
+    let sum2: f64 = 0.0
+    let n: f64 = 0.0
+    for row in rows {
+        sum += row.0
+        sum2 += row.1
+        n += (w - 2).to_f64()
+    }
+    if n <= 0.0 { return 0.0 }
+    let mean = sum / n
+    std.f64.max(sum2 / n - mean * mean, 0.0)
+}
+
+/// A box-filtered copy `tw` wide, shifted to zero mean and scaled to unit deviation.
+pub fn thumbnail(gray: [f32], w: u64, h: u64, tw: u64) -> Thumb {
+    let tw = std.num.max(std.num.min(tw, w), 1)
+    let th = std.num.max((h.to_f64() * tw.to_f64() / w.to_f64()).round().to_u64(), 1)
+    let v: Vec<f32> = Vec.filled(tw * th, 0.0f32)
+    for ty in 0..th {
+        let y0 = ty * h / th
+        let y1 = std.num.min(std.num.max((ty + 1) * h / th, y0 + 1), h)
+        for tx in 0..tw {
+            let x0 = tx * w / tw
+            let x1 = std.num.min(std.num.max((tx + 1) * w / tw, x0 + 1), w)
+            let s: f32 = 0.0
+            for y in y0..y1 {
+                for x in x0..x1 { s += gray[y * w + x] }
+            }
+            v[ty * tw + tx] = s / ((y1 - y0) * (x1 - x0)).to_f32()
+        }
+    }
+    let total: f32 = -0.0
+    for a in v { total += a }
+    let mean = total / v.len().to_f32()
+    let squares: f32 = -0.0
+    for a in v { squares += (a - mean) * (a - mean) }
+    let sd = std.f32.max((squares / v.len().to_f32()).sqrt(), 1e-3)
+    for i in 0..v.len() { v[i] = (v[i] - mean) / sd }
+    Thumb { w: tw, h: th, v }
+}
+
+struct Loaded {
+    width: u32,
+    height: u32,
+    sharpness: f64,
+    thumb: Thumb,
+}
+
+priv fn analyse_image(img: sight.image.Img) -> Loaded needs { sight.Par } {
+    let g = gray_of(img)
+    Loaded {
+        width: img.w.to_u32(),
+        height: img.h.to_u32(),
+        sharpness: laplacian_variance(g, img.w, img.h),
+        thumb: thumbnail(g, img.w, img.h, THUMB_W),
+    }
+}
+
+/// Decoded pixels worth keeping for feature extraction.
+priv struct Still {
+    img: sight.image.Img,
+    luma: Vec<f32>,
+    focal: Option<sight.image.FocalHint>,
+}
+
+priv struct Analysed {
+    loaded: Loaded,
+    still: Option<Still>,
+    calibrated: Option<f64>,
+}
+
+priv fn analyse(path: str, allowance: u64) -> Analysed needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let (img, luma, focal) = sight.image.feature_input(path)?
+    let loaded = analyse_image(img)
+    let bytes = img.px.len() + luma.len() * 4
+    let calibrated: Option<f64> = .None
+    if focal is .Some(h) && h.calibrated { calibrated = .Some(h.pixels) }
+    let still: Option<Still> = .None
+    if bytes <= allowance { still = .Some(Still { img: move img, luma: move luma, focal }) }
+    Analysed { loaded: move loaded, still: move still, calibrated }
+}
+
+/// One frame before it gets its final id.
+struct RawFrame {
+    path: str,
+    meta: FrameMeta,
+    loaded: Loaded,
+}
+
+priv fn load_mask(path: str, w: u32, h: u32) -> sight.auto_types.MaskImage needs { std.sys.Fs } fails { sight.Error } {
+    let img = sight.image.load(path)?
+    let n = img.px.len() / 3
+    let fg: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        fg.push(if img.px[3 * i] != 0 || img.px[3 * i + 1] != 0 || img.px[3 * i + 2] != 0 { 1 } else { 0 })
+    }
+    let iw = img.w.to_u32()
+    let ih = img.h.to_u32()
+    if (iw == w && ih == h) || w == 0 || h == 0 {
+        return sight.auto_types.MaskImage { width: iw, height: ih, foreground: fg }
+    }
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    let out: Vec<u8> = Vec.filled(wide * high, 0)
+    for y in 0..high {
+        let sy = ((y.to_f64() + 0.5) * img.h.to_f64() / high.to_f64()).to_u64()
+        for x in 0..wide {
+            let sx = ((x.to_f64() + 0.5) * img.w.to_f64() / wide.to_f64()).to_u64()
+            out[y * wide + x] = fg[std.num.min(sy, img.h - 1) * img.w + std.num.min(sx, img.w - 1)]
+        }
+    }
+    sight.auto_types.MaskImage { width: w, height: h, foreground: out }
+}
+
+priv fn position(v: sight.json.Value) -> Option<[f64; 2]> {
+    let .Some(a) = v.at(0) else { return .None }
+    let .Some(b) = v.at(1) else { return .None }
+    let .Some(x) = a.as_f64() else { return .None }
+    let .Some(y) = b.as_f64() else { return .None }
+    if x.is_finite() && y.is_finite() { .Some([x, y]) } else { .None }
+}
+
+priv fn rings_of(p: sight.json.Value) -> Option<Vec<Vec<[f64; 2]>>> {
+    let .Some(rings) = p.as_array() else { return .None }
+    let out: Vec<Vec<[f64; 2]>> = []
+    for i in 0..rings.len() {
+        let ring: view sight.json.Value = rings[i]
+        let .Some(points) = ring.as_array() else { continue }
+        let pts: Vec<[f64; 2]> = []
+        for k in 0..points.len() { if position(points[k]) is .Some(p) { pts.push(p) } }
+        if pts.len() >= 3 { out.push(move pts) }
+    }
+    if out.len() == 0 { .None } else { .Some(move out) }
+}
+
+priv fn footprint_height(props: sight.json.Value) -> Option<f64> {
+    let height: Option<f64> = .None
+    if props.get("height") is .Some(h) {
+        if h.as_str() is .Some(s) {
+            let t = trim_unicode(s.to_owned())
+            while t.ends_with("m") { t = t[0..t.len() - 1].clone() }
+            height = (try std.num.parse_f64(trim_unicode(t))).ok()
+        } else if h.is_number() {
+            height = h.as_f64()
+        }
+    }
+    if height is .None && num_field(props, "building:levels") is .Some(l) { height = .Some(l * 3.0) }
+    if height is .Some(x) && x.is_finite() && x > 0.0 { return .Some(x) }
+    .None
+}
+
+priv fn add_footprint(
+    f: sight.json.Value, n: u64, mut out: Vec<sight.auto_types.FootprintPolygon>,
+) {
+    let props: sight.json.Value = if f.get("properties") is .Some(p) { p.to_owned() } else { .Null }
+    let id: Option<str> = .None
+    if f.get("id") is .Some(i) {
+        if i.as_str() is .Some(s) {
+            id = .Some(s.to_owned())
+        } else if i.is_number() {
+            id = (try i.compact()).ok()
+        }
+    }
+    if id is .None { id = str_field(props, "@id") }
+    if id is .None { id = str_field(props, "id") }
+    let name = id ?? "footprint-$n"
+    let height = footprint_height(props)
+    let kind: Option<str> = .None
+    if str_field(props, "buildingPart").is_some() || str_field(props, "building:part").is_some() {
+        kind = .Some("building:part")
+    } else {
+        kind = str_field(props, "building")
+    }
+    let .Some(geom) = f.get("geometry") else { return }
+    let coords: sight.json.Value = if geom.get("coordinates") is .Some(c) { c.to_owned() } else { .Null }
+    let parts: Vec<Vec<Vec<[f64; 2]>>> = []
+    let shape: str = ""
+    if geom.get("type") is .Some(t) && t.as_str() is .Some(s) { shape = s.to_owned() }
+    if shape == "Polygon" {
+        if rings_of(coords) is .Some(r) { parts.push(r.clone()) }
+    } else if shape == "MultiPolygon" {
+        if coords.as_array() is .Some(list) {
+            for i in 0..list.len() { if rings_of(list[i]) is .Some(r) { parts.push(r.clone()) } }
+        }
+    }
+    let multi = parts.len() > 1
+    for k in 0..parts.len() {
+        let part_id: str = if multi { "$name#$k" } else { name.clone() }
+        out.push(sight.auto_types.FootprintPolygon {
+            id: .Some(part_id), rings: parts[k].clone(), height_m: height, kind: kind.clone(),
+        })
+    }
+}
+
+/// Building outlines from a GeoJSON feature or feature collection.
+pub fn parse_footprints(v: sight.json.Value) -> Vec<sight.auto_types.FootprintPolygon> {
+    let out: Vec<sight.auto_types.FootprintPolygon> = []
+    let kind: str = ""
+    if v.get("type") is .Some(t) && t.as_str() is .Some(s) { kind = s.to_owned() }
+    if kind == "FeatureCollection" {
+        if v.get("features") is .Some(list) && list.as_array() is .Some(features) {
+            for n in 0..features.len() { add_footprint(features[n], n, mut out) }
+        }
+    } else if kind == "Feature" {
+        add_footprint(v, 0, mut out)
+    }
+    out
+}
+
+priv fn requests_from(v: sight.json.Value) -> Vec<sight.auto_types.MeasurementRequest> {
+    let out: Vec<sight.auto_types.MeasurementRequest> = []
+    let list: sight.json.Value = if v.is_array() {
+        v.clone()
+    } else if v.get("measurementRequests") is .Some(found) {
+        found.to_owned()
+    } else {
+        .Null
+    }
+    let .Some(items) = list.as_array() else { return out }
+    for i in 0..items.len() {
+        let r: view sight.json.Value = items[i]
+        if r.as_str() is .Some(s) {
+            out.push(sight.auto_types.MeasurementRequest { id: s.to_owned(), definition: "" })
+        } else if str_field(r, "id") is .Some(id) {
+            out.push(sight.auto_types.MeasurementRequest {
+                id: id.clone(), definition: str_field(r, "definition") ?? "",
+            })
+        }
+    }
+    out
+}
+
+priv fn scale_hints_from(v: sight.json.Value, mut out: Vec<sight.auto_types.ScaleHint>) {
+    let .Some(list) = v.get("scaleHints") else { return }
+    let .Some(items) = list.as_array() else { return }
+    for i in 0..items.len() {
+        let h: view sight.json.Value = items[i]
+        let .Some(kind) = str_field(h, "kind") else { continue }
+        let value = num_field(h, "valueM")
+        if value is .None { value = num_field(h, "value_m") }
+        let .Some(value_m) = value else { continue }
+        if !(value_m > 0.0) { continue }
+        let sigma = num_field(h, "sigmaM")
+        if sigma is .None { sigma = num_field(h, "sigma_m") }
+        let sigma_m: f64 = 0.0
+        if sigma is .Some(s) && s >= 0.0 { sigma_m = s }
+        out.push(sight.auto_types.ScaleHint { kind: kind.clone(), value_m, sigma_m })
+    }
+}
+
+priv fn scale_intrinsics(
+    k: sight.auto_types.Intrinsics, w: u32, h: u32, mut warnings: Vec<str>,
+) -> sight.auto_types.Intrinsics {
+    if (k.width == w && k.height == h) || w == 0 || h == 0 { return k.clone() }
+    let sx = w.to_f64() / k.width.to_f64()
+    let sy = h.to_f64() / k.height.to_f64()
+    if (sx / sy - 1.0).abs() > 0.01 {
+        warnings.push(
+            "intrinsics size ${k.width}x${k.height} does not match frames ${w}x$h and the aspect differs; using them unscaled",
+        )
+        return k.clone()
+    }
+    warnings.push("intrinsics size ${k.width}x${k.height} rescaled to frames ${w}x$h")
+    let out = k.clone()
+    out.width = w
+    out.height = h
+    out.focal = k.focal * sx
+    out.cx = (k.cx + 0.5) * sx - 0.5
+    out.cy = (k.cy + 0.5) * sy - 0.5
+    out
+}
+
+/// `n` of the items at even steps.
+priv fn even_indices(len: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if n == 0 || len <= n {
+        for i in 0..len { out.push(i) }
+        return out
+    }
+    for k in 0..n { out.push(((k.to_f64() + 0.5) * len.to_f64() / n.to_f64()).to_u64()) }
+    out
+}
+
+pub fn is_url(s: str) -> bool {
+    let l = std.text.ascii_lower_str(s.clone())
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+priv fn url_has_credentials(url: str) -> bool {
+    let rest: str = url.clone()
+    if (try std.text.find(url, "://")).ok() is .Some(at) { rest = url[at + 3..].clone() }
+    for (_, c) in rest.char_indices() {
+        if c == '@' { return true }
+        if c == '/' || c == '?' || c == '#' { return false }
+    }
+    false
+}
+
+priv fn remote_error(url: str) -> str {
+    if url_has_credentials(url) {
+        "video URL carries a user name or password. Supply a local file"
+    } else {
+        "remote video sources are unsupported. Save the MP4 or MOV locally first"
+    }
+}
+
+priv fn resolve_videos(sources: [str]) -> Vec<str> needs { std.sys.Fs } fails { sight.Error } {
+    let videos: Vec<str> = []
+    for src in sources {
+        if is_url(src) { fail sight.invalid(remote_error(src)) }
+        if is_dir(src) {
+            let _ = try { std.sys.Fs.list(src)? } catch { e => fail sight.invalid("$src: ${sight.codec.os_text(e)}") }
+            let found: u64 = 0
+            for p in list_paths(src) {
+                if is_file(p) && is_video(p) {
+                    videos.push(p.clone())
+                    found += 1
+                }
+            }
+            if found == 0 { fail sight.invalid("ingest: no video files (mp4, mov, m4v) in $src") }
+        } else if is_file(src) {
+            videos.push(src.clone())
+        } else {
+            fail sight.invalid("ingest: video $src not found")
+        }
+    }
+    videos
+}
+
+/// The still images of an input directory, decoded and ranked in parallel.
+priv fn still_frames(
+    args: sight.auto_types.AutoArgs,
+    meta: MetaTable,
+    calibrated_size: Option<(u32, u32)>,
+    xmp: bool,
+    mut focals: Vec<f64>,
+    mut cache: sight.features.FeatureCache,
+    mut warnings: Vec<str>,
+    mut complete: bool,
+) -> Vec<RawFrame> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let .Some(root) = args.input else { fail sight.invalid("ingest: give --input <dir>") }
+    let found = discover_frames(root, meta)
+    if args.max_frames is .Some(m) && found.len() > m {
+        complete = false
+        warnings.push("--max-frames $m: using an even subset of ${found.len()} frames")
+        let keep = even_indices(found.len(), m)
+        let subset: Vec<Found> = []
+        for i in keep { subset.push(Found { path: found[i].path.clone(), meta: copy_meta(found[i].meta) }) }
+        found = move subset
+    }
+    // Per-slot shares bound retained bytes regardless of worker completion order.
+    let allowance = (192u64 << 20) / std.num.max(found.len(), 1)
+    let loaded = sight.scheduler.map_dynamic<Result<Analysed, sight.Error>>(found.len(), 1, |i| {
+        try { .Ok(analyse(found[i].path, allowance)?) } catch { e => .Err(move e) }
+    })
+    let out: Vec<RawFrame> = []
+    let at: u64 = 0
+    for result in move loaded {
+        let p: str = found[at].path.clone()
+        let m = copy_meta(found[at].meta)
+        at += 1
+        match move result {
+            .Ok(analysed) => {
+                let a = move analysed
+                if xmp {
+                    let .Some(size) = calibrated_size else { fail sight.invalid("missing intrinsics") }
+                    if a.loaded.width != size.0 || a.loaded.height != size.1 {
+                        fail sight.invalid("$p: calibratedXmp requires the calibrated image size")
+                    }
+                    let .Some(focal) = a.calibrated else {
+                        fail sight.invalid("$p: missing calibrated pixel focal in XMP")
+                    }
+                    focals.push(focal)
+                }
+                if std.mem.take(mut a.still) is .Some(still) {
+                    let s = move still
+                    let img = std.mem.replace(mut s.img, sight.image.Img.new(0, 0, [0, 0, 0]))
+                    let luma = std.mem.take(mut s.luma)
+                    cache.remember_still(out.len(), p, move img, move luma, s.focal)
+                }
+                let loaded = std.mem.replace(mut a.loaded, no_loaded())
+                out.push(RawFrame { path: p.clone(), meta: move m, loaded: move loaded })
+            },
+            .Err(e) => {
+                complete = false
+                warnings.push("skipped unreadable frame: ${e.message()}")
+            },
+        }
+    }
+    out
+}
+
+priv fn no_loaded() -> Loaded {
+    Loaded { width: 0, height: 0, sharpness: 0.0, thumb: Thumb { w: 0, h: 0, v: [] } }
+}
+
+/// Reads and checks everything a reconstruction job is given.
+pub fn ingest_packet(
+    args: sight.auto_types.AutoArgs,
+) -> sight.auto_types.IngestedPacket needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let warnings: Vec<str> = []
+    let sources: Vec<str> = args.videos.clone()
+    if sources.len() == 0 && args.video is .Some(v) { sources.push(v.clone()) }
+    if args.input is .Some(r) && sources.len() == 0 && !is_dir(r) {
+        fail sight.invalid("ingest: input $r is not a directory")
+    }
+    let meta: Option<sight.json.Value> = .None
+    if args.input is .Some(r) { meta = read_json_file(std.path.join(r, "inputs.json"))? }
+    let complete = true
+    let intr_path = args.intrinsics.clone()
+    if intr_path is .None && args.input is .Some(r) {
+        let p = std.path.join(r, "intrinsics.json")
+        if is_file(p) { intr_path = .Some(move p) }
+    }
+    let contract: Option<sight.json.Value> = .None
+    if intr_path is .Some(p) {
+        let found = read_json_file(p)?
+        if found is .None { fail sight.invalid("ingest: intrinsics $p not found") }
+        contract = move found
+    }
+    let intrinsics: Option<sight.auto_types.Intrinsics> = .None
+    if contract is .Some(c) { intrinsics = .Some(sight.auto_types.Intrinsics.from_contract_json(c)?) }
+    let shutter: Option<sight.shutter.Calibration> = .None
+    if contract is .Some(c) && c.get("rollingShutter") is .Some(v) {
+        if intrinsics is .Some(k) && sources.len() > 0 {
+            shutter = .Some(sight.shutter.Calibration.parse(v.clone(), k.clone())?)
+        } else {
+            fail sight.invalid("rollingShutter requires a local video with a gyro track")
+        }
+    }
+    let xmp = false
+    if contract is .Some(c) && c.get("focalSource") is .Some(v) {
+        let named = false
+        if v.as_str() is .Some(s) && s.to_owned() == "calibratedXmp" { named = true }
+        if !named || sources.len() != 0 { fail sight.invalid("focalSource requires calibratedXmp and still images") }
+        xmp = true
+    }
+    let frame_focals_px: Vec<f64> = []
+    let feature_cache = sight.features.FeatureCache.new()
+    let raw: Vec<RawFrame> = if sources.len() > 0 {
+        let choice = VideoSelection {
+            max_frames: args.max_frames,
+            max_height: args.video_height,
+            start_s: args.video_start_s,
+            end_s: args.video_end_s,
+        }
+        video_frames(sources, mut feature_cache, shutter, choice, mut warnings)?
+    } else {
+        let size: Option<(u32, u32)> = .None
+        if intrinsics is .Some(k) { size = .Some((k.width, k.height)) }
+        still_frames(
+            args, frame_metadata(meta.clone()), size, xmp,
+            mut frame_focals_px, mut feature_cache, mut warnings, mut complete,
+        )?
+    }
+    if xmp {
+        warnings.push("fixed XMP focal lengths for ${frame_focals_px.len()} frames as specified by intrinsics")
+    }
+    let ids_seen: Map<str, bool> = Map.new()
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    let thumbs: Vec<Thumb> = []
+    for item in move raw {
+        let r = move item
+        let base: str = r.meta.id.clone() ?? ""
+        if base.len() == 0 { base = stem_of(r.path) }
+        let id: str = base.clone()
+        let k: u64 = 2
+        while ids_seen.contains(id) {
+            id = "$base-$k"
+            k += 1
+        }
+        ids_seen.insert(id.clone(), true)
+        frames.push(sight.auto_types.FrameEntry {
+            id: id.clone(),
+            path: r.path.clone(),
+            timestamp_s: r.meta.timestamp_s,
+            take: r.meta.take.clone(),
+            width: r.loaded.width,
+            height: r.loaded.height,
+            sharpness: r.loaded.sharpness,
+        })
+        thumbs.push(std.mem.replace(mut r.loaded.thumb, Thumb { w: 0, h: 0, v: [] }))
+    }
+    let masks_dir = args.masks.clone()
+    if masks_dir is .None && args.input is .Some(r) {
+        let d = std.path.join(r, "masks")
+        if is_dir(d) { masks_dir = .Some(move d) }
+    }
+    let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+    if masks_dir is .Some(dir) {
+        masks = sight.scheduler.map_dynamic<Option<sight.auto_types.MaskImage>>(frames.len(), 1, |i| {
+            let candidates = sight.auto_types.mask_candidates(dir, frames[i].path)
+            let found: Option<sight.auto_types.MaskImage> = .None
+            for k in 0..2u64 {
+                if is_file(candidates[k]) {
+                    found = try { .Some(load_mask(candidates[k], frames[i].width, frames[i].height)?) } catch { _ => .None }
+                    break
+                }
+            }
+            found
+        })
+    } else {
+        for _ in 0..frames.len() { masks.push(.None) }
+    }
+    let mask_count: u64 = 0
+    for m in masks { if m.is_some() { mask_count += 1 } }
+    if masks_dir is .Some(dir) {
+        if mask_count == 0 {
+            warnings.push("no masks matched the frames in $dir")
+        } else if mask_count < frames.len() {
+            warnings.push("masks missing for ${frames.len() - mask_count} of ${frames.len()} frames")
+        }
+    }
+    if intrinsics is .Some(k) && frames.len() > 0 {
+        let scaled = scale_intrinsics(k, frames[0].width, frames[0].height, mut warnings)
+        intrinsics = .Some(move scaled)
+    }
+    if intrinsics is .None {
+        warnings.push("no intrinsics supplied; focal length and lens distortion are self-calibrated")
+    }
+    let request_doc: Option<sight.json.Value> = .None
+    if args.requests is .Some(p) {
+        let found = read_json_file(p)?
+        if found is .None { fail sight.invalid("ingest: requests $p not found") }
+        request_doc = move found
+    }
+    let scale_hints: Vec<sight.auto_types.ScaleHint> = []
+    if meta is .Some(m) { scale_hints_from(m, mut scale_hints) }
+    if request_doc is .Some(d) { scale_hints_from(d, mut scale_hints) }
+    let requests: Vec<sight.auto_types.MeasurementRequest> = []
+    if request_doc is .Some(d) {
+        requests = requests_from(d)
+    } else if meta is .Some(m) {
+        requests = requests_from(m)
+    }
+    let loc_meta: sight.json.Value = .Null
+    if meta is .Some(m) && m.get("location") is .Some(l) && l.is_object() { loc_meta = l.to_owned() }
+    let lng_lat: Option<[f64; 2]> = .None
+    if loc_meta.get("lngLat") is .Some(a) { lng_lat = position(a) }
+    let fp_path = args.footprints.clone()
+    if fp_path is .None && args.input is .Some(r) {
+        if loc_meta.get("footprints") is .Some(f) && f.as_str() is .Some(s) {
+            let p = std.path.join(r, s.to_owned())
+            if is_file(p) { fp_path = .Some(move p) }
+        }
+        if fp_path is .None {
+            let p = std.path.join(r, "footprints.geojson")
+            if is_file(p) { fp_path = .Some(move p) }
+        }
+    }
+    let footprints: Vec<sight.auto_types.FootprintPolygon> = []
+    if fp_path is .Some(p) {
+        try {
+            let doc = read_json_file(p)?
+            if doc is .Some(v) {
+                footprints = parse_footprints(v)
+            } else {
+                warnings.push("footprints $p not found")
+            }
+        } catch {
+            e => warnings.push("footprints unreadable: ${e.message()}"),
+        }
+    }
+    let ortho_path: Option<str> = .None
+    let ortho_meta: Option<sight.json.Value> = .None
+    if args.input is .Some(r) {
+        let p = std.path.join(r, "orthoscene.jpg")
+        if is_file(p) { ortho_path = .Some(move p) }
+        ortho_meta = try { read_json_file(std.path.join(r, "orthoscene.json"))? } catch { _ => .None }
+    }
+    let location: Option<sight.auto_types.GeoLocation> = .None
+    if lng_lat.is_some() || fp_path.is_some() || ortho_path.is_some() || ortho_meta.is_some() {
+        location = .Some(sight.auto_types.GeoLocation {
+            lng_lat, footprints_path: fp_path.clone(), ortho_path: move ortho_path, ortho_meta: move ortho_meta,
+        })
+    }
+    let n = frames.len()
+    if n == 0 {
+        warnings.push("no frames found")
+    } else if n < 3 {
+        warnings.push("only $n frames; at least 3 overlapping views are needed for a reconstruction")
+    } else if n < 8 {
+        warnings.push("few frames ($n); camera registration may be incomplete")
+    }
+    if n >= 2 {
+        let sh: Vec<f64> = []
+        for f in frames { sh.push(f.sharpness) }
+        let med = middle(move sh)
+        let blurred: u64 = 0
+        for f in frames { if f.sharpness < 0.3 * med { blurred += 1 } }
+        if blurred > 0 {
+            warnings.push("$blurred of $n frames look motion-blurred (Laplacian variance under 30% of the median)")
+        }
+        let par = sight.scheduler.map<f64>(n - 1, |i| parallax(thumbs[i], thumbs[i + 1]))
+        let mp = middle(move par)
+        if mp < 0.01 {
+            let percent = sight.fmt.fixed(100.0 * mp, 2)
+            warnings.push("low parallax: consecutive frames move a median $percent% of the image width")
+        }
+        let sizes: Map<u64, bool> = Map.new()
+        for f in frames { sizes.insert((f.width.to_u64() << 32) | f.height.to_u64(), true) }
+        if sizes.len() > 1 { warnings.push("frames come in ${sizes.len()} different sizes") }
+    }
+    let masked = true
+    for m in masks { if m.is_none() { masked = false } }
+    let full_optical = complete && n > 0 && intrinsics.is_some() && masked
+    let allow_drift = true
+    if contract is .Some(c) { allow_drift = sight.auto_types.Intrinsics.allows_drift(c)? }
+    sight.auto_types.IngestedPacket {
+        feature_cache: move feature_cache,
+        allow_intrinsics_drift: allow_drift,
+        frame_focals_px: move frame_focals_px,
+        frames: move frames,
+        masks: move masks,
+        intrinsics: move intrinsics,
+        location: move location,
+        footprints: move footprints,
+        requests: move requests,
+        scale_hints: move scale_hints,
+        full_optical,
+        has_masks: mask_count > 0,
+        gsd_floor_m: .None,
+        warnings: move warnings,
+    }
+}

@@ -1,0 +1,665 @@
+/// The tests of `src/ingest/tests.rs`, the planar video test of `src/video/tests.rs`, and the
+/// values of `oracle/ingest.rs`.
+namespace sight.ingest
+
+priv fn strip(seed: u64) -> Vec<f32> {
+    let w: u64 = 6000
+    let h: u64 = 72
+    let state = seed
+    let blocks: Vec<f32> = []
+    for _ in 0..(w / 8) * (h / 8) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        blocks.push(((state >> 33) % 256).to_f32())
+    }
+    Vec.from_fn(w * h, |i: u64| -> f32 { blocks[(i / w / 8) * (w / 8) + (i % w) / 8] })
+}
+
+priv fn window(s: Vec<f32>, offset: u64) -> Thumb {
+    let g: Vec<f32> = []
+    for y in 0..72u64 { for x in 0..128u64 { g.push(s[y * 6000 + offset + x]) } }
+    thumbnail(g, 128, 72, 64)
+}
+
+priv fn keys_of(takes: Vec<TakeSelection>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in takes { for k in t.keys { out.push(k) } }
+    out
+}
+
+priv fn flat_sharp(n: u64) -> Vec<f64> { Vec.filled(n, 100.0) }
+
+priv fn shots(s: Vec<f32>, n: u64) -> Vec<Thumb> {
+    let out: Vec<Thumb> = []
+    for i in 0..n { out.push(window(s, 4 * i)) }
+    out
+}
+
+priv fn first_shots(all: Vec<Thumb>, n: u64) -> Vec<Thumb> {
+    let out: Vec<Thumb> = []
+    for i in 0..n { out.push(Thumb { w: all[i].w, h: all[i].h, v: all[i].v.clone() }) }
+    out
+}
+
+test "the budget is the keyframe count" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let thumbs = shots(strip(1), 300)
+        let sharp: Vec<f64> = []
+        for i in 0..300u64 { sharp.push(100.0 + (i % 7).to_f64()) }
+        let budgets: [u64; 3] = [20, 72, 150]
+        for budget in budgets {
+            let k = keys_of(select_keyframes(sharp, thumbs, [], budget))
+            assert k.len() == budget
+            let widest: u64 = 0
+            for i in 1..k.len() {
+                assert k[i - 1] < k[i]
+                if k[i] - k[i - 1] > widest { widest = k[i] - k[i - 1] }
+            }
+            assert widest <= 2 * 300 / budget + 1
+        }
+        let few = first_shots(thumbs, 30)
+        assert keys_of(select_keyframes(sharp[0..30], few, [], 72)).len() == 30
+    }
+}
+
+test "the sharpest frame of each slot wins and blur is skipped" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let thumbs = shots(strip(2), 200)
+        let sharp: Vec<f64> = []
+        for i in 0..200u64 { sharp.push(if i % 10 == 7 { 300.0 } else if i % 10 == 5 { 5.0 } else { 100.0 }) }
+        let takes = select_keyframes(sharp, thumbs, [], 20)
+        let k = keys_of(takes)
+        assert k.len() == 20
+        for i in k { assert i % 10 == 7 }
+        assert takes[0].blurred == 20
+        let every = keys_of(select_keyframes(sharp, thumbs, [], 200))
+        for i in every { assert i % 10 != 5 }
+        assert every.len() == 180
+    }
+}
+
+test "near duplicate frames are dropped" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let s = strip(3)
+        let thumbs: Vec<Thumb> = []
+        for i in 0..300u64 {
+            thumbs.push(window(s, if i < 100 { 4 * i } else if i < 200 { 400 } else { 400 + 4 * (i - 200) }))
+        }
+        let sharp = flat_sharp(300)
+        let takes = select_keyframes(sharp, thumbs, [], 60)
+        let k = keys_of(takes)
+        let hovering: u64 = 0
+        for i in k { if i >= 101 && i < 200 { hovering += 1 } }
+        assert hovering <= 1
+        assert k.len() > 54 && k.len() <= 60
+        assert takes[0].duplicates > 0 || hovering == 0
+        let still: Vec<Thumb> = []
+        for _ in 0..50u64 { still.push(window(s, 40)) }
+        assert keys_of(select_keyframes(sharp[0..50], still, [], 20)).len() == 1
+    }
+}
+
+test "hard cuts split takes and a fast pan does not" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let a = strip(4)
+        let b = strip(5)
+        let c = strip(6)
+        let thumbs = shots(a, 120)
+        for i in 0..80u64 { thumbs.push(window(b, 4 * i)) }
+        for i in 0..4u64 { thumbs.push(window(c, 4 * i)) }
+        let cuts = detect_cuts(thumbs)
+        assert cuts.len() == 2 && cuts[0] == 120 && cuts[1] == 200
+        let takes = select_keyframes(flat_sharp(thumbs.len()), thumbs, cuts, 50)
+        assert takes.len() == 3
+        assert takes[0].start == 0 && takes[0].end == 120
+        assert takes[1].start == 120 && takes[1].end == 200
+        assert takes[2].start == 200 && takes[2].end == 204
+        for t in takes { for i in t.keys { assert i >= t.start && i < t.end } }
+        assert keys_of(takes).len() == 50
+        assert takes[0].keys.len() >= 28 && takes[0].keys.len() <= 32
+        assert takes[1].keys.len() >= 18 && takes[1].keys.len() <= 22
+        let pan: Vec<Thumb> = []
+        for i in 0..60u64 { pan.push(window(a, if i < 30 { 4 * i } else { 120 + 24 * (i - 30) })) }
+        assert detect_cuts(pan).len() == 0
+    }
+}
+
+test "video sources and the local only policy" {
+    provide { std.sys.MemFs } {
+        assert is_url("https://example.com/watch?v=abc") && is_url("HTTP://example.com/a.mp4")
+        assert !is_url("C:/clips/a.mp4") && !is_url("clips/https.mp4")
+        assert url_has_credentials("https://me:secret@example.com/a")
+        assert !url_has_credentials("https://example.com/a?mail=me@example.com")
+        assert is_video("a/B.MP4") && !is_video("a/b.png")
+        assert remote_error("https://me:secret@example.com/a").contains("password")
+        assert remote_error("https://example.com/video").contains("local")
+        std.sys.Fs.make_dir_all("v/clips")?
+        for name in ["b.mp4", "a.MOV", "notes.txt"] { std.sys.Fs.write("v/clips/$name", std.bytes.of_str("x"))? }
+        let found = resolve_videos(["v/clips"])?
+        assert found.len() == 2
+        assert found[0] == std.path.join("v/clips", "a.MOV") && found[1] == std.path.join("v/clips", "b.mp4")
+        let message: str = ""
+        try {
+            let _ = resolve_videos(["v/missing.mp4"])?
+        } catch { e => { message = sight.Error.message(e) } }
+        assert message.contains("not found")
+    }
+}
+
+test "timestamps and the grab schedule parse" {
+    assert (parse_timestamp_s("42.5")? - 42.5).abs() < 1e-9
+    assert (parse_timestamp_s("02:15")? - 135.0).abs() < 1e-9
+    assert (parse_timestamp_s("1:02:05.5")? - 3725.5).abs() < 1e-9
+    assert (try parse_timestamp_s("-5")).ok().is_none()
+    assert (try parse_timestamp_s("1:2:3:4")).ok().is_none()
+    let ts = build_grab_timestamps(.Some("0:30, 1:45, 120.5"), .None, .None, 5.0, 10)?
+    assert ts.len() == 3 && ts[0] == 30.0 && ts[1] == 105.0 && ts[2] == 120.5
+    let win = build_grab_timestamps(.None, .Some(10.0), .Some(20.0), 5.0, 10)?
+    assert win.len() == 3 && win[0] == 10.0 && win[1] == 15.0 && win[2] == 20.0
+    assert (try build_grab_timestamps(.None, .Some(20.0), .Some(10.0), 5.0, 10)).ok().is_none()
+    assert parse_res_height(.Some("native"))?.is_none()
+    assert (parse_res_height(.Some("4k"))? ?? 0) == 2160
+    assert (parse_res_height(.Some("1080p"))? ?? 0) == 1080
+}
+
+priv fn tagged_jpeg(jpg: Vec<u8>, focal: u64) -> Vec<u8> {
+    let body = "http://ns.adobe.com/xap/1.0/\0<x drone-dji:CalibratedFocalLength=\"$focal\"/>"
+    let text = std.bytes.of_str(body)
+    let len = text.len() + 2
+    let out: Vec<u8> = [jpg[0], jpg[1], 255, 225]
+    out.push((len >> 8).to_u8())
+    out.push((len & 255).to_u8())
+    for b in text { out.push(b) }
+    for i in 2..jpg.len() { out.push(jpg[i]) }
+    out
+}
+
+priv fn folder_args(input: str) -> sight.auto_types.AutoArgs {
+    sight.auto_types.AutoArgs { input: .Some(input.clone()), out: "$input/out" }
+}
+
+test "calibrated XMP needs an explicit contract and complete tags" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("x/frames")?
+        let jpg = sight.codec.encode_jpeg(sight.image.Img.new(64, 48, [33, 33, 33]), 90)?
+        std.sys.Fs.write("x/frames/0.jpg", tagged_jpeg(jpg, 70))?
+        std.sys.Fs.write("x/frames/1.jpg", tagged_jpeg(jpg, 72))?
+        let args = folder_args("x")
+        assert ingest_packet(args)?.frame_focals_px.len() == 0
+        std.sys.Fs.write("x/intrinsics.json", std.bytes.of_str(r#"{"size":[64,48],"principal":[31.5,23.5],"focal":71,"focalSource":"calibratedXmp"}"#))?
+        let packet = ingest_packet(args)?
+        assert packet.frame_focals_px.len() == 2
+        assert packet.frame_focals_px[0] == 70.0 && packet.frame_focals_px[1] == 72.0
+        let groups = sight.sfm.lens_groups(packet)
+        assert groups.len() == 2 && groups[0] == 0 && groups[1] == 1
+        let .Some(k) = packet.intrinsics else { assert false; return }
+        assert sight.sfm.frame_lens(packet, k, 1)[0] == 72.0
+        std.sys.Fs.write("x/frames/1.jpg", jpg)?
+        let message: str = ""
+        try { let _ = ingest_packet(args)? } catch { e => { message = sight.Error.message(e) } }
+        assert message.contains("missing calibrated")
+    }
+}
+
+priv fn cat2(mut out: Vec<u8>, b: [u8]) { for v in b { out.push(v) } }
+
+priv fn box_of(name: str, body: [u8]) -> Vec<u8> {
+    let out = be_words([body.len() + 8])
+    cat2(mut out, std.bytes.of_str(name))
+    cat2(mut out, body)
+    out
+}
+
+priv fn be_words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values {
+        let shifts: [u64; 4] = [24, 16, 8, 0]
+        for s in shifts { out.push(((v >> s) & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { cat2(mut out, p) }
+    out
+}
+
+/// The `moov` of one video track: its sample entry, tables and edit list.
+priv fn moov_of(entry: [u8], tables: [u8], header: [u8], edit: [u8]) -> Vec<u8> {
+    let stbl = joined([box_of("stsd", joined([be_words([0, 1]), entry.to_vec()])), tables.to_vec()])
+    let handler = std.bytes.of_str("\0\0\0\0\0\0\0\0vide")
+    let mdia = box_of("mdia", joined([box_of("mdhd", header), box_of("hdlr", handler), box_of("minf", box_of("stbl", stbl))]))
+    let trak = box_of("trak", joined([edit.to_vec(), mdia]))
+    box_of("moov", joined([box_of("mvhd", header), trak]))
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for i in 0..b.len() / 2 {
+        let hi = if b[2 * i] <= '9' { b[2 * i] - '0' } else { b[2 * i] - 'a' + 10 }
+        let lo = if b[2 * i + 1] <= '9' { b[2 * i + 1] - '0' } else { b[2 * i + 1] - 'a' + 10 }
+        out.push(hi * 16 + lo)
+    }
+    out
+}
+
+const PLANAR_CFG: str = "0164000affe100176764000aacd9496c0440000003004000000c83c489658001000668ebe24b22c0fdf8f800"
+const PLANAR_NAL: str = "000000e4658884002dffd427d41c6e32c2fb4377b94ce4735d01fb5c7a70d88b52339511abe9629e0e890ad089d9a6d3f2a0cdbaf5595d5e1796476d2c8c47a5b7c7e10eaae5bb67beda05e004e4f1d72ff92bbfff62722d16e7fdf904699ce0149952510c87b5f07ac7fbb308831f1fc313e0a09da3ba935ae0666e480656c6f1a8cbd8d1d3215a2d6289ed4414b606fb2733f9a8016f19a152b6b1227b7186f111fd6f835aa2df023cffeffffd84481e35fde8a77f29b19b78eba4e65bf8ffc90c9351e33168dc4ec7aa221e815c2d115c16d4093f26c8dcbadc2365801c938899a6be9e65f2f1"
+
+test "auto uses planar luma without staging images" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2), std.sys.MemFs } {
+        let cfg = hex_bytes(PLANAR_CFG)
+        let nal = hex_bytes(PLANAR_NAL)
+        let entry = box_of("avc1", joined([Vec.filled(78, 0u8), box_of("avcC", cfg)]))
+        let tables = joined([
+            box_of("stsc", be_words([0, 1, 1, 3, 1])),
+            box_of("co64", be_words([0, 1, 0, 8])),
+            box_of("stsz", be_words([0, nal.len(), 3])),
+            box_of("stts", be_words([0, 2, 2, 100, 1, 200])),
+            box_of("ctts", be_words([16777216, 3, 1, 100, 1, 100, 1, 4294967096])),
+            box_of("stss", be_words([0, 2, 1, 3])),
+        ])
+        let edit = box_of("edts", box_of("elst", be_words([0, 2, 50, 4294967295, 65536, 400, 0, 65536])))
+        let header = be_words([0, 0, 0, 1000, 400])
+        let movie = joined([box_of("mdat", joined([nal.clone(), nal.clone(), nal.clone()])), moov_of(entry, tables, header, edit)])
+        std.sys.Fs.make_dir_all("p")?
+        std.sys.Fs.write("p/source.mp4", movie)?
+        let source = sight.video.Movie.from_bytes(movie)?
+        let expected = source.decode_yuv(0)?.luma()
+        let args = sight.auto_types.AutoArgs { max_frames: .Some(2), video: .Some("p/source.mp4"), out: "p/out" }
+        let packet = ingest_packet(args)?
+        std.sys.Fs.remove("p/source.mp4")?
+        assert packet.frames.len() == 2
+        assert file_kind("p/out").is_none()
+        let .Some(gray) = packet.frame_gray(0) else { assert false; return }
+        assert gray.v.len() == expected.len()
+        for i in 0..expected.len() { assert gray.v[i] == expected[i] }
+        let .Some(rgb) = packet.frame_rgb(0) else { assert false; return }
+        assert rgb.px.len() == 32 * 32 * 3
+        let _ = sight.features.frame_samples(mut packet, 0)?
+        let .Some(after) = packet.frame_gray(0) else { assert false; return }
+        for i in 0..expected.len() { assert after.v[i] == expected[i] }
+    }
+}
+
+
+const RUST_STILL: str = r##"extra in/extra.png - - 96x54 3611.176544902709 -
+12 in/frames/10.png - - 96x54 3423.903217167829 96x54:5184
+b-3 in/frames/3.png 7 b 96x54 87.43794950081717 -
+a-1 in/frames/a/1.png 1.5 a 96x54 3358.22906226338 96x54:5184
+two in/frames/a/2.png 2 a 96x54 3435.1612726078656 -
+a-b in/frames/a-b.png - - 96x54 3391.0124333818976 -
+lens 96x54 75 47.5 26.5
+footprint 7 [4] Some(12.5) Some("yes")
+footprint way/9#0 [3] Some(9.0) Some("building:part")
+footprint way/9#1 [3] Some(9.0) Some("building:part")
+footprint footprint-3 [3] None None
+request w []
+request h [height]
+hint door 2.1 0
+hint rail 0.5 0.01
+location Some([4.5, 52.1]) Some("in/footprints.geojson") true
+flags false true false
+warning skipped unreadable frame: in/frames/broken.png: not a PNG or JPEG
+warning masks missing for 4 of 6 frames
+warning intrinsics size 192x108 rescaled to frames 96x54
+warning few frames (6); camera registration may be incomplete
+warning 1 of 6 frames look motion-blurred (Laplacian variance under 30% of the median)
+"##
+const RUST_SUBSET: str = r##"12 in/frames/10.png - - 96x54 3423.903217167829 96x54:5184
+a-1 in/frames/a/1.png 1.5 a 96x54 3358.22906226338 96x54:5184
+a-b in/frames/a-b.png - - 96x54 3391.0124333818976 -
+lens 96x54 75 47.5 26.5
+footprint 7 [4] Some(12.5) Some("yes")
+footprint way/9#0 [3] Some(9.0) Some("building:part")
+footprint way/9#1 [3] Some(9.0) Some("building:part")
+footprint footprint-3 [3] None None
+request w []
+request h [height]
+hint door 2.1 0
+hint rail 0.5 0.01
+location Some([4.5, 52.1]) Some("in/footprints.geojson") true
+flags false true false
+warning --max-frames 3: using an even subset of 7 frames
+warning masks missing for 1 of 3 frames
+warning intrinsics size 192x108 rescaled to frames 96x54
+warning few frames (3); camera registration may be incomplete
+"##
+const RUST_VIDEO: str = r##"My-walk-t08-0001 video/25/My-walk-t08-0001.png 2.5 My-walk-t08 96x54 4432.636685042743 -
+My-walk-t08-0002 video/27/My-walk-t08-0002.png 2.7 My-walk-t08 96x54 4469.894631262932 -
+My-walk-t08-0003 video/30/My-walk-t08-0003.png 3 My-walk-t08 96x54 4288.738588567367 -
+My-walk-t08-0004 video/32/My-walk-t08-0004.png 3.2 My-walk-t08 96x54 4306.1254034660415 -
+My-walk-t08-0005 video/35/My-walk-t08-0005.png 3.5 My-walk-t08 96x54 4263.557164165864 -
+My-walk-t08-0006 video/37/My-walk-t08-0006.png 3.7 My-walk-t08 96x54 4349.398422152109 -
+My-walk-t08-0007 video/41/My-walk-t08-0007.png 4.1 My-walk-t08 96x54 4008.0622068877246 -
+flags false false true
+warning video My-walk: decoded 48 sync candidates from 48 samples in clips/My walk.mp4
+warning video: take My-walk-t01 (0.0-0.2 s) dropped: static or blurred, 1 distinct frames
+warning video: take My-walk-t02 (0.3-0.3 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-t03 (0.4-0.9 s) dropped: static or blurred, 2 distinct frames
+warning video: take My-walk-t04 (1.0-1.0 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-t05 (1.1-1.6 s) dropped: static or blurred, 2 distinct frames
+warning video: take My-walk-t06 (1.7-1.7 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-t07 (1.8-2.3 s) dropped: static or blurred, 2 distinct frames
+warning video: kept 7 keyframes of a 14-frame budget in 1 take (7 hard cuts split); skipped 0 blurred candidates, dropped 0 near-duplicate picks (under 0.2% of the width apart); the budget was not reached because the footage has no more distinct sharp frames
+warning no intrinsics supplied; focal length and lens distortion are self-calibrated
+warning few frames (7); camera registration may be incomplete
+"##
+const RUST_TWO: str = r##"My-walk-t03-0001 video/7/My-walk-t03-0001.png 1.2 My-walk-t03 96x54 3669.45194544617 -
+My-walk-t03-0002 video/8/My-walk-t03-0002.png 1.3 My-walk-t03 96x54 3788.2546202738777 -
+My-walk-t03-0003 video/10/My-walk-t03-0003.png 1.5 My-walk-t03 96x54 3514.4133879373785 -
+My-walk-2-t03-0001 video/22/My-walk-2-t03-0001.png 1.2 My-walk-2-t03 96x54 3669.45194544617 -
+My-walk-2-t03-0002 video/23/My-walk-2-t03-0002.png 1.3 My-walk-2-t03 96x54 3788.2546202738777 -
+My-walk-2-t03-0003 video/25/My-walk-2-t03-0003.png 1.5 My-walk-2-t03 96x54 3514.4133879373785 -
+flags false false true
+warning video My-walk: decoded 15 sync candidates from 48 samples in clips/My walk.mp4
+warning video My-walk-2: decoded 15 sync candidates from 48 samples in clips/My walk.mp4
+warning video: take My-walk-t01 (0.5-0.9 s) dropped: static or blurred, 2 distinct frames
+warning video: take My-walk-t02 (1.0-1.0 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-t04 (1.7-1.7 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-t05 (1.8-1.9 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-2-t01 (0.5-0.9 s) dropped: static or blurred, 2 distinct frames
+warning video: take My-walk-2-t02 (1.0-1.0 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-2-t04 (1.7-1.7 s) dropped: too short, 0 distinct frames
+warning video: take My-walk-2-t05 (1.8-1.9 s) dropped: too short, 0 distinct frames
+warning video: kept 6 keyframes of a 10-frame budget in 2 takes (8 hard cuts split); skipped 0 blurred candidates, dropped 0 near-duplicate picks (under 0.2% of the width apart); the budget was not reached because the footage has no more distinct sharp frames
+warning no intrinsics supplied; focal length and lens distortion are self-calibrated
+warning few frames (6); camera registration may be incomplete
+"##
+const RUST_GRAB: str = r##"{
+  "ok": true,
+  "source": "clips/My walk.mp4",
+  "outDir": "grab",
+  "inputsJson": "grab/inputs.json",
+  "frameCount": 2,
+  "resolutionMode": "40p",
+  "frames": [
+    {
+      "id": "a-b-01-t00000s250",
+      "file": "frames/a-b-01-t00000s250.png",
+      "path": "grab/frames/a-b-01-t00000s250.png",
+      "timestampS": 0.2,
+      "requestedTimestampS": 0.25,
+      "width": 71,
+      "height": 40,
+      "sharpness": 3103.18
+    },
+    {
+      "id": "a-b-02-t00002s000",
+      "file": "frames/a-b-02-t00002s000.png",
+      "path": "grab/frames/a-b-02-t00002s000.png",
+      "timestampS": 2.0,
+      "requestedTimestampS": 2.0,
+      "width": 71,
+      "height": 40,
+      "sharpness": 2664.71
+    }
+  ],
+  "warnings": [
+    "requested 0.250s, closest frame is at 0.200s",
+    "requested 99.000s is beyond the movie"
+  ],
+  "next": "sight auto --input grab --out grab-recon --cad --render"
+}"##
+const RUST_MANIFEST: str = r##"{
+  "source": "clips/My walk.mp4",
+  "remote": false,
+  "resolutionMode": "40p",
+  "frames": [
+    {
+      "id": "a-b-01-t00000s250",
+      "file": "frames/a-b-01-t00000s250.png",
+      "path": "grab/frames/a-b-01-t00000s250.png",
+      "timestampS": 0.2,
+      "requestedTimestampS": 0.25,
+      "width": 71,
+      "height": 40,
+      "sharpness": 3103.18
+    },
+    {
+      "id": "a-b-02-t00002s000",
+      "file": "frames/a-b-02-t00002s000.png",
+      "path": "grab/frames/a-b-02-t00002s000.png",
+      "timestampS": 2.0,
+      "requestedTimestampS": 2.0,
+      "width": 71,
+      "height": 40,
+      "sharpness": 2664.71
+    }
+  ]
+}"##
+const RUST_TIMES: str = r##"time "42.5" 42.5
+time " 02:15s" 135
+time "1:02:05.5" 3725.5
+time "x" invalid timestamp "x"
+time "1:2:3:4" invalid timestamp "1:2:3:4" (use seconds, MM:SS, or HH:MM:SS)
+time "-5" timestamp "-5" must be >= 0
+time "" empty timestamp
+time "inf" timestamp "inf" must be >= 0
+[1.0, 1.3, 1.6, 1.9000000000000001]
+--end (2.00s) must be >= --start (3.00s)
+sight grab: give --at <ts1,ts2,...> or --start <ts> --end <ts> [--every S]
+"##
+
+priv fn noise(seed: u64, w: u64) -> Vec<u8> {
+    let state = seed
+    let out: Vec<u8> = []
+    for _ in 0..(w / 6) * 9 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(((state >> 33) % 256).to_u8())
+    }
+    out
+}
+
+priv fn picture(t: Vec<u8>, offset: u64, blur: bool) -> sight.image.Img {
+    let cols = t.len() / 9
+    let img = sight.image.Img.new(96, 54, [0, 0, 0])
+    for y in 0..54u64 {
+        for x in 0..96u64 {
+            let at = t[(y / 6) * cols + (x + offset) / 6]
+            let v = if blur { at / 8 + 100 } else { at }
+            img.set(x.to_i64(), y.to_i64(), [v, v.wrapping_add(40), 255 - v])
+        }
+    }
+    img
+}
+
+/// Still pictures as a movie at 10 per second, every sample a sync sample.
+priv fn png_movie(samples: Vec<Vec<u8>>) -> Vec<u8> {
+    let n = samples.len()
+    let entry = box_of("png ", Vec.filled(78, 0u8))
+    let sizes: Vec<u64> = [0, 0, n]
+    let data: Vec<u8> = []
+    for s in samples {
+        sizes.push(s.len())
+        cat2(mut data, s)
+    }
+    let tables = joined([
+        box_of("stsc", be_words([0, 1, 1, n, 1])),
+        box_of("co64", be_words([0, 1, 0, 8])),
+        box_of("stsz", be_words(sizes)),
+        box_of("stts", be_words([0, 1, n, 100])),
+    ])
+    let header = be_words([0, 0, 0, 1000, 100 * n])
+    let none: Vec<u8> = []
+    let moov = moov_of(entry, tables, header, none)
+    joined([box_of("mdat", data), moov])
+}
+
+priv fn some_text(x: Option<str>) -> str {
+    if x is .Some(s) { return "Some(\"$s\")" }
+    "None"
+}
+
+priv fn dump(p: sight.auto_types.IngestedPacket) -> str {
+    let s: str = ""
+    for i in 0..p.frames.len() {
+        let f = p.frames[i].clone()
+        let ts: str = "-"
+        if f.timestamp_s is .Some(v) { ts = sight.fmt.display(v) }
+        let take: str = "-"
+        if f.take is .Some(t) { take = t.clone() }
+        let mask: str = "-"
+        if p.masks[i] is .Some(m) {
+            let sum: u64 = 0
+            for v in m.foreground { sum += v.to_u64() }
+            mask = "${m.width}x${m.height}:$sum"
+        }
+        let sharp = sight.fmt.display(f.sharpness)
+        s.push("${f.id} ${f.path} $ts $take ${f.width}x${f.height} $sharp $mask\n")
+    }
+    if p.intrinsics is .Some(k) {
+        let focal = sight.fmt.display(k.focal)
+        let cx = sight.fmt.display(k.cx)
+        let cy = sight.fmt.display(k.cy)
+        s.push("lens ${k.width}x${k.height} $focal $cx $cy\n")
+    }
+    for f in p.footprints {
+        let id: str = ""
+        if f.id is .Some(t) { id = t.clone() }
+        let lens: str = ""
+        for r in f.rings {
+            if lens.len() > 0 { lens.push(", ") }
+            lens.push("${r.len()}")
+        }
+        let height: str = "None"
+        if f.height_m is .Some(v) {
+            let shown = sight.fmt.debug(v)
+            height = "Some($shown)"
+        }
+        let kind: str = "None"
+        if f.kind is .Some(t) { kind = some_text(.Some(t.clone())) }
+        s.push("footprint $id [$lens] $height $kind\n")
+    }
+    for r in p.requests { s.push("request ${r.id} [${r.definition}]\n") }
+    for h in p.scale_hints {
+        let value = sight.fmt.display(h.value_m)
+        let sigma = sight.fmt.display(h.sigma_m)
+        s.push("hint ${h.kind} $value $sigma\n")
+    }
+    if p.location is .Some(l) {
+        let at: str = "None"
+        if l.lng_lat is .Some(v) {
+            let a = sight.fmt.debug(v[0])
+            let b = sight.fmt.debug(v[1])
+            at = "Some([$a, $b])"
+        }
+        let prints: str = "None"
+        if l.footprints_path is .Some(t) { prints = some_text(.Some(t.clone())) }
+        s.push("location $at $prints ${l.ortho_meta.is_some()}\n")
+    }
+    s.push("flags ${p.full_optical} ${p.has_masks} ${p.allow_intrinsics_drift}\n")
+    for w in p.warnings { s.push("warning $w\n") }
+    s
+}
+
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { sight.Error, std.sys.IoError } {
+    let parent: str = "."
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(d) { parent = d.to_owned() }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+priv fn png_of(img: sight.image.Img) -> Vec<u8> fails { sight.Error } {
+    sight.codec.encode_png(img.px, img.w, img.h, 3)?
+}
+
+priv fn still_fixture() needs { std.sys.Fs } fails { sight.Error, std.sys.IoError } {
+    let t = noise(7, 600)
+    let names: [str; 6] = ["frames/a/1.png", "frames/a/2.png", "frames/a-b.png", "frames/3.png", "frames/10.png", "extra.png"]
+    for i in 0..6u64 { put("in/${names[i]}", png_of(picture(t, 3 * i, i == 3))?)? }
+    put("in/frames/broken.png", std.bytes.of_str("not a picture"))?
+    put("in/frames/notes.txt", std.bytes.of_str("x"))?
+    put("in/masks/1.png", png_of(picture(t, 0, false))?)?
+    put("in/masks/10.png.png", png_of(sight.image.Img.new(48, 27, [1, 0, 0]))?)?
+    put("in/inputs.json", std.bytes.of_str("\u{feff}{\"clips\":[{\"take\":\"a\",\"startS\":1.5,\"sampleFramesPerSecond\":2,\"frames\":[\"frames/a/1.png\",{\"file\":\"./frames/a/2.png\",\"id\":\"two\"}]}],\"frames\":[{\"file\":\"frames/3.png\",\"timestamp\":\" 7 \",\"take\":\"b\"},\"extra.png\",{\"path\":\"frames/10.png\",\"id\":12}],\"location\":{\"lngLat\":[4.5,52.1]},\"scaleHints\":[{\"kind\":\"door\",\"valueM\":2.1},{\"kind\":\"bad\",\"valueM\":-1},{\"kind\":\"rail\",\"value_m\":\"0.5\",\"sigma_m\":0.01}],\"measurementRequests\":[\"w\",{\"id\":\"h\",\"definition\":\" height \"},{\"nothing\":1}]}"))?
+    put("in/intrinsics.json", std.bytes.of_str(r#"{"size":[192,108],"principal":[95.5,53.5],"focal":150,"fixed":true}"#))?
+    put("in/footprints.geojson", std.bytes.of_str(r#"{"type":"FeatureCollection","features":[{"type":"Feature","id":7,"properties":{"height":" 12.5 m","building":"yes"},"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]],[[0,0],[1,0]]]}},{"type":"Feature","properties":{"@id":"way/9","building:levels":"3","buildingPart":"yes"},"geometry":{"type":"MultiPolygon","coordinates":[[[[0,0],[1,0],[1,1]]],[[[2,2],[3,2],[3,3]]]]}},{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}},{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1]]]}}]}"#))?
+    put("in/orthoscene.json", std.bytes.of_str(r#"{"gsd":0.1}"#))?
+}
+
+test "a folder of stills ingests as Rust does" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        still_fixture()?
+        let args = sight.auto_types.AutoArgs { input: .Some("in"), out: "out" }
+        assert dump(ingest_packet(args)?) == RUST_STILL
+        let subset = sight.auto_types.AutoArgs { input: .Some("in"), out: "out", max_frames: .Some(3) }
+        assert dump(ingest_packet(subset)?) == RUST_SUBSET
+    }
+}
+
+priv fn movie_fixture() needs { std.sys.Fs } fails { sight.Error, std.sys.IoError } {
+    let a = noise(11, 1200)
+    let b = noise(12, 1200)
+    let samples: Vec<Vec<u8>> = []
+    for i in 0..48u64 {
+        let img = if i < 24 {
+            picture(a, 4 * i, i % 7 == 3)
+        } else if i < 40 {
+            picture(b, 4 * (i - 24), false)
+        } else {
+            picture(b, 60, false)
+        }
+        samples.push(png_of(img)?)
+    }
+    put("clips/My walk.mp4", png_movie(samples))?
+}
+
+test "keyframes come out of a movie as Rust picks them" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        movie_fixture()?
+        let one = sight.auto_types.AutoArgs { video: .Some("clips/My walk.mp4"), out: "out", max_frames: .Some(14) }
+        assert dump(ingest_packet(one)?) == RUST_VIDEO
+        let two = sight.auto_types.AutoArgs {
+            videos: ["clips", "clips/My walk.mp4"], out: "out", max_frames: .Some(10),
+            video_start_s: .Some(0.5), video_end_s: .Some(2.0),
+        }
+        assert dump(ingest_packet(two)?) == RUST_TWO
+
+        let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+        flags.insert("out", .Some("grab"))
+        flags.insert("at", .Some("0:00.25, 2.0, 99"))
+        flags.insert("res", .Some("40p"))
+        flags.insert("prefix", .Some("a b"))
+        let result = run_grab_cli("clips/My walk.mp4", flags)?
+        assert result.pretty()? == RUST_GRAB
+        assert read_text_file("grab/inputs.json")? == RUST_MANIFEST
+    }
+}
+
+priv fn time_line(raw: str) -> str {
+    let shown = "\"$raw\""
+    try {
+        let v = parse_timestamp_s(raw)?
+        let text = sight.fmt.display(v)
+        "time $shown $text\n"
+    } catch { e => {
+        let text = sight.Error.message(e)
+        "time $shown $text\n"
+    } }
+}
+
+priv fn schedule_error(start: Option<f64>, end: Option<f64>) -> str {
+    try {
+        let _ = build_grab_timestamps(.None, start, end, 1.0, 10)?
+        ""
+    } catch { e => sight.Error.message(e) }
+}
+
+test "timestamps, schedules and their errors read as Rust does" {
+    let report: str = ""
+    for raw in ["42.5", " 02:15s", "1:02:05.5", "x", "1:2:3:4", "-5", "", "inf"] { report.push(time_line(raw)) }
+    let ts = build_grab_timestamps(.None, .Some(1.0), .Some(2.0), 0.3, 10)?
+    let list: str = ""
+    for t in ts {
+        if list.len() > 0 { list.push(", ") }
+        list.push(sight.fmt.debug(t))
+    }
+    report.push("[$list]\n")
+    report.push(schedule_error(.Some(3.0), .Some(2.0)))
+    report.push("\n")
+    report.push(schedule_error(.None, .Some(2.0)))
+    report.push("\n")
+    assert report == RUST_TIMES
+}

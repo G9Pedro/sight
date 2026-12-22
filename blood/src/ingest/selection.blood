@@ -1,0 +1,268 @@
+/// Split a clip into continuous takes and select sharp keyframes.
+namespace sight.ingest
+
+const DUPLICATE_FLOOR: f64 = 0.0025
+const CUT_RESIDUAL: f64 = 0.45
+const CUT_RATIO: f64 = 3.0
+const MIN_TAKE_FRAMES: u64 = 3
+
+/// A small zero-mean, unit-deviation copy of a frame's luminance.
+pub struct Thumb { pub w: u64, pub h: u64, pub v: Vec<f32> }
+
+/// The mean absolute difference of the two rasters at every shift up to a third of the image:
+/// `(dx, dy, residual)` of the best one. Residual is infinite for rasters of different sizes.
+pub fn thumb_shift(a: Thumb, b: Thumb) -> (f64, f64, f64) {
+    if a.w != b.w || a.h != b.h { return (0.0, 0.0, std.f64.INFINITY) }
+    let w = a.w.to_i64()
+    let h = a.h.to_i64()
+    let mx = w / 3
+    let my = h / 3
+    let best_x: f64 = 0.0
+    let best_y: f64 = 0.0
+    let best = std.f64.INFINITY
+    for i in 0..(2 * my + 1).to_u64() {
+        let dy = i.to_i64() - my
+        for j in 0..(2 * mx + 1).to_u64() {
+            let dx = j.to_i64() - mx
+            let x0 = std.num.max(0, -dx)
+            let x1 = std.num.min(w, w - dx)
+            let y0 = std.num.max(0, -dy)
+            let y1 = std.num.min(h, h - dy)
+            if (x1 - x0) * (y1 - y0) * 2 < w * h { continue }
+            let s: f32 = 0.0
+            let width = (x1 - x0).to_u64()
+            for k in 0..(y1 - y0).to_u64() {
+                let y = y0 + k.to_i64()
+                let ra = (y * w + x0).to_u64()
+                let rb = ((y + dy) * w + x0 + dx).to_u64()
+                for x in 0..width { s += (a.v[ra + x] - b.v[rb + x]).abs() }
+            }
+            let m = s.to_f64() / ((x1 - x0) * (y1 - y0)).to_f64()
+            if m < best {
+                best_x = dx.to_f64()
+                best_y = dy.to_f64()
+                best = m
+            }
+        }
+    }
+    (best_x, best_y, best)
+}
+
+/// How far the picture moved between two thumbnails, as a fraction of the width plus a small
+/// share of what the shift leaves unexplained.
+pub fn parallax(a: Thumb, b: Thumb) -> f64 {
+    let (dx, dy, res) = thumb_shift(a, b)
+    if !res.is_finite() { return 0.0 }
+    dx.hypot(dy) / std.num.max(a.w, 1).to_f64() + 0.05 * std.f64.min(res, 2.0)
+}
+
+/// The value at the middle of `v` in ascending order, zero when there is none.
+priv fn middle(move v: Vec<f64>) -> f64 {
+    if v.len() == 0 { return 0.0 }
+    v.sort_by(|a, b| sight.linalg.partial_order(a, b))
+    v[v.len() / 2]
+}
+
+/// The indexes at which a new continuous take starts.
+pub fn detect_cuts(thumbs: Vec<Thumb>) -> Vec<u64> needs { sight.Par } {
+    let n = thumbs.len()
+    if n < 4 { return [] }
+    let res = sight.scheduler.map<f64>(n - 1, |i| {
+        let (_, _, r) = thumb_shift(thumbs[i], thumbs[i + 1])
+        r
+    })
+    let out: Vec<u64> = []
+    for k in 0..res.len() {
+        let lo = k.saturating_sub(8)
+        let hi = std.num.min(k + 9, res.len())
+        let around: Vec<f64> = []
+        for j in lo..hi { if j != k && res[j].is_finite() { around.push(res[j]) } }
+        let cut = if around.len() < 3 {
+            !res[k].is_finite()
+        } else {
+            around.sort_by(|a, b| sight.linalg.partial_order(a, b))
+            let calm = around[around.len() / 4]
+            !res[k].is_finite() || (res[k] > CUT_RESIDUAL && res[k] > CUT_RATIO * calm)
+        }
+        if cut { out.push(k + 1) }
+    }
+    out
+}
+
+/// The keyframes of one take `start..end` and what was passed over.
+pub struct TakeSelection {
+    pub start: u64,
+    pub end: u64,
+    pub keys: Vec<u64>,
+    pub blurred: u64,
+    pub duplicates: u64,
+    pub motion: f64,
+}
+
+/// Which frames of a take are at least 45% as sharp as the middle of their neighbourhood.
+priv fn sharp_enough(sharp: [f64], start: u64, end: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let lo = std.num.max(i.saturating_sub(7), start)
+        let hi = std.num.min(i + 8, end)
+        let window: Vec<f64> = []
+        for j in lo..hi { window.push(sharp[j]) }
+        out.push(sharp[i] >= 0.45 * middle(move window))
+    }
+    out
+}
+
+struct TakeTrack {
+    start: u64,
+    end: u64,
+    ok: Vec<bool>,
+    path: Vec<f64>,
+    motion: f64,
+}
+
+/// The sharpest, best placed frame in each of `slots` equal stretches of the take's path.
+priv fn pick_take(t: TakeTrack, slots: u64, sharp: [f64], thumbs: Vec<Thumb>) -> TakeSelection {
+    let blurred: u64 = 0
+    for o in t.ok { if !o { blurred += 1 } }
+    let sel = TakeSelection { start: t.start, end: t.end, keys: [], blurred, duplicates: 0, motion: t.motion }
+    let len = t.end - t.start
+    if slots == 0 || len == 0 { return sel }
+    let total = std.f64.max(t.path[len - 1], 1e-12)
+    let best: Vec<Option<(u64, f64)>> = Vec.filled(slots, .None)
+    for k in 0..len {
+        if !t.ok[k] { continue }
+        let pos = if len == 1 { 0.5 } else { t.path[k] / total * (slots.to_f64() - 1e-9) }
+        let slot = std.num.min(pos.to_u64(), slots - 1)
+        let off = std.f64.min((2.0 * (pos - slot.to_f64()) - 1.0).abs(), 1.0)
+        let score = sharp[t.start + k] * (1.0 - 0.4 * off)
+        let better = match best[slot] {
+            .Some(b) => score > b.1,
+            .None => true,
+        }
+        if better { best[slot] = .Some((t.start + k, score)) }
+    }
+    for found in best {
+        let .Some(b) = found else { continue }
+        let i = b.0
+        if sel.keys.len() > 0 && parallax(thumbs[sel.keys[sel.keys.len() - 1]], thumbs[i]) < DUPLICATE_FLOOR {
+            sel.duplicates += 1
+        } else {
+            sel.keys.push(i)
+        }
+    }
+    sel
+}
+
+/// One pass at sharing `ask` slots between the takes, by path length with the largest
+/// remainders served first.
+priv fn share_slots(
+    tracks: Vec<TakeTrack>, tick: f64, ask: u64, sharp: [f64], thumbs: Vec<Thumb>,
+) -> Vec<TakeSelection> {
+    let weight: Vec<f64> = []
+    for t in tracks {
+        weight.push(if t.end - t.start >= MIN_TAKE_FRAMES { t.motion + tick * (t.end - t.start).to_f64() } else { 0.0 })
+    }
+    let sum: f64 = -0.0
+    for w in weight { sum += w }
+    let share: Vec<u64> = []
+    for w in weight {
+        share.push(if sum > 0.0 { (ask.to_f64() * w / sum).to_u64() } else { ask / tracks.len() })
+    }
+    let lost: Vec<f64> = []
+    for i in 0..tracks.len() {
+        lost.push(if sum > 0.0 { ask.to_f64() * weight[i] / sum - share[i].to_f64() } else { 0.0 })
+    }
+    let order: Vec<u64> = []
+    for i in 0..tracks.len() { order.push(i) }
+    order.sort_by(|a, b| sight.linalg.partial_order(lost[b], lost[a]))
+    let given: u64 = 0
+    for s in share { given += s }
+    let left = ask.saturating_sub(given)
+    for n in 0..tracks.len() * 2 {
+        if left == 0 { break }
+        let i = order[n % order.len()]
+        if weight[i] > 0.0 || sum <= 0.0 {
+            share[i] += 1
+            left -= 1
+        }
+    }
+    let out: Vec<TakeSelection> = Vec.with_capacity(tracks.len())
+    for i in 0..tracks.len() {
+        let t: view TakeTrack = tracks[i]
+        out.push(pick_take(t, std.num.min(share[i], 4 * (t.end - t.start)), sharp, thumbs))
+    }
+    out
+}
+
+priv fn key_count(s: Vec<TakeSelection>) -> u64 {
+    let n: u64 = 0
+    for t in s { n += t.keys.len() }
+    n
+}
+
+/// Up to `budget` sharp, distinct keyframes spread over the takes by how far each one moves.
+pub fn select_keyframes(
+    sharp: [f64], thumbs: Vec<Thumb>, cuts: [u64], budget: u64,
+) -> Vec<TakeSelection> needs { sight.Par } {
+    let n = std.num.min(sharp.len(), thumbs.len())
+    if n == 0 { return [] }
+    let inner: Vec<u64> = []
+    for c in cuts { if c > 0 && c < n { inner.push(c) } }
+    inner.sort()
+    inner.dedup()
+    let bounds: Vec<u64> = [0]
+    for c in inner { bounds.push(c) }
+    bounds.push(n)
+    let starts: Vec<bool> = Vec.filled(n, false)
+    for b in bounds { if b < n { starts[b] = true } }
+    let steps = sight.scheduler.map<f64>(n, |i| if starts[i] { 0.0 } else { parallax(thumbs[i - 1], thumbs[i]) })
+    let moving: u64 = 0
+    let moved: f64 = -0.0
+    for s in steps {
+        if s > 0.0 {
+            moved += s
+            moving += 1
+        }
+    }
+    let tick = 0.25 * moved / std.num.max(moving, 1).to_f64()
+    let tracks: Vec<TakeTrack> = []
+    for w in 0..bounds.len() - 1 {
+        let start = bounds[w]
+        let end = bounds[w + 1]
+        let acc: f64 = 0.0
+        let path: Vec<f64> = []
+        let motion: f64 = -0.0
+        for i in start..end {
+            acc += steps[i] + tick
+            path.push(acc)
+            motion += steps[i]
+        }
+        tracks.push(TakeTrack { start, end, ok: sharp_enough(sharp, start, end), path, motion })
+    }
+    let budget = std.num.max(budget, 1)
+    let best = share_slots(tracks, tick, budget, sharp, thumbs)
+    let ask = budget
+    let over: Option<u64> = .None
+    for _ in 0..8 {
+        let got = key_count(best)
+        if got >= budget || got == 0 { break }
+        let next = match over {
+            .Some(o) => (ask + o) / 2,
+            .None => std.num.min(
+                std.num.max((ask.to_f64() * budget.to_f64() / got.to_f64()).ceil().to_u64(), ask + 1),
+                4 * n,
+            ),
+        }
+        if next <= ask { break }
+        let trial = share_slots(tracks, tick, next, sharp, thumbs)
+        if key_count(trial) > budget {
+            over = .Some(next)
+        } else if key_count(trial) < got {
+            break
+        } else {
+            ask = next
+            best = move trial
+        }
+    }
+    best
+}

@@ -1,0 +1,248 @@
+/// Parse time ranges and extract individual video frames.
+namespace sight.ingest
+
+priv fn seconds_part(part: str, raw: str) -> f64 fails { sight.Error } {
+    let .Some(v) = (try std.num.parse_f64(part)).ok() else { fail sight.invalid("invalid timestamp \"$raw\"") }
+    v
+}
+
+/// A timestamp in seconds (`"125.5"`), `MM:SS` (`"2:05.5"`) or `HH:MM:SS` (`"1:02:05"`).
+pub fn parse_timestamp_s(raw: str) -> f64 fails { sight.Error } {
+    let s = trim_unicode(raw)
+    while s.ends_with("s") { s = s[0..s.len() - 1].clone() }
+    s = trim_unicode(s)
+    if s.len() == 0 { fail sight.invalid("empty timestamp") }
+    let parts: Vec<str> = []
+    for part in std.text.split(s, ":") { parts.push(part.clone()) }
+    let value: f64 = if parts.len() == 1 {
+        seconds_part(parts[0], raw)?
+    } else if parts.len() == 2 {
+        let m = seconds_part(parts[0], raw)?
+        let sc = seconds_part(parts[1], raw)?
+        m * 60.0 + sc
+    } else if parts.len() == 3 {
+        let h = seconds_part(parts[0], raw)?
+        let m = seconds_part(parts[1], raw)?
+        let sc = seconds_part(parts[2], raw)?
+        h * 3600.0 + m * 60.0 + sc
+    } else {
+        fail sight.invalid("invalid timestamp \"$raw\" (use seconds, MM:SS, or HH:MM:SS)")
+    }
+    if !value.is_finite() || value < 0.0 { fail sight.invalid("timestamp \"$raw\" must be >= 0") }
+    value
+}
+
+/// The times to grab: an explicit list, then a window stepped by `every`, or one start time.
+pub fn build_grab_timestamps(
+    at: Option<str>,
+    start: Option<f64>,
+    end: Option<f64>,
+    every: f64,
+    max_frames: u64,
+) -> Vec<f64> fails { sight.Error } {
+    let ts: Vec<f64> = []
+    if at is .Some(list) {
+        for tok in std.text.split(list, ",") {
+            let t = trim_unicode(tok)
+            if t.len() > 0 { ts.push(parse_timestamp_s(t)?) }
+        }
+    }
+    if start is .Some(a) && end is .Some(b) {
+        if b < a {
+            let to = sight.fmt.fixed(b, 2)
+            let from = sight.fmt.fixed(a, 2)
+            fail sight.invalid("--end (${to}s) must be >= --start (${from}s)")
+        }
+        let step = std.f64.max(every, 0.1)
+        let t = a
+        while t <= b + 1e-6 && ts.len() < max_frames {
+            ts.push(t)
+            t += step
+        }
+    } else if ts.len() == 0 {
+        let .Some(a) = start else {
+            fail sight.invalid("sight grab: give --at <ts1,ts2,...> or --start <ts> --end <ts> [--every S]")
+        }
+        ts.push(a)
+    }
+    ts.truncate(std.num.max(max_frames, 1))
+    ts
+}
+
+priv fn parse_res_height(res: Option<str>) -> Option<u32> fails { sight.Error } {
+    let .Some(raw) = res else { return .None }
+    let s = std.text.ascii_lower_str(trim_unicode(raw))
+    if s == "native" || s == "max" || s == "full" { return .None }
+    if s == "4k" || s == "2160" || s == "2160p" { return .Some(2160) }
+    if s == "1440" || s == "1440p" { return .Some(1440) }
+    if s == "1080" || s == "1080p" { return .Some(1080) }
+    if s == "720" || s == "720p" { return .Some(720) }
+    let digits: str = s.clone()
+    while digits.ends_with("p") { digits = digits[0..digits.len() - 1].clone() }
+    if (try std.num.parse_u64(digits)).ok() is .Some(n) && n <= std.u32.MAX.to_u64() { return .Some(n.to_u32()) }
+    fail sight.invalid("--res \"$s\" is not native, 4k, 1080, 720, or a pixel height")
+}
+
+priv fn flag_value(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if flags.get_view(key.clone()) is .Some(v) && v is .Some(text) { out = .Some(text.clone()) }
+    out
+}
+
+priv fn zero_pad(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for _ in digits.len()..width { std.text.push(mut out, "0") }
+    std.text.push(mut out, digits)
+    out
+}
+
+priv struct Grabbed {
+    id: str,
+    path: str,
+    actual: f64,
+    requested: f64,
+    width: u32,
+    height: u32,
+    sharpness: f64,
+}
+
+priv fn grabbed_json(frames: Vec<Grabbed>) -> sight.json.Value {
+    let out: Vec<sight.json.Value> = []
+    for f in frames {
+        let m = sight.json.Map.new()
+        m.put("id", f.id.clone())
+        m.put("file", "frames/${f.id}.png")
+        m.put("path", f.path.clone())
+        m.put("timestampS", f.actual)
+        m.put("requestedTimestampS", f.requested)
+        m.put("width", f.width)
+        m.put("height", f.height)
+        m.put("sharpness", (f.sharpness * 100.0).round() / 100.0)
+        out.push(.Object(move m))
+    }
+    .Array(move out)
+}
+
+/// The sample of `samples` (in time order) closest to `ts`, the earlier one on a tie.
+priv fn closest(movie: sight.video.Movie, samples: Vec<u64>, ts: f64) -> u64 {
+    let at = sight.video.partition_point(samples.len(), |i| movie.video.samples[samples[i]].pts < ts)
+    let lo = at.saturating_sub(1)
+    let hi = std.num.min(at, samples.len() - 1)
+    let best = samples[lo]
+    for i in lo + 1..hi + 1 {
+        let challenger = (movie.video.samples[samples[i]].pts - ts).abs()
+        let held = (movie.video.samples[best].pts - ts).abs()
+        if sight.video.total_key(challenger) < sight.video.total_key(held) { best = samples[i] }
+    }
+    best
+}
+
+/// Extracts the frame closest to each requested time and records its actual timestamp.
+pub fn run_grab_cli(
+    source: str,
+    flags: std.OrderedMap<str, Option<str>>,
+) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let .Some(out_dir) = flag_value(flags, "out") else { fail sight.invalid("sight grab: give --out <dir>") }
+    let at = flag_value(flags, "at")
+    let start: Option<f64> = .None
+    if flag_value(flags, "start") is .Some(s) { start = .Some(parse_timestamp_s(s)?) }
+    let end: Option<f64> = .None
+    if flag_value(flags, "end") is .Some(s) { end = .Some(parse_timestamp_s(s)?) }
+    let every: f64 = 5.0
+    if flag_value(flags, "every") is .Some(s) {
+        let .Some(v) = (try std.num.parse_f64(s)).ok() else { fail sight.invalid("--every \"$s\" is not a number") }
+        every = v
+    }
+    let max_frames: u64 = 24
+    if flag_value(flags, "max-frames") is .Some(s) {
+        let .Some(v) = (try std.num.parse_u64(s)).ok() else {
+            fail sight.invalid("--max-frames \"$s\" is not a count")
+        }
+        max_frames = v
+    }
+    let max_height = parse_res_height(flag_value(flags, "res"))?
+    let prefix = sanitize(flag_value(flags, "prefix") ?? "frame")
+    let timestamps = build_grab_timestamps(at, start, end, every, max_frames)?
+
+    let remote = is_url(source)
+    if remote { fail sight.invalid(remote_error(source)) }
+    let movie = try { sight.video.Movie.open(source)? } catch {
+        e => fail sight.invalid("sight grab: $source: ${e.message()}"),
+    }
+    let samples = movie.select(0.0, movie.duration, std.u64.MAX)?
+    if samples.len() == 0 { fail sight.invalid("movie has no frames") }
+    let frames_dir = std.path.join(out_dir, "frames")
+    try { std.sys.Fs.make_dir_all(frames_dir)? } catch { e => fail io_error(frames_dir, e) }
+
+    let grabbed: Vec<Grabbed> = []
+    let warnings: Vec<str> = []
+    for idx in 0..timestamps.len() {
+        let ts = timestamps[idx]
+        let secs = ts.floor().to_u64()
+        let ms = ((ts - ts.floor()) * 1000.0).round().to_u64()
+        let id = "$prefix-${zero_pad(idx + 1, 2)}-t${zero_pad(secs, 5)}s${zero_pad(ms, 3)}"
+        let final_path = std.path.join(frames_dir, "$id.png")
+        let tmp_path = std.path.join(frames_dir, ".$id.tmp.png")
+        try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+
+        let asked = sight.fmt.fixed(ts, 3)
+        if ts >= movie.duration {
+            warnings.push("requested ${asked}s is beyond the movie")
+            continue
+        }
+        let sample = closest(movie, samples, ts)
+        let actual = movie.video.samples[sample].pts
+        if (actual - ts).abs() > 0.0005 {
+            let got = sight.fmt.fixed(actual, 3)
+            warnings.push("requested ${asked}s, closest frame is at ${got}s")
+        }
+        let img = movie.decode(sample, max_height)?
+        let loaded = analyse_image(img)
+        sight.image.save_png(img, tmp_path)?
+        try { std.sys.Fs.rename(tmp_path, final_path)? } catch { e => fail io_error(final_path, e) }
+
+        grabbed.push(Grabbed {
+            id: id.clone(),
+            path: final_path.clone(),
+            actual,
+            requested: ts,
+            width: loaded.width,
+            height: loaded.height,
+            sharpness: loaded.sharpness,
+        })
+    }
+
+    if grabbed.len() == 0 {
+        let why: str = ""
+        for i in 0..warnings.len() {
+            if i > 0 { std.text.push(mut why, "; ") }
+            std.text.push(mut why, warnings[i])
+        }
+        fail sight.invalid("sight grab: no frames could be extracted from $source ($why)")
+    }
+
+    let inputs_path = std.path.join(out_dir, "inputs.json")
+    let mode: str = if max_height is .Some(h) { "${h}p" } else { "native" }
+    let manifest = sight.json.Map.new()
+    manifest.put("source", source.clone())
+    manifest.put("remote", remote)
+    manifest.put("resolutionMode", mode.clone())
+    manifest.set("frames", grabbed_json(grabbed))
+    let text = sight.json.Value.Object(move manifest).pretty()?
+    try { std.sys.Fs.write(inputs_path, sight.video.owned_bytes(text))? } catch {
+        e => fail sight.invalid("$inputs_path: ${sight.codec.os_text(e)}"),
+    }
+
+    let result = sight.json.Map.new()
+    result.put("ok", true)
+    result.put("source", source.clone())
+    result.put("outDir", out_dir.clone())
+    result.put("inputsJson", inputs_path.clone())
+    result.put("frameCount", grabbed.len())
+    result.put("resolutionMode", mode.clone())
+    result.set("frames", grabbed_json(grabbed))
+    result.put("warnings", warnings.clone())
+    result.put("next", "sight auto --input $out_dir --out $out_dir-recon --cad --render")
+    .Object(move result)
+}

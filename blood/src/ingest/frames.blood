@@ -1,0 +1,432 @@
+/// Stage video candidates, keeping unpacked frames within the decode budget.
+namespace sight.ingest
+
+struct VideoSelection {
+    max_frames: Option<u64>,
+    max_height: Option<u32>,
+    start_s: Option<f64>,
+    end_s: Option<f64>,
+}
+
+priv enum Raster {
+    Planar { y: sight.video.Yuv420 },
+    Packed { img: sight.image.Img },
+}
+
+priv fn read_raster(
+    mut movie: sight.video.Movie, index: u64, height: u32,
+) -> Raster needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    if sight.video.is_code(movie.video.codec, "avc1") || sight.video.is_code(movie.video.codec, "avc3") {
+        return .Planar(movie.decode_yuv(index)?)
+    }
+    .Packed(movie.decode(index, .Some(height))?)
+}
+
+/// A decoded picture with its ranking and the bytes it holds.
+priv struct Scored {
+    raster: Raster,
+    loaded: Loaded,
+    bytes: u64,
+}
+
+priv fn score(move raster: Raster, rotation: u16, height: u32) -> Scored needs { sight.Par } {
+    let found: (Loaded, u64) = match raster {
+        .Packed(img) => (analyse_image(img), img.px.len()),
+        .Planar(p) => {
+            let w = p.width
+            let h = p.height
+            let dw = if rotation % 180 == 0 { w } else { h }
+            let dh = if rotation % 180 == 0 { h } else { w }
+            let oh = std.num.min(dh, height.to_u64())
+            let ow = std.num.max((dw * oh + dh / 2) / dh, 1)
+            // Compare adjacent frames in sensor coordinates. No RGB conversion
+            // or display resampling is needed to rank candidates in a take.
+            let y = widen(p.planes[0])
+            let loaded = Loaded {
+                width: ow.to_u32(),
+                height: oh.to_u32(),
+                sharpness: laplacian_variance(y, w, h),
+                thumb: thumbnail(y, w, h, THUMB_W),
+            }
+            (move loaded, p.planes[0].len() + p.planes[1].len() + p.planes[2].len())
+        },
+    }
+    let bytes = found.1
+    let loaded = std.mem.replace(mut found.0, no_loaded())
+    Scored { raster: move raster, loaded: move loaded, bytes }
+}
+
+/// The picture as shown, with the sensor luminance resampled to the same raster.
+priv fn shown(
+    move raster: Raster, rotation: u16, height: u32,
+) -> (sight.image.Img, Option<sight.features.Gray>) {
+    match move raster {
+        .Packed(img) => (move img, .None),
+        .Planar(planes) => {
+            let p = move planes
+            let img = sight.video.display(p.rgb(), rotation, .Some(height))
+            let gray = sight.features.Gray { w: p.width, h: p.height, v: p.luma() }
+            if rotation == 0 && img.h == p.height { return (move img, .Some(move gray)) }
+            let w = if rotation % 180 == 0 { p.width } else { p.height }
+            let h = if rotation % 180 == 0 { p.height } else { p.width }
+            let v: Vec<f32> = Vec.with_capacity(img.w * img.h)
+            let a: f32 = (p.width - 1).to_f32()
+            let b: f32 = (p.height - 1).to_f32()
+            for y in 0..img.h {
+                for x in 0..img.w {
+                    let u: f32 = (x.to_f32() + 0.5) * w.to_f32() / img.w.to_f32() - 0.5
+                    let t: f32 = (y.to_f32() + 0.5) * h.to_f32() / img.h.to_f32() - 0.5
+                    let sx: f32 = if rotation == 90 { t } else if rotation == 180 { a - u } else if rotation == 270 { a - t } else { u }
+                    let sy: f32 = if rotation == 90 { b - u } else if rotation == 180 { b - t } else if rotation == 270 { u } else { t }
+                    v.push(gray.sample_bilinear(sx, sy))
+                }
+            }
+            let resampled = sight.features.Gray { w: img.w, h: img.h, v: move v }
+            (move img, .Some(move resampled))
+        },
+    }
+}
+
+priv struct Candidate {
+    sample: u64,
+    image: Option<Raster>,
+    pts: f64,
+    loaded: Loaded,
+}
+
+priv fn span_text(cands: Vec<Candidate>, start: u64, end: u64) -> str {
+    if start < cands.len() && end > 0 && end - 1 < cands.len() {
+        let a = sight.fmt.fixed(cands[start].pts, 1)
+        let b = sight.fmt.fixed(cands[end - 1].pts, 1)
+        return "$a-$b s"
+    }
+    "candidates ${start + 1}-$end"
+}
+
+/// Decodes the chosen samples in order, batching independent AVC pictures, and ranks them.
+priv fn decode_candidates(
+    mut movie: sight.video.Movie,
+    video: str,
+    indices: Vec<u64>,
+    sync_only: bool,
+    max_height: u32,
+    mut cache_bytes: u64,
+    mut out: Vec<Candidate>,
+) needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let avc = sync_only
+        && (sight.video.is_code(movie.video.codec, "avc1") || sight.video.is_code(movie.video.codec, "avc3"))
+    let batch_size: u64 = 1
+    let at: u64 = 0
+    while at < indices.len() {
+        let count = std.num.min(batch_size, indices.len() - at)
+        let rotation = movie.video.rotation
+        let decoded: Vec<Result<Scored, sight.Error>> = []
+        if count == 1 {
+            let sample = indices[at]
+            let raster = try { read_raster(mut movie, sample, max_height)? } catch {
+                e => fail sight.invalid("$video sample $sample: ${e.message()}"),
+            }
+            decoded.push(.Ok(score(move raster, rotation, max_height)))
+        } else {
+            let packets: Vec<Vec<u8>> = Vec.with_capacity(count)
+            for k in 0..count {
+                let sample = movie.video.samples[indices[at + k]]
+                if !sample.sync { fail sight.invalid("inter-frame decode unsupported") }
+                packets.push(movie.sample_data(sample)?)
+            }
+            let config: Vec<u8> = movie.video.config.clone()
+            decoded = sight.scheduler.map_dynamic<Result<Scored, sight.Error>>(count, 1, |i| {
+                try {
+                    let planes = sight.video.decode_idr(config, packets[i])?
+                    .Ok(score(.Planar(move planes), rotation, max_height))
+                } catch {
+                    e => .Err(move e),
+                }
+            })
+        }
+        let k: u64 = 0
+        for result in move decoded {
+            let sample = indices[at + k]
+            k += 1
+            match move result {
+                .Ok(scored) => {
+                    let s = move scored
+                    let bytes = s.bytes
+                    if avc {
+                        batch_size = std.num.min(
+                            std.num.clamp((32u64 << 20) / std.num.max(bytes, 1), 1, 6),
+                            sight.scheduler.Lanes.count(),
+                        )
+                    }
+                    let loaded = std.mem.replace(mut s.loaded, no_loaded())
+                    let image: Option<Raster> = .None
+                    if bytes <= cache_bytes {
+                        cache_bytes -= bytes
+                        let raster = std.mem.replace(mut s.raster, .Packed(sight.image.Img.new(0, 0, [0, 0, 0])))
+                        image = .Some(move raster)
+                    }
+                    let pts = movie.video.samples[sample].pts
+                    out.push(Candidate { sample, image: move image, pts, loaded: move loaded })
+                },
+                .Err(e) => fail sight.invalid("$video sample $sample: ${e.message()}"),
+            }
+        }
+        at += count
+    }
+}
+
+priv fn sanitize(s: str) -> str {
+    let out: str = ""
+    for (_, c) in s.char_indices() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            std.text.push_scalar(mut out, c)
+        } else {
+            std.text.push(mut out, "-")
+        }
+    }
+    if out.len() == 0 { "video" } else { out }
+}
+
+priv fn file_stem_of(path: str) -> str {
+    if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(name) {
+        let dot: u64 = 0
+        for (at, c) in name.char_indices() { if c == '.' { dot = at } }
+        return if dot > 0 { name[0..dot].clone() } else { name.to_owned() }
+    }
+    ""
+}
+
+/// The gyro stream a rolling shutter correction can trust.
+priv fn gyro_of(
+    movie: sight.video.Movie,
+) -> Vec<sight.video.MotionSample> needs { std.sys.Fs } fails { sight.Error } {
+    if movie.video.rotation != 0 { fail sight.invalid("rollingShutter requires unrotated sensor rows") }
+    let data = movie.telemetry()?
+    let sound = data.gyro.len() > 0
+    for i in 0..data.gyro.len() {
+        if data.gyro[i].units != "rad/s" || data.gyro[i].orientation != data.gyro[0].orientation { sound = false }
+        if i > 0 && data.gyro[i - 1].time >= data.gyro[i].time { sound = false }
+    }
+    if !sound {
+        fail sight.invalid("rollingShutter requires a single ordered rad/s gyro stream with consistent axes")
+    }
+    std.mem.take(mut data.gyro)
+}
+
+priv fn video_frames(
+    sources: [str],
+    mut cache: sight.features.FeatureCache,
+    shutter: Option<sight.shutter.Calibration>,
+    choice: VideoSelection,
+    mut warnings: Vec<str>,
+) -> Vec<RawFrame> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let max_height = std.num.max(choice.max_height ?? DEFAULT_VIDEO_HEIGHT, 144)
+    let videos = resolve_videos(sources)?
+    if videos.len() == 0 { fail sight.invalid("ingest: give --video <local file or directory>") }
+    let budget = std.num.max(choice.max_frames ?? DEFAULT_VIDEO_FRAMES, 2)
+    let movies: Vec<sight.video.Movie> = []
+    for path in videos {
+        let movie = try { sight.video.Movie.open(path)? } catch {
+            e => fail sight.invalid("$path: ${e.message()}"),
+        }
+        movies.push(move movie)
+    }
+    let total: f64 = -0.0
+    for i in 0..movies.len() { total += movies[i].duration }
+    // Cache a bounded amount of candidate data. On long clips re-decode only
+    // winners beyond the cap, never stage discarded candidates on disk.
+    let cache_bytes: u64 = 128u64 << 20
+    let stems: Vec<str> = []
+    let cands: Vec<Candidate> = []
+    let sensors: Vec<Vec<sight.video.MotionSample>> = []
+    let video_start: Vec<u64> = []
+    for v in 0..videos.len() {
+        let video: str = videos[v].clone()
+        let duration = movies[v].duration
+        let share = budget.to_f64() * duration / total
+        let whole = share.ceil().to_u64()
+        let want = std.num.max(std.num.clamp((share * 5.0).ceil().to_u64(), 40, 400), whole.saturating_mul(2))
+        let start = choice.start_s ?? 0.0
+        let end = choice.end_s ?? duration
+        let sync_count: u64 = 0
+        for s in movies[v].video.samples { if s.sync && s.pts >= start && s.pts < end { sync_count += 1 } }
+        // Prefer sync-only oversampling whenever it satisfies the actual budget.
+        if sync_count >= whole { want = std.num.min(want, sync_count) }
+        let selection = try { movies[v].select_motion(start, end, want)? } catch {
+            e => fail sight.invalid("$video: ${e.message()}"),
+        }
+        if selection.fallback is .Some(reason) {
+            warnings.push("video $video: timestamp selection ($reason)")
+        } else if selection.p_frames != 0 {
+            warnings.push(
+                "video $video: motion selection sampled ${selection.p_frames} P pictures, skipped ${selection.b_frames} B pictures",
+            )
+        }
+        let sync_only = true
+        for i in selection.indices { if !movies[v].video.samples[i].sync { sync_only = false } }
+        let c: Vec<Candidate> = Vec.with_capacity(selection.indices.len())
+        decode_candidates(
+            mut movies[v], video, selection.indices, sync_only, max_height, mut cache_bytes, mut c,
+        )?
+        let base = sanitize(file_stem_of(video))
+        let stem: str = base.clone()
+        let k: u64 = 2
+        while stems.contains(stem.clone()) {
+            stem = "$base-$k"
+            k += 1
+        }
+        let kind: str = if sync_only { "sync" } else { "presentation" }
+        warnings.push(
+            "video $stem: decoded ${c.len()} $kind candidates from ${movies[v].video.samples.len()} samples in $video",
+        )
+        if shutter is .Some(_) {
+            let gyro = gyro_of(movies[v])?
+            warnings.push(
+                "video $stem: calibrated rotational deskew using ${gyro.len()} gyro values with packet-interpolated timing",
+            )
+            sensors.push(move gyro)
+        } else if movies[v].metadata.len() != 0 {
+            try {
+                let data = movies[v].telemetry()?
+                warnings.push("video $stem: ${data.summary()}")
+            } catch {
+                e => warnings.push("video $stem: metadata unavailable: ${e.message()}"),
+            }
+        }
+        stems.push(stem.clone())
+        video_start.push(cands.len())
+        for item in move c { cands.push(move item) }
+    }
+    let sharp: Vec<f64> = []
+    let thumbs: Vec<Thumb> = []
+    for i in 0..cands.len() {
+        sharp.push(cands[i].loaded.sharpness)
+        let t = std.mem.replace(mut cands[i].loaded.thumb, Thumb { w: 0, h: 0, v: [] })
+        thumbs.push(move t)
+    }
+    let video_of: Vec<u64> = Vec.filled(cands.len(), 0)
+    for i in 0..cands.len() {
+        for v in 0..video_start.len() { if video_start[v] <= i { video_of[i] = v } }
+    }
+    let cuts: Vec<u64> = []
+    for s in video_start { if s > 0 { cuts.push(s) } }
+    for v in 0..videos.len() {
+        let lo = video_start[v]
+        let hi = if v + 1 < video_start.len() { video_start[v + 1] } else { cands.len() }
+        let part: Vec<Thumb> = []
+        for i in lo..hi { part.push(Thumb { w: thumbs[i].w, h: thumbs[i].h, v: thumbs[i].v.clone() }) }
+        for c in detect_cuts(part) { cuts.push(lo + c) }
+    }
+    cuts.sort()
+    cuts.dedup()
+    let takes = select_keyframes(sharp, thumbs, cuts, budget)
+    let usable: u64 = 0
+    for t in takes { if t.keys.len() >= MIN_TAKE_FRAMES { usable += 1 } }
+    let per_video: Vec<u64> = Vec.filled(videos.len(), 0)
+    for t in takes { per_video[video_of[t.start]] += 1 }
+    let seen: Vec<u64> = Vec.filled(videos.len(), 0)
+    let labels: Vec<str> = []
+    for t in takes {
+        let v = video_of[t.start]
+        seen[v] += 1
+        if per_video[v] > 1 {
+            let number = seen[v]
+            let pad: str = if number < 10 { "0" } else { "" }
+            labels.push("${stems[v]}-t$pad$number")
+        } else {
+            labels.push(stems[v].clone())
+        }
+    }
+    let blurred: u64 = 0
+    let duplicates: u64 = 0
+    for i in 0..takes.len() {
+        blurred += takes[i].blurred
+        duplicates += takes[i].duplicates
+        let distinct = takes[i].keys.len()
+        if usable > 0 && distinct < MIN_TAKE_FRAMES {
+            let why: str = if takes[i].end - takes[i].start < MIN_TAKE_FRAMES { "too short" } else { "static or blurred" }
+            let span = span_text(cands, takes[i].start, takes[i].end)
+            warnings.push("video: take ${labels[i]} ($span) dropped: $why, $distinct distinct frames")
+            takes[i].keys = []
+        }
+    }
+    let kept: u64 = 0
+    for t in takes { kept += t.keys.len() }
+    if kept < 2 {
+        warnings.push(
+            "video: keyframe selection found $kept distinct frames; falling back to an even spread of the candidates",
+        )
+        let all = even_indices(cands.len(), budget)
+        for i in 0..takes.len() {
+            let keys: Vec<u64> = []
+            for k in all { if k >= takes[i].start && k < takes[i].end { keys.push(k) } }
+            takes[i].keys = move keys
+        }
+        kept = all.len()
+    }
+    let live: u64 = 0
+    for t in takes { if t.keys.len() > 0 { live += 1 } }
+    let plural: str = if live == 1 { "" } else { "s" }
+    let summary = "video: kept $kept keyframes of a $budget-frame budget in $live take$plural"
+    if cuts.len() + 1 > videos.len() {
+        let split = cuts.len() + 1 - videos.len()
+        let s: str = if split == 1 { "" } else { "s" }
+        std.text.push(mut summary, " ($split hard cut$s split)")
+    }
+    let floor = sight.fmt.fixed(100.0 * DUPLICATE_FLOOR, 1)
+    std.text.push(
+        mut summary,
+        "; skipped $blurred blurred candidates, dropped $duplicates near-duplicate picks (under $floor% of the width apart)",
+    )
+    if kept < budget {
+        std.text.push(mut summary, "; the budget was not reached because the footage has no more distinct sharp frames")
+    }
+    warnings.push(move summary)
+    let out: Vec<RawFrame> = []
+    let used: Vec<bool> = Vec.filled(cands.len(), false)
+    for i in 0..takes.len() {
+        let label: str = labels[i].clone()
+        for k in 0..takes[i].keys.len() {
+            let ci = takes[i].keys[k]
+            if used[ci] { continue }
+            used[ci] = true
+            let id = "$label-${four_digits(k + 1)}"
+            let dst = "video/$ci/$id.png"
+            let v = video_of[ci]
+            let pts = cands[ci].pts
+            let cached = std.mem.take(mut cands[ci].image)
+            let raster: Raster = if cached is .Some(_) {
+                unwrap_raster(move cached)?
+            } else {
+                read_raster(mut movies[v], cands[ci].sample, max_height)?
+            }
+            let (img, luma) = shown(move raster, movies[v].video.rotation, max_height)
+            if shutter is .Some(calibration) {
+                let fixed = calibration.correct(move img, sensors[v], pts)?
+                cache.insert_source(dst.clone(), move fixed, .None)
+            } else {
+                cache.insert_source(dst.clone(), move img, move luma)
+            }
+            let loaded = std.mem.replace(mut cands[ci].loaded, no_loaded())
+            loaded.thumb = Thumb { w: thumbs[ci].w, h: thumbs[ci].h, v: thumbs[ci].v.clone() }
+            out.push(RawFrame {
+                path: dst.clone(),
+                meta: FrameMeta { id: .Some(id.clone()), timestamp_s: .Some(pts), take: .Some(label.clone()) },
+                loaded: move loaded,
+            })
+        }
+    }
+    out
+}
+
+priv fn unwrap_raster(move found: Option<Raster>) -> Raster fails { sight.Error } {
+    match move found {
+        .Some(r) => move r,
+        .None => fail sight.invalid("missing candidate raster"),
+    }
+}
+
+priv fn four_digits(n: u64) -> str {
+    let pad: str = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
+    "$pad$n"
+}
