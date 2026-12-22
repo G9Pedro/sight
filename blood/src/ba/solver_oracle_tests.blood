@@ -2,17 +2,72 @@ namespace sight.ba
 
 priv fn close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol * (1.0 + b.abs()) }
 
-/// Replays `oracle/ba_solver.rs`.
+// Replays `oracle/ba_solver.rs`. Trigonometry in the problem and the solver may differ by ulps.
+
+priv struct Stage {
+    iters: u64,
+    iterations: u64,
+    rms: f64,
+    cost: f64,
+}
+
 test "a full bundle adjustment follows the Rust steps and costs" {
     provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
         let Recovery { prob } = brown_conrady_problem()
         assert prob.obs.len() == 9278
         assert prob.points.len() == 650
+        let stages: [Stage; 4] = [
+            Stage { iters: 1, iterations: 1, rms: 4.043149164531016, cost: 12395.848332441845 },
+            Stage { iters: 2, iterations: 2, rms: 3.8263432132330126, cost: 4212.845909194491 },
+            Stage { iters: 4, iterations: 4, rms: 3.8348226284546127, cost: 3897.5608097383765 },
+            Stage { iters: 50, iterations: 6, rms: 3.834846642988774, cost: 3897.5585774184233 },
+        ]
+        for want in stages {
+            let p = prob.clone()
+            let options = BaOptions { max_iters: want.iters, huber_px: 1.5, rel_tol: 1e-9 }
+            let s = solve_robust(mut p, options, .Cauchy(1.5))
+            assert s.iterations == want.iterations
+            assert close(s.initial_rms_px, 20.443919725595507, 1e-9)
+            assert close(s.initial_cost, 98704.55649633004, 1e-9)
+            assert close(s.final_rms_px, want.rms, 1e-8)
+            assert close(s.final_cost, want.cost, 1e-8)
+        }
         let p = prob.clone()
-        let s = solve_robust(mut p, BaOptions { max_iters: 1, huber_px: 1.5, rel_tol: 1e-9 }, .Cauchy(1.5))
-        assert close(s.initial_rms_px, 20.443919725595507, 1e-9)
-        assert close(s.initial_cost, 98704.55649633004, 1e-9)
-        assert close(s.final_cost, 12395.848332441845, 1e-9)
-        assert close(s.final_rms_px, 4.043149164531016, 1e-9)
+        solve_robust(mut p, BaOptions { max_iters: 50, huber_px: 1.5, rel_tol: 1e-9 }, .Cauchy(1.5))
+        let errs = obs_errors(p)
+        let kept: Vec<BaObs> = []
+        for i in 0..errs.len() { if errs[i] < 2.0 { kept.push(p.obs[i]) } }
+        assert kept.len() == 8927
+        p.obs = move kept
+        let fin = solve_robust(mut p, BaOptions { max_iters: 50, huber_px: 0.8, rel_tol: 1e-10 }, .Huber(0.8))
+        assert fin.iterations == 5
+        assert close(fin.initial_cost, 248.1457176667033, 1e-7)
+        assert close(fin.final_cost, 246.14089603362405, 1e-7)
+        assert close(fin.final_rms_px, 0.16301623011324706, 1e-7)
+        let l = p.lenses[0]
+        let lens: [f64; 7] = [
+            535.3935718496662, 316.21956600177265, 244.86410214373302, 0.18006901455084348,
+            -0.34970060742039627, -0.003882149424024689, 0.0030075915768220446,
+        ]
+        for k in 0..7 { assert close(l.p[k], lens[k], 1e-7) }
+        assert close(l.aspect, 1.0081205336327994, 1e-7)
+        let .Some(cov) = covariances(p, 0.8) else { assert false; return }
+        assert relative(cov.sigma2, 0.014768260423014597, 1e-6)
+        let center: [f64; 9] = [
+            3.79215526104337e-8, -4.005314266465611e-9, -5.039165911558685e-9, -4.0053142664655986e-9,
+            8.824996819069788e-8, -1.3496445178655375e-8, -5.0391659115586765e-9, -1.3496445178655427e-8,
+            6.096252266682931e-8,
+        ]
+        let point: [f64; 9] = [
+            1.872913794813754e-7, -9.130574093414136e-8, 9.298845161553467e-9, -9.130574093414194e-8,
+            1.147926073021429e-7, 5.414831321306922e-9, 9.298845161553447e-9, 5.414831321306919e-9,
+            4.2836541428334237e-7,
+        ]
+        for k in 0..9 {
+            assert relative(cov.centers[3][k], center[k], 1e-6)
+            assert relative(cov.points[7][k], point[k], 1e-6)
+        }
     }
 }
+
+priv fn relative(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol * b.abs() }

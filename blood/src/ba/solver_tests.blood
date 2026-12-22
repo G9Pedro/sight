@@ -193,3 +193,24 @@ test "bundle adjustment is bit identical across thread counts" {
         }
     }
 }
+
+test "quaternion and center conventions agree" {
+    let cam = view([3.0, -2.0, 1.5], [0.2, 0.1, 0.0])
+    let pose = sight.auto_types.CameraPose {
+        r_w2c: cam.r, t_w2c: cam.t, focal: 500.0, cx: 319.5, cy: 239.5, registered: true,
+    }
+    let c = pose.center()
+    assert sight.geom.norm(sight.geom.sub(c, [3.0, -2.0, 1.5])) < 1e-12
+    assert sight.geom.norm(sight.geom.sub(sight.auto_types.camera_center_from_w2c(cam.r, cam.t), c)) < 1e-12
+    let c2w = sight.auto_types.qxyzw_to_rot_c2w(pose.qxyzw())
+    let rt = sight.geom.tr3(cam.r)
+    for k in 0..9 { assert (c2w[k] - rt[k]).abs() < 1e-9 }
+    let fwd: [f64; 3] = [c2w[2], c2w[5], c2w[8]]
+    let toward = sight.geom.unit(sight.geom.sub([0.2, 0.1, 0.0], c))
+    assert sight.geom.norm(sight.geom.sub(fwd, toward)) < 1e-9
+    let .Some(target) = pose.project([0.2, 0.1, 0.0]) else { assert false; return }
+    assert (target[0] - 319.5).abs() < 1e-9 && (target[1] - 239.5).abs() < 1e-9
+    let .Some(q) = project_px(cam.r, cam.t, lens500(), [0.5, 0.3, 0.2]) else { assert false; return }
+    let .Some(p) = pose.project([0.5, 0.3, 0.2]) else { assert false; return }
+    assert (q[0] - p[0]).abs() < 1e-9 && (q[1] - p[1]).abs() < 1e-9
+}
