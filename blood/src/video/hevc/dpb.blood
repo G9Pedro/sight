@@ -1,0 +1,124 @@
+// Adapted from Sight's hevc/dpb.rs. See ../hevc.blood.
+
+/// Picture order counts and reference lists (H.265 8.3.1 - 8.3.4). The demuxer already knows the
+/// output order, so only the references are retained, with no display queue and no synthetic
+/// replacement for missing pictures.
+namespace sight.video.hevc
+
+/// The pictures kept for reference.
+pub struct RefBuffer {
+    pub prev_tid0: i32,
+    pub pictures: Vec<RefPic>,
+}
+
+pub fn RefBuffer.new() -> RefBuffer { RefBuffer { prev_tid0: 0, pictures: [] } }
+
+/// The reference picture set of the current picture.
+pub struct RefSet {
+    pub before: Vec<RefPic>,
+    pub after: Vec<RefPic>,
+    pub long: Vec<RefPic>,
+}
+
+pub fn RefSet.new() -> RefSet { RefSet { before: [], after: [], long: [] } }
+
+priv fn euclid(v: i32, m: i32) -> i32 {
+    let r = v % m
+    if r < 0 { r + m } else { r }
+}
+
+priv fn find_short(old: [RefPic], poc: i64) -> Option<RefPic> {
+    for r in old {
+        if !r.long_term && r.poc.to_i64() == poc { return .Some(r) }
+    }
+    .None
+}
+
+priv fn find_long(old: [RefPic], e: LtEntry, base: i32, modulus: i32) -> Option<RefPic> {
+    for r in old {
+        let same = if e.msb_present {
+            r.poc.to_i64() == base.to_i64() + e.poc_lsb.to_i64() - e.msb_cycle.to_i64() * modulus.to_i64()
+        } else {
+            euclid(r.poc, modulus) == e.poc_lsb.to_i32()
+        }
+        if same { return .Some(r) }
+    }
+    .None
+}
+
+priv fn mark(mut b: RefBuffer, entry: Option<RefPic>, used: bool, long_term: bool, mut list: Vec<RefPic>, poc: i32) fails { sight.Error } {
+    if entry is .Some(found) {
+        let reference = found
+        reference.long_term = long_term
+        b.pictures.push(reference)
+        if used { list.push(reference) }
+    } else {
+        ensure(!used, "missing reference for POC $poc")?
+    }
+}
+
+/// The POC and reference set of the picture that `sh` starts; `reset` drops every reference first.
+pub fn RefBuffer.start(mut b: RefBuffer, sh: SliceHeader, modulus: i32, reset: bool) -> (i32, RefSet) fails { sight.Error } {
+    let lsb = sh.poc_lsb.to_i32()
+    let prev = euclid(b.prev_tid0, modulus)
+    let base = (b.prev_tid0 - prev).to_i64()
+    if reset {
+        b.pictures.clear()
+        base = 0
+    } else if prev - lsb >= modulus / 2 {
+        base += modulus.to_i64()
+        if base > 2147483647 { fail sight.invalid("HEVC POC overflow") }
+    } else if lsb - prev > modulus / 2 {
+        base -= modulus.to_i64()
+        if base < -2147483648 { fail sight.invalid("HEVC POC underflow") }
+    }
+    let wide = base + lsb.to_i64()
+    ensure(wide < (1i64 << 29) && wide > -(1i64 << 29), "POC outside implementation limits")?
+    let poc = wide.to_i32()
+    let nal = sh.nal
+    if nal.temporal_id == 0 && !nal.is_rasl() && !nal.is_radl() && !nal.is_sub_layer_non_ref() {
+        b.prev_tid0 = poc
+    }
+    let set = RefSet.new()
+    let old = b.pictures.clone()
+    b.pictures.clear()
+    for e in sh.st_rps.s0 {
+        mark(mut b, find_short(old, (poc + e.delta).to_i64()), e.used, false, mut set.before, poc)?
+    }
+    for e in sh.st_rps.s1 {
+        mark(mut b, find_short(old, (poc + e.delta).to_i64()), e.used, false, mut set.after, poc)?
+    }
+    for e in sh.lt {
+        mark(mut b, find_long(old, e, base.to_i32(), modulus), e.used, true, mut set.long, poc)?
+    }
+    (poc, set)
+}
+
+/// Keeps a decoded picture as a short-term reference.
+pub fn RefBuffer.store(mut b: RefBuffer, picture: RefPic, limit: u64) fails { sight.Error } {
+    ensure(b.pictures.len() < limit, "DPB capacity exceeded")?
+    b.pictures.push(picture)
+}
+
+/// RefPicList0 and RefPicList1 of a slice (8.3.4).
+pub fn RefSet.lists(s: RefSet, sh: SliceHeader) -> [Vec<RefPic>; 2] fails { sight.Error } {
+    let out: [Vec<RefPic>; 2] = [[], []]
+    for list in 0..2u64 {
+        let entries: Vec<RefPic> = []
+        if list == 0 {
+            for r in s.before { entries.push(r) }
+            for r in s.after { entries.push(r) }
+        } else {
+            for r in s.after { entries.push(r) }
+            for r in s.before { entries.push(r) }
+        }
+        for r in s.long { entries.push(r) }
+        for i in 0..sh.num_ref_idx[list] {
+            ensure(entries.len() > 0, "empty reference list")?
+            let idx = if sh.list_entry[list] is .Some(m) { m[i] } else { i % entries.len() }
+            if idx >= entries.len() { fail sight.invalid("invalid HEVC reference list") }
+            out[list].push(entries[idx])
+        }
+    }
+    out
+}

@@ -1,0 +1,265 @@
+// Adapted from Rust Motion 1.3.0. See ../hevc.blood and LICENSE-MIT.
+
+/// Residual coding (9.3.4.2) and reconstruction of one transform block.
+namespace sight.video.hevc
+
+/// Sub-block `i` of the scan `scan_idx` of a 2^log2sb wide grid, as x | y << 4.
+@inline
+priv fn sub_block(log2sb: u64, scan_idx: u64, i: u64) -> u8 {
+    if log2sb == 0 { 0 }
+    else if log2sb == 1 { SCAN_2[scan_idx][i] }
+    else if log2sb == 2 { SCAN_4[scan_idx][i] }
+    else { SCAN_8[scan_idx][i] }
+}
+
+priv fn significance_context(log2: u64, c: u64, scan_idx: u64, xs: u64, ys: u64, xp: u64, yp: u64, prev_csbf: u8) -> u64 {
+    let xc = xs * 4 + xp
+    let yc = ys * 4 + yp
+    if log2 == 2 { return CTX_IDX_MAP[(yc << 2) + xc].to_u64() }
+    if xc + yc == 0 { return 0 }
+    let s: u64 = 2
+    if prev_csbf == 0 {
+        s = if xp + yp == 0 { 2 } else if xp + yp < 3 { 1 } else { 0 }
+    } else if prev_csbf == 1 {
+        s = if yp == 0 { 2 } else if yp == 1 { 1 } else { 0 }
+    } else if prev_csbf == 2 {
+        s = if xp == 0 { 2 } else if xp == 1 { 1 } else { 0 }
+    }
+    if c == 0 {
+        if xs + ys > 0 { s += 3 }
+        s += if log2 == 3 { if scan_idx == 0 { 9u64 } else { 15 } } else { 21 }
+    } else {
+        s += if log2 == 3 { 9u64 } else { 12 }
+    }
+    s
+}
+
+/// residual_coding() + scaling + transform + reconstruction for one transform block.
+pub fn SliceState.residual(mut d: SliceState, mut pic: PicState, job: SliceJob, x0: i32, y0: i32, log2: u64, c: u64, qp: i32) fails { sight.Error } {
+    let n = 1u64 << log2
+    let bypassed = d.cu_transquant_bypass
+    let transform_skipped = false
+    if pic.pps.transform_skip && !bypassed && log2 == 2 {
+        transform_skipped = d.dd(job, TRANSFORM_SKIP + (if c > 0 { 1u64 } else { 0 })) == 1
+    }
+    // last significant coefficient
+    let cmax = (log2 << 1) - 1
+    let off: u64 = if c == 0 { 3 * (log2 - 2) + ((log2 - 1) >> 2) } else { 15 }
+    let shift: u64 = if c == 0 { (log2 + 1) >> 2 } else { log2 - 2 }
+    let px: u64 = 0
+    while px < cmax && d.dd(job, LAST_X_PREFIX + off + (px >> shift)) == 1 { px += 1 }
+    let py: u64 = 0
+    while py < cmax && d.dd(job, LAST_Y_PREFIX + off + (py >> shift)) == 1 { py += 1 }
+    let lx = px
+    if px > 3 {
+        let nb = (px >> 1) - 1
+        lx = (1u64 << nb) * (2 + (px & 1)) + d.bypass_bits(job, nb).to_u64()
+    }
+    let ly = py
+    if py > 3 {
+        let nb = (py >> 1) - 1
+        ly = (1u64 << nb) * (2 + (py & 1)) + d.bypass_bits(job, nb).to_u64()
+    }
+    // scanIdx (7.4.9.11)
+    let scan_idx: u64 = 0
+    if d.cu_intra && (log2 == 2 || (log2 == 3 && c == 0)) {
+        let m = d.intra_chroma_mode
+        if c == 0 { m = pic.blk[pic.blk_index(x0, y0)].ipm.to_u64() }
+        if m >= 6 && m <= 14 { scan_idx = 2 } else if m >= 22 && m <= 30 { scan_idx = 1 }
+    }
+    if scan_idx == 2 {
+        let t = lx
+        lx = ly
+        ly = t
+    }
+    ensure(lx < n && ly < n, "last significant coefficient outside the block")?
+    let log2sb = log2 - 2
+    let sb_w = 1u64 << log2sb
+    let last_sb: u64 = 0
+    for i in 0..sb_w * sb_w {
+        let at = sub_block(log2sb, scan_idx, i)
+        if (at & 15).to_u64() == lx >> 2 && (at >> 4).to_u64() == ly >> 2 {
+            last_sb = i
+            break
+        }
+    }
+    let last_pos: u64 = 0
+    for i in 0..16u64 {
+        let at = SCAN_4[scan_idx][i]
+        if (at & 15).to_u64() == (lx & 3) && (at >> 4).to_u64() == (ly & 3) {
+            last_pos = i
+            break
+        }
+    }
+    for i in 0..n * n { d.coeffs[i] = 0 }
+    let csbf = [0u8; 64]
+    // greater1Ctx left by the previous sub-block that had significant coefficients; 4 before the first
+    let prev_g1: u32 = 4
+    let sdh = pic.pps.sign_data_hiding && !bypassed
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let c_off_sig: u64 = if c == 0 { 0 } else { 27 }
+    for step in 0..last_sb + 1 {
+        let i = last_sb - step
+        let where_ = sub_block(log2sb, scan_idx, i)
+        let xs = (where_ & 15).to_u64()
+        let ys = (where_ >> 4).to_u64()
+        let infer_dc = false
+        let right: u8 = if xs + 1 < sb_w { csbf[ys * 8 + xs + 1] } else { 0 }
+        let below: u8 = if ys + 1 < sb_w { csbf[(ys + 1) * 8 + xs] } else { 0 }
+        if i < last_sb && i > 0 {
+            let inc: u64 = std.num.min(right | below, 1).to_u64() + (if c > 0 { 2u64 } else { 0 })
+            csbf[ys * 8 + xs] = d.dd(job, CODED_SUB_BLOCK + inc).to_u8()
+            infer_dc = true
+        } else {
+            csbf[ys * 8 + xs] = 1
+        }
+        // significance map: scan positions of significant coefficients, descending
+        let sig = [0u8; 16]
+        let nsig: u64 = 0
+        let start = 15i32
+        if i == last_sb {
+            sig[0] = last_pos.to_u8()
+            nsig = 1
+            start = last_pos.to_i32() - 1
+        }
+        if csbf[ys * 8 + xs] != 0 {
+            let prev_csbf = right + (below << 1)
+            let np = start
+            while np >= 0 {
+                let p = np.to_u64()
+                if np > 0 || !infer_dc {
+                    let at = SCAN_4[scan_idx][p]
+                    let sig_ctx = significance_context(log2, c, scan_idx, xs, ys, (at & 15).to_u64(), (at >> 4).to_u64(), prev_csbf)
+                    if d.dd(job, SIG_COEFF + c_off_sig + sig_ctx) == 1 {
+                        sig[nsig] = p.to_u8()
+                        nsig += 1
+                        infer_dc = false
+                    }
+                } else {
+                    // np == 0 with inferSbDcSigCoeffFlag
+                    sig[nsig] = 0
+                    nsig += 1
+                }
+                np -= 1
+            }
+        }
+        if nsig == 0 { continue }
+        // greater1 / greater2 flags
+        let ctx_set: u64 = if i == 0 || c > 0 { 0 } else { 2 }
+        if prev_g1 == 0 { ctx_set += 1 }
+        let g1ctx: u32 = 1
+        let gt1 = [0u8; 16]
+        let first_g1: u64 = 16 // none
+        let c_off_g1: u64 = if c > 0 { 16 } else { 0 }
+        for k in 0..std.num.min(nsig, 8) {
+            let inc = ctx_set * 4 + std.num.min(g1ctx, 3).to_u64() + c_off_g1
+            let f = d.dd(job, GT1 + inc)
+            gt1[k] = f.to_u8()
+            if f == 1 {
+                g1ctx = 0
+                if first_g1 == 16 { first_g1 = k }
+            } else if g1ctx > 0 {
+                g1ctx += 1
+            }
+        }
+        prev_g1 = g1ctx
+        let gt2 = 0i32
+        if first_g1 < 16 { gt2 = d.dd(job, GT2 + ctx_set + (if c > 0 { 4u64 } else { 0 })).to_i32() }
+        // signs
+        let sign_hidden = sdh && sig[0].to_i32() - sig[nsig - 1].to_i32() > 3
+        let nsigns = if sign_hidden { nsig - 1 } else { nsig }
+        let signs: u32 = 0
+        if nsigns > 0 { signs = d.bypass_bits(job, nsigns) }
+        // remaining levels
+        let rice: u64 = 0
+        let odd_sum = 0i32
+        for k in 0..nsig {
+            let base = 1 + gt1[k].to_i32()
+            if k == first_g1 { base += gt2 }
+            let thresh: i32 = if k < 8 { if k == first_g1 { 3 } else { 2 } } else { 1 }
+            let level = base
+            if base == thresh {
+                level = base + d.coeff_abs_level_remaining(job, rice)?
+                if level > 3 * (1i32 << rice.to_i32()) { rice = std.num.min(rice + 1, 4) }
+            }
+            let at = SCAN_4[scan_idx][sig[k].to_u64()]
+            let xc = xs * 4 + (at & 15).to_u64()
+            let yc = ys * 4 + (at >> 4).to_u64()
+            let v = level
+            if !(sign_hidden && k == nsig - 1) {
+                if ((signs >> (nsigns - 1 - k).to_u32()) & 1) != 0 { v = -v }
+            }
+            if sign_hidden {
+                odd_sum = odd_sum ^ (level & 1)
+                if k == nsig - 1 && odd_sum == 1 { v = -v }
+            }
+            d.coeffs[yc * n + xc] = v
+            max_x = std.num.max(max_x, xc)
+            max_y = std.num.max(max_y, yc)
+        }
+    }
+    d.reconstruct(mut pic, x0, y0, log2, c, qp, transform_skipped, max_x, max_y)
+}
+
+priv fn SliceState.coeff_abs_level_remaining(mut d: SliceState, job: SliceJob, rice: u64) -> i32 fails { sight.Error } {
+    let prefix: u64 = 0
+    while prefix < 32 && d.bypass(job) == 1 { prefix += 1 }
+    ensure(prefix < 32, "invalid coeff_abs_level_remaining")?
+    if prefix <= 3 {
+        ((prefix.to_u32() << rice.to_u32()) + d.bypass_bits(job, rice)).to_i32()
+    } else {
+        let nb = prefix - 3 + rice
+        ensure(nb <= 24, "coeff_abs_level_remaining too large")?
+        ((((1u32 << (prefix - 3).to_u32()) + 2) << rice.to_u32()) + d.bypass_bits(job, nb)).to_i32()
+    }
+}
+
+priv fn scale_coefficient(v: i32, factor: i64, scale: i64, round: i64, shift: i32) -> i32 {
+    std.num.clamp((v.to_i64() * factor * scale + round) >> shift.to_i64(), -32768, 32767).to_i32()
+}
+
+priv fn add_residual(coeffs: [i32], max: i32, mut row: [i16]) {
+    for x in 0..row.len() { row[x] = std.num.clamp(row[x].to_i32() + coeffs[x], 0, max).to_i16() }
+}
+
+/// Scaling, transform and addition to the prediction.
+priv fn SliceState.reconstruct(mut d: SliceState, mut pic: PicState, x0: i32, y0: i32, log2: u64, c: u64, qp: i32, transform_skipped: bool, max_x: u64, max_y: u64) {
+    let n = 1u64 << log2
+    let bd = if c == 0 { pic.bd_y } else { pic.bd_c }
+    if !d.cu_transquant_bypass {
+        // scaling (8.6.3)
+        let bd_shift = bd + log2.to_i32() - 5
+        let round = 1i64 << (bd_shift - 1).to_i64()
+        let scale = LEVEL_SCALE[(qp % 6).to_u64()].to_i64() << (qp / 6).to_i64()
+        let listed = pic.scaling.len() > 0 && !(transform_skipped && n > 4)
+        let which: u64 = 0
+        if listed { which = (log2 - 2) * 6 + (if d.cu_intra { c } else { 3 + c }) }
+        for y in 0..max_y + 1 {
+            for x in 0..max_x + 1 {
+                let at = y * n + x
+                let v = d.coeffs[at]
+                if v != 0 {
+                    let factor: i64 = if listed { pic.scaling[which][at].to_i64() } else { 16 }
+                    d.coeffs[at] = scale_coefficient(v, factor, scale, round, bd_shift)
+                }
+            }
+        }
+        let back = 20 - bd
+        if transform_skipped {
+            transform_skip(mut d.coeffs[0..n * n], n, back)
+        } else if max_x == 0 && max_y == 0 && !(d.cu_intra && c == 0 && n == 4) {
+            let v = inverse_dc(d.coeffs[0], back)
+            for i in 0..n * n { d.coeffs[i] = v }
+        } else {
+            let dst = d.cu_intra && c == 0 && n == 4
+            inverse_transform(mut d.coeffs[0..n * n], n, dst, max_x, max_y, back, mut d.column[0..1024])
+        }
+    }
+    let stride = if c == 0 { pic.width } else { pic.cwidth }
+    let max = (1i32 << bd) - 1
+    for y in 0..n {
+        let o = (y0.to_u64() + y) * stride + x0.to_u64()
+        add_residual(d.coeffs[y * n..y * n + n], max, mut pic.planes[c][o..o + n])
+    }
+}

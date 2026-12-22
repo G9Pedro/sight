@@ -1,0 +1,218 @@
+// Adapted from Rust Motion 1.3.0. See ../hevc.blood and LICENSE-MIT.
+
+/// Prediction units, motion vector differences and motion compensation.
+namespace sight.video.hevc
+
+/// A prediction block (w x h at xp, yp) of the coding block of size `ncb` at (xc, yc).
+@derive(Copy)
+pub struct PuBlock {
+    pub xc: i32,
+    pub yc: i32,
+    pub ncb: i32,
+    pub xp: i32,
+    pub yp: i32,
+    pub w: i32,
+    pub h: i32,
+    pub part_idx: u64,
+    pub part: u64,
+}
+
+/// prediction_unit(): parse, derive motion, store it and predict. Returns merge_flag.
+pub fn SliceState.prediction_unit(mut d: SliceState, mut pic: PicState, job: SliceJob, frames: [Frame], b: PuBlock, skip: bool) -> bool fails { sight.Error } {
+    let merge = true
+    if !skip { merge = d.dd(job, MERGE_FLAG) == 1 }
+    let field = MvField.unused()
+    if merge {
+        let idx: u64 = 0
+        if job.sh.max_num_merge_cand > 1 {
+            if d.dd(job, MERGE_IDX) == 1 {
+                idx = 1
+                while idx < job.sh.max_num_merge_cand - 1 && d.bypass(job) == 1 { idx += 1 }
+            }
+        }
+        field = d.derive_merge(pic, job, frames, b, idx)
+    } else {
+        let pred_idc: u32 = 0
+        if job.sh.is_b() {
+            if b.w + b.h != 12 {
+                let depth = pic.blk[pic.blk_index(b.xc, b.yc)].depth.to_u64()
+                pred_idc = if d.dd(job, INTER_PRED_IDC + depth) == 1 { 2u32 } else { d.dd(job, INTER_PRED_IDC + 4) }
+            } else {
+                pred_idc = d.dd(job, INTER_PRED_IDC + 4)
+            }
+        }
+        let mvd: [[i32; 2]; 2] = [[0, 0], [0, 0]]
+        let mvp_flag = [0u32; 2]
+        for l in 0..2u64 {
+            let used = if l == 0 { pred_idc != 1 } else { pred_idc != 0 }
+            if !used { continue }
+            let nref = job.sh.num_ref_idx[l]
+            let ri: u64 = 0
+            if nref > 1 {
+                while ri < nref - 1 {
+                    let bin = if ri < 2 { d.dd(job, REF_IDX + ri) } else { d.bypass(job) }
+                    if bin == 0 { break }
+                    ri += 1
+                }
+            }
+            field.ref_idx[l] = ri.to_i8()
+            if !(l == 1 && job.sh.mvd_l1_zero && pred_idc == 2) { mvd[l] = d.mvd_coding(job)? }
+            mvp_flag[l] = d.dd(job, MVP_FLAG)
+        }
+        for l in 0..2u64 {
+            if field.ref_idx[l] < 0 { continue }
+            let mvp = d.derive_amvp(pic, job, frames, b, l, field.ref_idx[l].to_u64(), mvp_flag[l].to_u64())
+            // mvLX = (mvp + mvd) wrapped to 16 bits (8-94)
+            field.mv[l] = [(mvp[0].to_i32() + mvd[l][0]).to_i16(), (mvp[1].to_i32() + mvd[l][1]).to_i16()]
+        }
+    }
+    for l in 0..2u64 {
+        if field.ref_idx[l] >= 0 {
+            ensure(field.ref_idx[l].to_u64() < job.refs[l].len(), "reference index out of range")?
+        }
+    }
+    // store motion
+    let w4 = pic.w4
+    for by in (b.yp >> 2).to_u64()..((b.yp + b.h) >> 2).to_u64() {
+        for i in by * w4 + (b.xp >> 2).to_u64()..by * w4 + ((b.xp + b.w) >> 2).to_u64() { pic.mvf[i] = field }
+    }
+    d.motion_compensate(mut pic, job, frames, b, field)
+    merge
+}
+
+priv fn SliceState.mvd_coding(mut d: SliceState, job: SliceJob) -> [i32; 2] fails { sight.Error } {
+    let g0 = [d.dd(job, ABS_MVD_GT0), 0u32]
+    g0[1] = d.dd(job, ABS_MVD_GT0)
+    let g1 = [0u32, 0u32]
+    for k in 0..2u64 {
+        if g0[k] == 1 { g1[k] = d.dd(job, ABS_MVD_GT1) }
+    }
+    let out: [i32; 2] = [0, 0]
+    for k in 0..2u64 {
+        if g0[k] == 1 {
+            let v = 1i32
+            if g1[k] == 1 {
+                // EG1
+                let kk: u64 = 1
+                let val = 0i32
+                while d.bypass(job) == 1 {
+                    val += 1i32 << kk.to_i32()
+                    kk += 1
+                    ensure(kk <= 15, "invalid abs_mvd_minus2")?
+                }
+                val += d.bypass_bits(job, kk).to_i32()
+                v = val + 2
+            }
+            if d.bypass(job) == 1 { v = -v }
+            ensure(v >= -32768 && v <= 32767, "motion vector difference out of range")?
+            out[k] = v
+        }
+    }
+    out
+}
+
+/// Whether the explicit weights of the lists `f` predicts from are the default ones for component
+/// `c` (weight 2^denom, offset 0).
+priv fn default_weights(pwt: PredWeightTable, f: MvField, c: u64) -> bool {
+    let denom = if c == 0 { pwt.luma_log2_denom } else { pwt.chroma_log2_denom }
+    for l in 0..2u64 {
+        if !f.uses(l) { continue }
+        let i = f.ref_idx[l].to_u64()
+        if i >= (if l == 0 { pwt.l0.len() } else { pwt.l1.len() }) { return false }
+        let e = if l == 0 { pwt.l0[i] } else { pwt.l1[i] }
+        let wt = if c == 0 { e.luma_weight } else { e.chroma_weight[c - 1] }
+        let o = if c == 0 { e.luma_offset } else { e.chroma_offset[c - 1] }
+        if wt != 1i32 << denom.to_i32() || o != 0 { return false }
+    }
+    true
+}
+
+/// The weight and the offset, at the sample depth, of list `l`.
+priv fn weight_of(pwt: PredWeightTable, f: MvField, l: u64, c: u64, bd: i32) -> (i32, i32) {
+    let i = f.ref_idx[l].to_u64()
+    let e = if l == 0 { pwt.l0[i] } else { pwt.l1[i] }
+    let wt = if c == 0 { e.luma_weight } else { e.chroma_weight[c - 1] }
+    let o = if c == 0 { e.luma_offset } else { e.chroma_offset[c - 1] }
+    (wt, o << (bd - 8))
+}
+
+priv fn SliceState.interpolated(mut d: SliceState, frames: [Frame], job: SliceJob, f: MvField, l: u64, c: u64, x: i32, y: i32, w: u64, h: u64, second: bool) {
+    let slot = job.refs[l][f.ref_idx[l].to_u64()].slot
+    if second {
+        if c == 0 { mc_luma(frames[slot], x, y, f.mv[l], w, h, mut d.pred1[0..4096], mut d.mc) }
+        else { mc_chroma(frames[slot], c - 1, x, y, f.mv[l], w, h, mut d.pred1[0..4096], mut d.mc) }
+    } else {
+        if c == 0 { mc_luma(frames[slot], x, y, f.mv[l], w, h, mut d.pred0[0..4096], mut d.mc) }
+        else { mc_chroma(frames[slot], c - 1, x, y, f.mv[l], w, h, mut d.pred0[0..4096], mut d.mc) }
+    }
+}
+
+/// Motion compensation + weighted prediction of one PU into the picture.
+priv fn SliceState.motion_compensate(mut d: SliceState, mut pic: PicState, job: SliceJob, frames: [Frame], b: PuBlock, f: MvField) {
+    let weighted = if job.sh.slice_type == SLICE_P { pic.pps.weighted_pred } else if job.sh.slice_type == SLICE_B { pic.pps.weighted_bipred } else { false }
+    for c in 0..3u64 {
+        let x = if c == 0 { b.xp } else { b.xp / 2 }
+        let y = if c == 0 { b.yp } else { b.yp / 2 }
+        let w = if c == 0 { b.w.to_u64() } else { b.w.to_u64() / 2 }
+        let h = if c == 0 { b.h.to_u64() } else { b.h.to_u64() / 2 }
+        let stride = if c == 0 { pic.width } else { pic.cwidth }
+        let off = y.to_u64() * stride + x.to_u64()
+        let end = pic.planes[c].len()
+        if weighted {
+            if job.sh.pwt is .Some(pwt) {
+                // Explicit weights equal to the default ones (as signalled for most slices of a
+                // weighted-prediction stream) give exactly the default prediction.
+                if !default_weights(pwt, f, c) {
+                    d.weighted(frames, job, pwt, f, c, x, y, w, h, if c == 0 { pic.bd_y } else { pic.bd_c }, mut pic.planes[c][off..end], stride)
+                    continue
+                }
+            }
+        }
+        d.unweighted(frames, job, f, c, x, y, w, h, if c == 0 { pic.bd_y } else { pic.bd_c }, mut pic.planes[c][off..end], stride)
+    }
+}
+
+priv fn SliceState.unweighted(mut d: SliceState, frames: [Frame], job: SliceJob, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [i16], stride: u64) {
+    let bi = f.uses(0) && f.uses(1)
+    // Uni-prediction at a full-sample position: the prediction (8-228, 8-262) is the reference
+    // sample itself.
+    if !bi {
+        let l: u64 = if f.uses(0) { 0 } else { 1 }
+        let frac: i16 = if c == 0 { 3 } else { 7 }
+        let mv = f.mv[l]
+        if f.uses(l) && (mv[0] & frac) == 0 && (mv[1] & frac) == 0 {
+            let s: i32 = if c == 0 { 2 } else { 3 }
+            let slot = job.refs[l][f.ref_idx[l].to_u64()].slot
+            let pw = if c == 0 { frames[slot].width } else { frames[slot].cwidth }
+            let ph = if c == 0 { frames[slot].height } else { frames[slot].cheight }
+            copy_block(frames[slot].planes[c], pw, ph, x + (mv[0].to_i32() >> s), y + (mv[1].to_i32() >> s), w, h, mut dst, stride)
+            return
+        }
+    }
+    for l in 0..2u64 {
+        if f.uses(l) { d.interpolated(frames, job, f, l, c, x, y, w, h, l == 1 && bi) }
+    }
+    if bi {
+        put_bi(d.pred0[0..4096], d.pred1[0..4096], w, h, bd, mut dst, stride)
+    } else {
+        put_uni(d.pred0[0..4096], w, h, bd, mut dst, stride)
+    }
+}
+
+priv fn SliceState.weighted(mut d: SliceState, frames: [Frame], job: SliceJob, pwt: PredWeightTable, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [i16], stride: u64) {
+    let bi = f.uses(0) && f.uses(1)
+    for l in 0..2u64 {
+        if f.uses(l) { d.interpolated(frames, job, f, l, c, x, y, w, h, l == 1 && bi) }
+    }
+    let shift1 = 14 - bd
+    let log2wd = (if c == 0 { pwt.luma_log2_denom } else { pwt.chroma_log2_denom }).to_i32() + shift1
+    if bi {
+        let (w0, o0) = weight_of(pwt, f, 0, c, bd)
+        let (w1, o1) = weight_of(pwt, f, 1, c, bd)
+        put_weighted_bi(d.pred0[0..4096], d.pred1[0..4096], w, h, bd, log2wd, w0, w1, o0, o1, mut dst, stride)
+    } else {
+        let l: u64 = if f.uses(0) { 0 } else { 1 }
+        let (wt, o) = weight_of(pwt, f, l, c, bd)
+        put_weighted_uni(d.pred0[0..4096], w, h, bd, log2wd, wt, o, mut dst, stride)
+    }
+}

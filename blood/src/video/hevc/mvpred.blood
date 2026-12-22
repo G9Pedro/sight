@@ -1,0 +1,310 @@
+// Adapted from Rust Motion 1.3.0. See ../hevc.blood and LICENSE-MIT.
+
+/// Motion vector prediction: merge candidates (8.5.3.2.2 - 8.5.3.2.5), AMVP (8.5.3.2.6, 8.5.3.2.7)
+/// and temporal motion vector prediction (8.5.3.2.8, 8.5.3.2.9).
+namespace sight.video.hevc
+
+/// l0CandIdx / l1CandIdx of Table 8-7.
+priv const COMB: [[u8; 2]; 12] = [[0, 1], [1, 0], [0, 2], [2, 0], [1, 2], [2, 1], [0, 3], [3, 0], [1, 3], [3, 1], [2, 3], [3, 2]]
+
+priv fn scale_component(c: i16, dsf: i32) -> i16 {
+    let p = dsf * c.to_i32()
+    let m = (magnitude(p) + 127) >> 8
+    let signed = if p > 0 { m } else if p < 0 { -m } else { 0 }
+    std.num.clamp(signed, -32768, 32767).to_i16()
+}
+
+/// Motion vector scaling (8-179 .. 8-183).
+pub fn scale_mv(mv: [i16; 2], td_raw: i32, tb_raw: i32) -> [i16; 2] {
+    let td = std.num.clamp(td_raw, -128, 127)
+    let tb = std.num.clamp(tb_raw, -128, 127)
+    if td == 0 { return mv }
+    let tx = (16384 + (magnitude(td) >> 1)) / td
+    let dsf = std.num.clamp((tb * tx + 32) >> 6, -4096, 4095)
+    [scale_component(mv[0], dsf), scale_component(mv[1], dsf)]
+}
+
+priv fn same_vector(a: [i16; 2], b: [i16; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+/// Same motion (used lists only).
+priv fn same_motion(a: MvField, b: MvField) -> bool {
+    for l in 0..2u64 {
+        if a.uses(l) != b.uses(l) { return false }
+        if a.uses(l) && (a.ref_idx[l] != b.ref_idx[l] || !same_vector(a.mv[l], b.mv[l])) { return false }
+    }
+    true
+}
+
+/// Prediction block availability (6.4.2).
+priv fn pb_avail(pic: PicState, b: PuBlock, xn: i32, yn: i32, addr: u64) -> bool {
+    let same_cb = b.xc <= xn && b.yc <= yn && b.xc + b.ncb > xn && b.yc + b.ncb > yn
+    let avail = false
+    if !same_cb {
+        avail = pic.zavail(b.xp, b.yp, xn, yn, addr)
+    } else {
+        avail = !((b.w << 1) == b.ncb && (b.h << 1) == b.ncb && b.part_idx == 1 && b.yc + b.h <= yn && b.xc + b.w > xn)
+    }
+    avail && (pic.blk[pic.blk_index(xn, yn)].flags & F_INTRA) == 0
+}
+
+priv fn mv_at(pic: PicState, x: i32, y: i32) -> MvField { pic.mvf[pic.blk_index(x, y)] }
+
+/// A spatial merge neighbour, if it is available and outside the parallel merge region.
+priv fn merge_neighbour(pic: PicState, b: PuBlock, xn: i32, yn: i32, addr: u64) -> Option<MvField> {
+    let pml = pic.pps.log2_parallel_merge_level.to_i32()
+    let same_region = (b.xp >> pml) == (xn >> pml) && (b.yp >> pml) == (yn >> pml)
+    if pb_avail(pic, b, xn, yn, addr) && !same_region { .Some(mv_at(pic, xn, yn)) } else { .None }
+}
+
+priv fn differs(other: Option<MvField>, m: MvField) -> bool {
+    if other is .Some(o) { !same_motion(o, m) } else { true }
+}
+
+priv fn finish_merge(chosen: MvField, w: i32, h: i32) -> MvField {
+    let f = chosen
+    if f.uses(0) && f.uses(1) && w + h == 12 {
+        f.ref_idx[1] = -1
+        f.mv[1] = [0, 0]
+    }
+    for l in 0..2u64 {
+        if !f.uses(l) { f.mv[l] = [0, 0] }
+    }
+    f
+}
+
+/// Merge mode motion (8.5.3.2.2).
+pub fn SliceState.derive_merge(d: SliceState, pic: PicState, job: SliceJob, frames: [Frame], original: PuBlock, merge_idx: u64) -> MvField {
+    let b = original
+    if pic.pps.log2_parallel_merge_level > 2 && b.ncb == 8 {
+        b.xp = b.xc
+        b.yp = b.yc
+        b.w = b.ncb
+        b.h = b.ncb
+        b.part_idx = 0
+    }
+    let xp = b.xp
+    let yp = b.yp
+    let w = b.w
+    let h = b.h
+    let addr = d.slice_addr
+    let list = [MvField.unused(); 5]
+    let n: u64 = 0
+    let max = job.sh.max_num_merge_cand
+    // spatial candidates (8.5.3.2.3)
+    let a1 = merge_neighbour(pic, b, xp - 1, yp + h - 1, addr)
+    if b.part_idx == 1 && (b.part == PM_NX2N || b.part == PM_NLX2N || b.part == PM_NRX2N) { a1 = .None }
+    if a1 is .Some(m) {
+        list[n] = m
+        n += 1
+    }
+    let b1 = merge_neighbour(pic, b, xp + w - 1, yp - 1, addr)
+    if b.part_idx == 1 && (b.part == PM_2NXN || b.part == PM_2NXNU || b.part == PM_2NXND) { b1 = .None }
+    let used_b1 = false
+    if b1 is .Some(m) {
+        if differs(a1, m) {
+            list[n] = m
+            n += 1
+            used_b1 = true
+        }
+    }
+    let used_b0 = false
+    if merge_neighbour(pic, b, xp + w, yp - 1, addr) is .Some(m) {
+        if differs(b1, m) {
+            list[n] = m
+            n += 1
+            used_b0 = true
+        }
+    }
+    let used_a0 = false
+    if merge_neighbour(pic, b, xp - 1, yp + h, addr) is .Some(m) {
+        if differs(a1, m) {
+            list[n] = m
+            n += 1
+            used_a0 = true
+        }
+    }
+    if merge_neighbour(pic, b, xp - 1, yp - 1, addr) is .Some(m) {
+        let count: u64 = 0
+        if used_a0 { count += 1 }
+        if a1 is .Some(_) { count += 1 }
+        if used_b0 { count += 1 }
+        if used_b1 { count += 1 }
+        if differs(a1, m) && differs(b1, m) && count != 4 {
+            list[n] = m
+            n += 1
+        }
+    }
+    let ow = original.w
+    let oh = original.h
+    if merge_idx < n { return finish_merge(list[merge_idx], ow, oh) }
+    // temporal candidate
+    let col = MvField.unused()
+    let col_avail = false
+    if d.temporal(pic, job, frames, b, 0, 0) is .Some(mv) {
+        col.mv[0] = mv
+        col.ref_idx[0] = 0
+        col_avail = true
+    }
+    if job.sh.is_b() {
+        if d.temporal(pic, job, frames, b, 1, 0) is .Some(mv) {
+            col.mv[1] = mv
+            col.ref_idx[1] = 0
+            col_avail = true
+        }
+    }
+    if col_avail {
+        list[n] = col
+        n += 1
+    }
+    if merge_idx < n { return finish_merge(list[merge_idx], ow, oh) }
+    // combined bi-predictive candidates (8.5.3.2.4)
+    let num_orig = n
+    if job.sh.is_b() && num_orig > 1 && num_orig < max {
+        let comb: u64 = 0
+        while comb < num_orig * (num_orig - 1) && n < max {
+            let c0 = list[COMB[comb][0].to_u64()]
+            let c1 = list[COMB[comb][1].to_u64()]
+            if c0.uses(0) && c1.uses(1) {
+                let p0 = job.refs[0][c0.ref_idx[0].to_u64()].poc
+                let p1 = job.refs[1][c1.ref_idx[1].to_u64()].poc
+                if p0 != p1 || !same_vector(c0.mv[0], c1.mv[1]) {
+                    list[n] = MvField { mv: [c0.mv[0], c1.mv[1]], ref_idx: [c0.ref_idx[0], c1.ref_idx[1]] }
+                    n += 1
+                }
+            }
+            comb += 1
+        }
+    }
+    if merge_idx < n { return finish_merge(list[merge_idx], ow, oh) }
+    // zero candidates (8.5.3.2.5)
+    let num_ref = job.sh.num_ref_idx[0]
+    if job.sh.is_b() { num_ref = std.num.min(num_ref, job.sh.num_ref_idx[1]) }
+    let zero_idx: u64 = 0
+    while n <= merge_idx {
+        let r: i8 = if zero_idx < num_ref { zero_idx.to_i8() } else { 0 }
+        list[n] = MvField { mv: [[0i16; 2]; 2], ref_idx: [r, if job.sh.is_b() { r } else { -1i8 }] }
+        n += 1
+        zero_idx += 1
+    }
+    finish_merge(list[merge_idx], ow, oh)
+}
+
+/// Temporal luma motion vector prediction (8.5.3.2.8).
+pub fn SliceState.temporal(d: SliceState, pic: PicState, job: SliceJob, frames: [Frame], b: PuBlock, l: u64, ref_idx: u64) -> Option<[i16; 2]> {
+    let .Some(col) = d.col else { return .None }
+    let s = pic.sps.log2_ctb.to_i32()
+    let xbr = b.xp + b.w
+    let ybr = b.yp + b.h
+    if (b.yp >> s) == (ybr >> s) && ybr < pic.height.to_i32() && xbr < pic.width.to_i32() {
+        let r = d.col_motion(pic, job, frames, col, (xbr >> 4) << 4, (ybr >> 4) << 4, l, ref_idx)
+        if r is .Some(mv) { return .Some(mv) }
+    }
+    let xc = b.xp + (b.w >> 1)
+    let yc = b.yp + (b.h >> 1)
+    d.col_motion(pic, job, frames, col, (xc >> 4) << 4, (yc >> 4) << 4, l, ref_idx)
+}
+
+/// Collocated motion vectors (8.5.3.2.9).
+priv fn SliceState.col_motion(d: SliceState, pic: PicState, job: SliceJob, frames: [Frame], col: RefPic, x: i32, y: i32, l: u64, ref_idx: u64) -> Option<[i16; 2]> {
+    if frames[col.slot].width != pic.width || frames[col.slot].height != pic.height { return .None }
+    let cm = frames[col.slot].col_mv(x.to_u64(), y.to_u64())
+    if (cm.flags & 3) == 0 { return .None }
+    let list_col: u64 = 0
+    if (cm.flags & 1) == 0 {
+        list_col = 1
+    } else if (cm.flags & 2) == 0 {
+        list_col = 0
+    } else if d.no_backward_pred {
+        list_col = l
+    } else {
+        list_col = if job.sh.collocated_from_l0 { 1 } else { 0 }
+    }
+    let mv = cm.mv[list_col]
+    let col_lt = ((cm.flags >> (2 + list_col).to_u8()) & 1) == 1
+    if ref_idx >= job.refs[l].len() { return .None }
+    let cur = job.refs[l][ref_idx]
+    if cur.long_term != col_lt { return .None }
+    let col_diff = col.poc - cm.ref_poc[list_col]
+    let cur_diff = pic.poc - cur.poc
+    if cur.long_term || col_diff == cur_diff { .Some(mv) } else { .Some(scale_mv(mv, col_diff, cur_diff)) }
+}
+
+/// An exact reference match of a neighbour (no scaling).
+priv fn unscaled(job: SliceJob, f: MvField, l: u64, poc: i32) -> Option<[i16; 2]> {
+    let y = 1 - l
+    if f.uses(l) && job.refs[l][f.ref_idx[l].to_u64()].poc == poc { .Some(f.mv[l]) }
+    else if f.uses(y) && job.refs[y][f.ref_idx[y].to_u64()].poc == poc { .Some(f.mv[y]) }
+    else { .None }
+}
+
+/// A long-term-compatible match of a neighbour, scaled when both references are short-term.
+priv fn scaled(job: SliceJob, f: MvField, l: u64, poc: i32, long_term: bool, cur_poc: i32) -> Option<[i16; 2]> {
+    let y = 1 - l
+    let from = l
+    if !(f.uses(l) && job.refs[l][f.ref_idx[l].to_u64()].long_term == long_term) {
+        if !(f.uses(y) && job.refs[y][f.ref_idx[y].to_u64()].long_term == long_term) { return .None }
+        from = y
+    }
+    let r = job.refs[from][f.ref_idx[from].to_u64()]
+    let mv = f.mv[from]
+    if r.poc != poc && !r.long_term && !long_term { .Some(scale_mv(mv, cur_poc - r.poc, cur_poc - poc)) } else { .Some(mv) }
+}
+
+/// AMVP predictor (8.5.3.2.6, 8.5.3.2.7).
+pub fn SliceState.derive_amvp(d: SliceState, pic: PicState, job: SliceJob, frames: [Frame], b: PuBlock, l: u64, ref_idx: u64, mvp_flag: u64) -> [i16; 2] {
+    let target = job.refs[l][ref_idx]
+    let cur_poc = pic.poc
+    let addr = d.slice_addr
+    let xp = b.xp
+    let yp = b.yp
+    let w = b.w
+    let h = b.h
+    let pax: [i32; 2] = [xp - 1, xp - 1]
+    let pay: [i32; 2] = [yp + h, yp + h - 1]
+    let av_a = [pb_avail(pic, b, pax[0], pay[0], addr), false]
+    av_a[1] = pb_avail(pic, b, pax[1], pay[1], addr)
+    let is_scaled = av_a[0] || av_a[1]
+    let a: Option<[i16; 2]> = .None
+    for k in 0..2u64 {
+        if av_a[k] && a is .None { a = unscaled(job, mv_at(pic, pax[k], pay[k]), l, target.poc) }
+    }
+    if a is .None {
+        for k in 0..2u64 {
+            if av_a[k] && a is .None { a = scaled(job, mv_at(pic, pax[k], pay[k]), l, target.poc, target.long_term, cur_poc) }
+        }
+    }
+    let pbx: [i32; 3] = [xp + w, xp + w - 1, xp - 1]
+    let pby: [i32; 3] = [yp - 1, yp - 1, yp - 1]
+    let av_b = [false; 3]
+    for k in 0..3u64 { av_b[k] = pb_avail(pic, b, pbx[k], pby[k], addr) }
+    let above: Option<[i16; 2]> = .None
+    for k in 0..3u64 {
+        if av_b[k] && above is .None { above = unscaled(job, mv_at(pic, pbx[k], pby[k]), l, target.poc) }
+    }
+    if !is_scaled && above is .Some(_) { a = above }
+    if !is_scaled {
+        above = .None
+        for k in 0..3u64 {
+            if av_b[k] && above is .None { above = scaled(job, mv_at(pic, pbx[k], pby[k]), l, target.poc, target.long_term, cur_poc) }
+        }
+    }
+    let list: [[i16; 2]; 3] = [[0, 0], [0, 0], [0, 0]]
+    let n: u64 = 0
+    if a is .Some(first) {
+        list[n] = first
+        n += 1
+        if above is .Some(second) {
+            if !same_vector(second, first) {
+                list[n] = second
+                n += 1
+            }
+        }
+    } else if above is .Some(second) {
+        list[n] = second
+        n += 1
+    }
+    if n < 2 && mvp_flag >= n {
+        if d.temporal(pic, job, frames, b, l, ref_idx) is .Some(c) { list[n] = c }
+    }
+    list[std.num.min(mvp_flag, 1)]
+}
