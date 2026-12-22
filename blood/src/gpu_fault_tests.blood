@@ -1,0 +1,356 @@
+/// The Rust release's `gpu/faults.rs`: the real call and initialization paths over a stand-in
+/// OpenCL runtime (`pkg/opencl_stub`) that fails in one chosen way. Its negative-probe caching test
+/// is not here: the `Gpu.OpenCl` layer opens the system's library, which cannot be replaced.
+namespace sight.gpu
+
+// The stand-in's faults and query corruptions, numbered as in `c/stub.c`.
+const NONE: i32 = 0
+const PLATFORMS_FAULT: i32 = 1
+const DEVICES_FAULT: i32 = 2
+const INFO: i32 = 3
+const NUMERIC_ERROR: i32 = 4
+const NUMERIC_SIZE: i32 = 5
+const DIMENSIONS: i32 = 6
+const LIMITS: i32 = 7
+const CREATE_ERROR: i32 = 8
+const NULL_SUCCESS: i32 = 9
+const HANDLE_WITH_ERROR: i32 = 10
+const BUILD: i32 = 11
+const DISPATCH: i32 = 12
+
+const COUNT: u64 = 1
+const ABSENT: u64 = 2
+const UNWRITTEN: u64 = 3
+const CHANGED: u64 = 4
+const SIZE_ERROR: u64 = 5
+const DATA_ERROR: u64 = 6
+const SIZE: u64 = 7
+const ACTUAL: u64 = 8
+const UNTERMINATED: u64 = 9
+
+const CONTEXT: u64 = 1
+const QUEUE: u64 = 2
+const PROGRAM: u64 = 3
+const BUFFER: u64 = 4
+const KERNEL: u64 = 5
+
+@derive(Copy)
+priv struct Fault { kind: i32, a: u64, b: u64, c: u64 }
+
+priv fn fault(kind: i32, a: u64) -> Fault { Fault { kind, a, b: 0, c: 0 } }
+
+priv fn init(f: Fault) -> GpuContext needs { Os, std.sys.Clock, opencl_stub.Stub } fails { sight.Error } {
+    opencl_stub.Stub.reset(f.kind, f.a, f.b, f.c)
+    let entries: Vec<u64> = [opencl_stub.Stub.entry(i.to_u32()) for i in 0..opencl.SYMBOLS]
+    GpuContext.with_api(opencl.Api.of(entries), 0, DEVICE_GPU)?
+}
+
+priv fn created_log() -> Vec<u64> needs { opencl_stub.Stub } {
+    let out: Vec<u64> = Vec.filled(64, 0)
+    let n = opencl_stub.Stub.created(mut out)
+    out.slice(0, n)
+}
+
+priv fn released_log() -> Vec<u64> needs { opencl_stub.Stub } {
+    let out: Vec<u64> = Vec.filled(64, 0)
+    let n = opencl_stub.Stub.released(mut out)
+    out.slice(0, n)
+}
+
+priv fn listed(v: Vec<u64>) -> str {
+    let out: str = ""
+    for x in v { out.push("$x,") }
+    out
+}
+
+/// Initialization must fail having made `expected` handles and released them in reverse order.
+priv fn failed_init(f: Fault, expected: Vec<u64>) -> str needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } {
+    let message = try {
+        let gpu = init(f)?
+        gpu.close()
+        "unexpected success"
+    } catch { e => e.message() }
+    let label = "fault ${f.kind} ${f.a}"
+    std.test.assert_eq(label, message == "unexpected success", false)
+    std.test.assert_eq("$label created", listed(created_log()), listed(expected))
+    let reversed: Vec<u64> = [expected[expected.len() - 1 - i] for i in 0..expected.len()]
+    std.test.assert_eq("$label released", listed(released_log()), listed(reversed))
+    message
+}
+
+priv fn check_enumeration() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } {
+    let queries: [u64; 6] = [ABSENT, COUNT, UNWRITTEN, CHANGED, SIZE_ERROR, DATA_ERROR]
+    for k in 0..6 {
+        let kinds: [i32; 2] = [PLATFORMS_FAULT, DEVICES_FAULT]
+        for j in 0..2 {
+            let message = failed_init(fault(kinds[j], queries[k]), [])
+            if queries[k] == SIZE_ERROR || queries[k] == DATA_ERROR {
+                std.test.assert_eq("$message keeps the status", message.contains("-42"), true)
+            }
+        }
+    }
+    let _ = failed_init(Fault { kind: PLATFORMS_FAULT, a: COUNT, b: MAX_PLATFORMS.to_u64() + 1, c: 0 }, [])
+    let _ = failed_init(Fault { kind: DEVICES_FAULT, a: COUNT, b: MAX_DEVICES.to_u64() + 1, c: 0 }, [])
+    std.test.assert_eq("absent", failed_init(fault(PLATFORMS_FAULT, ABSENT), []).contains("-1001"), true)
+}
+
+test "enumeration rejects missing corrupt or changing ids" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys, opencl_stub.Stub } { check_enumeration() }
+        }
+    }
+}
+
+priv fn bad_strings() -> Vec<(u64, u64)> {
+    [(SIZE_ERROR, 0), (DATA_ERROR, 0), (UNTERMINATED, 0), (SIZE, 0), (SIZE, std.u64.MAX), (SIZE, 1073741824), (ACTUAL, 0), (ACTUAL, 4), (ACTUAL, std.u64.MAX)]
+}
+
+priv fn check_info() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } {
+    for bad in bad_strings() {
+        let (q, n) = bad
+        let message = failed_init(Fault { kind: INFO, a: q, b: n, c: 0 }, [])
+        std.test.assert_eq(message, message.contains("clGetDeviceInfo"), true)
+        if q == SIZE_ERROR || q == DATA_ERROR { std.test.assert_eq(message, message.contains("-42"), true) }
+    }
+    let faults: [Fault; 8] = [
+        fault(NUMERIC_ERROR, 0), fault(NUMERIC_SIZE, 0), fault(DIMENSIONS, 0), fault(DIMENSIONS, 1),
+        fault(DIMENSIONS, 4294967295), Fault { kind: LIMITS, a: 0, b: 1, c: 1 },
+        Fault { kind: LIMITS, a: 16, b: 0, c: 1 }, Fault { kind: LIMITS, a: 16, b: 1, c: 0 },
+    ]
+    for k in 0..8 { let _ = failed_init(faults[k], []) }
+}
+
+test "invalid device info never reaches context creation" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys, opencl_stub.Stub } { check_info() }
+        }
+    }
+}
+
+priv fn check_partial() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } fails { sight.Error } {
+    let handles: [u64; 3] = [CONTEXT, QUEUE, PROGRAM]
+    for index in 0..3 {
+        let kind = handles[index]
+        let before: Vec<u64> = [handles[i] for i in 0..index]
+        let with: Vec<u64> = [handles[i] for i in 0..index + 1]
+        let _ = failed_init(fault(NULL_SUCCESS, kind), before.clone())
+        std.test.assert_eq("create error", failed_init(fault(CREATE_ERROR, kind), before.clone()).contains("-42"), true)
+        let _ = failed_init(fault(HANDLE_WITH_ERROR, kind), with)
+    }
+    init(fault(NONE, 0))?.close()
+    std.test.assert_eq("released", listed(released_log()), "3,2,1,")
+}
+
+test "partial creation failures release every handle once in reverse order" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys, opencl_stub.Stub } {
+                try { check_partial()? } catch { e => std.test.assert_eq("error", e.message(), "") }
+            }
+        }
+    }
+}
+
+priv fn check_build() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } {
+    let expected: Vec<u64> = [CONTEXT, QUEUE, PROGRAM]
+    let plain = failed_init(fault(BUILD, 0), expected.clone())
+    std.test.assert_eq(plain, plain.ends_with(": ok"), true)
+    for bad in bad_strings() {
+        let (q, n) = bad
+        let message = failed_init(Fault { kind: BUILD, a: q, b: n, c: 0 }, expected.clone())
+        std.test.assert_eq(message, message.contains("build failed (-42)") && message.contains("clGetProgramBuildInfo"), true)
+        if q == SIZE_ERROR || q == DATA_ERROR { std.test.assert_eq(message, message.ends_with("failed (-42)"), true) }
+    }
+}
+
+test "failed build retains the original error and bounds the log" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys, opencl_stub.Stub } { check_build() }
+        }
+    }
+}
+
+priv fn refuses_1d(gpu: GpuContext, k: Kernel, n: u64) -> bool needs { opencl.Sys } {
+    let found = try gpu.run_1d(k, n)
+    found.is_err()
+}
+
+priv fn refuses_2d(gpu: GpuContext, k: Kernel, x: u64, y: u64) -> bool needs { opencl.Sys } {
+    let found = try gpu.run_2d(k, x, y)
+    found.is_err()
+}
+
+priv fn check_groups() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } fails { sight.Error } {
+    let cases: [(u64, u64, u64); 6] = [(1, 1, 1), (16, 128, 128), (64, 64, 64), (256, 3, 5), (512, 1024, 2), (1024, 1024, 1024)]
+    let bad: [u64; 3] = [0, std.u64.MAX, std.i32.MAX.to_u64() + 1]
+    for c in 0..6 {
+        let (group, x, y) = cases[c]
+        let gpu = init(Fault { kind: LIMITS, a: group, b: x, c: y })?
+        let k = gpu.create_kernel(c"test")?
+        gpu.run_1d(k, 129)?
+        gpu.run_2d(k, 37, 17)?
+        for i in 0..3 {
+            std.test.assert_eq("1d", refuses_1d(gpu, k, bad[i]), true)
+            std.test.assert_eq("2d y", refuses_2d(gpu, k, 1, bad[i]), true)
+            std.test.assert_eq("2d x", refuses_2d(gpu, k, bad[i], 1), true)
+        }
+        std.test.assert_eq("dispatches", opencl_stub.Stub.range_count(), 2)
+        let lim: [u64; 2] = [x, y]
+        for r in 0..2 {
+            let global: Vec<u64> = [0, 0]
+            let local: Vec<u64> = [0, 0]
+            let dims = opencl_stub.Stub.range(r, mut global, mut local).to_u64()
+            std.test.assert_eq("dims", dims, r + 1)
+            let want: [u64; 2] = if r == 0 { [129, 0] } else { [37, 17] }
+            let total: u64 = 1
+            for d in 0..dims {
+                total *= local[d]
+                std.test.assert_eq("axis", local[d] >= 1 && local[d] <= lim[d], true)
+                std.test.assert_eq("padded", global[d], (want[d] + local[d] - 1) / local[d] * local[d])
+            }
+            std.test.assert_eq("group", total <= group, true)
+        }
+        gpu.release_kernel(k)
+        gpu.close()
+        std.test.assert_eq("released", listed(released_log()), "5,3,2,1,")
+    }
+    let gpu = init(fault(NONE, 0))?
+    gpu.info.max_work_group = 0
+    let k = gpu.create_kernel(c"test")?
+    std.test.assert_eq("no group 1d", refuses_1d(gpu, k, 1), true)
+    std.test.assert_eq("no group 2d", refuses_2d(gpu, k, 1, 1), true)
+    std.test.assert_eq("nothing dispatched", opencl_stub.Stub.range_count(), 0)
+    gpu.release_kernel(k)
+    gpu.close()
+}
+
+test "groups respect total and per axis limits including padding" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys, opencl_stub.Stub } {
+                try { check_groups()? } catch { e => std.test.assert_eq("error", e.message(), "") }
+            }
+        }
+    }
+}
+
+priv fn worked<T>(found: Result<T, sight.Error>) -> bool { found.is_ok() }
+
+priv fn says<T>(found: Result<T, sight.Error>, part: str) -> bool {
+    match found {
+        .Ok(_) => false,
+        .Err(e) => e.message().contains(part),
+    }
+}
+
+priv fn check_transfers() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } fails { sight.Error } {
+    let gpu = init(fault(DISPATCH, 0))?
+    std.test.assert_eq("borrowed host pointer", worked(try gpu.alloc_copy_u32([1], 8)), false)
+    std.test.assert_eq("too large", worked(try gpu.alloc_empty(std.u64.MAX, 0)), false)
+    let buf = gpu.alloc_copy_u32([1], MEM_READ_WRITE)?
+    let k = gpu.create_kernel(c"test")?
+    let two: Vec<u32> = [0, 0]
+    let one: Vec<u32> = [0]
+    std.test.assert_eq("long write", says(try gpu.write_u32(buf, two), "undersized"), true)
+    std.test.assert_eq("long read", says(try gpu.read_u32(buf, mut two), "undersized"), true)
+    std.test.assert_eq("write", says(try gpu.write_u32(buf, one), "-42"), true)
+    std.test.assert_eq("read", says(try gpu.read_u32(buf, mut one), "-42"), true)
+    std.test.assert_eq("buffer argument", says(try gpu.set_arg_buf(k, 0, buf), "-42"), true)
+    std.test.assert_eq("value argument", says(try gpu.set_arg_u32(k, 1, 0), "-42"), true)
+    std.test.assert_eq("finish", says(try gpu.finish(), "-42"), true)
+    std.test.assert_eq("run 1d", says(try gpu.run_1d(k, 1), "-42"), true)
+    std.test.assert_eq("run 2d", says(try gpu.run_2d(k, 1, 1), "-42"), true)
+    gpu.release_kernel(k)
+    gpu.release_buffer(buf)
+    gpu.close()
+    std.test.assert_eq("released", listed(released_log()), "5,4,3,2,1,")
+
+    let broken = init(fault(HANDLE_WITH_ERROR, BUFFER))?
+    std.test.assert_eq("buffer", worked(try broken.alloc_empty(8, 0)), false)
+    broken.close()
+    std.test.assert_eq("buffer released", listed(released_log()), "4,3,2,1,")
+    let other = init(fault(HANDLE_WITH_ERROR, KERNEL))?
+    std.test.assert_eq("kernel", worked(try other.create_kernel(c"test")), false)
+    other.close()
+    std.test.assert_eq("kernel released", listed(released_log()), "5,3,2,1,")
+}
+
+test "transfers and dispatch propagate errors and release resources" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys, opencl_stub.Stub } {
+                try { check_transfers()? } catch { e => std.test.assert_eq("error", e.message(), "") }
+            }
+        }
+    }
+}
+
+priv fn check_dispatches(gpu: GpuContext) needs { Os, std.sys.Clock, std.test.Asserts } fails { sight.Error } {
+    let sizes: [u64; 3] = [0, 8193, std.u64.MAX]
+    for i in 0..3 { std.test.assert_eq("bench", worked(try gpu.benchmark_matcher(sizes[i])), false) }
+    let short: Vec<f32> = Vec.filled(127, 0.0)
+    let one: Vec<f32> = Vec.filled(128, 0.0)
+    std.test.assert_eq("ragged", worked(try gpu.match_descriptors_128(short, one)), false)
+    let views: Vec<Vec<f32>> = [Vec.filled(128, 0.0)]
+    std.test.assert_eq("pair index", worked(try gpu.match_pairs_batch_128(views, [(0, 1)])), false)
+    let ragged: Vec<Vec<f32>> = [Vec.filled(129, 0.0)]
+    std.test.assert_eq("ragged batch", worked(try gpu.match_pairs_batch_128(ragged, [(0, 0)])), false)
+    let empty: Vec<f32> = []
+    let job = PmViewJob {
+        ref_off: std.u64.MAX, rw: 0, rh: 1, rfocal: 1.0, rcx: 0.0, rcy: 0.0, src_params: [], n_src: std.u64.MAX,
+        d_min: 0.0, d_max: 1.0, init_steps: 1, iters: 1, dil: 1, seed: 0, init_planes: .None,
+    }
+    std.test.assert_eq("patchmatch", worked(try gpu.solve_patchmatch_view(empty, move job)), false)
+    let max = std.u64.MAX
+    let int_max = std.i32.MAX.to_u64()
+    let cases: [(u64, u64, u64, u64); 7] = [(0, 1, 1, 0), (max, 2, 1, 0), (int_max, 1, 1, 0), (1, 1, 0, 0), (1, 1, 1, max), (1, 1, 1, int_max), (1, 2, 1, 0)]
+    for c in 0..7 {
+        let (w, h, n, step) = cases[c]
+        let cloud = SplatCloud {
+            pos_xyz: Vec.filled(3, 0.0), scales: Vec.filled(n, 0.0), opacities: [0.0], colors: Vec.filled(3, 0.0),
+            m_col: Vec.filled(3, 0.0), v_col: Vec.filled(3, 0.0), m_opa: [0.0], v_opa: [0.0], m_scl: [0.0], v_scl: [0.0],
+        }
+        let view = SplatView {
+            r_w2c: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], t_w2c: [0.0, 0.0, 0.0],
+            fx: 1.0, fy: 1.0, cx: 1.0, cy: 1.0, w, h,
+        }
+        let found = try gpu.splat_render_and_optionally_step(mut cloud, view, .Some(Vec.filled(3, 0.0)), step, 0.01)
+        std.test.assert_eq("splat $c", found.is_ok(), false)
+    }
+}
+
+priv fn check_invalid() needs { Os, std.sys.Clock, opencl_stub.Stub, std.test.Asserts } fails { sight.Error } {
+    let gpu = init(fault(NONE, 0))?
+    check_dispatches(gpu)?
+    std.test.assert_eq("nothing allocated", listed(created_log()), "1,2,3,")
+    gpu.close()
+}
+
+test "invalid dispatches fail before device allocations" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys, opencl_stub.Stub } {
+                try { check_invalid()? } catch { e => std.test.assert_eq("error", e.message(), "") }
+            }
+        }
+    }
+}
+
+test "a probe that finds nothing is kept" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                // An accelerator: no system these tests run on has one.
+                provide { sight.gpu.Gpu.OpenCl(8, "auto") } {
+                    let first = sight.gpu.Gpu.probe_status().compact()?
+                    std.test.assert_eq("unavailable", first.contains("\"available\":false"), true)
+                    std.test.assert_eq("kept", sight.gpu.Gpu.probe_status().compact()?, first)
+                    std.test.assert_eq("no device", sight.gpu.Gpu.device_name().is_none(), true)
+                }
+            }
+        }
+    }
+}
