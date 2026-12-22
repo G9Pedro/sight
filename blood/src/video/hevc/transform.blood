@@ -1,0 +1,65 @@
+// Adapted from Rust Motion 1.3.0. See hevc.blood and hevc/LICENSE-MIT.
+// Scaling (8.6.3), transform skip and inverse transforms (8.6.4): DCT 4..32 and DST 4x4.
+namespace sight.video.hevc
+
+/// Inverse transform of an n x n block of scaled coefficients `c` (row-major, `c[y * n + x]`) in
+/// place, producing residuals after the final `bd_shift` rounding (8-299). `max_x` / `max_y` bound
+/// the non-zero coefficients (inclusive). `dst`: DST-VII (intra 4x4 luma). `col` is scratch of at
+/// least n * n entries.
+///
+/// Evaluated as sums of basis rows scaled by the non-zero coefficients, so zero coefficients cost
+/// nothing. The sums are exact (|sum| < 2^27), so any summation order gives the matrix product.
+pub fn inverse_transform(
+    mut c: [i32],
+    n: u64,
+    dst: bool,
+    max_x: u64,
+    max_y: u64,
+    bd_shift: i32,
+    mut col: [i32],
+) {
+    let step = 32 / n
+    let columns = std.num.min(max_x, n - 1) + 1
+    let rows = std.num.min(max_y, n - 1) + 1
+    // columns first, stored transposed (col[x][y]) so each coefficient adds one basis row
+    for x in 0..columns {
+        for y in x * n..x * n + n { col[y] = 0 }
+        for j in 0..rows {
+            let d = c[j * n + x]
+            if d != 0 { add_basis(mut col[x * n..x * n + n], dst, j, step, d) }
+        }
+        for y in x * n..x * n + n { col[y] = std.num.clamp((col[y] + 64) >> 7, -32768, 32767) }
+    }
+    let round = 1i32 << (bd_shift - 1)
+    for y in 0..n {
+        for x in y * n..y * n + n { c[x] = round }
+        for j in 0..columns {
+            let g = col[j * n + y]
+            if g != 0 { add_basis(mut c[y * n..y * n + n], dst, j, step, g) }
+        }
+        for x in y * n..y * n + n { c[x] = c[x] >> bd_shift }
+    }
+}
+
+// acc += d * (basis function of coefficient index j)
+priv fn add_basis(mut acc: [i32], dst: bool, j: u64, step: u64, d: i32) {
+    if dst {
+        for i in 0..acc.len() { acc[i] += DST_MATRIX[j][i].to_i32() * d }
+    } else {
+        let row = j * step
+        for i in 0..acc.len() { acc[i] += TRANS_MATRIX[row][i].to_i32() * d }
+    }
+}
+
+/// DC-only inverse DCT: every residual sample gets the same value.
+pub fn inverse_dc(dc: i32, bd_shift: i32) -> i32 {
+    let e = std.num.clamp((64 * dc + 64) >> 7, -32768, 32767)
+    (64 * e + (1i32 << (bd_shift - 1))) >> bd_shift
+}
+
+/// Transform skip residual (8-298, 8-299): r = (d << tsShift + round) >> bdShift.
+pub fn transform_skip(mut c: [i32], n: u64, bd_shift: i32) {
+    let ts_shift = 5i32 + n.trailing_zeros().to_i32()
+    let round = 1i32 << (bd_shift - 1)
+    for i in 0..n * n { c[i] = ((c[i] << ts_shift) + round) >> bd_shift }
+}

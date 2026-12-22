@@ -1,0 +1,210 @@
+// Adapted from Rust Motion 1.3.0. See hevc.blood and hevc/LICENSE-MIT.
+// Sample adaptive offset (8.7.3) of a deblocked CTB row, and the publication of the row.
+namespace sight.video.hevc
+
+// SAO of CTB row `r` from the deblocked planes into `dst` (component `c`)
+priv fn sao_plane(pic: PicState, c: u64, r: u64, mut dst: [i16]) {
+    let ctb = 1u64 << pic.log2_ctb
+    let w = if c == 0 { pic.width } else { pic.cwidth }
+    let h = if c == 0 { pic.height } else { pic.cheight }
+    let cs = if c == 0 { ctb } else { ctb / 2 }
+    let y0 = r * cs
+    let y1 = std.num.min(y0 + cs, h)
+    let src = pic.planes[c]
+    for i in y0 * w..y1 * w { dst[i] = src[i] }
+    for rx in 0..pic.wctb {
+        let rs = r * pic.wctb + rx
+        let si = pic.ctb_slice[rs]
+        if si == NO_SLICE { continue }
+        let i = si.to_u64()
+        let on = if c == 0 { pic.slices[i].sao_luma } else { pic.slices[i].sao_chroma }
+        if !on { continue }
+        if pic.sao[rs].type_idx[c] == 0 { continue }
+        let x0 = rx * cs
+        let block = SaoBlock { c, rs, x0, x1: std.num.min(x0 + cs, w), y0, y1, w, h }
+        if pic.sao[rs].type_idx[c] == 1 {
+            sao_band(pic, block, mut dst)
+        } else {
+            sao_edge(pic, block, mut dst)
+        }
+    }
+}
+
+// the samples of component `c` in one CTB
+@derive(Copy)
+priv struct SaoBlock {
+    c: u64,
+    rs: u64,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    w: u64,
+    h: u64,
+}
+
+// whether the sample (x, y) of component `c` belongs to a CU that must not be modified
+priv fn unfiltered(pic: PicState, c: u64, x: u64, y: u64) -> bool {
+    let sc: u64 = if c == 0 { 0 } else { 1 }
+    pic.blk[((y << sc) >> 2) * pic.w4 + ((x << sc) >> 2)].flags & F_NOFILTER != 0
+}
+
+priv fn any_unfiltered(pic: PicState, b: SaoBlock) -> bool {
+    let sc: u64 = if b.c == 0 { 0 } else { 1 }
+    for by in ((b.y0 << sc) >> 2)..std.num.min(((b.y1 << sc) + 3) >> 2, pic.h4) {
+        for bx in ((b.x0 << sc) >> 2)..std.num.min(((b.x1 << sc) + 3) >> 2, pic.w4) {
+            if pic.blk[by * pic.w4 + bx].flags & F_NOFILTER != 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn sao_band(pic: PicState, b: SaoBlock, mut dst: [i16]) {
+    let bd = if b.c == 0 { pic.bd_y } else { pic.bd_c }
+    let max = (1i32 << bd) - 1
+    let shift = bd - 5
+    let table = [0i32; 32]
+    let p = pic.sao[b.rs]
+    for k in 0..4u64 { table[(k + p.band_pos[b.c].to_u64()) & 31] = p.offsets[b.c][k].to_i32() }
+    let skip = any_unfiltered(pic, b)
+    let src = pic.planes[b.c]
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            if skip && unfiltered(pic, b.c, x, y) { continue }
+            let v = src[y * b.w + x].to_i32()
+            dst[y * b.w + x] = std.num.clamp(v + table[(v >> shift).to_u64()], 0, max).to_i16()
+        }
+    }
+}
+
+// whether the samples of the CTB at (xn, yn) may be used by those of the CTB `rs`
+priv fn cross_ok(pic: PicState, rs: u64, xn: u64, yn: u64, s: u64) -> bool {
+    let nrs = (yn >> s) * pic.wctb + (xn >> s)
+    if nrs == rs { return true }
+    let ns = pic.ctb_slice[nrs]
+    if ns == NO_SLICE { return false }
+    let cur_ts = pic.layout.rs_to_ts[rs]
+    if pic.ctb_addr[nrs] != pic.ctb_addr[rs] {
+        // different slice: the later one (in decoding order) decides
+        let nts = pic.layout.rs_to_ts[nrs]
+        if nts < cur_ts && !pic.slices[pic.ctb_slice[rs].to_u64()].lf_across { return false }
+        if cur_ts < nts && !pic.slices[ns.to_u64()].lf_across { return false }
+    }
+    pic.pps.loop_filter_across_tiles || pic.layout.tile_id[pic.layout.rs_to_ts[nrs]] == pic.layout.tile_id[cur_ts]
+}
+
+// the two neighbours of an edge offset class, as offsets
+@derive(Copy)
+priv struct EdgeClass {
+    dx: [i32; 2],
+    dy: [i32; 2],
+    /// Offset per (2 + sum of neighbour signs).
+    by_sum: [i32; 5],
+}
+
+priv fn edge_class(p: SaoParams, c: u64) -> EdgeClass {
+    let class = p.eo_class[c]
+    let dx: [i32; 2] = if class == 1 { [0, 0] } else if class == 3 { [1, -1] } else { [-1, 1] }
+    let dy: [i32; 2] = if class == 0 { [0, 0] } else { [-1, 1] }
+    let by_sum: [i32; 5] = [p.offsets[c][0].to_i32(), p.offsets[c][1].to_i32(), 0, p.offsets[c][2].to_i32(), p.offsets[c][3].to_i32()]
+    EdgeClass { dx, dy, by_sum }
+}
+
+priv fn sao_edge(pic: PicState, b: SaoBlock, mut dst: [i16]) {
+    let e = edge_class(pic.sao[b.rs], b.c)
+    let bd = if b.c == 0 { pic.bd_y } else { pic.bd_c }
+    let max = (1i32 << bd) - 1
+    let skip = any_unfiltered(pic, b)
+    let mx: u64 = if e.dx[0] != 0 { 1 } else { 0 }
+    let my: u64 = if e.dy[0] != 0 { 1 } else { 0 }
+    let w = b.w
+    let src = pic.planes[b.c]
+    for y in b.y0..b.y1 {
+        // samples whose neighbours lie inside this CTB need no availability checks
+        let inner_row = !skip && y >= b.y0 + my && y + my < b.y1 && b.x1 - b.x0 > 2 * mx
+        if !inner_row {
+            for x in b.x0..b.x1 { sao_edge_sample(pic, b, e, skip, x, y, max, mut dst) }
+            continue
+        }
+        for x in b.x0..b.x0 + mx { sao_edge_sample(pic, b, e, skip, x, y, max, mut dst) }
+        for x in b.x1 - mx..b.x1 { sao_edge_sample(pic, b, e, skip, x, y, max, mut dst) }
+        let n = b.x1 - b.x0 - 2 * mx
+        let start = b.x0 + mx
+        let at = y * w + start
+        let a0 = (y.to_i32() + e.dy[0]).to_u64() * w + (start.to_i32() + e.dx[0]).to_u64()
+        let a1 = (y.to_i32() + e.dy[1]).to_u64() * w + (start.to_i32() + e.dx[1]).to_u64()
+        let cur = src[at..at + n]
+        let na = src[a0..a0 + n]
+        let nb = src[a1..a1 + n]
+        sao_edge_run(cur, na, nb, e.by_sum, max, mut dst[at..at + n])
+    }
+}
+
+priv fn sao_edge_run(cur: [i16], na: [i16], nb: [i16], by_sum: [i32; 5], max: i32, mut out: [i16]) {
+    for i in 0..out.len() {
+        let v = cur[i]
+        let sum = sign(v, na[i]) + sign(v, nb[i])
+        out[i] = std.num.clamp(v.to_i32() + by_sum[(2 + sum).to_u64()], 0, max).to_i16()
+    }
+}
+
+priv fn sign(a: i16, b: i16) -> i32 { if a > b { 1 } else if a < b { -1 } else { 0 } }
+
+// any sample: neighbours outside the picture or in a CTB that may not be used leave it as is
+priv fn sao_edge_sample(pic: PicState, b: SaoBlock, e: EdgeClass, skip: bool, x: u64, y: u64, max: i32, mut dst: [i16]) {
+    if skip && unfiltered(pic, b.c, x, y) { return }
+    let s = pic.log2_ctb - (if b.c == 0 { 0u64 } else { 1u64 })
+    let v = pic.planes[b.c][y * b.w + x]
+    let sum: i32 = 0
+    for k in 0..2u64 {
+        let xn = x.to_i32() + e.dx[k]
+        let yn = y.to_i32() + e.dy[k]
+        if xn < 0 || yn < 0 || xn >= b.w.to_i32() || yn >= b.h.to_i32() { return }
+        let xu = xn.to_u64()
+        let yu = yn.to_u64()
+        if (xu < b.x0 || xu >= b.x1 || yu < b.y0 || yu >= b.y1) && !cross_ok(pic, b.rs, xu, yu, s) { return }
+        sum += sign(v, pic.planes[b.c][yu * b.w + xu])
+    }
+    dst[y * b.w + x] = std.num.clamp(v.to_i32() + e.by_sum[(2 + sum).to_u64()], 0, max).to_i16()
+}
+
+/// Publish CTB row `r`: its final samples and compressed motion.
+pub fn publish_row(mut pic: PicState, r: u64) {
+    let y0 = r << pic.log2_ctb
+    let y1 = std.num.min(y0 + (1u64 << pic.log2_ctb), pic.height)
+    let w16 = (pic.width + 15) / 16
+    for j in y0 / 16..(y1 + 15) / 16 {
+        for i in 0..w16 {
+            let cm = compressed_motion(pic, i * 16, j * 16)
+            pic.col[j * w16 + i] = cm
+        }
+    }
+    for c in 0..3u64 {
+        let dst = std.mem.take(mut pic.out[c])
+        sao_plane(pic, c, r, mut dst[0..dst.len()])
+        pic.out[c] = move dst
+    }
+}
+
+// the motion of the 16x16 block at luma sample (x, y)
+priv fn compressed_motion(pic: PicState, x: u64, y: u64) -> ColMv {
+    let cm = ColMv.none()
+    let bi = (y >> 2) * pic.w4 + (x >> 2)
+    let flags = pic.blk[bi].flags
+    if flags & F_CODED == 0 || flags & F_INTRA != 0 { return cm }
+    let f = pic.mvf[bi]
+    let si = pic.ctb_slice[(y >> pic.log2_ctb) * pic.wctb + (x >> pic.log2_ctb)]
+    if si == NO_SLICE { return cm }
+    let s = si.to_u64()
+    cm.mv = f.mv
+    for l in 0..2u64 {
+        if !f.uses(l) { continue }
+        let ri = f.ref_idx[l].to_u64()
+        if ri < pic.slices[s].refs[l].len() {
+            cm.flags |= 1u8 << l.to_u8()
+            cm.ref_poc[l] = pic.slices[s].refs[l][ri].poc
+            if pic.slices[s].refs[l][ri].long_term { cm.flags |= 4u8 << l.to_u8() }
+        }
+    }
+    cm
+}

@@ -1,0 +1,253 @@
+// Adapted from Rust Motion 1.3.0. See hevc.blood and hevc/LICENSE-MIT.
+// Decoded pictures, and the state of the one being decoded. Samples are `i16` for every bit depth
+// (they are within 0..4095).
+namespace sight.video.hevc
+
+pub const F_INTRA: u8 = 1
+pub const F_SKIP: u8 = 2
+/// PCM with pcm_loop_filter_disabled_flag, or cu_transquant_bypass: in-loop filters leave the
+/// samples alone.
+pub const F_NOFILTER: u8 = 4
+/// The luma transform block covering this 4x4 block has non-zero coefficients.
+pub const F_CBF: u8 = 8
+/// Block has been decoded.
+pub const F_CODED: u8 = 16
+
+pub const E_TU_V: u8 = 1
+pub const E_PU_V: u8 = 2
+pub const E_TU_H: u8 = 4
+pub const E_PU_H: u8 = 8
+
+/// "No slice" / "not decoded".
+pub const NO_SLICE: u32 = 4294967295
+
+/// Per 4x4 luma block state.
+@derive(Copy)
+pub struct Blk {
+    pub flags: u8,
+    pub depth: u8,
+    pub qp: i8,
+    /// IntraPredModeY (DC for non-intra / PCM blocks, as used by the MPM derivation).
+    pub ipm: u8,
+    pub edges: u8,
+}
+
+/// Motion of a 4x4 block.
+@derive(Copy)
+pub struct MvField {
+    pub mv: [[i16; 2]; 2],
+    pub ref_idx: [i8; 2],
+}
+
+pub fn MvField.unused() -> MvField { MvField { mv: [[0i16; 2]; 2], ref_idx: [-1i8, -1i8] } }
+
+@inline
+pub fn MvField.uses(f: MvField, l: u64) -> bool { f.ref_idx[l] >= 0 }
+
+/// SAO parameters of one CTB.
+@derive(Copy)
+pub struct SaoParams {
+    pub type_idx: [u8; 3],
+    pub band_pos: [u8; 3],
+    pub eo_class: [u8; 3],
+    /// SaoOffsetVal[1..4].
+    pub offsets: [[i16; 4]; 3],
+}
+
+pub fn SaoParams.off() -> SaoParams {
+    SaoParams { type_idx: [0u8; 3], band_pos: [0u8; 3], eo_class: [0u8; 3], offsets: [[0i16; 4]; 3] }
+}
+
+/// An entry of RefPicList0/1 of a slice.
+@derive(Copy)
+pub struct RefPic {
+    /// Unique per decoded picture.
+    pub id: u32,
+    /// Where the picture is in the decoded picture buffer.
+    pub slot: u64,
+    pub poc: i32,
+    pub long_term: bool,
+}
+
+/// Slice-level data needed after parsing (in-loop filters, collocated motion).
+pub struct SliceInfo {
+    pub addr_rs: u64,
+    pub deblock_disabled: bool,
+    pub beta_offset: i32,
+    pub tc_offset: i32,
+    pub lf_across: bool,
+    pub sao_luma: bool,
+    pub sao_chroma: bool,
+    pub refs: [Vec<RefPic>; 2],
+}
+
+/// Motion data of one 16x16 block of a decoded picture (8.5.3.2.9 uses the motion of the top-left
+/// 4x4 block of each 16x16 block).
+@derive(Copy)
+pub struct ColMv {
+    pub mv: [[i16; 2]; 2],
+    /// POC of the referenced picture per list.
+    pub ref_poc: [i32; 2],
+    /// bit0/1: predFlagL0/L1, bit2/3: reference is long-term (L0/L1). 0 = intra / unavailable.
+    pub flags: u8,
+}
+
+pub fn ColMv.none() -> ColMv { ColMv { mv: [[0i16; 2]; 2], ref_poc: [0i32; 2], flags: 0 } }
+
+/// A decoded picture as stored in the DPB and referenced by later pictures.
+pub struct Frame {
+    pub id: u32,
+    pub poc: i32,
+    pub width: u64,
+    pub height: u64,
+    pub cwidth: u64,
+    pub cheight: u64,
+    pub bit_depth: i32,
+    pub bit_depth_c: i32,
+    /// Luma, Cb, Cr, after the in-loop filters.
+    pub planes: [Vec<i16>; 3],
+    /// Motion per 16x16 block, raster, `width16` per row.
+    pub col: Vec<ColMv>,
+}
+
+pub fn Frame.width16(f: Frame) -> u64 { (f.width + 15) / 16 }
+
+/// Motion of the 16x16 block containing luma sample (x, y) (inside the picture).
+pub fn Frame.col_mv(f: Frame, x: u64, y: u64) -> ColMv { f.col[(y >> 4) * f.width16() + (x >> 4)] }
+
+/// Per-picture decoding state.
+pub struct PicState {
+    pub sps: Sps,
+    pub pps: Pps,
+    pub layout: Layout,
+    pub id: u32,
+    pub poc: i32,
+    pub width: u64,
+    pub height: u64,
+    pub cwidth: u64,
+    pub cheight: u64,
+    pub w4: u64,
+    pub h4: u64,
+    pub log2_ctb: u64,
+    pub wctb: u64,
+    pub hctb: u64,
+    pub bd_y: i32,
+    pub bd_c: i32,
+    /// Reconstructed (pre-SAO) planes.
+    pub planes: [Vec<i16>; 3],
+    /// Final planes and compressed motion, filled row by row behind the decoding.
+    pub out: [Vec<i16>; 3],
+    pub col: Vec<ColMv>,
+    pub blk: Vec<Blk>,
+    pub mvf: Vec<MvField>,
+    /// Index into `slices` per CTB ([[NO_SLICE]] = not decoded).
+    pub ctb_slice: Vec<u32>,
+    /// SliceAddrRs per CTB ([[NO_SLICE]] = not decoded).
+    pub ctb_addr: Vec<u64>,
+    pub sao: Vec<SaoParams>,
+    pub slices: Vec<SliceInfo>,
+    pub row_done: Vec<u64>,
+    pub rows_complete: u64,
+    pub rows_deblocked: u64,
+    pub rows_published: u64,
+    /// Context variables stored for wavefront rows.
+    pub wpp_ctx: Option<[u8; 256]>,
+    /// Context variables and QP at the end of the last slice segment.
+    pub ds_ctx: Option<([u8; 256], i32)>,
+    /// Scaling factors [sizeId * 6 + matrixId]; empty without scaling lists.
+    pub scaling: Vec<Vec<u8>>,
+    pub deblocking_enabled_anywhere: bool,
+}
+
+/// An empty picture for the given parameter sets.
+pub fn PicState.new(
+    move sps: Sps,
+    move pps: Pps,
+    move layout: Layout,
+    move scaling: Vec<Vec<u8>>,
+    id: u32,
+    poc: i32,
+) -> PicState {
+    let width = sps.width
+    let height = sps.height
+    let cwidth = width / 2
+    let cheight = height / 2
+    let w4 = (width + 3) / 4
+    let h4 = (height + 3) / 4
+    let log2_ctb = sps.log2_ctb
+    let wctb = sps.width_in_ctbs()
+    let hctb = sps.height_in_ctbs()
+    let bd_y = sps.bit_depth_luma.to_i32()
+    let bd_c = sps.bit_depth_chroma.to_i32()
+    let gy = (1i32 << (bd_y - 1)).to_i16()
+    let gc = (1i32 << (bd_c - 1)).to_i16()
+    let n = width * height
+    let nc = cwidth * cheight
+    PicState {
+        sps,
+        pps,
+        layout,
+        id,
+        poc,
+        width,
+        height,
+        cwidth,
+        cheight,
+        w4,
+        h4,
+        log2_ctb,
+        wctb,
+        hctb,
+        bd_y,
+        bd_c,
+        planes: [Vec.filled(n, gy), Vec.filled(nc, gc), Vec.filled(nc, gc)],
+        out: [Vec.filled(n, 0i16), Vec.filled(nc, 0i16), Vec.filled(nc, 0i16)],
+        col: Vec.filled((width + 15) / 16 * ((height + 15) / 16), ColMv.none()),
+        blk: Vec.filled(w4 * h4, Blk { flags: 0, depth: 0, qp: 0, ipm: 0, edges: 0 }),
+        mvf: Vec.filled(w4 * h4, MvField.unused()),
+        ctb_slice: Vec.filled(wctb * hctb, NO_SLICE),
+        ctb_addr: Vec.filled(wctb * hctb, NO_SLICE.to_u64()),
+        sao: Vec.filled(wctb * hctb, SaoParams.off()),
+        slices: [],
+        row_done: Vec.filled(hctb, 0u64),
+        rows_complete: 0,
+        rows_deblocked: 0,
+        rows_published: 0,
+        wpp_ctx: .None,
+        ds_ctx: .None,
+        scaling,
+        deblocking_enabled_anywhere: false,
+    }
+}
+
+/// z-scan order availability (6.4.1) of luma location (xn, yn) for the block at (xc, yc) in the
+/// slice with SliceAddrRs `addr`.
+pub fn PicState.zavail(p: PicState, xc: i32, yc: i32, xn: i32, yn: i32, addr: u64) -> bool {
+    if xn < 0 || yn < 0 || xn >= p.width.to_i32() || yn >= p.height.to_i32() { return false }
+    let s = p.log2_ctb.to_i32()
+    let ctb_n = (yn >> s).to_u64() * p.wctb + (xn >> s).to_u64()
+    let ctb_c = (yc >> s).to_u64() * p.wctb + (xc >> s).to_u64()
+    if ctb_n != ctb_c {
+        let tsn = p.layout.rs_to_ts[ctb_n]
+        let tsc = p.layout.rs_to_ts[ctb_c]
+        tsn < tsc && p.ctb_addr[ctb_n] == addr && p.layout.tile_id[tsn] == p.layout.tile_id[tsc]
+    } else {
+        let m = (1i32 << s) - 1
+        morton(((xn & m) >> 2).to_u32(), ((yn & m) >> 2).to_u32()) <= morton(((xc & m) >> 2).to_u32(), ((yc & m) >> 2).to_u32())
+    }
+}
+
+/// The 4x4 block holding luma sample (x, y).
+@inline
+pub fn PicState.blk_index(p: PicState, x: i32, y: i32) -> u64 { (y >> 2).to_u64() * p.w4 + (x >> 2).to_u64() }
+
+priv fn morton(x: u32, y: u32) -> u32 {
+    let r: u32 = 0
+    for i in 0..5u32 {
+        r |= ((x >> i) & 1) << (2 * i)
+        r |= ((y >> i) & 1) << (2 * i + 1)
+    }
+    r
+}
+
+pub fn magnitude(v: i32) -> i32 { if v < 0 { -v } else { v } }

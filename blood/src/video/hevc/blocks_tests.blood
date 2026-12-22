@@ -1,0 +1,255 @@
+/// Transforms, intra and inter prediction against `oracle/hevc_blocks.rs`, and the Rust unit
+/// tests of the transforms and intra prediction.
+namespace sight.video.hevc
+
+@overflow(wrap)
+pub fn fold(h: u64, v: i64) -> u64 { (h ^ v.to_u64()) * 1099511628211 }
+
+priv fn below(mut rng: Rng, n: u64) -> i32 { (rng.next() % n).to_i32() }
+
+priv fn transform_digest() -> u64 {
+    let rng = Rng { state: 1 }
+    let h = DIGEST_SEED
+    let col = Vec.filled(1024, 0i32)
+    for case in 0..600u64 {
+        let n = 1u64 << (2 + rng.next() % 4)
+        let dst = n == 4 && rng.next() % 2 == 0
+        let max_x = rng.next() % n
+        let max_y = rng.next() % n
+        let c = Vec.filled(n * n, 0i32)
+        for y in 0..max_y + 1 {
+            for x in 0..max_x + 1 {
+                if rng.next() % 100 < 40 { c[y * n + x] = below(mut rng, 65536) - 32768 }
+            }
+        }
+        let shifts: [i32; 3] = [12, 10, 8]
+        let bd_shift = shifts[case % 3]
+        let skipped = c.clone()
+        inverse_transform(mut c[0..n * n], n, dst, max_x, max_y, bd_shift, mut col[0..1024])
+        transform_skip(mut skipped[0..n * n], n, bd_shift)
+        for v in c { h = fold(h, v.to_i64()) }
+        for v in skipped { h = fold(h, v.to_i64()) }
+        h = fold(h, inverse_dc(below(mut rng, 65536) - 32768, bd_shift).to_i64())
+    }
+    h
+}
+
+priv fn intra_digest() -> u64 {
+    let rng = Rng { state: 2 }
+    let h = DIGEST_SEED
+    let out = Vec.filled(64 * 64, 0i16)
+    for _ in 0..4000 {
+        let n = 4u64 << (rng.next() % 4)
+        let depths: [i32; 3] = [8, 10, 12]
+        let bd = depths[rng.next() % 3]
+        let mode = rng.next() % 35
+        let flat = rng.next() % 3 == 0
+        let range = 1u64 << bd.to_u64()
+        let base = rng.next() % range
+        let r = IntraRefs.new()
+        for i in 0..129u64 {
+            r.left[i] = reference_sample(mut rng, flat, base, range)
+            r.top[i] = reference_sample(mut rng, flat, base, range)
+        }
+        r.top[0] = r.left[0]
+        let al = [false; 129]
+        let at = [false; 129]
+        let densities: [u64; 4] = [0, 30, 70, 100]
+        let density = densities[rng.next() % 4]
+        for i in 0..129u64 {
+            al[i] = rng.next() % 100 < density
+            at[i] = rng.next() % 100 < density
+        }
+        let strong = rng.next() % 2 == 0
+        let luma = rng.next() % 2 == 0
+        let edges = rng.next() % 2 == 0
+        r.substitute(al, at, n, bd)
+        if luma { r.smooth(mode, n, strong, bd) }
+        for i in 0..2 * n + 1 { h = fold(fold(h, r.left[i].to_i64()), r.top[i].to_i64()) }
+        r.predict(mode, n, edges, bd, mut out[0..out.len()], 64)
+        for y in 0..n {
+            for x in 0..n { h = fold(h, out[y * 64 + x].to_i64()) }
+        }
+    }
+    h
+}
+
+priv fn reference_sample(mut rng: Rng, flat: bool, base: u64, range: u64) -> i16 {
+    if flat { std.num.min(base + rng.next() % 3, range - 1).to_i16() } else { (rng.next() % range).to_i16() }
+}
+
+priv fn random_samples(mut rng: Rng, n: u64, range: u64) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(n)
+    for _ in 0..n { out.push((rng.next() % range).to_i16()) }
+    out
+}
+
+// an 88 x 72 frame filled CTB row by CTB row (16 lines), as the oracle publishes it
+priv fn random_frame(mut rng: Rng, bd: i32) -> Frame {
+    let range = 1u64 << bd.to_u64()
+    let planes: [Vec<i16>; 3] = [[], [], []]
+    for r in 0..5u64 {
+        let rows = std.num.min(72 - r * 16, 16)
+        let y = random_samples(mut rng, 88 * rows, range)
+        for v in y { planes[0].push(v) }
+        for c in 1..3u64 {
+            let chroma = random_samples(mut rng, 44 * rows / 2, range)
+            for v in chroma { planes[c].push(v) }
+        }
+    }
+    Frame { id: 1, poc: 0, width: 88, height: 72, cwidth: 44, cheight: 36, bit_depth: bd, bit_depth_c: bd, planes, col: [] }
+}
+
+priv fn inter_digest(bd: i32, seed: u64) -> u64 {
+    let rng = Rng { state: seed }
+    let h = DIGEST_SEED
+    let frame = random_frame(mut rng, bd)
+    let sc = McScratch.new()
+    let widths: [u64; 10] = [2, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+    let p0 = Vec.filled(64 * 64, 0i16)
+    let p1 = Vec.filled(64 * 64, 0i16)
+    for _ in 0..3000 {
+        let w = widths[1 + rng.next() % 9]
+        let ht = widths[1 + rng.next() % 9]
+        let chroma = rng.next() % 3
+        if chroma > 0 {
+            w /= 2
+            ht /= 2
+        }
+        h = predicted(mut rng, h, frame, chroma, w, ht, mut p0[0..p0.len()], mut sc)
+        h = predicted(mut rng, h, frame, chroma, w, ht, mut p1[0..p1.len()], mut sc)
+        let log2wd = below(mut rng, 8) + 14 - bd
+        let w0 = below(mut rng, 256) - 127
+        let w1 = below(mut rng, 256) - 127
+        let o0 = (below(mut rng, 256) - 128) << (bd - 8)
+        let o1 = (below(mut rng, 256) - 128) << (bd - 8)
+        for kind in 0..4u64 {
+            let dst = Vec.filled(64 * 64, 0i16)
+            let d = dst[0..dst.len()].len()
+            if kind == 0 {
+                put_uni(p0, w, ht, bd, mut dst[0..d], 64)
+            } else if kind == 1 {
+                put_bi(p0, p1, w, ht, bd, mut dst[0..d], 64)
+            } else if kind == 2 {
+                put_weighted_uni(p0, w, ht, bd, log2wd, w0, o0, mut dst[0..d], 64)
+            } else {
+                put_weighted_bi(p0, p1, w, ht, bd, log2wd, w0, w1, o0, o1, mut dst[0..d], 64)
+            }
+            for y in 0..ht {
+                for x in 0..w { h = fold(h, dst[y * 64 + x].to_i64()) }
+            }
+        }
+        let c = rng.next() % 3
+        let x = below(mut rng, 120) - 30
+        let y = below(mut rng, 110) - 30
+        let dst = Vec.filled(64 * 64, 0i16)
+        let pw = if c == 0 { frame.width } else { frame.cwidth }
+        let ph = if c == 0 { frame.height } else { frame.cheight }
+        copy_block(frame.planes[c], pw, ph, x, y, w, ht, mut dst[0..4096], 64)
+        for v in dst { h = fold(h, v.to_i64()) }
+    }
+    h
+}
+
+priv fn predicted(mut rng: Rng, h: u64, frame: Frame, chroma: u64, w: u64, ht: u64, mut p: [i16], mut sc: McScratch) -> u64 {
+    let x = below(mut rng, 100) - 10
+    let y = below(mut rng, 90) - 10
+    let far: u64 = if rng.next() % 8 == 0 { 2000 } else { 64 }
+    let mv: [i16; 2] = [0, 0]
+    for k in 0..2u64 {
+        mv[k] = (below(mut rng, 2 * far + 1) - far.to_i32()).to_i16()
+        if rng.next() % 4 == 0 { mv[k] = mv[k] & -8 }
+    }
+    if chroma == 0 {
+        mc_luma(frame, x, y, mv, w, ht, mut p, mut sc)
+    } else {
+        mc_chroma(frame, chroma - 1, x, y, mv, w, ht, mut p, mut sc)
+    }
+    let out = h
+    for i in 0..w * ht { out = fold(out, p[i].to_i64()) }
+    out
+}
+
+test "transforms match the Rust release" { assert transform_digest() == 17213477449859886237 }
+
+test "intra prediction matches the Rust release" { assert intra_digest() == 17821481375499257198 }
+
+test "inter prediction of 8-bit samples matches the Rust release" { assert inter_digest(8, 3) == 6783331028905060492 }
+
+test "inter prediction of 10-bit samples matches the Rust release" { assert inter_digest(10, 4) == 9450098636250725957 }
+
+test "inter prediction of 12-bit samples matches the Rust release" { assert inter_digest(12, 5) == 11199276978639857528 }
+
+test "a DC-only block gets one value, as the full transform gives it" {
+    let col = Vec.filled(1024, 0i32)
+    let dcs: [i32; 6] = [-300, -1, 1, 7, 64, 1000]
+    for log2 in 2..6u64 {
+        let n = 1u64 << log2
+        for dc in dcs {
+            let c = Vec.filled(n * n, 0i32)
+            c[0] = dc
+            inverse_transform(mut c[0..n * n], n, false, 0, 0, 12, mut col[0..1024])
+            let v = inverse_dc(dc, 12)
+            let same = true
+            for x in c { if x != v { same = false } }
+            assert same
+        }
+    }
+}
+
+test "bounding the non-zero region does not change the transform" {
+    let col = Vec.filled(1024, 0i32)
+    let a = Vec.filled(256, 0i32)
+    a[0] = 50
+    a[1] = -20
+    a[35] = 9
+    let b = a.clone()
+    inverse_transform(mut a[0..256], 16, false, 3, 2, 12, mut col[0..1024])
+    inverse_transform(mut b[0..256], 16, false, 15, 15, 12, mut col[0..1024])
+    for i in 0..256u64 { assert a[i] == b[i] }
+}
+
+priv fn flat_refs() -> IntraRefs { IntraRefs { left: [100i16; 129], top: [100i16; 129] } }
+
+priv fn ramp_refs() -> IntraRefs {
+    let r = IntraRefs.new()
+    for i in 0..129u64 {
+        r.left[i] = (128 - i.to_i32()).to_i16()
+        r.top[i] = (128 + i.to_i32()).to_i16()
+    }
+    r
+}
+
+test "DC and planar prediction of flat references are flat" {
+    let r = flat_refs()
+    let out = Vec.filled(64, 0i16)
+    for mode in 0..2u64 {
+        r.predict(1 - mode, 8, true, 8, mut out[0..64], 8)
+        for v in out { assert v == 100 }
+    }
+}
+
+test "modes 26, 10 and 34 copy their references" {
+    let r = ramp_refs()
+    let out = Vec.filled(16, 0i16)
+    r.predict(26, 4, false, 8, mut out[0..16], 4)
+    for i in 0..16u64 { assert out[i] == r.top[1 + i % 4] }
+    r.predict(10, 4, false, 8, mut out[0..16], 4)
+    for i in 0..16u64 { assert out[i] == r.left[1 + i / 4] }
+    r.predict(34, 4, false, 8, mut out[0..16], 4)
+    assert out[5] == r.top[4]
+}
+
+test "substitution spreads the one available sample, or the middle value" {
+    let r = IntraRefs.new()
+    let al = [false; 129]
+    let at = [false; 129]
+    r.left[3] = 77
+    al[3] = true
+    r.substitute(al, at, 4, 8)
+    for i in 0..9u64 { assert r.left[i] == 77 && r.top[i] == 77 }
+    let none = IntraRefs.new()
+    let nothing = [false; 129]
+    none.substitute(nothing, at, 4, 10)
+    assert none.top[5] == 512
+}

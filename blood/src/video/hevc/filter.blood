@@ -1,0 +1,312 @@
+// Adapted from Rust Motion 1.3.0. See hevc.blood and hevc/LICENSE-MIT.
+// In-loop filters: deblocking (8.7.2) and sample adaptive offset (8.7.3), run row by row behind
+// the CTU decoding.
+//
+// Row r is deblocked once rows 0..=r+1 are decoded (row r+1 still needs the unfiltered bottom
+// samples of row r for intra prediction); SAO of row r runs once row r+1 is deblocked.
+namespace sight.video.hevc
+
+/// Called after each decoded CTB of CTB row `ry`.
+pub fn ctb_decoded(mut pic: PicState, ry: u64) {
+    pic.row_done[ry] += 1
+    while pic.rows_complete < pic.hctb && pic.row_done[pic.rows_complete] == pic.wctb {
+        pic.rows_complete += 1
+    }
+    advance_filters(mut pic, false)
+}
+
+/// Run the filters as far as the decoded rows allow (`all`: end of picture).
+priv fn advance_filters(mut pic: PicState, all: bool) {
+    let h = pic.hctb
+    loop {
+        let r = pic.rows_deblocked
+        if r < h && (all || pic.rows_complete >= std.num.min(r + 2, h)) {
+            deblock_row(mut pic, r)
+            pic.rows_deblocked += 1
+        } else {
+            let r2 = pic.rows_published
+            if r2 < h && pic.rows_deblocked >= std.num.min(r2 + 2, h) {
+                publish_row(mut pic, r2)
+                pic.rows_published += 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// End of picture: filter everything.
+pub fn finish_filters(mut pic: PicState) {
+    pic.rows_complete = pic.hctb
+    advance_filters(mut pic, true)
+}
+
+/// Boundary strength (8.7.2.4) between the 4x4 blocks `pi` and `qi`, in slices `ps` and `qs`
+/// (indices into `pic.slices`).
+priv fn boundary_strength(pic: PicState, pi: u64, qi: u64, tu_edge: bool, ps: u32, qs: u32) -> i32 {
+    let flags = pic.blk[pi].flags | pic.blk[qi].flags
+    if flags & F_INTRA != 0 { return 2 }
+    if tu_edge && flags & F_CBF != 0 { return 1 }
+    let p = pic.mvf[pi]
+    let q = pic.mvf[qi]
+    // same motion in the same slice (same reference lists): same pictures, no difference
+    if ps == qs && same_field(p, q) { return 0 }
+    motion_bs(pic, ps, p, qs, q)
+}
+
+priv fn same_field(p: MvField, q: MvField) -> bool {
+    p.ref_idx[0] == q.ref_idx[0] && p.ref_idx[1] == q.ref_idx[1] && same_mv(p.mv[0], q.mv[0]) && same_mv(p.mv[1], q.mv[1])
+}
+
+priv fn same_mv(a: [i16; 2], b: [i16; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+// the picture referenced by list `l` of motion `f` in slice `s`
+priv fn ref_id(pic: PicState, s: u32, f: MvField, l: u64) -> u32 {
+    let i = s.to_u64()
+    if i < pic.slices.len() && f.ref_idx[l] >= 0 {
+        let at = f.ref_idx[l].to_u64()
+        if at < pic.slices[i].refs[l].len() { return pic.slices[i].refs[l][at].id }
+    }
+    NO_SLICE - 1
+}
+
+priv fn far(a: [i16; 2], b: [i16; 2]) -> bool {
+    magnitude(a[0].to_i32() - b[0].to_i32()) >= 4 || magnitude(a[1].to_i32() - b[1].to_i32()) >= 4
+}
+
+priv fn motion_bs(pic: PicState, ps: u32, p: MvField, qs: u32, q: MvField) -> i32 {
+    let np: u64 = (if p.uses(0) { 1 } else { 0 }) + (if p.uses(1) { 1 } else { 0 })
+    let nq: u64 = (if q.uses(0) { 1 } else { 0 }) + (if q.uses(1) { 1 } else { 0 })
+    if np != nq { return 1 }
+    if np == 1 {
+        let lp: u64 = if p.uses(0) { 0 } else { 1 }
+        let lq: u64 = if q.uses(0) { 0 } else { 1 }
+        if ref_id(pic, ps, p, lp) != ref_id(pic, qs, q, lq) { return 1 }
+        return if far(p.mv[lp], q.mv[lq]) { 1 } else { 0 }
+    }
+    let p0 = ref_id(pic, ps, p, 0)
+    let p1 = ref_id(pic, ps, p, 1)
+    let q0 = ref_id(pic, qs, q, 0)
+    let q1 = ref_id(pic, qs, q, 1)
+    if !((p0 == q0 && p1 == q1) || (p0 == q1 && p1 == q0)) { return 1 }
+    let straight = far(p.mv[0], q.mv[0]) || far(p.mv[1], q.mv[1])
+    let crossed = far(p.mv[0], q.mv[1]) || far(p.mv[1], q.mv[0])
+    let moved = if p0 != p1 {
+        if p0 == q0 { straight } else { crossed }
+    } else {
+        straight && crossed
+    }
+    if moved { 1 } else { 0 }
+}
+
+/// What filtering an edge needs: q's slice offsets and the slices of p and q.
+@derive(Copy)
+priv struct Edge {
+    tc_offset: i32,
+    beta_offset: i32,
+    ps: u32,
+    qs: u32,
+}
+
+// whether the edge between the samples p and q (q = the current block, owning it) is filtered
+priv fn edge_params(pic: PicState, px: u64, py: u64, qx: u64, qy: u64) -> Option<Edge> {
+    let s = pic.log2_ctb
+    let pc = (py >> s) * pic.wctb + (px >> s)
+    let qc = (qy >> s) * pic.wctb + (qx >> s)
+    let qs = pic.ctb_slice[qc]
+    let ps = pic.ctb_slice[pc]
+    if qs == NO_SLICE || ps == NO_SLICE { return .None }
+    let i = qs.to_u64()
+    if pic.slices[i].deblock_disabled { return .None }
+    if pc != qc {
+        if pic.ctb_addr[pc] != pic.ctb_addr[qc] && !pic.slices[i].lf_across { return .None }
+        if !pic.pps.loop_filter_across_tiles && pic.layout.tile_of_rs(pc) != pic.layout.tile_of_rs(qc) {
+            return .None
+        }
+    }
+    .Some(Edge { tc_offset: pic.slices[i].tc_offset, beta_offset: pic.slices[i].beta_offset, ps, qs })
+}
+
+// Deblock CTB row `r`: vertical edges of the row, then horizontal edges whose q side is in it.
+priv fn deblock_row(mut pic: PicState, r: u64) {
+    if !pic.deblocking_enabled_anywhere { return }
+    let y0 = r << pic.log2_ctb
+    let y1 = std.num.min(y0 + (1u64 << pic.log2_ctb), pic.height)
+    let top = y0 / 4
+    let rows = y1 / 4 - top
+    let strength = Vec.filled(pic.w4 * rows, 0u8)
+    deblock_edges(mut pic, y0, y1, true, mut strength)
+    deblock_chroma(mut pic, y0, y1, true, strength)
+    for i in 0..strength.len() { strength[i] = 0 }
+    deblock_edges(mut pic, y0, y1, false, mut strength)
+    deblock_chroma(mut pic, y0, y1, false, strength)
+}
+
+// the luma edges of one direction on the 8x8 grid, recording their strengths
+priv fn deblock_edges(mut pic: PicState, y0: u64, y1: u64, vertical: bool, mut strength: Vec<u8>) {
+    let top = y0 / 4
+    let w4 = pic.w4
+    let w = pic.width
+    let bd = pic.bd_y
+    let first = if vertical { top } else if top == 0 { 2 } else { top + (top & 1) }
+    let row_step: u64 = if vertical { 1 } else { 2 }
+    let by = first
+    while by < y1 / 4 {
+        let bx: u64 = if vertical { 2 } else { 0 }
+        let col_step: u64 = if vertical { 2 } else { 1 }
+        while bx < w4 {
+            let qi = by * w4 + bx
+            let e = pic.blk[qi].edges
+            let marks = if vertical { E_TU_V | E_PU_V } else { E_TU_H | E_PU_H }
+            if e & marks != 0 && pic.blk[qi].flags & F_CODED != 0 {
+                let x = bx * 4
+                let y = by * 4
+                let found = if vertical { edge_params(pic, x - 1, y, x, y) } else { edge_params(pic, x, y - 1, x, y) }
+                if found is .Some(edge) {
+                    let pi = if vertical { qi - 1 } else { qi - w4 }
+                    let tu = e & (if vertical { E_TU_V } else { E_TU_H }) != 0
+                    let bs = boundary_strength(pic, pi, qi, tu, edge.ps, edge.qs)
+                    strength[(by - top) * w4 + bx] = bs.to_u8()
+                    if bs != 0 {
+                        let p = pic.blk[pi]
+                        let q = pic.blk[qi]
+                        let qpl = (p.qp.to_i32() + q.qp.to_i32() + 1) >> 1
+                        let qb = std.num.clamp(qpl + edge.beta_offset, 0, 51)
+                        let qt = std.num.clamp(qpl + 2 * (bs - 1) + edge.tc_offset, 0, 53)
+                        let tc = TC_TABLE[qt.to_u64()].to_i32() << (bd - 8)
+                        let beta = BETA_TABLE[qb.to_u64()].to_i32() << (bd - 8)
+                        let step: u64 = if vertical { 1 } else { w }
+                        let along: u64 = if vertical { w } else { 1 }
+                        filter_luma(mut pic.planes[0], y * w + x, step, along, tc, beta, p.flags & F_NOFILTER != 0, q.flags & F_NOFILTER != 0, bd)
+                    }
+                }
+            }
+            bx += col_step
+        }
+        by += row_step
+    }
+}
+
+// chroma edges lie on the 8x8 chroma grid (16 luma samples) and are filtered for bS == 2 only
+priv fn deblock_chroma(mut pic: PicState, y0: u64, y1: u64, vertical: bool, strength: Vec<u8>) {
+    let top = y0 / 4
+    let w4 = pic.w4
+    let cw = pic.cwidth
+    let bdc = pic.bd_c
+    let row_step: u64 = if vertical { 2 } else { 4 }
+    let by = if vertical { top } else if top == 0 { 4 } else { (top + 3) / 4 * 4 }
+    while by < y1 / 4 {
+        let bx: u64 = if vertical { 4 } else { 0 }
+        let col_step: u64 = if vertical { 4 } else { 2 }
+        while bx < w4 {
+            if strength[(by - top) * w4 + bx] == 2 {
+                let x = bx * 4
+                let y = by * 4
+                let qi = by * w4 + bx
+                let found = if vertical { edge_params(pic, x - 1, y, x, y) } else { edge_params(pic, x, y - 1, x, y) }
+                if found is .Some(edge) {
+                    let p = pic.blk[if vertical { qi - 1 } else { qi - w4 }]
+                    let q = pic.blk[qi]
+                    let nfp = p.flags & F_NOFILTER != 0
+                    let nfq = q.flags & F_NOFILTER != 0
+                    for c in 1..3u64 {
+                        let off = if c == 1 { pic.pps.cb_qp_offset } else { pic.pps.cr_qp_offset }
+                        let qpi = ((p.qp.to_i32() + q.qp.to_i32() + 1) >> 1) + off
+                        let qt = std.num.clamp(qpc_420(qpi) + 2 + edge.tc_offset, 0, 53)
+                        let tc = TC_TABLE[qt.to_u64()].to_i32() << (bdc - 8)
+                        let step: u64 = if vertical { 1 } else { cw }
+                        let along: u64 = if vertical { cw } else { 1 }
+                        filter_chroma(mut pic.planes[c], (y / 2) * cw + x / 2, step, along, tc, nfp, nfq, bdc)
+                    }
+                }
+            }
+            bx += col_step
+        }
+        by += row_step
+    }
+}
+
+// One 4-line luma edge segment (8.7.2.5.3 decisions, 8.7.2.5.7 filtering). `o` = offset of q0 of
+// the first line, `step` = distance between samples across the edge, `along` = between lines.
+priv fn filter_luma(mut s: [i16], o: u64, step: u64, along: u64, tc: i32, beta: i32, nfp: bool, nfq: bool, bd: i32) {
+    let o3 = o + 3 * along
+    let dp0 = second_difference(s[o - 3 * step], s[o - 2 * step], s[o - step])
+    let dp3 = second_difference(s[o3 - 3 * step], s[o3 - 2 * step], s[o3 - step])
+    let dq0 = second_difference(s[o + 2 * step], s[o + step], s[o])
+    let dq3 = second_difference(s[o3 + 2 * step], s[o3 + step], s[o3])
+    let dpq0 = dp0 + dq0
+    let dpq3 = dp3 + dq3
+    if dpq0 + dpq3 >= beta { return }
+    let strong = flat_line(s, o, step, 2 * dpq0, tc, beta) && flat_line(s, o3, step, 2 * dpq3, tc, beta)
+    let dep = dp0 + dp3 < ((beta + (beta >> 1)) >> 3)
+    let deq = dq0 + dq3 < ((beta + (beta >> 1)) >> 3)
+    let max = (1i32 << bd) - 1
+    for k in 0..4u64 {
+        let at = o + k * along
+        let p3 = s[at - 4 * step].to_i32()
+        let p2 = s[at - 3 * step].to_i32()
+        let p1 = s[at - 2 * step].to_i32()
+        let p0 = s[at - step].to_i32()
+        let q0 = s[at].to_i32()
+        let q1 = s[at + step].to_i32()
+        let q2 = s[at + 2 * step].to_i32()
+        let q3 = s[at + 3 * step].to_i32()
+        if strong {
+            let t2 = 2 * tc
+            if !nfp {
+                s[at - step] = near((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0, t2)
+                s[at - 2 * step] = near((p2 + p1 + p0 + q0 + 2) >> 2, p1, t2)
+                s[at - 3 * step] = near((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2, t2)
+            }
+            if !nfq {
+                s[at] = near((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0, t2)
+                s[at + step] = near((p0 + q0 + q1 + q2 + 2) >> 2, q1, t2)
+                s[at + 2 * step] = near((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2, t2)
+            }
+        } else {
+            let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4
+            if magnitude(delta) < tc * 10 {
+                delta = std.num.clamp(delta, -tc, tc)
+                if !nfp { s[at - step] = std.num.clamp(p0 + delta, 0, max).to_i16() }
+                if !nfq { s[at] = std.num.clamp(q0 - delta, 0, max).to_i16() }
+                if dep && !nfp {
+                    let d = std.num.clamp((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1, -(tc >> 1), tc >> 1)
+                    s[at - 2 * step] = std.num.clamp(p1 + d, 0, max).to_i16()
+                }
+                if deq && !nfq {
+                    let d = std.num.clamp((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1, -(tc >> 1), tc >> 1)
+                    s[at + step] = std.num.clamp(q1 + d, 0, max).to_i16()
+                }
+            }
+        }
+    }
+}
+
+priv fn second_difference(a: i16, b: i16, c: i16) -> i32 { magnitude(a.to_i32() - 2 * b.to_i32() + c.to_i32()) }
+
+// the dSam decision of one line
+priv fn flat_line(s: [i16], at: u64, step: u64, dpq: i32, tc: i32, beta: i32) -> bool {
+    let p3 = s[at - 4 * step].to_i32()
+    let p0 = s[at - step].to_i32()
+    let q0 = s[at].to_i32()
+    let q3 = s[at + 3 * step].to_i32()
+    dpq < (beta >> 2) && magnitude(p3 - p0) + magnitude(q0 - q3) < (beta >> 3) && magnitude(p0 - q0) < ((5 * tc + 1) >> 1)
+}
+
+// `v` held within `t` of `centre`
+priv fn near(v: i32, centre: i32, t: i32) -> i16 { std.num.clamp(v, centre - t, centre + t).to_i16() }
+
+// one 4-line chroma edge segment
+priv fn filter_chroma(mut s: [i16], o: u64, step: u64, along: u64, tc: i32, nfp: bool, nfq: bool, bd: i32) {
+    let max = (1i32 << bd) - 1
+    for k in 0..4u64 {
+        let at = o + k * along
+        let p0 = s[at - step].to_i32()
+        let p1 = s[at - 2 * step].to_i32()
+        let q0 = s[at].to_i32()
+        let q1 = s[at + step].to_i32()
+        let delta = std.num.clamp((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc)
+        if !nfp { s[at - step] = std.num.clamp(p0 + delta, 0, max).to_i16() }
+        if !nfq { s[at] = std.num.clamp(q0 - delta, 0, max).to_i16() }
+    }
+}

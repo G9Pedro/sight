@@ -1,0 +1,201 @@
+// Adapted from Rust Motion 1.3.0. See hevc.blood and hevc/LICENSE-MIT.
+// Intra sample prediction (8.4.4.2): reference substitution, filtering (incl. strong intra
+// smoothing), planar, DC and the 33 angular modes.
+namespace sight.video.hevc
+
+/// Reference samples of an nTbS block: `left[0]` = `top[0]` = p[-1][-1], `left[1 + y]` = p[-1][y],
+/// `top[1 + x]` = p[x][-1] for x, y = 0..2*nTbS-1.
+pub struct IntraRefs {
+    pub left: [i16; 129],
+    pub top: [i16; 129],
+}
+
+pub fn IntraRefs.new() -> IntraRefs { IntraRefs { left: [0i16; 129], top: [0i16; 129] } }
+
+/// Substitution process (8.4.4.2.2). `avail_left[1 + y]` / `avail_top[1 + x]` (index 0 = corner)
+/// tell which samples are available; unavailable ones are replaced.
+pub fn IntraRefs.substitute(mut r: IntraRefs, avail_left: [bool], avail_top: [bool], n: u64, bit_depth: i32) {
+    let n2 = 2 * n
+    // sequence order: p[-1][2n-1] .. p[-1][-1], p[0][-1] .. p[2n-1][-1]
+    let any = false
+    for i in 0..n2 + 1 {
+        if avail_left[i] || (i > 0 && avail_top[i]) { any = true }
+    }
+    if !any {
+        let v = (1i32 << (bit_depth - 1)).to_i16()
+        for i in 0..n2 + 1 {
+            r.left[i] = v
+            r.top[i] = v
+        }
+        return
+    }
+    if !avail_left[n2] {
+        // search upwards, then along the top
+        let found = false
+        let v: i16 = 0
+        let y = n2
+        while y > 0 && !found {
+            y -= 1
+            if avail_left[y] {
+                found = true
+                v = r.left[y]
+            }
+        }
+        let x: u64 = 1
+        while x <= n2 && !found {
+            if avail_top[x] {
+                found = true
+                v = r.top[x]
+            }
+            x += 1
+        }
+        r.left[n2] = v
+    }
+    let y = n2
+    while y > 0 {
+        y -= 1
+        if !avail_left[y] { r.left[y] = r.left[y + 1] }
+    }
+    r.top[0] = r.left[0]
+    for x in 1..n2 + 1 {
+        if !avail_top[x] { r.top[x] = r.top[x - 1] }
+    }
+}
+
+/// Filtering process of neighbouring samples (8.4.4.2.3) for luma.
+pub fn IntraRefs.smooth(mut r: IntraRefs, mode: u64, n: u64, strong_enabled: bool, bit_depth: i32) {
+    if mode == 1 || n == 4 { return }
+    let m = mode.to_i32()
+    let min_dist = std.num.min(magnitude(m - 26), magnitude(m - 10))
+    let thres: i32 = if n == 8 { 7 } else if n == 16 { 1 } else { 0 }
+    if min_dist <= thres { return }
+    let n2 = 2 * n
+    let c = r.left[0].to_i32()
+    if strong_enabled && n == 32 {
+        let bl = r.left[n2].to_i32()
+        let tr = r.top[n2].to_i32()
+        let thr = 1i32 << (bit_depth - 5)
+        if magnitude(c + tr - 2 * r.top[n].to_i32()) < thr && magnitude(c + bl - 2 * r.left[n].to_i32()) < thr {
+            for i in 0..63 {
+                let k = i.to_i32()
+                r.left[1 + i] = (((63 - k) * c + (k + 1) * bl + 32) >> 6).to_i16()
+                r.top[1 + i] = (((63 - k) * c + (k + 1) * tr + 32) >> 6).to_i16()
+            }
+            return
+        }
+    }
+    let corner = ((r.left[1].to_i32() + 2 * c + r.top[1].to_i32() + 2) >> 2).to_i16()
+    smooth_side(mut r.left, n2)
+    smooth_side(mut r.top, n2)
+    r.left[0] = corner
+    r.top[0] = corner
+}
+
+// the [1 2 1] filter over p[1..n2], reading the unfiltered neighbours
+priv fn smooth_side(mut p: [i16], n2: u64) {
+    let before = p[0].to_i32()
+    for i in 1..n2 {
+        let here = p[i].to_i32()
+        p[i] = ((before + 2 * here + p[i + 1].to_i32() + 2) >> 2).to_i16()
+        before = here
+    }
+}
+
+/// Predict an n x n block with `mode` into `out` (stride `os`). `edge_filters`: DC / horizontal /
+/// vertical boundary smoothing (luma blocks smaller than 32x32).
+pub fn IntraRefs.predict(r: IntraRefs, mode: u64, n: u64, edge_filters: bool, bit_depth: i32, mut out: [i16], os: u64) {
+    if mode == 0 {
+        predict_planar(r, n, mut out, os)
+    } else if mode == 1 {
+        predict_dc(r, n, edge_filters, mut out, os)
+    } else if mode >= 18 {
+        predict_angular(r.top, r.left, mode, n, false, mut out, os)
+        if mode == 26 && edge_filters && n < 32 {
+            let max = (1i32 << bit_depth) - 1
+            for y in 0..n {
+                let v = r.top[1].to_i32() + ((r.left[1 + y].to_i32() - r.left[0].to_i32()) >> 1)
+                out[y * os] = std.num.clamp(v, 0, max).to_i16()
+            }
+        }
+    } else {
+        predict_angular(r.left, r.top, mode, n, true, mut out, os)
+        if mode == 10 && edge_filters && n < 32 {
+            let max = (1i32 << bit_depth) - 1
+            for x in 0..n {
+                let v = r.left[1].to_i32() + ((r.top[1 + x].to_i32() - r.top[0].to_i32()) >> 1)
+                out[x] = std.num.clamp(v, 0, max).to_i16()
+            }
+        }
+    }
+}
+
+priv fn predict_planar(r: IntraRefs, n: u64, mut out: [i16], os: u64) {
+    let shift = n.trailing_zeros().to_i32() + 1
+    let size = n.to_i32()
+    let tr = r.top[1 + n].to_i32()
+    let bl = r.left[1 + n].to_i32()
+    for y in 0..n {
+        let l = r.left[1 + y].to_i32()
+        let j = y.to_i32()
+        for x in 0..n {
+            let i = x.to_i32()
+            let t = r.top[1 + x].to_i32()
+            out[y * os + x] = (((size - 1 - i) * l + (i + 1) * tr + (size - 1 - j) * t + (j + 1) * bl + size) >> shift).to_i16()
+        }
+    }
+}
+
+priv fn predict_dc(r: IntraRefs, n: u64, edge_filters: bool, mut out: [i16], os: u64) {
+    let sum = n.to_i32()
+    for i in 1..n + 1 { sum += r.top[i].to_i32() + r.left[i].to_i32() }
+    let d = sum >> (n.trailing_zeros().to_i32() + 1)
+    let dc = d.to_i16()
+    for y in 0..n {
+        for x in 0..n { out[y * os + x] = dc }
+    }
+    if edge_filters && n < 32 {
+        out[0] = ((r.left[1].to_i32() + 2 * d + r.top[1].to_i32() + 2) >> 2).to_i16()
+        for x in 1..n { out[x] = ((r.top[1 + x].to_i32() + 3 * d + 2) >> 2).to_i16() }
+        for y in 1..n { out[y * os] = ((r.left[1 + y].to_i32() + 3 * d + 2) >> 2).to_i16() }
+    }
+}
+
+// Angular prediction along `main`, extended by `side`; `transpose` for the horizontal modes.
+priv fn predict_angular(main: [i16], side: [i16], mode: u64, n: u64, transpose: bool, mut out: [i16], os: u64) {
+    let angle = INTRA_PRED_ANGLE[mode].to_i32()
+    let size = n.to_i32()
+    // reference array ref[-n..=2n] stored at offset n
+    let refa = [0i32; 193]
+    for x in 0..n + 1 { refa[n + x] = main[x].to_i32() }
+    if angle < 0 {
+        let lim = (size * angle) >> 5
+        if lim < -1 {
+            let inv = INV_ANGLE[mode - 11].to_i32()
+            let x = lim
+            while x <= -1 {
+                let idx = -1 + ((x * inv + 128) >> 8)
+                refa[(size + x).to_u64()] = side[(idx + 1).to_u64()].to_i32()
+                x += 1
+            }
+        }
+    } else {
+        for x in n + 1..2 * n + 1 { refa[n + x] = main[x].to_i32() }
+    }
+    for j in 0..n {
+        let pos = (j.to_i32() + 1) * angle
+        let fact = pos & 31
+        let k = (size + (pos >> 5) + 1).to_u64()
+        for i in 0..n {
+            let v = if fact != 0 {
+                ((32 - fact) * refa[k + i] + fact * refa[k + i + 1] + 16) >> 5
+            } else {
+                refa[k + i]
+            }
+            if transpose {
+                out[i * os + j] = v.to_i16()
+            } else {
+                out[j * os + i] = v.to_i16()
+            }
+        }
+    }
+}
