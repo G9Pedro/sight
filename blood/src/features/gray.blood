@@ -240,3 +240,139 @@ pub fn video_gray(img: sight.image.Img) -> Gray {
     }
     Gray { w: img.w, h: img.h, v }
 }
+
+/// Contrast limited adaptive histogram equalization over `tiles` columns of square tiles.
+pub fn clahe(g: Gray, tiles: u64, clip: f32) -> Gray { masked_clahe(g, tiles, clip, .None) }
+
+/// The clipped cumulative histogram of a tile as a map onto `0..1`.
+priv fn clipped_cdf(move hist: [f32; 256], count: f32, clip: f32) -> [f32; 256] {
+    if count == 0.0 {
+        let ramp: [f32; 256] = [0.0f32; 256]
+        for k in 0..256 { ramp[k] = k.to_f32() / 255.0 }
+        return ramp
+    }
+    let limit = std.f32.max(clip * count / 256.0, 1.0)
+    let excess: f32 = 0.0
+    for k in 0..256 {
+        excess += std.f32.max(hist[k] - limit, 0.0)
+        hist[k] = std.f32.min(hist[k], limit)
+    }
+    let sum: f32 = 0.0
+    for k in 0..256 {
+        sum += hist[k] + excess / 256.0
+        hist[k] = sum / count
+    }
+    hist
+}
+
+/// `clahe` whose histograms count only the mask's foreground; tiles without any take the
+/// histogram of the whole foreground.
+pub fn masked_clahe(g: Gray, tiles: u64, clip: f32, mask: Option<sight.auto_types.MaskImage>) -> Gray {
+    let w = g.w
+    let h = g.h
+    let tx = std.num.max(tiles, 1)
+    let ty = std.num.max((tiles.to_f32() * h.to_f32() / std.num.max(w, 1).to_f32()).round().to_u64(), 1)
+    let tw = std.f32.max(w.to_f32() / tx.to_f32(), 1.0)
+    let th = std.f32.max(h.to_f32() / ty.to_f32(), 1.0)
+    let zero: [f32; 256] = [0.0f32; 256]
+    let maps: Vec<[f32; 256]> = Vec.filled(tx * ty, zero)
+    let global: [f32; 256] = [0.0f32; 256]
+    let empty: Vec<u64> = []
+    for j in 0..ty {
+        for i in 0..tx {
+            let x0 = (i.to_f32() * tw).to_u64()
+            let x1 = std.num.min(((i + 1).to_f32() * tw).to_u64(), w)
+            let y0 = (j.to_f32() * th).to_u64()
+            let y1 = std.num.min(((j + 1).to_f32() * th).to_u64(), h)
+            let hist: [f32; 256] = [0.0f32; 256]
+            let count: f32 = 0.0
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if mask is .Some(m) {
+                        let mx = (x * m.width.to_u64() / w).to_i64()
+                        let my = (y * m.height.to_u64() / h).to_i64()
+                        if !m.is_foreground(mx, my) { continue }
+                    }
+                    let bin = (std.f32.clamp(g.v[y * w + x], 0.0, 1.0) * 255.0).to_u64()
+                    hist[bin] += 1.0
+                    count += 1.0
+                }
+            }
+            if mask.is_some() {
+                for k in 0..256 { global[k] += hist[k] }
+            }
+            let index = j * tx + i
+            if count > 0.0 {
+                maps[index] = clipped_cdf(move hist, count, clip)
+            } else {
+                empty.push(index)
+            }
+        }
+    }
+    if !empty.is_empty() {
+        let total: f32 = -0.0
+        for k in 0..256 { total += global[k] }
+        let fallback = clipped_cdf(move global, total, clip)
+        for i in 0..empty.len() { maps[empty[i]] = fallback }
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        let fy = (y.to_f32() + 0.5) / th - 0.5
+        let j0 = std.f32.clamp(fy.floor(), 0.0, (ty - 1).to_f32()).to_u64()
+        let j1 = std.num.min(j0 + 1, ty - 1)
+        let ay = std.f32.clamp(fy - j0.to_f32(), 0.0, 1.0)
+        for x in 0..w {
+            let fx = (x.to_f32() + 0.5) / tw - 0.5
+            let i0 = std.f32.clamp(fx.floor(), 0.0, (tx - 1).to_f32()).to_u64()
+            let i1 = std.num.min(i0 + 1, tx - 1)
+            let ax = std.f32.clamp(fx - i0.to_f32(), 0.0, 1.0)
+            let bf = std.f32.clamp(g.v[y * w + x], 0.0, 1.0) * 255.0
+            let b0 = std.num.min(bf.floor().to_u64(), 255)
+            let b1 = std.num.min(b0 + 1, 255)
+            let bf_frac = bf - b0.to_f32()
+            let m00 = maps[j0 * tx + i0][b0] * (1.0 - bf_frac) + maps[j0 * tx + i0][b1] * bf_frac
+            let m01 = maps[j0 * tx + i1][b0] * (1.0 - bf_frac) + maps[j0 * tx + i1][b1] * bf_frac
+            let m10 = maps[j1 * tx + i0][b0] * (1.0 - bf_frac) + maps[j1 * tx + i0][b1] * bf_frac
+            let m11 = maps[j1 * tx + i1][b0] * (1.0 - bf_frac) + maps[j1 * tx + i1][b1] * bf_frac
+            let top = m00 * (1.0 - ax) + m01 * ax
+            let bot = m10 * (1.0 - ax) + m11 * ax
+            out[y * w + x] = top * (1.0 - ay) + bot * ay
+        }
+    }
+    Gray { w, h, v: out }
+}
+
+/// The padded box `(x0, y0, x1, y1)` of the foreground in a `gw` by `gh` image, when it is large
+/// enough to be worth working in.
+pub fn mask_roi_bounds(mask: sight.auto_types.MaskImage, gw: u64, gh: u64, pad: u64) -> Option<(u64, u64, u64, u64)> {
+    let mw = mask.width.to_u64()
+    let mh = mask.height.to_u64()
+    if mw == 0 || mh == 0 || gw == 0 || gh == 0 || mw.saturating_mul(mh) != mask.foreground.len() { return .None }
+    let mx0 = mw
+    let my0 = mh
+    let mx1: u64 = 0
+    let my1: u64 = 0
+    for y in 0..mh {
+        for x in 0..mw {
+            if mask.foreground[y * mw + x] == 0 { continue }
+            mx0 = std.num.min(mx0, x)
+            my0 = std.num.min(my0, y)
+            mx1 = std.num.max(mx1, x)
+            my1 = std.num.max(my1, y)
+        }
+    }
+    if mx0 > mx1 || my0 > my1 { return .None }
+    let sx = gw.to_f64() / mw.to_f64()
+    let sy = gh.to_f64() / mh.to_f64()
+    let ix0 = (mx0.to_f64() * sx).floor().to_u64()
+    let iy0 = (my0.to_f64() * sy).floor().to_u64()
+    let ix1 = ((mx1 + 1).to_f64() * sx).ceil().to_u64()
+    let iy1 = ((my1 + 1).to_f64() * sy).ceil().to_u64()
+    let span = std.num.max(ix1 - ix0, iy1 - iy0)
+    let p = std.num.max(pad, span / 14)
+    let x0 = ix0.saturating_sub(p)
+    let y0 = iy0.saturating_sub(p)
+    let x1 = std.num.min(ix1 + p, gw)
+    let y1 = std.num.min(iy1 + p, gh)
+    if x1 > x0 + 16 && y1 > y0 + 16 { .Some((x0, y0, x1, y1)) } else { .None }
+}

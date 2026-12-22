@@ -47,3 +47,90 @@ pub fn FeatureCache.remember_still(
 pub fn FeatureCache.insert_source(mut c: FeatureCache, path: str, move img: sight.image.Img, move luma: Option<Gray>) {
     c.sources.insert(path.clone(), Source { rgb: move img, luma: move luma })
 }
+
+/// Whether the entry of frame `idx` was filled from `path`.
+priv fn FeatureCache.is_current(c: FeatureCache, idx: u64, path: str) -> bool {
+    if c.entries.get_view(idx) is .Some(e) { return e.path == path }
+    false
+}
+
+/// Takes the entry of frame `idx` out to be written, emptied when the frame's path changed.
+priv fn FeatureCache.take_entry(mut c: FeatureCache, idx: u64, path: str) -> Entry {
+    if c.entries.remove(idx) is .Some(e) && e.path == path { return e }
+    Entry { path: path.clone() }
+}
+
+pub fn FeatureCache.rgb(c: FeatureCache, idx: u64, path: str) -> Option<sight.image.Img> {
+    if c.sources.get_view(path) is .Some(s) { return .Some(s.rgb.clone()) }
+    if c.entries.get_view(idx) is .Some(e) && e.path == path { return e.rgb.clone() }
+    .None
+}
+
+pub fn FeatureCache.gray(c: FeatureCache, idx: u64, path: str) -> Option<Gray> {
+    if c.sources.get_view(path) is .Some(s) && s.luma.is_some() { return s.luma.clone() }
+    if c.entries.get_view(idx) is .Some(e) && e.path == path { return e.gray.clone() }
+    .None
+}
+
+pub fn FeatureCache.focal(c: FeatureCache, idx: u64, path: str) -> Option<sight.image.FocalHint> {
+    if c.entries.get_view(idx) is .Some(e) && e.path == path { return e.focal_px }
+    .None
+}
+
+pub fn FeatureCache.samples(c: FeatureCache, idx: u64, path: str) -> Option<FrameSamples> {
+    if c.entries.get_view(idx) is .Some(e) && e.path == path { return e.samples.clone() }
+    .None
+}
+
+pub fn FeatureCache.put_gray(
+    mut c: FeatureCache, idx: u64, path: str, move gray: Gray, focal_px: Option<sight.image.FocalHint>,
+) {
+    let e = c.take_entry(idx, path)
+    e.gray = .Some(move gray)
+    e.focal_px = focal_px
+    c.entries.insert(idx, move e)
+}
+
+pub fn FeatureCache.put_samples(mut c: FeatureCache, idx: u64, path: str, move samples: FrameSamples) {
+    let e = c.take_entry(idx, path)
+    e.samples = .Some(move samples)
+    c.entries.insert(idx, move e)
+}
+
+/// The decoded pixels already held for frame `idx`.
+pub fn sight.auto_types.IngestedPacket.source_image(p: sight.auto_types.IngestedPacket, idx: u64) -> Option<sight.image.Img> {
+    if idx >= p.frames.len() { return .None }
+    p.feature_cache.rgb(idx, p.frames[idx].path)
+}
+
+/// The focal length in pixels read with frame `idx`.
+pub fn sight.auto_types.IngestedPacket.focal_hint(p: sight.auto_types.IngestedPacket, idx: u64) -> Option<f64> {
+    if idx >= p.frames.len() { return .None }
+    if p.feature_cache.focal(idx, p.frames[idx].path) is .Some(h) { return .Some(h.pixels) }
+    .None
+}
+
+/// `focal_hint` when the tags state it outright.
+pub fn sight.auto_types.IngestedPacket.calibrated_focal(p: sight.auto_types.IngestedPacket, idx: u64) -> Option<f64> {
+    if idx >= p.frames.len() { return .None }
+    if p.feature_cache.focal(idx, p.frames[idx].path) is .Some(h) && h.calibrated { return .Some(h.pixels) }
+    .None
+}
+
+/// Keeps the luminance and focal hint decoded for frame `idx`.
+pub fn sight.auto_types.IngestedPacket.remember_gray(
+    mut p: sight.auto_types.IngestedPacket, idx: u64, move gray: Gray, focal_px: Option<sight.image.FocalHint>,
+) {
+    let path = p.frames[idx].path.clone()
+    p.feature_cache.put_gray(idx, path, move gray, focal_px)
+}
+
+pub fn sight.auto_types.IngestedPacket.cached_samples(p: sight.auto_types.IngestedPacket, idx: u64) -> Option<FrameSamples> {
+    if idx >= p.frames.len() { return .None }
+    p.feature_cache.samples(idx, p.frames[idx].path)
+}
+
+pub fn sight.auto_types.IngestedPacket.remember_samples(mut p: sight.auto_types.IngestedPacket, idx: u64, move samples: FrameSamples) {
+    let path = p.frames[idx].path.clone()
+    p.feature_cache.put_samples(idx, path, move samples)
+}
