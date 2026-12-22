@@ -20,9 +20,7 @@ pub fn unported(command: str, waiting_for: str) -> sight.Error {
 
 /// The module each command that cannot run yet is waiting for.
 priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 15] = [
-        ("doctor", "sight.inspect"), ("schema", "sight.inspect"), ("guide", "sight.inspect"),
-        ("inspect", "sight.inspect"),
+    let waiting: [(str, str); 11] = [
         ("auto", "sight.auto"),
         ("bench", "sight.bench"),
         ("eval", "sight.eval"), ("eval-points", "sight.eval"), ("snap", "sight.snap.run"),
@@ -30,7 +28,7 @@ priv fn waiting_for(cmd: str) -> Option<str> {
         ("ortho", "sight.look.ortho_with_options"), ("connect", "sight.connect"),
         ("validate", "sight.connect"), ("predict", "sight.connect"),
     ]
-    for i in 0..15u64 {
+    for i in 0..11u64 {
         if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
     }
     .None
@@ -65,12 +63,18 @@ pub fn dispatch(a: Args, argv: [str], ctx: Ctx) -> sight.json.Value needs { sigh
     result
 }
 
+priv fn second_word(a: Args) -> Option<str> { if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None } }
+
 /// The answer of command `cmd`, `None` when there is no such command.
 priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } fails { sight.Error } {
     if cmd == "prove" || cmd == "capture" || cmd == "motion" || cmd == "edge-cad" { return .Some(kernel(cmd, a)?) }
     if waiting_for(cmd) is .Some(module) { fail unported(cmd, module) }
     if is_edit(cmd) { return .Some(edit(cmd, a, ctx)?) }
     let result: sight.json.Value = match cmd {
+        "doctor" => sight.inspect.doctor(ctx.priors),
+        "schema" => sight.inspect.schema_json(second_word(a))?,
+        "guide" => sight.inspect.guide(second_word(a), a.has("md")),
+        "inspect" => sight.inspect.inspect_path(a.need(1, "path to inspect")?, ctx)?,
         "gpu-bench" => gpu_bench(a)?,
         "map" => sight.geomap.run_map(a.pos, a.flags)?,
         "model" => sight.geomap.run_model(a.pos, a.flags)?,
@@ -80,7 +84,7 @@ priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.V
         "tile" => sight.tiles.tile(sight.tiles.parse_args(a.flags)?)?,
         "cad" => sight.cad.run(sight.cad.parse_args(a.pos, a.flags, argv)?)?,
         "query" => sight.query.run(a.pos, a.flags, ctx.priors.clone())?,
-        "priors" => prior_list(ctx, if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None }),
+        "priors" => prior_list(ctx, second_word(a)),
         "init" => init(a)?,
         "solve" => solve(a, ctx)?,
         "explain" | "next" => explain(cmd, a)?,

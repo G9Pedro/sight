@@ -55,6 +55,17 @@ priv fn asks_for_help(cmd: str, a: Args, argv: [str]) -> bool {
     false
 }
 
+priv fn schema_page(topic: Option<str>) -> sight.json.Value fails { FailureKind } {
+    try {
+        return sight.inspect.schema_json(topic.clone())?
+    } catch {
+        e => {
+            if topic is .Some(name) { fail FailureKind.UnknownCommand { name: name.clone() } }
+            fail refused(move e)
+        },
+    }
+}
+
 priv fn invoke(cmd: str, a: Args, argv: [str], priors: Vec<str>, strict: bool) -> sight.json.Value
     needs { sight.cli.Host } fails { FailureKind }
 {
@@ -64,9 +75,16 @@ priv fn invoke(cmd: str, a: Args, argv: [str], priors: Vec<str>, strict: bool) -
         } else {
             .Some(cmd.clone())
         }
-        if a.has("json") { fail refused(unported("help --json", "sight.inspect")) }
-        if topic.is_some() { fail refused(unported("help <command>", "sight.inspect")) }
-        emit(HELP)?
+        if a.has("json") {
+            print_json(schema_page(topic)?, true)?
+        } else if topic is .Some(name) {
+            let .Some(page) = sight.inspect.command_help(name) else {
+                fail FailureKind.UnknownCommand { name: name.clone() }
+            }
+            emit(page)?
+        } else {
+            emit(HELP)?
+        }
         return .Null
     }
     if cmd == "version" || cmd == "-V" || a.has("version") {
@@ -78,7 +96,8 @@ priv fn invoke(cmd: str, a: Args, argv: [str], priors: Vec<str>, strict: bool) -
     }
     if cmd == "mcp" {
         choose_device(a)?
-        fail refused(unported("mcp", "sight.mcp"))
+        try { sight.mcp.serve_stdio()? } catch { e => fail refused(move e) }
+        return .Null
     }
     let ctx = Ctx {
         priors: load_priors(priors)?,
