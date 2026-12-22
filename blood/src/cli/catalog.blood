@@ -1,0 +1,76 @@
+// The command names a failure is answered with: which command was meant, and where its usage
+// is. The catalog itself belongs to `sight.inspect`; until that lands only its names are here,
+// in its order, which decides ties between suggestions.
+namespace sight.cli
+
+priv fn command_names() -> Vec<str> {
+    let names: Vec<str> = []
+    let first: [str; 14] = [
+        "auto", "render", "query", "report", "splat", "map", "model", "gpu-bench", "grab",
+        "inspect", "mcp", "doctor", "schema", "guide",
+    ]
+    let second: [str; 11] = [
+        "mesh", "tile", "bench", "init", "batch", "solve", "explain", "next", "look",
+        "edge-pair", "priors",
+    ]
+    for i in 0..14u64 { names.push(first[i].clone()) }
+    names.push("cad")
+    for i in 0..11u64 { names.push(second[i].clone()) }
+    for tool in sight.command_spec.kernel_tools() {
+        if tool.get("name") is .Some(name) && name.as_str() is .Some(full) && full.starts_with("sight_") {
+            let short: str = full[6..].clone()
+            names.push(if short == "edge_cad" { "edge-cad" } else { short })
+        }
+    }
+    for row in sight.command_spec.positional() {
+        if row.get("name") is .Some(name) && name.as_str() is .Some(text) { names.push(text.to_owned()) }
+    }
+    names
+}
+
+pub fn is_command(name: str) -> bool {
+    for known in command_names() {
+        if known == name { return true }
+    }
+    false
+}
+
+priv fn chars_of(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for (_, c) in s.char_indices() { out.push(c) }
+    out
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let x = chars_of(a)
+    let y = chars_of(b)
+    let prev: Vec<u64> = []
+    for j in 0..y.len() + 1 { prev.push(j) }
+    let cur: Vec<u64> = []
+    for _ in 0..y.len() + 1 { cur.push(0) }
+    for i in 0..x.len() {
+        cur[0] = i + 1
+        for j in 0..y.len() {
+            let cost: u64 = if x[i] == y[j] { 0 } else { 1 }
+            cur[j + 1] = std.num.min(std.num.min(prev[j + 1] + 1, cur[j] + 1), prev[j] + cost)
+        }
+        std.mem.swap(mut prev, mut cur)
+    }
+    prev[y.len()]
+}
+
+/// The nearest command within three edits, the first of equals.
+pub fn suggest_command(input: str) -> Option<str> {
+    let names = command_names()
+    names.push("help")
+    let best: Option<str> = .None
+    let distance: u64 = 4
+    for name in names {
+        let d = edit_distance(input, name)
+        if d < distance {
+            distance = d
+            best = .Some(name.clone())
+        }
+    }
+    best
+}

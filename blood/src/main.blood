@@ -1,5 +1,32 @@
 namespace sight
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("sight 0.1.3\n")?
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let argv: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(arg) {
+        argv.push(arg.clone())
+        i += 1
+    }
+    let device: str = std.sys.Env.var("SIGHT_DEVICE") ?? "auto"
+    provide { std.tasks.PoolTasks } {
+        provide { sight.scheduler.Lanes.Of(sight.scheduler.requested_lanes()) } {
+            provide { opencl.Sys } {
+                provide { sight.gpu.Gpu.OpenCl(sight.gpu.DEVICE_GPU, device) } { answer(argv) }
+            }
+        }
+    }
+}
+
+priv fn answer(argv: Vec<str>) -> u8 needs { sight.cli.Host } {
+    try {
+        let done = sight.cli.run_typed(argv)?
+        done.outcome.code()
+    } catch {
+        e => {
+            // Rust writes the failure with `writeln!` and ignores an error doing so.
+            let body: str = (try e.json().compact()).ok() ?? ""
+            let _ = try std.sys.Stdio.write_out("$body\n")
+            1
+        },
+    }
 }

@@ -1,0 +1,92 @@
+// The process adapter owns printing and global switches. Library and MCP callers can
+// execute a command without producing stdout side effects.
+namespace sight.cli
+
+pub fn run(argv: [str]) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
+    try {
+        let done = run_typed(argv)?
+        done.value
+    } catch {
+        e => {
+            let Failure { kind, .. } = move e
+            fail kind.into_error()
+        },
+    }
+}
+
+pub fn run_typed(argv: [str]) -> Execution needs { sight.cli.Host } fails { Failure } {
+    let (a, priors) = parse_with_priors(argv)
+    let command: str = if a.pos.len() == 0 { "help" } else { a.pos[0].clone() }
+    let strict = a.has("strict")
+    try {
+        let value = invoke(command, a, argv, priors, strict)?
+        Execution { outcome: Outcome.from_result(value, strict), value: move value }
+    } catch {
+        kind => fail Failure { command, kind },
+    }
+}
+
+/// Writes text to standard output, as every answer and help page is written.
+pub fn emit(text: str) -> () needs { std.sys.Stdio } fails { FailureKind } {
+    try { std.sys.Stdio.write_out(text)? } catch { e => fail FailureKind.Output { text: sight.codec.os_text(e) } }
+}
+
+priv fn print_json(value: sight.json.Value, pretty: bool) -> () needs { std.sys.Stdio } fails { FailureKind } {
+    let encoded: str = try {
+        if pretty { value.pretty()? } else { value.compact()? }
+    } catch {
+        e => fail FailureKind.Execution { error: e },
+    }
+    emit("$encoded\n")?
+}
+
+pub fn refused(move error: sight.Error) -> FailureKind { .Execution(move error) }
+
+priv fn load_priors(files: Vec<str>) -> sight.priors.Priors needs { std.sys.Fs } fails { FailureKind } {
+    try { sight.priors.Priors.load(files)? } catch { e => fail refused(move e) }
+}
+
+priv fn asks_for_help(cmd: str, a: Args, argv: [str]) -> bool {
+    if (cmd == "help" && !a.has("version")) || cmd == "-h" || a.has("help") { return true }
+    for s in argv {
+        if s == "--" { break }
+        if s == "-h" { return true }
+    }
+    false
+}
+
+priv fn invoke(cmd: str, a: Args, argv: [str], priors: Vec<str>, strict: bool) -> sight.json.Value
+    needs { sight.cli.Host } fails { FailureKind }
+{
+    if asks_for_help(cmd, a, argv) {
+        let topic: Option<str> = if cmd == "help" || cmd == "-h" {
+            if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None }
+        } else {
+            .Some(cmd.clone())
+        }
+        if a.has("json") { fail refused(unported("help --json", "sight.inspect")) }
+        if topic.is_some() { fail refused(unported("help <command>", "sight.inspect")) }
+        emit(HELP)?
+        return .Null
+    }
+    if cmd == "version" || cmd == "-V" || a.has("version") {
+        emit("sight $VERSION\n")?
+        return .Null
+    }
+    if strict && !(cmd == "solve" || cmd == "explain" || cmd == "auto") {
+        fail FailureKind.Usage { text: "--strict is supported for solve, explain and auto" }
+    }
+    if cmd == "mcp" {
+        choose_device(a)?
+        fail refused(unported("mcp", "sight.mcp"))
+    }
+    let ctx = Ctx {
+        priors: load_priors(priors)?,
+        no_solve: a.has("no-solve"),
+        pretty: a.has("pretty"),
+        full: a.has("full"),
+    }
+    let result = dispatch(a, ctx)?
+    print_json(result, ctx.pretty)?
+    result
+}

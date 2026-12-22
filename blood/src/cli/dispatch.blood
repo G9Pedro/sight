@@ -1,0 +1,167 @@
+// One command to its JSON answer.
+namespace sight.cli
+
+/// What the commands need of the process.
+pub bundle sight.cli.Host = { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sight.Par, sight.gpu.Gpu }
+
+/// Runs a command for a caller that wants the answer and no printing.
+pub fn exec_value(argv: [str], ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
+    try {
+        dispatch(parse(argv), ctx)?
+    } catch {
+        e => fail e.into_error(),
+    }
+}
+
+/// The refusal of a command whose module is not in the Blood tree yet.
+pub fn unported(command: str, waiting_for: str) -> sight.Error {
+    sight.invalid("`sight $command` is not ported to Blood yet: it waits for $waiting_for")
+}
+
+/// The module each command that cannot run yet is waiting for.
+priv fn waiting_for(cmd: str) -> Option<str> {
+    let waiting: [(str, str); 34] = [
+        ("doctor", "sight.inspect"), ("schema", "sight.inspect"), ("guide", "sight.inspect"),
+        ("inspect", "sight.inspect"), ("render", "sight.render"), ("query", "sight.query"),
+        ("report", "sight.report"), ("splat", "sight.splat"),
+        ("solve", "sight.solve"), ("explain", "sight.solve"),
+        ("next", "sight.solve"), ("batch", "sight.solve"), ("auto", "sight.auto"),
+        ("grab", "sight.ingest"), ("bench", "sight.bench"), ("cad", "sight.cad"),
+        ("tile", "sight.tiles"), ("eval", "sight.eval"), ("eval-points", "sight.eval"),
+        ("snap", "sight.snap"), ("edge-pair", "sight.look"), ("look", "sight.look"),
+        ("overlay", "sight.look"), ("rectify", "sight.look"), ("ortho", "sight.look"),
+        ("connect", "sight.connect"), ("validate", "sight.connect"), ("predict", "sight.connect"),
+        ("view", "sight.snap and sight.solve"), ("pick", "sight.snap and sight.solve"),
+        ("cylinder", "sight.snap and sight.solve"), ("shadow", "sight.snap and sight.solve"),
+        ("curve", "sight.snap and sight.solve"), ("bay", "sight.snap and sight.solve"),
+    ]
+    for i in 0..34u64 {
+        if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
+    }
+    let edits: [str; 14] = [
+        "circle", "bar", "rect", "coplanar", "level", "vertical", "right", "parallel", "equal",
+        "plane", "horizon", "measure", "rm", "note",
+    ]
+    for i in 0..14u64 {
+        if edits[i] == cmd { return .Some("sight.snap and sight.solve") }
+    }
+    .None
+}
+
+/// Selects the device `--device` names, before anything else looks at it.
+pub fn choose_device(a: Args) -> () needs { sight.gpu.Gpu } fails { FailureKind } {
+    let .Some(device) = a.get("device") else { return }
+    try { sight.gpu.Gpu.set_preference(device)? } catch { e => fail refused(move e) }
+}
+
+pub fn dispatch(a: Args, ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } fails { FailureKind } {
+    choose_device(a)?
+    let cmd: str = if a.pos.len() == 0 { "help" } else { a.pos[0].clone() }
+    let found: Option<sight.json.Value> = try { command(cmd, a, ctx)? } catch { e => fail refused(move e) }
+    let .Some(result) = found else { fail FailureKind.UnknownCommand { name: cmd.clone() } }
+    result
+}
+
+/// The answer of command `cmd`, `None` when there is no such command.
+priv fn command(cmd: str, a: Args, ctx: Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } fails { sight.Error } {
+    if cmd == "prove" || cmd == "capture" || cmd == "motion" || cmd == "edge-cad" { return .Some(kernel(cmd, a)?) }
+    if waiting_for(cmd) is .Some(module) { fail unported(cmd, module) }
+    let result: sight.json.Value = match cmd {
+        "gpu-bench" => gpu_bench(a)?,
+        "map" => sight.geomap.run_map(a.pos, a.flags)?,
+        "model" => sight.geomap.run_model(a.pos, a.flags)?,
+        "priors" => prior_list(ctx, if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None }),
+        "init" => init(a)?,
+        "mesh" => sight.mesh.run_cli(a.need(1, "cloud .ply")?, a.flags)?,
+        "import" => import_points(a)?,
+        _ => return .None,
+    }
+    .Some(move result)
+}
+
+priv fn gpu_bench(a: Args) -> sight.json.Value needs { sight.gpu.Gpu } fails { sight.Error } {
+    let n = a.count("n", 2048)?
+    match sight.gpu.Gpu.benchmark_matcher(std.num.clamp(n, 128, 8192))? {
+        .Some(measured) => measured,
+        .None => {
+            let m = sight.json.Map.new()
+            m.put("ok", false)
+            m.put("error", "no GPU available (or --device cpu set)")
+            m.set("gpu", sight.gpu.Gpu.probe_status())
+            .Object(move m)
+        },
+    }
+}
+
+priv fn saved(path: str, next: str) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("saved", path.clone())
+    m.put("next", next.clone())
+    .Object(move m)
+}
+
+priv fn refuse_existing(path: str) -> () needs { std.sys.Fs } fails { sight.Error } {
+    if (try std.sys.Fs.exists(path)).ok() == .Some(true) { fail sight.invalid("$path exists") }
+}
+
+priv fn init(a: Args) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    refuse_existing(path)?
+    if a.get("snap").is_some() { fail unported("init --snap", "sight.snap") }
+    let sc = sight.scene.Scene.default()
+    sc.version = .Some(1)
+    sc.click_px = a.f("click")?
+    sc.note = a.get("note")
+    save(path, sc)?
+    saved(path, "sight view $path a --frame <png>")
+}
+
+priv fn import_points(a: Args) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let src = a.need(1, "points file")?
+    let dst = a.need(2, "scene path")?
+    refuse_existing(dst)?
+    let sc = load(src)?
+    rebase_frame(mut sc, src)
+    save(dst, sc)?
+    saved(dst, "sight solve $dst")
+}
+
+/// Makes the imported frame path reach from where the points file is.
+priv fn rebase_frame(mut sc: sight.scene.Scene, src: str) {
+    let .Some(spec) = sc.views.get_view("a") else { return }
+    let .Some(frame) = spec.frame else { return }
+    if frame.starts_with("/") { return }
+    let view_a = spec.to_owned()
+    view_a.frame = .Some(join_path(parent_dir(src), frame.clone()))
+    sc.views.insert("a", move view_a)
+}
+
+// `prove`, `capture`, `motion` and `edge-cad` take a JSON request and run one solver.
+priv fn kernel(cmd: str, a: Args) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
+    let path = a.need(1, "request.json or - for stdin")?
+    let raw: str = if path == "-" { read_stdin()? } else { read_utf8(path)? }
+    let input = sight.json.parse(sight.priors.strip_bom(raw))?
+    if cmd == "prove" { fail unported(cmd, "sight.proof") }
+    if cmd == "capture" { fail unported(cmd, "sight.guide") }
+    if cmd == "edge-cad" { fail unported(cmd, "sight.cad") }
+    let request: sight.motion.Capture = try {
+        sight.json.Decode.decode(input)?
+    } catch {
+        e => fail e.context("invalid request"),
+    }
+    try { sight.motion.solve_request(move request)? } catch { e => fail e.context("motion") }
+}
+
+/// The whole of standard input as UTF-8.
+pub fn read_stdin() -> str needs { std.sys.Stdio } fails { sight.Error } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    } catch {
+        e => fail sight.Error.Io { path: .None, text: sight.codec.os_text(e) },
+    }
+    try { bytes.into_str()? } catch {
+        _ => fail sight.Error.Io { path: .None, text: "stream did not contain valid UTF-8" },
+    }
+}

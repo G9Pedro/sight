@@ -44,3 +44,43 @@ test "a saved scene keeps its wrapper, and a points file is not rewritten" {
         assert find_text(text, "\"scene\"").is_some()
     }
 }
+
+// The failures below are what `oracle/cli.rs` prints from the Rust release.
+priv fn failure(argv: [str]) -> str needs { sight.cli.Host } {
+    try {
+        let done = run_typed(argv)?
+        "code ${done.outcome.code()}"
+    } catch {
+        e => try { e.json().compact()? } catch { _ => "unprintable" },
+    }
+}
+
+priv fn usage_hint(cmd: str) -> str { ",\"hint\":\"Run `sight $cmd --help` or `sight schema $cmd` for usage.\"}" }
+
+test "failures are worded as the Rust release words them" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { std.tasks.PoolTasks } {
+                provide { sight.scheduler.Lanes.Of(1), sight.gpu.Gpu.Cpu } {
+                    assert failure(["doctor", "--strict"]) == "{\"ok\":false,\"error\":\"--strict is supported for solve, explain and auto\",\"errorCode\":\"usage\"${usage_hint("doctor")}"
+                    assert failure(["qqqqqqqqqq"]) == "{\"ok\":false,\"error\":\"unknown command \\\"qqqqqqqqqq\\\" (run `sight help` or `sight schema`)\",\"errorCode\":\"unknown_command\",\"hint\":\"Run `sight schema` for machine-readable command specs or `sight guide` for agent playbooks.\"}"
+                    assert failure(["pick", "no-such-scene.json", "p@a=1,2"]) != ""
+                    assert failure(["import", "no-such-points.json", "no-such-dst.json"]) == "{\"ok\":false,\"error\":\"no-such-points.json: No such file or directory (os error 2)\",\"errorCode\":\"io\"${usage_hint("import")}"
+                    assert failure(["priors", "--device", "quantum"]) == "{\"ok\":false,\"error\":\"--device \\\"quantum\\\": use auto, gpu, or cpu\",\"errorCode\":\"backend\"${usage_hint("priors")}"
+                    assert failure(["gpu-bench", "--n", "many", "--device", "cpu"]) == "{\"ok\":false,\"error\":\"--n needs a nonnegative integer\",\"errorCode\":\"invalid_input\"${usage_hint("gpu-bench")}"
+                    assert failure(["motion"]) == "{\"ok\":false,\"error\":\"missing request.json or - for stdin\",\"errorCode\":\"invalid_input\"${usage_hint("motion")}"
+                    assert failure(["init"]) == "{\"ok\":false,\"error\":\"missing scene path\",\"errorCode\":\"invalid_input\"${usage_hint("init")}"
+                    let ctx = Ctx { priors: sight.priors.Priors.builtin()?, no_solve: false, pretty: false, full: false }
+                    let bench = exec_value(["gpu-bench", "--device", "cpu"], ctx)?
+                    assert bench.compact()? == "{\"ok\":false,\"error\":\"no GPU available (or --device cpu set)\",\"gpu\":{\"available\":false,\"disabledBy\":\"SIGHT_DEVICE=cpu\"}}"
+                }
+            }
+        }
+    }
+}
+
+test "a misspelt command is answered with the one meant" {
+    assert suggest_command("grabb") == .Some("grab")
+    assert suggest_command("qury") == .Some("query")
+    assert suggest_command("insepct") == .Some("inspect")
+}
