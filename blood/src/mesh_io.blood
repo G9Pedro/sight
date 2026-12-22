@@ -1,0 +1,485 @@
+/// Reading PLY meshes, and writing meshes as GLB, PLY, STL and OBJ.
+namespace sight.mesh_io
+
+const VERSION: str = "0.1.3"
+
+priv fn color_byte(v: f64, float: bool) -> u8 {
+    let scaled = if float { v * 255.0 } else { v }
+    std.f64.clamp(scaled.round(), 0.0, 255.0).to_u8()
+}
+
+/// What Rust prints for an I/O error.
+priv fn os_text(e: std.sys.IoError) -> str {
+    let code: i64 = match e.kind {
+        .NotFound => 2,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .NotEmpty => 39,
+        .BrokenPipe => 32,
+        .WouldBlock => 11,
+        .TimedOut => 110,
+        .Other(code) => code.to_i64(),
+        _ => 5,
+    }
+    "${e.kind.message()} (os error $code)"
+}
+
+priv fn io_failure(path: str, e: std.sys.IoError) -> sight.Error {
+    .Io { path: .Some(path.clone()), text: os_text(e) }
+}
+
+pub fn read_ply(path: str) -> sight.auto_types.DenseCloud needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail io_failure(path, e) }
+    try { parse_ply(bytes)? } catch { e => { fail sight.invalid("$path: ${e.message()}") } }
+}
+
+priv fn ply_error(text: str) -> sight.Error { .Ply(text.clone()) }
+
+/// Fan triangulation is shared by ASCII and binary PLY. Every reference is checked before
+/// anything downstream can index the point array.
+priv fn append_polygon(mut faces: Vec<[u32; 3]>, vertices: u64, values: [f64]) fails { sight.Error } {
+    if values.len() < 3 { fail ply_error("PLY face requires at least three vertices") }
+    let first = vertex_id(values[0], vertices)?
+    let previous = vertex_id(values[1], vertices)?
+    for k in 2..values.len() {
+        let next = vertex_id(values[k], vertices)?
+        faces.push([first, previous, next])
+        previous = next
+    }
+}
+
+priv fn vertex_id(value: f64, vertices: u64) -> u32 fails { sight.Error } {
+    let id = value.to_u32()
+    if id.to_f64() != value || id.to_u64() >= vertices { fail ply_error("PLY face vertex index out of range") }
+    id
+}
+
+pub fn parse_ply(bytes: [u8]) -> sight.auto_types.DenseCloud fails { sight.Error } { decode(bytes, false)? }
+
+/// CAD fits the vertices alone. A mesh can carry face attributes that the triangle importer
+/// does not understand and that the fit does not need.
+pub fn cad_points(bytes: [u8]) -> Vec<sight.auto_types.DensePoint> fails { sight.Error } {
+    let cloud = decode(bytes, true)?
+    cloud.points
+}
+
+/// How one vertex record becomes a point.
+struct Channels {
+    xyz: [u64; 3]
+    nrm: Option<[u64; 3]>
+    rgb: Option<[u64; 3]>
+    float: [bool; 3]
+    gray: u8
+}
+
+priv fn Channels.point(c: Channels, values: [f64]) -> sight.auto_types.DensePoint {
+    let xyz: [f32; 3] = [values[c.xyz[0]].to_f32(), values[c.xyz[1]].to_f32(), values[c.xyz[2]].to_f32()]
+    let normal: [f32; 3] = match c.nrm {
+        .Some(n) => [values[n[0]].to_f32(), values[n[1]].to_f32(), values[n[2]].to_f32()],
+        .None => [0.0; 3],
+    }
+    let rgb: [u8; 3] = match c.rgb {
+        .Some(f) => [
+            color_byte(values[f[0]], c.float[0]),
+            color_byte(values[f[1]], c.float[1]),
+            color_byte(values[f[2]], c.float[2]),
+        ],
+        .None => [c.gray; 3],
+    }
+    sight.auto_types.DensePoint { xyz, normal, rgb, sigma_m: 0.0 }
+}
+
+priv fn check_face_lists(elements: [sight.ply.Element]) fails { sight.Error } {
+    for el in elements {
+        if el.name != "face" || el.count == 0 { continue }
+        let ok = el.props.len() == 1
+            && el.props[0].list.is_some()
+            && !el.props[0].kind.is_float()
+            && (el.props[0].name == "vertex_indices" || el.props[0].name == "vertex_index")
+        if !ok { fail ply_error("expected a single integer vertex_indices list per PLY face") }
+    }
+}
+
+priv fn truncated(element: str) -> sight.Error { ply_error("PLY is truncated in element $element") }
+
+priv fn decode(bytes: [u8], cad: bool) -> sight.auto_types.DenseCloud fails { sight.Error } {
+    let header = try { sight.ply.Header.read(bytes)? } catch { e => { fail ply_error(e.message()) } }
+    let vi = header.vi
+    let count = header.elements.len()
+    let used = count
+    if cad {
+        if vi != 0 { fail ply_error("unsupported PLY format or element: expected vertices first") }
+        used = 1
+    }
+    let elements: view [sight.ply.Element] = header.elements[0..used]
+    let vertex: view sight.ply.Element = elements[vi]
+    check_face_lists(elements)?
+    let float: [bool; 3] = match header.rgb {
+        .Some(f) => [vertex.props[f[0]].kind.is_float(), vertex.props[f[1]].kind.is_float(), vertex.props[f[2]].kind.is_float()],
+        .None => [false; 3],
+    }
+    let channels = Channels { xyz: header.xyz, nrm: header.nrm, rgb: header.rgb, float, gray: if cad { 160 } else { 200 } }
+    let points: Vec<sight.auto_types.DensePoint> = []
+    let faces: Vec<[u32; 3]> = []
+    match header.format {
+        "binary_little_endian" => { binary_body(bytes, header.body_start, elements, vi, channels, mut points, mut faces)? },
+        "ascii" => { ascii_body(bytes, header.body_start, elements, vi, channels, mut points, mut faces)? },
+        _ => { fail ply_error("unsupported PLY format or element: ${header.format}") },
+    }
+    for p in points {
+        if !(p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite()) {
+            fail ply_error("non-finite PLY vertex coordinate")
+        }
+    }
+    sight.auto_types.DenseCloud { points: move points, faces: move faces, kind: "ply" }
+}
+
+priv fn binary_body(
+    bytes: [u8],
+    body_start: u64,
+    elements: [sight.ply.Element],
+    vi: u64,
+    channels: Channels,
+    mut points: Vec<sight.auto_types.DensePoint>,
+    mut faces: Vec<[u32; 3]>,
+) fails { sight.Error } {
+    let off = body_start
+    let values: Vec<f64> = []
+    for ei in 0..elements.len() {
+        let el: view sight.ply.Element = elements[ei]
+        if el.stride() is .Some(stride) {
+            let end = try { el.end_offset(off)? } catch { _ => { fail ply_error("PLY element byte count overflow") } }
+            if end > bytes.len() { fail truncated(el.name) }
+            if ei == vi && stride > 0 {
+                points.reserve((end - off) / stride)
+                let at = off
+                while at < end {
+                    values.clear()
+                    for p in el.props { values.push(p.kind.read(bytes, at + p.offset)) }
+                    points.push(channels.point(values))
+                    at += stride
+                }
+            }
+            off = end
+            continue
+        }
+        if el.name != "face" {
+            if el.count == 0 { continue }
+            let later_face = false
+            for j in ei + 1..elements.len() { if elements[j].name == "face" { later_face = true } }
+            if ei > vi && !later_face { break }
+            fail ply_error("unsupported PLY format or element: list element ${el.name}")
+        }
+        if el.count == 0 { continue }
+        let .Some(count_kind) = el.props[0].list else { fail ply_error("missing face list type") }
+        let index_kind = el.props[0].kind
+        for _ in 0..el.count {
+            if off + count_kind.size() > bytes.len() { fail truncated(el.name) }
+            let n = count_kind.read(bytes, off).to_u64()
+            off += count_kind.size()
+            if n > (bytes.len() - off) / index_kind.size() { fail truncated(el.name) }
+            values.clear()
+            for k in 0..n { values.push(index_kind.read(bytes, off + k * index_kind.size())) }
+            append_polygon(mut faces, elements[vi].count, values)?
+            off += n * index_kind.size()
+        }
+    }
+}
+
+/// The next line of `text` at `at` that holds a word, as its words; empty at the end.
+priv fn next_words(text: str, mut at: u64) -> Vec<str> {
+    let b: [u8] = text
+    while at < b.len() {
+        let end = at
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        let words = sight.ply.words(text[at..end])
+        at = end + 1
+        if words.len() > 0 { return words }
+    }
+    []
+}
+
+priv fn ascii_body(
+    bytes: [u8],
+    body_start: u64,
+    elements: [sight.ply.Element],
+    vi: u64,
+    channels: Channels,
+    mut points: Vec<sight.auto_types.DensePoint>,
+    mut faces: Vec<[u32; 3]>,
+) fails { sight.Error } {
+    let text = try { std.text.from_utf8_slice(bytes[body_start..])? } catch {
+        _ => { fail ply_error("ASCII PLY body is not text") },
+    }
+    let at: u64 = 0
+    let values: Vec<f64> = []
+    for ei in 0..elements.len() {
+        let el: view sight.ply.Element = elements[ei]
+        for _ in 0..el.count {
+            let words = next_words(text, mut at)
+            if words.len() == 0 { fail truncated(el.name) }
+            values.clear()
+            for w in words {
+                values.push((try std.num.parse_f64(w)).ok().unwrap_or(std.f64.NAN))
+            }
+            if ei == vi {
+                if values.len() < el.props.len() { fail truncated(el.name) }
+                points.push(channels.point(values))
+            } else if el.name == "face" {
+                let n = values[0].to_u64()
+                if values[0] != n.to_f64() || n >= values.len() { fail ply_error("invalid or truncated PLY face") }
+                append_polygon(mut faces, elements[vi].count, values[1..n + 1])?
+            }
+        }
+    }
+}
+
+/// Writes `bytes` to `path`, making its directory first.
+priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { sight.Error } {
+    let flavor = std.path.host_flavor()
+    if std.path.parent_view_in(flavor, path) is .Some(dir) && dir != "" {
+        let dir = dir.to_owned()
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_failure(dir, e) }
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch { e => fail sight.invalid("$path: ${os_text(e)}") }
+}
+
+priv fn normal_of(mesh: sight.mesh.Mesh, i: u64) -> [f32; 3] {
+    let n: [f32; 3] = if i < mesh.normals.len() { mesh.normals[i] } else { [0.0, 0.0, 1.0] }
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    if l > 1e-6 && l.is_finite() { [n[0] / l, n[1] / l, n[2] / l] } else { [0.0, 0.0, 1.0] }
+}
+
+priv fn color_of(mesh: sight.mesh.Mesh, i: u64) -> [u8; 3] {
+    if i < mesh.colors.len() { mesh.colors[i] } else { [200; 3] }
+}
+
+priv fn srgb_to_linear_u16(c: u8) -> u16 {
+    let s = c.to_f64() / 255.0
+    let l = if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+    (l * 65535.0).round().to_u16()
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+
+priv fn glb_json(nv: u64, ni: u64, lo: [f32; 3], hi: [f32; 3]) -> str fails { sight.Error } {
+    let (pos_len, nrm_len, col_len, idx_len) = (nv * 12, nv * 12, nv * 8, ni * 4)
+    let bin_len = pos_len + nrm_len + col_len + idx_len
+    let min = sight.json.to_string(lo)?
+    let max = sight.json.to_string(hi)?
+    let text: str = ""
+    text.push("{\"asset\":{\"version\":\"2.0\",\"generator\":\"sight $VERSION\"},")
+    text.push("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"surface\"}],")
+    text.push("\"materials\":[{\"name\":\"vertex colour\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,1.0,1.0,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":1.0},\"doubleSided\":true}],")
+    text.push("\"meshes\":[{\"name\":\"surface\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2},\"indices\":3,\"material\":0,\"mode\":4}]}],")
+    text.push("\"buffers\":[{\"byteLength\":$bin_len}],")
+    text.push("\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":$pos_len,\"target\":34962},")
+    text.push("{\"buffer\":0,\"byteOffset\":$pos_len,\"byteLength\":$nrm_len,\"target\":34962},")
+    text.push("{\"buffer\":0,\"byteOffset\":${pos_len + nrm_len},\"byteLength\":$col_len,\"target\":34962},")
+    text.push("{\"buffer\":0,\"byteOffset\":${pos_len + nrm_len + col_len},\"byteLength\":$idx_len,\"target\":34963}],")
+    text.push("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$nv,\"type\":\"VEC3\",\"min\":$min,\"max\":$max},")
+    text.push("{\"bufferView\":1,\"componentType\":5126,\"count\":$nv,\"type\":\"VEC3\"},")
+    text.push("{\"bufferView\":2,\"componentType\":5123,\"normalized\":true,\"count\":$nv,\"type\":\"VEC4\"},")
+    text.push("{\"bufferView\":3,\"componentType\":5125,\"count\":$ni,\"type\":\"SCALAR\"}]}")
+    text
+}
+
+pub fn glb_bytes(mesh: sight.mesh.Mesh) -> Vec<u8> fails { sight.Error } {
+    let nv = mesh.positions.len()
+    let ni = mesh.triangles.len() * 3
+    if nv == 0 || ni == 0 { fail sight.invalid("mesh is empty") }
+    let bin_len = nv * 32 + ni * 4
+    if bin_len > std.u32.MAX.to_u64() - (1 << 20) {
+        fail sight.invalid("mesh is too large for one GLB buffer; decimate it with --target-tris")
+    }
+    let lo: [f32; 3] = [std.f32.INFINITY; 3]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY; 3]
+    for p in mesh.positions {
+        for k in 0..3 {
+            lo[k] = std.f32.min(lo[k], p[k])
+            hi[k] = std.f32.max(hi[k], p[k])
+        }
+    }
+    let json = glb_json(nv, ni, lo, hi)?
+    let padded = (json.len() + 3) / 4 * 4
+    let total = 12 + 8 + padded + 8 + bin_len
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x4654_6C67)
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(padded.to_u32())
+    out.push_u32_le(0x4E4F_534A)
+    out.push_str(json)
+    for _ in json.len()..padded { out.push_byte(' ') }
+    out.push_u32_le(bin_len.to_u32())
+    out.push_u32_le(0x004E_4942)
+    for p in mesh.positions { for v in p { push_f32(mut out, v) } }
+    for i in 0..nv { for v in normal_of(mesh, i) { push_f32(mut out, v) } }
+    let lut: Vec<u16> = Vec.with_capacity(256)
+    for c in 0..256u64 { lut.push(srgb_to_linear_u16(c.to_u8())) }
+    for i in 0..nv {
+        let c = color_of(mesh, i)
+        for k in 0..3 { out.push_u16_le(lut[c[k].to_u64()]) }
+        out.push_u16_le(std.u16.MAX)
+    }
+    for t in mesh.triangles { for v in t { out.push_u32_le(v) } }
+    out.into_vec()
+}
+
+pub fn write_glb(path: str, mesh: sight.mesh.Mesh) needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = glb_bytes(mesh)?
+    save(path, bytes)?
+}
+
+pub fn stl_bytes(mesh: sight.mesh.Mesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let title = "sight $VERSION surface mesh"
+    out.push_str(title)
+    for _ in title.len()..80 { out.push_byte(' ') }
+    out.push_u32_le(mesh.triangles.len().to_u32())
+    for t in mesh.triangles {
+        let p: [[f32; 3]; 3] = [mesh.positions[t[0].to_u64()], mesh.positions[t[1].to_u64()], mesh.positions[t[2].to_u64()]]
+        let e1: [f64; 3] = [(p[1][0] - p[0][0]).to_f64(), (p[1][1] - p[0][1]).to_f64(), (p[1][2] - p[0][2]).to_f64()]
+        let e2: [f64; 3] = [(p[2][0] - p[0][0]).to_f64(), (p[2][1] - p[0][1]).to_f64(), (p[2][2] - p[0][2]).to_f64()]
+        let n = sight.geom.cross(e1, e2)
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        for component in n {
+            let v: f32 = if l > 0.0 { (component / l).to_f32() } else { 0.0 }
+            push_f32(mut out, v)
+        }
+        for q in p { for v in q { push_f32(mut out, v) } }
+        out.push_u16_le(0)
+    }
+    out.into_vec()
+}
+
+pub fn write_stl(path: str, mesh: sight.mesh.Mesh) needs { std.sys.Fs } fails { sight.Error } {
+    save(path, stl_bytes(mesh))?
+}
+
+/// An `f32` as Rust's `{}` prints it: its shortest digits, never an exponent. A shortest
+/// `f32` text read as an `f64` keeps those digits. Where two shortest texts are equally near,
+/// Blood keeps the even one and Rust the one further from zero.
+pub fn f32_text(v: f32) -> str {
+    if !v.is_finite() { return sight.fmt.display(v.to_f64()) }
+    let short: str = ""
+    short.push_f32_shortest(v)
+    let text = sight.fmt.display(parsed(short))
+    let exact = v.to_f64()
+    if parsed(text).abs() >= exact.abs() { return move text }
+    let b: [u8] = text
+    let point = b.len()
+    for i in 0..b.len() { if b[i] == '.' { point = i } }
+    if point < b.len() {
+        // The exact value ends one place past the text exactly when 2^places makes it odd.
+        let scaled = exact
+        for _ in point..b.len() { scaled *= 2.0 }
+        if scaled != std.f64.floor(scaled) || std.f64.floor(scaled / 2.0) * 2.0 == scaled { return move text }
+        return bumped(text, b.len() - 1)
+    }
+    let last = b.len() - 1
+    let unit: f64 = 1.0
+    while last > 0 && b[last] == '0' {
+        last -= 1
+        unit *= 10.0
+    }
+    if unit == 1.0 || exact.abs() - parsed(text).abs() != unit / 2.0 { return move text }
+    bumped(text, last)
+}
+
+priv fn parsed(s: str) -> f64 { (try std.num.parse_f64(s)).ok().unwrap_or(0.0) }
+
+/// `text` with one added to the digit at `at`, carrying leftwards.
+priv fn bumped(text: str, at: u64) -> str {
+    let b: [u8] = text
+    let digits = b.to_vec()
+    let i = at
+    loop {
+        if digits[i] == '9' {
+            digits[i] = '0'
+        } else if digits[i] != '.' {
+            digits[i] += 1
+            break
+        }
+        if i == 0 || digits[i - 1] == '-' {
+            try { digits.insert(i, '1')? } catch { _ => () }
+            break
+        }
+        i -= 1
+    }
+    std.text.from_utf8_lossy(digits)
+}
+
+priv fn obj_text(mesh: sight.mesh.Mesh) -> str {
+    let out: str = "# sight $VERSION surface mesh: ${mesh.positions.len()} vertices, ${mesh.triangles.len()} triangles\n"
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i]
+        let c = color_of(mesh, i)
+        out.push("v ${f32_text(p[0])} ${f32_text(p[1])} ${f32_text(p[2])}")
+        for k in 0..3 {
+            out.push(" ")
+            out.push(sight.fmt.fixed((c[k].to_f32() / 255.0).to_f64(), 4))
+        }
+        out.push("\n")
+    }
+    for i in 0..mesh.positions.len() {
+        let n = normal_of(mesh, i)
+        out.push("vn")
+        for k in 0..3 {
+            out.push(" ")
+            out.push(sight.fmt.fixed(n[k].to_f64(), 5))
+        }
+        out.push("\n")
+    }
+    for t in mesh.triangles {
+        let (a, b, c) = (t[0] + 1, t[1] + 1, t[2] + 1)
+        out.push("f $a//$a $b//$b $c//$c\n")
+    }
+    out
+}
+
+pub fn write_obj(path: str, mesh: sight.mesh.Mesh) needs { std.sys.Fs } fails { sight.Error } {
+    let text: [u8] = obj_text(mesh)
+    save(path, text.to_vec())?
+}
+
+pub fn write_ply_mesh(path: str, mesh: sight.mesh.Mesh) needs { std.sys.Fs } fails { sight.Error } {
+    let points: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(mesh.positions.len())
+    for i in 0..mesh.positions.len() {
+        points.push(sight.auto_types.DensePoint {
+            xyz: mesh.positions[i],
+            normal: normal_of(mesh, i),
+            rgb: color_of(mesh, i),
+            sigma_m: 0.0,
+        })
+    }
+    sight.auto_types.write_ply(path, points, mesh.triangles)?
+}
+
+/// The mesh format `path` names by its extension.
+pub fn format_of(path: str) -> str fails { sight.Error } {
+    if std.path.extension_view_in(std.path.host_flavor(), path) is .Some(e) {
+        match std.text.ascii_lower_str(e.to_owned()) {
+            "glb" => { return "glb" },
+            "ply" => { return "ply" },
+            "stl" => { return "stl" },
+            "obj" => { return "obj" },
+            _ => (),
+        }
+    }
+    fail sight.invalid("$path: mesh output must end in .glb, .ply, .stl or .obj")
+}
+
+pub fn write_mesh(path: str, mesh: sight.mesh.Mesh) -> str needs { std.sys.Fs } fails { sight.Error } {
+    let format = format_of(path)?
+    match format {
+        "glb" => { write_glb(path, mesh)? },
+        "ply" => { write_ply_mesh(path, mesh)? },
+        "stl" => { write_stl(path, mesh)? },
+        _ => { write_obj(path, mesh)? },
+    }
+    format
+}

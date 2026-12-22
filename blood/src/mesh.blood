@@ -1,0 +1,918 @@
+/// Surface meshes from oriented point clouds: narrow-band signed distance, dual contouring and
+/// coarse levels that fill what the fine level left open.
+namespace sight.mesh
+
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub colors: Vec<[u8; 3]>
+    pub triangles: Vec<[u32; 3]>
+}
+
+pub fn Mesh.new() -> Mesh { Mesh { positions: [], normals: [], colors: [], triangles: [] } }
+
+pub struct MeshOptions {
+    pub voxel: Option<f64>
+    pub depth: Option<u32>
+    pub points_per_voxel: f64
+    pub levels: u32
+    pub min_density: f64
+    pub min_component: u64
+    pub target_triangles: Option<u64>
+}
+
+pub fn MeshOptions.new() -> MeshOptions {
+    MeshOptions {
+        voxel: .None,
+        depth: .None,
+        points_per_voxel: 6.0,
+        levels: 4,
+        min_density: 2.0,
+        min_component: 300,
+        target_triangles: .None,
+    }
+}
+
+pub struct LevelStats {
+    pub voxel: f64
+    pub samples: u64
+    pub contoured_triangles: u64
+    pub trimmed_triangles: u64
+    pub floater_triangles: u64
+    pub covered_triangles: u64
+    pub filled_holes: u64
+    pub triangles: u64
+}
+
+pub fn LevelStats.new(voxel: f64) -> LevelStats {
+    LevelStats {
+        voxel,
+        samples: 0,
+        contoured_triangles: 0,
+        trimmed_triangles: 0,
+        floater_triangles: 0,
+        covered_triangles: 0,
+        filled_holes: 0,
+        triangles: 0,
+    }
+}
+
+pub struct MeshStats {
+    pub points: u64
+    pub points_used: u64
+    pub voxel: f64
+    pub levels: Vec<LevelStats>
+    pub decimated_from: Option<u64>
+    pub vertices: u64
+    pub triangles: u64
+    pub seconds_prepare: f64
+    pub seconds_contour: f64
+    pub seconds_decimate: f64
+}
+
+priv fn level_json(l: LevelStats) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("voxel", l.voxel)
+    m.put("samples", l.samples)
+    m.put("contouredTriangles", l.contoured_triangles)
+    m.put("trimmedTriangles", l.trimmed_triangles)
+    m.put("floaterTriangles", l.floater_triangles)
+    m.put("coveredTriangles", l.covered_triangles)
+    m.put("filledHoles", l.filled_holes)
+    m.put("triangles", l.triangles)
+    .Object(move m)
+}
+
+pub fn MeshStats.to_json(s: MeshStats) -> sight.json.Value {
+    let levels: Vec<sight.json.Value> = []
+    for l in s.levels { levels.push(level_json(l)) }
+    let seconds = sight.json.Map.new()
+    seconds.put("prepare", s.seconds_prepare)
+    seconds.put("contour", s.seconds_contour)
+    seconds.put("decimate", s.seconds_decimate)
+    let m = sight.json.Map.new()
+    m.put("points", s.points)
+    m.put("pointsUsed", s.points_used)
+    m.put("voxel", s.voxel)
+    m.set("levels", .Array(move levels))
+    m.put("decimatedFrom", s.decimated_from)
+    m.put("vertices", s.vertices)
+    m.put("triangles", s.triangles)
+    m.set("seconds", .Object(move seconds))
+    .Object(move m)
+}
+
+const B: i32 = 16
+const G: u64 = 18
+const C: u64 = 17
+const MARGIN_CELLS: f32 = 32.0
+const MAX_GRID: f64 = 1_000_000.0
+const KERNEL_R2: f32 = 4.0
+const MIN_WEIGHT: f32 = 1e-6
+const SUPPORT_PER_DENSITY: f32 = 3.77
+const COVER_RADIUS: f32 = 0.6
+const WEAK_SUPPORT: f32 = 0.2
+const WEAK_PATCH: u32 = 96
+const PINHOLE_EDGES: u64 = 12
+const EDGE_REACH: f32 = 1.0
+/// Blocks a lane contours with one set of scratch grids.
+const BLOCK_BATCH: u64 = 16
+
+@derive(Copy)
+struct Splat { p: [f32; 3], n: [f32; 3], w: f32, rgb: [u8; 3] }
+
+priv fn pack(x: i32, y: i32, z: i32) -> u64 { (z.to_u64() << 42) | (y.to_u64() << 21) | x.to_u64() }
+
+priv fn unpack(key: u64) -> [i32; 3] {
+    [(key & 0x1f_ffff).to_i32(), ((key >> 21) & 0x1f_ffff).to_i32(), (key >> 42).to_i32()]
+}
+
+/// Where `key` sits in the sorted, distinct `keys`.
+priv fn find_key(keys: [u64], key: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keys[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < keys.len() && keys[lo] == key { .Some(lo) } else { .None }
+}
+
+/// The `q` quantile of finite values, sorting them.
+priv fn percentile(mut values: Vec<f32>, q: f64) -> f32 {
+    std.slice.sort_f32(mut values[0..])
+    values[((values.len() - 1).to_f64() * q).round().to_u64()]
+}
+
+priv fn robust_box(points: [sight.auto_types.DensePoint], valid: [u32]) -> ([f64; 3], [f64; 3]) {
+    let step = std.num.max(valid.len() / 400_000, 1)
+    let lo: [f64; 3] = [0.0; 3]
+    let hi: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        let v: Vec<f32> = []
+        let at: u64 = 0
+        while at < valid.len() {
+            v.push(points[valid[at].to_u64()].xyz[k])
+            at += step
+        }
+        lo[k] = percentile(mut v, 0.005).to_f64()
+        hi[k] = percentile(mut v, 0.995).to_f64()
+    }
+    (lo, hi)
+}
+
+priv fn voxel_occupancy(rel: [[f32; 3]], h: f64, q: f64) -> f64 needs { sight.Par } {
+    let inv = 1.0 / h
+    let keys: Vec<u64> = sight.scheduler.map_min<u64>(rel.len(), 4096, |i| {
+        let p = rel[i]
+        pack((p[0].to_f64() * inv).to_i32(), (p[1].to_f64() * inv).to_i32(), (p[2].to_f64() * inv).to_i32())
+    })
+    std.slice.sort_u64(mut keys[0..])
+    let runs: Vec<u32> = []
+    let start: u64 = 0
+    for i in 1..keys.len() + 1 {
+        if i == keys.len() || keys[i] != keys[start] {
+            runs.push((i - start).to_u32())
+            start = i
+        }
+    }
+    std.slice.sort_u32(mut runs[0..])
+    let rank = (keys.len().to_f64() * q).to_u64()
+    let seen: u64 = 0
+    for r in runs {
+        seen += r.to_u64()
+        if seen >= rank { return r.to_f64() }
+    }
+    1.0
+}
+
+/// The voxel size at which the upper quartile of occupied voxels holds about `target` points.
+priv fn auto_voxel(rel: [[f32; 3]], longest: f64, target: f64) -> f64 needs { sight.Par } {
+    let h = longest / 256.0
+    for _ in 0..8 {
+        let c = voxel_occupancy(rel, h, 0.75)
+        if (c - target).abs() <= std.f64.max(0.15 * target, 1.0) { break }
+        h *= std.f64.clamp((target / c).sqrt(), 0.2, 5.0)
+    }
+    h
+}
+
+priv fn facing_key(s: Splat, inv: f32) -> u64 {
+    let a: u64 = 0
+    for k in 0..3 { if s.n[k].abs() > s.n[a].abs() { a = k } }
+    let facing: u64 = 2 * a + if s.n[a] < 0.0 { 1u64 } else { 0u64 }
+    (facing << 60) | ((s.p[2] * inv).to_u64() << 40) | ((s.p[1] * inv).to_u64() << 20) | (s.p[0] * inv).to_u64()
+}
+
+priv fn merged(samples: [Splat], run: [(u64, u32)]) -> Option<Splat> {
+    let p: [f64; 3] = [0.0; 3]
+    let n: [f64; 3] = [0.0; 3]
+    let c: [f64; 3] = [0.0; 3]
+    let w: f64 = 0.0
+    for entry in run {
+        let s = samples[entry.1.to_u64()]
+        let sw = s.w.to_f64()
+        w += sw
+        for k in 0..3 {
+            p[k] += sw * s.p[k].to_f64()
+            n[k] += sw * s.n[k].to_f64()
+            c[k] += sw * s.rgb[k].to_f64()
+        }
+    }
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    if w.is_nan() || w <= 0.0 || l.is_nan() || l <= 0.0 { return .None }
+    .Some(Splat {
+        p: [(p[0] / w).to_f32(), (p[1] / w).to_f32(), (p[2] / w).to_f32()],
+        n: [(n[0] / l).to_f32(), (n[1] / l).to_f32(), (n[2] / l).to_f32()],
+        w: w.to_f32(),
+        rgb: [(c[0] / w).round().to_u8(), (c[1] / w).round().to_u8(), (c[2] / w).round().to_u8()],
+    })
+}
+
+/// One splat per occupied cell and facing direction.
+priv fn aggregate(samples: [Splat], cell: f32) -> Vec<Splat> needs { sight.Par } {
+    let inv = 1.0 / cell
+    let order: Vec<(u64, u32)> = sight.scheduler.map_min<(u64, u32)>(samples.len(), 4096, |i| {
+        (facing_key(samples[i], inv), i.to_u32())
+    })
+    order.sort_unstable()
+    let starts: Vec<u64> = [0]
+    for i in 1..order.len() {
+        if order[i].0 != order[i - 1].0 { starts.push(i) }
+    }
+    starts.push(order.len())
+    let cells = sight.scheduler.map_min<Option<Splat>>(starts.len() - 1, 1024, |i| {
+        merged(samples, order[starts[i]..starts[i + 1]])
+    })
+    let out: Vec<Splat> = []
+    for s in cells { if s is .Some(x) { out.push(x) } }
+    out
+}
+
+struct Scratch {
+    w: Vec<f32>
+    d: Vec<f32>
+    cw: Vec<f32>
+    col: Vec<[f32; 3]>
+    off: Vec<[f32; 3]>
+    cell: Vec<i32>
+    vpos: Vec<[f32; 3]>
+    vnrm: Vec<[f32; 3]>
+    vrgb: Vec<[u8; 3]>
+    vsup: Vec<f32>
+}
+
+priv fn Scratch.new() -> Scratch {
+    Scratch {
+        w: Vec.filled(G * G * G, 0.0f32),
+        d: Vec.filled(G * G * G, 0.0f32),
+        cw: Vec.filled(G * G * G, 0.0f32),
+        col: Vec.filled(G * G * G, [0.0f32; 3]),
+        off: Vec.filled(G * G * G, [0.0f32; 3]),
+        cell: Vec.filled(C * C * C, -1i32),
+        vpos: [],
+        vnrm: [],
+        vrgb: [],
+        vsup: [],
+    }
+}
+
+priv fn Scratch.clear(mut s: Scratch) {
+    for i in 0..G * G * G {
+        s.w[i] = 0.0
+        s.d[i] = 0.0
+        s.cw[i] = 0.0
+        s.col[i] = [0.0; 3]
+        s.off[i] = [0.0; 3]
+    }
+}
+
+@derive(Copy)
+struct VertRec { key: u64, pos: [f32; 3], normal: [f32; 3], rgb: [u8; 3], support: f32 }
+
+struct BlockOut { verts: Vec<VertRec>, tris: Vec<[u64; 3]> }
+
+/// Runs of equal keys in a sorted list: `find` gives the span of one key.
+struct Runs { keys: Vec<u64>, spans: Vec<(u32, u32)> }
+
+fn Runs.new() -> Runs { Runs { keys: [], spans: [] } }
+fn Runs.push(mut r: Runs, key: u64, lo: u64, hi: u64) {
+    r.keys.push(key)
+    r.spans.push((lo.to_u32(), hi.to_u32()))
+}
+fn Runs.find(r: Runs, key: u64) -> Option<(u64, u64)> {
+    let .Some(i) = find_key(r.keys, key) else { return .None }
+    .Some((r.spans[i].0.to_u64(), r.spans[i].1.to_u64()))
+}
+
+const CELL_EDGES: [(u64, u64); 12] =
+    [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+
+priv fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    let z = a[2] - b[2]
+    x * x + y * y + z * z
+}
+
+/// Adds one splat to the block's grids, clearing them on the first one that reaches it.
+priv fn splat(mut s: Scratch, sp: Splat, org: [f32; 3], mut any: bool) {
+    let q: [f32; 3] = [sp.p[0] - org[0], sp.p[1] - org[1], sp.p[2] - org[2]]
+    let c: [i32; 3] = [q[0].floor().to_i32(), q[1].floor().to_i32(), q[2].floor().to_i32()]
+    let x0 = std.num.max(c[0] - 1, -1)
+    let x1 = std.num.min(c[0] + 2, B)
+    let y0 = std.num.max(c[1] - 1, -1)
+    let y1 = std.num.min(c[1] + 2, B)
+    let z0 = std.num.max(c[2] - 1, -1)
+    let z1 = std.num.min(c[2] + 2, B)
+    if x0 > x1 || y0 > y1 || z0 > z1 { return }
+    if !any {
+        s.clear()
+        any = true
+    }
+    let rgb: [f32; 3] = [sp.rgb[0].to_f32(), sp.rgb[1].to_f32(), sp.rgb[2].to_f32()]
+    for z in z0..z1 + 1 {
+        let ez = z.to_f32() - q[2]
+        for y in y0..y1 + 1 {
+            let ey = y.to_f32() - q[1]
+            let row = ((z + 1).to_u64() * G + (y + 1).to_u64()) * G
+            for x in x0..x1 + 1 {
+                let ex = x.to_f32() - q[0]
+                let r2 = ex * ex + ey * ey + ez * ez
+                if r2 >= KERNEL_R2 { continue }
+                let t = 1.0 - r2 / KERNEL_R2
+                let wk = sp.w * t * t
+                let i = row + (x + 1).to_u64()
+                s.w[i] += wk
+                s.d[i] += wk * (sp.n[0] * ex + sp.n[1] * ey + sp.n[2] * ez)
+                s.off[i][0] -= wk * ex
+                s.off[i][1] -= wk * ey
+                s.off[i][2] -= wk * ez
+                let ck = wk * t * t
+                s.cw[i] += ck
+                s.col[i][0] += ck * rgb[0]
+                s.col[i][1] += ck * rgb[1]
+                s.col[i][2] += ck * rgb[2]
+            }
+        }
+    }
+}
+
+priv fn corner_offset(k: u64) -> u64 { (k & 1) + ((k >> 1) & 1) * G + ((k >> 2) & 1) * G * G }
+
+/// Places one vertex in every cell that the zero surface crosses.
+priv fn place_vertices(mut s: Scratch, org: [f32; 3]) {
+    s.vpos.clear()
+    s.vnrm.clear()
+    s.vrgb.clear()
+    s.vsup.clear()
+    let corners: [u64; 8] = [
+        corner_offset(0), corner_offset(1), corner_offset(2), corner_offset(3),
+        corner_offset(4), corner_offset(5), corner_offset(6), corner_offset(7),
+    ]
+    for cz in 0..C {
+        for cy in 0..C {
+            for cx in 0..C {
+                let ci = (cz * C + cy) * C + cx
+                s.cell[ci] = -1
+                let base = (cz * G + cy) * G + cx
+                let f: [f32; 8] = [0.0; 8]
+                let mask: u32 = 0
+                let valid = true
+                for k in 0..8 {
+                    let w = s.w[base + corners[k]]
+                    if w <= MIN_WEIGHT {
+                        valid = false
+                        break
+                    }
+                    f[k] = s.d[base + corners[k]] / w
+                    if f[k] < 0.0 { mask |= 1u32 << k.to_u32() }
+                }
+                if !valid || mask == 0 || mask == 255 { continue }
+                vertex(mut s, org, [cx, cy, cz], base, corners, f, mask)
+            }
+        }
+    }
+}
+
+priv fn vertex(mut s: Scratch, org: [f32; 3], cell: [u64; 3], base: u64, corners: [u64; 8], f: [f32; 8], mask: u32) {
+    let pos: [f32; 3] = [0.0; 3]
+    let rgb: [f32; 3] = [0.0; 3]
+    let support: f32 = 0.0
+    let n: f32 = 0.0
+    for edge in CELL_EDGES {
+        let (a, b) = (edge.0, edge.1)
+        if ((mask >> a.to_u32()) & 1) == ((mask >> b.to_u32()) & 1) { continue }
+        let t = f[a] / (f[a] - f[b])
+        let ia = base + corners[a]
+        let ib = base + corners[b]
+        for k in 0..3 {
+            let pa = ((a >> k) & 1).to_f32()
+            let pb = ((b >> k) & 1).to_f32()
+            pos[k] += pa + t * (pb - pa)
+            let ca = s.col[ia][k] / s.cw[ia]
+            let cb = s.col[ib][k] / s.cw[ib]
+            rgb[k] += ca + t * (cb - ca)
+        }
+        support += std.f32.max(s.w[ia], s.w[ib])
+        n += 1.0
+    }
+    let local: [f32; 3] = [cell[0].to_f32() - 1.0, cell[1].to_f32() - 1.0, cell[2].to_f32() - 1.0]
+    let g: [f32; 3] = [
+        f[1] - f[0] + f[3] - f[2] + f[5] - f[4] + f[7] - f[6],
+        f[2] - f[0] + f[3] - f[1] + f[6] - f[4] + f[7] - f[5],
+        f[4] - f[0] + f[5] - f[1] + f[6] - f[2] + f[7] - f[3],
+    ]
+    let gl = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt()
+    let normal: [f32; 3] = if gl > 0.0 { [g[0] / gl, g[1] / gl, g[2] / gl] } else { [0.0, 0.0, 1.0] }
+    s.vnrm.push(normal)
+    let lean: [f32; 3] = [-pos[0] / n, -pos[1] / n, -pos[2] / n]
+    for k in 0..8u64 {
+        let at = base + corners[k]
+        let w = s.w[at]
+        for a in 0..3 { lean[a] += (((k >> a) & 1).to_f32() + s.off[at][a] / w) / 8.0 }
+    }
+    let along = lean[0] * normal[0] + lean[1] * normal[1] + lean[2] * normal[2]
+    let across2 = lean[0] * lean[0] + lean[1] * lean[1] + lean[2] * lean[2] - along * along
+    if across2 > EDGE_REACH * EDGE_REACH { support = 0.0 }
+    s.cell[(cell[2] * C + cell[1]) * C + cell[0]] = s.vpos.len().to_i32()
+    s.vpos.push([
+        org[0] + local[0] + pos[0] / n,
+        org[1] + local[1] + pos[1] / n,
+        org[2] + local[2] + pos[2] / n,
+    ])
+    s.vrgb.push([channel(rgb[0] / n), channel(rgb[1] / n), channel(rgb[2] / n)])
+    s.vsup.push(support / n)
+}
+
+priv fn channel(v: f32) -> u8 { v.round().to_u8() }
+
+priv fn cell_key(block: [i32; 3], c: [u64; 3]) -> u64 {
+    pack(
+        block[0] * B + c[0].to_i32() - 1,
+        block[1] * B + c[1].to_i32() - 1,
+        block[2] * B + c[2].to_i32() - 1,
+    )
+}
+
+/// The quad around the grid edge from node `p` along `axis`, as two triangles.
+priv fn quad(s: Scratch, block: [i32; 3], p: [u64; 3], axis: u64, fa: f32, mut tris: Vec<[u64; 3]>) {
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    let steps: [(u64, u64); 4] = [(1, 1), (0, 1), (0, 0), (1, 0)]
+    let ids: [i32; 4] = [0; 4]
+    let keys: [u64; 4] = [0; 4]
+    for k in 0..4 {
+        let c: [u64; 3] = p
+        c[u] -= steps[k].0
+        c[v] -= steps[k].1
+        let id = s.cell[(c[2] * C + c[1]) * C + c[0]]
+        if id < 0 { return }
+        ids[k] = id
+        keys[k] = cell_key(block, c)
+    }
+    if fa >= 0.0 {
+        ids = [ids[3], ids[2], ids[1], ids[0]]
+        keys = [keys[3], keys[2], keys[1], keys[0]]
+    }
+    let q0 = s.vpos[ids[0].to_u64()]
+    let q1 = s.vpos[ids[1].to_u64()]
+    let q2 = s.vpos[ids[2].to_u64()]
+    let q3 = s.vpos[ids[3].to_u64()]
+    if dist2(q0, q2) <= dist2(q1, q3) {
+        tris.push([keys[0], keys[1], keys[2]])
+        tris.push([keys[0], keys[2], keys[3]])
+    } else {
+        tris.push([keys[0], keys[1], keys[3]])
+        tris.push([keys[1], keys[2], keys[3]])
+    }
+}
+
+priv fn process_block(block: [i32; 3], runs: Runs, splats: [Splat], mut s: Scratch) -> BlockOut {
+    let out = BlockOut { verts: [], tris: [] }
+    let org: [f32; 3] = [(block[0] * B).to_f32(), (block[1] * B).to_f32(), (block[2] * B).to_f32()]
+    let any = false
+    for dz in -1..2i32 {
+        for dy in -1..2i32 {
+            for dx in -1..2i32 {
+                let .Some((a, b)) = runs.find(pack(block[0] + dx, block[1] + dy, block[2] + dz)) else { continue }
+                for i in a..b { splat(mut s, splats[i], org, mut any) }
+            }
+        }
+    }
+    if !any { return out }
+    place_vertices(mut s, org)
+    if s.vpos.len() == 0 { return out }
+    for cz in 1..C {
+        for cy in 1..C {
+            for cx in 1..C {
+                let v = s.cell[(cz * C + cy) * C + cx]
+                if v >= 0 {
+                    let at = v.to_u64()
+                    out.verts.push(VertRec {
+                        key: cell_key(block, [cx, cy, cz]),
+                        pos: s.vpos[at],
+                        normal: s.vnrm[at],
+                        rgb: s.vrgb[at],
+                        support: s.vsup[at],
+                    })
+                }
+            }
+        }
+    }
+    let n = B.to_u64() + 1
+    let strides: [u64; 3] = [1, G, G * G]
+    for z in 1..n {
+        for y in 1..n {
+            for x in 1..n {
+                let i = (z * G + y) * G + x
+                if s.w[i] <= MIN_WEIGHT { continue }
+                let fa = s.d[i] / s.w[i]
+                for axis in 0..3 {
+                    let j = i + strides[axis]
+                    if s.w[j] <= MIN_WEIGHT { continue }
+                    let fb = s.d[j] / s.w[j]
+                    if (fa < 0.0) == (fb < 0.0) { continue }
+                    quad(s, block, [x, y, z], axis, fa, mut out.tris)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The block of a sample in the high word and its quarter-block in the low one.
+priv fn block_order(s: Splat, inv: f32, i: u64) -> (u64, u8, u32) {
+    let c: [i32; 3] = cover_cell(s.p, inv)
+    let sub = ((c[0] & 15) >> 2) | (((c[1] & 15) >> 2) << 2) | (((c[2] & 15) >> 2) << 4)
+    (pack(c[0] / B, c[1] / B, c[2] / B), sub.to_u8(), i.to_u32())
+}
+
+/// The vertex that a triangle's cell key names, unless its support is below `low`.
+priv fn vertex_index(keys: [u64], verts: [VertRec], key: u64, low: f32) -> Option<u32> {
+    let .Some(i) = find_key(keys, key) else { return .None }
+    if verts[i].support >= low { .Some(i.to_u32()) } else { .None }
+}
+
+priv fn weak(verts: [VertRec], t: [u32; 3], floor: f32) -> bool {
+    verts[t[0].to_u64()].support < floor || verts[t[1].to_u64()].support < floor || verts[t[2].to_u64()].support < floor
+}
+
+/// Drops patches of more than `WEAK_PATCH` connected, thinly supported triangles.
+priv fn trim_weak(mut triangles: Vec<[u32; 3]>, verts: [VertRec], floor: f32) {
+    let parent = singletons(verts.len())
+    for t in triangles {
+        if !weak(verts, t, floor) { continue }
+        let a = find_root(mut parent, t[0])
+        for k in 1..3 {
+            let b = find_root(mut parent, t[k])
+            parent[b.to_u64()] = a
+        }
+    }
+    let size: Vec<u32> = Vec.filled(verts.len(), 0u32)
+    for t in triangles {
+        if weak(verts, t, floor) { size[find_root(mut parent, t[0]).to_u64()] += 1 }
+    }
+    let kept: Vec<[u32; 3]> = []
+    for t in triangles {
+        if !weak(verts, t, floor) || size[find_root(mut parent, t[0]).to_u64()] <= WEAK_PATCH { kept.push(t) }
+    }
+    triangles = move kept
+}
+
+priv fn contour_level(samples: [Splat], scale: f32, opt: MeshOptions, mut stats: LevelStats) -> Mesh needs { sight.Par } {
+    let inv = 1.0 / scale
+    let order: Vec<(u64, u8, u32)> = sight.scheduler.map_min<(u64, u8, u32)>(samples.len(), 4096, |i| {
+        block_order(samples[i], inv, i)
+    })
+    order.sort_unstable()
+    let min_cell_weight = (4.0 * opt.min_density).to_f32()
+    let kept: Vec<(u64, u32)> = []
+    let start: u64 = 0
+    for i in 1..order.len() + 1 {
+        if i == order.len() || order[i].0 != order[start].0 || order[i].1 != order[start].1 {
+            let weight: f32 = -0.0
+            for j in start..i { weight += samples[order[j].2.to_u64()].w }
+            if weight >= min_cell_weight {
+                for j in start..i { kept.push((order[j].0, order[j].2)) }
+            }
+            start = i
+        }
+    }
+    order = []
+    stats.samples = kept.len()
+    let splats: Vec<Splat> = sight.scheduler.map_min<Splat>(kept.len(), 4096, |i| {
+        let s = samples[kept[i].1.to_u64()]
+        Splat {
+            p: [s.p[0] * inv + MARGIN_CELLS, s.p[1] * inv + MARGIN_CELLS, s.p[2] * inv + MARGIN_CELLS],
+            n: s.n,
+            w: s.w,
+            rgb: s.rgb,
+        }
+    })
+    let runs = Runs.new()
+    start = 0
+    for i in 1..kept.len() + 1 {
+        if i == kept.len() || kept[i].0 != kept[start].0 {
+            runs.push(kept[start].0, start, i)
+            start = i
+        }
+    }
+    kept = []
+    let active: Vec<u64> = Vec.with_capacity(27 * runs.keys.len())
+    for key in runs.keys {
+        let b = unpack(key)
+        for k in 0..27i32 { active.push(pack(b[0] + k % 3 - 1, b[1] + (k / 3) % 3 - 1, b[2] + k / 9 - 1)) }
+    }
+    std.slice.sort_u64(mut active[0..])
+    let distinct: Vec<u64> = []
+    for i in 0..active.len() {
+        if i == 0 || active[i] != active[i - 1] { distinct.push(active[i]) }
+    }
+    active = []
+    let batches = (distinct.len() + BLOCK_BATCH - 1) / BLOCK_BATCH
+    let outs = sight.scheduler.map_dynamic<Vec<BlockOut>>(batches, 1, |batch| {
+        let s = Scratch.new()
+        let found: Vec<BlockOut> = []
+        let end = std.num.min((batch + 1) * BLOCK_BATCH, distinct.len())
+        for i in batch * BLOCK_BATCH..end {
+            let o = process_block(unpack(distinct[i]), runs, splats, mut s)
+            if o.verts.len() > 0 || o.tris.len() > 0 { found.push(move o) }
+        }
+        found
+    })
+    let verts: Vec<VertRec> = []
+    let tri_keys: Vec<[u64; 3]> = []
+    for found in outs {
+        for o in found {
+            for v in o.verts { verts.push(v) }
+            for t in o.tris { tri_keys.push(t) }
+        }
+    }
+    verts.sort_unstable_by(|a, b| a.key.cmp(b.key))
+    let keys: Vec<u64> = Vec.with_capacity(verts.len())
+    for v in verts { keys.push(v.key) }
+    let floor = opt.min_density.to_f32() * SUPPORT_PER_DENSITY
+    let low = floor * WEAK_SUPPORT
+    let found = sight.scheduler.map_min<Option<[u32; 3]>>(tri_keys.len(), 4096, |i| {
+        let t = tri_keys[i]
+        let .Some(a) = vertex_index(keys, verts, t[0], low) else { return .None }
+        let .Some(b) = vertex_index(keys, verts, t[1], low) else { return .None }
+        let .Some(c) = vertex_index(keys, verts, t[2], low) else { return .None }
+        .Some([a, b, c])
+    })
+    let triangles: Vec<[u32; 3]> = []
+    for t in found { if t is .Some(x) { triangles.push(x) } }
+    trim_weak(mut triangles, verts, floor)
+    stats.contoured_triangles = tri_keys.len()
+    stats.trimmed_triangles = tri_keys.len() - triangles.len()
+    stats.floater_triangles = remove_small_components(mut triangles, verts.len(), opt.min_component)
+    let surface = Mesh.new()
+    for v in verts {
+        surface.positions.push([
+            (v.pos[0] - MARGIN_CELLS) * scale,
+            (v.pos[1] - MARGIN_CELLS) * scale,
+            (v.pos[2] - MARGIN_CELLS) * scale,
+        ])
+        surface.normals.push(v.normal)
+        surface.colors.push(v.rgb)
+    }
+    surface.triangles = move triangles
+    stats.filled_holes = fill_pinholes(mut surface)
+    surface
+}
+
+priv fn oriented(p: sight.auto_types.DensePoint) -> bool {
+    let n2 = p.normal[0] * p.normal[0] + p.normal[1] * p.normal[1] + p.normal[2] * p.normal[2]
+    p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite() && n2.is_finite() && n2 > 1e-12
+}
+
+priv fn seconds_since(t0: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - t0).to_f64() / 1e9 }
+
+/// Meshes a cloud of oriented points.
+pub fn reconstruct(points: [sight.auto_types.DensePoint], opt: MeshOptions) -> (Mesh, MeshStats)
+    needs { sight.Par, std.sys.Clock } fails { sight.Error }
+{
+    let t0 = std.sys.Clock.now()
+    let stats = MeshStats {
+        points: points.len(),
+        points_used: 0,
+        voxel: 0.0,
+        levels: [],
+        decimated_from: .None,
+        vertices: 0,
+        triangles: 0,
+        seconds_prepare: 0.0,
+        seconds_contour: 0.0,
+        seconds_decimate: 0.0,
+    }
+    let valid: Vec<u32> = []
+    for i in 0..points.len() { if oriented(points[i]) { valid.push(i.to_u32()) } }
+    if valid.len() < 16 {
+        fail sight.invalid("surface reconstruction needs oriented points: ${valid.len()} of ${points.len()} points have a position and a normal")
+    }
+    let (lo, hi) = robust_box(points, valid)
+    let longest: f64 = 0.0
+    for k in 0..3 { longest = std.f64.max(longest, hi[k] - lo[k]) }
+    if longest <= 0.0 || !longest.is_finite() {
+        fail sight.invalid("surface reconstruction: the cloud has no extent")
+    }
+    let reach = 2.0 * longest
+    let inside: Vec<u32> = []
+    let min: [f64; 3] = [std.f64.INFINITY; 3]
+    let max: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    for i in valid {
+        let p = points[i.to_u64()].xyz
+        let near = true
+        for k in 0..3 {
+            if !(p[k].to_f64() >= lo[k] - reach && p[k].to_f64() <= hi[k] + reach) { near = false }
+        }
+        if !near { continue }
+        inside.push(i)
+        for k in 0..3 {
+            min[k] = std.f64.min(min[k], p[k].to_f64())
+            max[k] = std.f64.max(max[k], p[k].to_f64())
+        }
+    }
+    let rel: Vec<[f32; 3]> = sight.scheduler.map_min<[f32; 3]>(inside.len(), 4096, |i| {
+        let p = points[inside[i].to_u64()].xyz
+        [(p[0].to_f64() - min[0]).to_f32(), (p[1].to_f64() - min[1]).to_f32(), (p[2].to_f64() - min[2]).to_f32()]
+    })
+    let h: f64 = match (opt.voxel, opt.depth) {
+        (.Some(v), _) => v,
+        (.None, .Some(d)) => longest / (1u64 << std.num.min(d, 24).to_u64()).to_f64(),
+        (.None, .None) => auto_voxel(rel, longest, std.f64.max(opt.points_per_voxel, 1.0)),
+    }
+    rel = []
+    if h <= 0.0 || !h.is_finite() {
+        fail sight.invalid("surface reconstruction: voxel size ${sight.fmt.display(h)} is not usable")
+    }
+    let widest: f64 = 0.0
+    for k in 0..3 { widest = std.f64.max(widest, max[k] - min[k]) }
+    if widest / h > MAX_GRID {
+        fail sight.invalid("surface reconstruction: voxel ${sight.fmt.fixed(h, 6)} is too small for a cloud ${sight.fmt.fixed(widest, 3)} wide; give a larger --voxel or a smaller --depth")
+    }
+    stats.voxel = h
+    stats.points_used = inside.len()
+    let sigmas: Vec<f32> = []
+    let step = std.num.max(inside.len() / 200_000, 1)
+    let at: u64 = 0
+    while at < inside.len() {
+        let sigma = points[inside[at].to_u64()].sigma_m
+        if sigma.is_finite() && sigma > 0.0 { sigmas.push(sigma) }
+        at += step
+    }
+    let sigma_ref: f32 = if sigmas.len() > 8 { percentile(mut sigmas, 0.5) } else { 0.0 }
+    let inv = 1.0 / h
+    let samples: Vec<Splat> = sight.scheduler.map_min<Splat>(inside.len(), 4096, |i| {
+        let src = points[inside[i].to_u64()]
+        let n = src.normal
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        let w: f32 = 1.0
+        if sigma_ref > 0.0 && src.sigma_m.is_finite() && src.sigma_m > 0.0 {
+            let ratio = src.sigma_m / sigma_ref
+            w = 2.0 / (1.0 + ratio * ratio)
+        }
+        Splat {
+            p: [
+                ((src.xyz[0].to_f64() - min[0]) * inv).to_f32(),
+                ((src.xyz[1].to_f64() - min[1]) * inv).to_f32(),
+                ((src.xyz[2].to_f64() - min[2]) * inv).to_f32(),
+            ],
+            n: [n[0] / l, n[1] / l, n[2] / l],
+            w,
+            rgb: src.rgb,
+        }
+    })
+    inside = []
+    stats.seconds_prepare = seconds_since(t0)
+
+    let t1 = std.sys.Clock.now()
+    let mesh = Mesh.new()
+    let scale: f32 = 1.0
+    for level in 0..std.num.clamp(opt.levels, 1, 12) {
+        if level > 0 { samples = aggregate(samples, scale * 0.5) }
+        let ls = LevelStats.new(h * scale.to_f64())
+        let part = contour_level(samples, scale, opt, mut ls)
+        ls.covered_triangles = remove_covered(mut part, mesh.positions, scale)
+        ls.triangles = part.triangles.len()
+        stats.levels.push(move ls)
+        let base = mesh.positions.len().to_u32()
+        compact(mut part)
+        for p in part.positions { mesh.positions.push(p) }
+        for n in part.normals { mesh.normals.push(n) }
+        for c in part.colors { mesh.colors.push(c) }
+        for t in part.triangles { mesh.triangles.push([t[0] + base, t[1] + base, t[2] + base]) }
+        scale *= 2.0
+    }
+    samples = []
+    if mesh.triangles.len() == 0 {
+        fail sight.invalid("surface reconstruction: no surface at voxel ${sight.fmt.fixed(h, 6)}; the cloud is too sparse for this resolution")
+    }
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i]
+        mesh.positions[i] = [
+            (min[0] + p[0].to_f64() * h).to_f32(),
+            (min[1] + p[1].to_f64() * h).to_f32(),
+            (min[2] + p[2].to_f64() * h).to_f32(),
+        ]
+    }
+    stats.seconds_contour = seconds_since(t1)
+
+    if opt.target_triangles is .Some(target) && target > 0 && mesh.triangles.len() > target {
+        let t3 = std.sys.Clock.now()
+        stats.decimated_from = .Some(mesh.triangles.len())
+        sight.mesh_simplify.decimate(mut mesh, target)
+        stats.seconds_decimate = seconds_since(t3)
+    }
+    stats.vertices = mesh.positions.len()
+    stats.triangles = mesh.triangles.len()
+    (move mesh, move stats)
+}
+
+/// The mesh a cloud's own faces describe, without the ones that point outside it.
+pub fn from_faces(cloud: sight.auto_types.DenseCloud) -> Mesh {
+    let n = cloud.points.len()
+    let mesh = Mesh.new()
+    for p in cloud.points {
+        mesh.positions.push(p.xyz)
+        mesh.colors.push(p.rgb)
+    }
+    for f in cloud.faces {
+        let usable = true
+        for v in f {
+            if v.to_u64() >= n {
+                usable = false
+                break
+            }
+            let p = cloud.points[v.to_u64()].xyz
+            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) { usable = false }
+        }
+        if usable { mesh.triangles.push(f) }
+    }
+    compact(mut mesh)
+    compute_normals(mut mesh)
+    mesh
+}
+
+priv fn flag(flags: std.OrderedMap<str, Option<str>>, k: str) -> Option<str> {
+    let .Some(v) = flags.get_view(k) else { return .None }
+    v.to_owned()
+}
+
+priv fn number_flag(flags: std.OrderedMap<str, Option<str>>, k: str) -> Option<f64> fails { sight.Error } {
+    let .Some(s) = flag(flags, k) else { return .None }
+    if (try std.num.parse_f64(s)).ok() is .Some(v) && v.is_finite() && v >= 0.0 { return .Some(v) }
+    fail sight.invalid("--$k \"$s\" is not a positive number")
+}
+
+priv fn count_flag(flags: std.OrderedMap<str, Option<str>>, k: str) -> Option<u64> fails { sight.Error } {
+    let .Some(s) = flag(flags, k) else { return .None }
+    if (try std.num.parse_u64(s)).ok() is .Some(v) { return .Some(v) }
+    fail sight.invalid("--$k \"$s\" is not a count")
+}
+
+pub fn options_from_flags(flags: std.OrderedMap<str, Option<str>>) -> MeshOptions fails { sight.Error } {
+    let opt = MeshOptions.new()
+    let voxel = number_flag(flags, "voxel")?
+    if voxel is .Some(v) && v > 0.0 { opt.voxel = .Some(v) }
+    if count_flag(flags, "depth")? is .Some(d) { opt.depth = .Some(d.to_u32()) }
+    opt.target_triangles = count_flag(flags, "target-tris")?
+    if flag(flags, "voxel").is_some() && opt.voxel.is_none() { fail sight.invalid("--voxel must be above zero") }
+    if opt.voxel.is_some() && opt.depth.is_some() { fail sight.invalid("give --voxel or --depth, not both") }
+    if number_flag(flags, "density")? is .Some(v) { opt.points_per_voxel = v }
+    if number_flag(flags, "trim")? is .Some(v) { opt.min_density = v }
+    if count_flag(flags, "levels")? is .Some(v) { opt.levels = std.num.clamp(v, 1, 12).to_u32() }
+    if count_flag(flags, "min-component")? is .Some(v) { opt.min_component = v }
+    opt
+}
+
+/// `sight mesh`.
+pub fn run_cli(input: str, flags: std.OrderedMap<str, Option<str>>) -> sight.json.Value
+    needs { sight.Par, std.sys.Clock, std.sys.Fs } fails { sight.Error }
+{
+    let .Some(out) = flag(flags, "out") else { fail sight.invalid("sight mesh: give --out <mesh.glb|.ply|.stl|.obj>") }
+    let opt = options_from_flags(flags)?
+    let _ = sight.mesh_io.format_of(out)?
+    let t0 = std.sys.Clock.now()
+    let cloud = sight.mesh_io.read_ply(input)?
+    let read_s = seconds_since(t0)
+    let (mesh, stats) = reconstruct(cloud.points, opt)?
+    cloud = sight.auto_types.DenseCloud { points: [], faces: [], kind: "" }
+    let t1 = std.sys.Clock.now()
+    let format = sight.mesh_io.write_mesh(out, mesh)?
+    let write_s = seconds_since(t1)
+    let v = stats.to_json()
+    let seconds: sight.json.Value = match v.get("seconds") { .Some(x) => x.to_owned(), .None => .Null }
+    seconds.put("read", read_s)
+    seconds.put("write", write_s)
+    seconds.put("total", seconds_since(t0))
+    v.set("seconds", move seconds)
+    v.put("ok", true)
+    v.put("out", out)
+    v.put("format", format)
+    let bytes: u64 = 0
+    if (try std.sys.Fs.stat(out)).ok() is .Some(st) { bytes = st.len }
+    v.put("bytes", bytes)
+    v
+}

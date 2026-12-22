@@ -1,0 +1,268 @@
+/// Every number asserted here was printed by `oracle/mesh_io.rs` against the Rust release.
+namespace sight.mesh_io
+
+const SEED: u64 = 14695981039346656037
+
+priv fn fnv(h: u64, b: [u8]) -> u64 {
+    let out = h
+    for c in b { out = (out ^ c.to_u64()).wrapping_mul(1099511628211) }
+    out
+}
+
+priv fn unit(mut s: u64) -> f64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (s >> 11).to_f64() / (1u64 << 53).to_f64()
+}
+
+priv fn fixture() -> sight.mesh.Mesh {
+    let s: u64 = 7
+    let m = sight.mesh.Mesh.new()
+    for i in 0..300u64 {
+        let scale: f64 = match i % 3 { 0 => 1.0, 1 => 1e-7, _ => 1e9 }
+        let p: [f32; 3] = [0.0; 3]
+        for k in 0..3 { p[k] = ((unit(mut s) - 0.5) * scale).to_f32() }
+        m.positions.push(p)
+        let n: [f32; 3] = [0.0; 3]
+        for k in 0..3 { n[k] = (unit(mut s) - 0.5).to_f32() }
+        m.normals.push(if i % 17 == 0 { [0.0; 3] } else { n })
+        m.colors.push([(i % 256).to_u8(), (i * 7 % 256).to_u8(), (255 - i % 256).to_u8()])
+    }
+    m.positions[0] = [0.0, -0.0, 1.0]
+    for i in 0..400u32 { m.triangles.push([i % 300, (i * 7 + 1) % 300, (i * 13 + 2) % 300]) }
+    m
+}
+
+priv fn header(format: str, count: str, extra: str) -> str {
+    "ply\nformat $format 1.0\ncomment end_header in a comment is data\n${extra}element vertex $count\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+priv fn joined(a: str, b: str) -> Vec<u8> {
+    let s = a.clone()
+    s.push(b)
+    bytes_of(s)
+}
+
+priv fn push_u32(mut raw: Vec<u8>, v: u32) {
+    for k in 0..4u32 { raw.push((v >> (8 * k)).to_u8()) }
+}
+
+priv fn push_u16(mut raw: Vec<u8>, v: u16) {
+    raw.push(v.to_u8())
+    raw.push((v >> 8).to_u8())
+}
+
+priv fn corpus() -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    let max = "18446744073709551615"
+    let body = "0 0 0\n1 0 0\n0 1 0\n"
+    let faces: [str; 10] = ["3 0 1 2", "3 0 1 -1", "3 0 1 3", "3 0 1 1.5", "3 0 1 NaN", "4 0 1 2", "2 0 1", "3.1 0 1 2", "", "0"]
+    let three = header("ascii", "3", "")
+    for face in faces {
+        let s = three.clone()
+        s.push(body)
+        s.push(face)
+        all.push(bytes_of(s))
+    }
+    all.push(joined(three, "0 0 0\n\n  \n1 NaN 0\n0 1 0\n3 0 1 2\n"))
+    all.push(joined(three, "0 0\n1 0 0\n0 1 0\n3 0 1 2\n"))
+    all.push(joined(three, "0 x 0\n1 0 0\n0 1 0\n3 0 1 2\n"))
+    all.push(joined(three, "+1 1e3 .5\n1\u{a0}0 0\r\n0 1 0\n3 0 1 2\n"))
+    all.push(bytes_of(header("ascii", max, "")))
+    all.push(bytes_of(header("binary_little_endian", max, "")))
+    all.push(bytes_of(header("binary_little_endian", "1", "element padding $max\nproperty double w\n")))
+    all.push(bytes_of(header("binary_big_endian", "1", "")))
+    all.push(bytes_of(header("binary_little_endian", "3", "")))
+    let id_sets: [[u32; 3]; 3] = [[0, 1, 2], [0, 1, 3], [0, std.u32.MAX, 2]]
+    let cuts: [u64; 4] = [0, 1, 5, 14]
+    for ids in id_sets {
+        for cut in cuts {
+            let raw = bytes_of(header("binary_little_endian", "3", ""))
+            for k in 0..9u64 { push_u32(mut raw, (k.to_f32() * 0.25).to_bits()) }
+            raw.push(3)
+            for id in ids { push_u32(mut raw, id) }
+            raw.truncate(raw.len() - cut)
+            all.push(move raw)
+        }
+    }
+    let full = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 1\nproperty list uchar int vertex_index\nend_header\n0 0 0 0 0 1 7 11 19\n1 0 0 0 0 1 7 11 19\n1 1 0 0 0 1 7 300 -4\n0 1 0 0 0 1 7.5 11 19\n4 0 1 2 3\n"
+    all.push(bytes_of(full))
+    let edits: [(str, str); 26] = [
+        ("property uchar", "property float"),
+        ("uchar int vertex_index", "uchar float vertex_index"),
+        ("uchar int vertex_index", "float int vertex_index"),
+        ("uchar int vertex_index", "wat int vertex_index"),
+        ("uchar int vertex_index", "uchar int indices"),
+        ("vertex_index\n", "vertex_index\nproperty uchar flags\n"),
+        ("property float nz", "property list uchar int nz"),
+        ("property float nz", "property half nz"),
+        ("property float nz", "property float"),
+        ("property float x", "property float u"),
+        ("element vertex 4", "element vertex four"),
+        ("element vertex 4", "element vertex +4"),
+        ("element vertex 4", "element"),
+        ("element vertex 4", "element point 4"),
+        ("format ascii 1.0", "format"),
+        ("format ascii 1.0\n", ""),
+        ("ply\n", "plx\n"),
+        ("ply\n", "ply extra\n"),
+        ("ply\n", " ply \r\n"),
+        ("end_header\n", "end_header x\n"),
+        ("element vertex 4\n", "property float q\nelement vertex 4\n"),
+        ("", ""),
+        ("", ""),
+        ("", ""),
+        ("", ""),
+        ("", ""),
+    ]
+    for i in 0..21u64 { all.push(bytes_of(std.text.replace(full, edits[i].0, edits[i].1))) }
+    all.push(bytes_of("ply\nformat ascii 1.0\nelement vertex 1"))
+    all.push([])
+    let raw = bytes_of("ply\n")
+    raw.push(255)
+    for c in bytes_of("\nend_header\n") { raw.push(c) }
+    all.push(move raw)
+    all.push([255u8].to_vec())
+    let bad = bytes_of(header("ascii", "1", ""))
+    for c in bytes_of("0 0 ") { bad.push(c) }
+    bad.push(255)
+    bad.push('\n')
+    all.push(move bad)
+    all.push(joined(header("ascii", "1", "element extra 2\nproperty list uchar int stuff\n"), "1 0\n1 0\n0 0 0\n"))
+    let head = "ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty double x\nproperty short y\nproperty uint z\nproperty char red\nproperty ushort green\nproperty int blue\nelement strip 1\nproperty list uchar int s\nend_header\n"
+    let extra = bytes_of(head)
+    let bits = 1.5f64.to_bits()
+    push_u32(mut extra, bits.to_u32())
+    push_u32(mut extra, (bits >> 32).to_u32())
+    push_u16(mut extra, 65533)
+    push_u32(mut extra, 4000000000)
+    extra.push(200)
+    push_u16(mut extra, 60000)
+    push_u32(mut extra, 4294967289)
+    all.push(extra.clone())
+    let mid = bytes_of(std.text.replace(head, "element strip", "element empty 0\nproperty list uchar int e\nelement strip"))
+    for i in head.len()..extra.len() { mid.push(extra[i]) }
+    all.push(move mid)
+    all
+}
+
+priv fn outcome(raw: [u8]) -> str {
+    try {
+        let c = parse_ply(raw)?
+        let h = SEED
+        for p in c.points {
+            let w: Vec<u8> = []
+            for v in p.xyz { push_u32(mut w, v.to_bits()) }
+            for v in p.normal { push_u32(mut w, v.to_bits()) }
+            for v in p.rgb { w.push(v) }
+            h = fnv(h, w)
+        }
+        for f in c.faces {
+            let w: Vec<u8> = []
+            for v in f { push_u32(mut w, v) }
+            h = fnv(h, w)
+        }
+        "ok ${c.points.len()} ${c.faces.len()} $h"
+    } catch { e => "err ${e.message()}" }
+}
+
+test "the PLY reader accepts and refuses what the Rust reader does" {
+    let h = SEED
+    let n: u64 = 0
+    for raw in corpus() {
+        h = fnv(h, outcome(raw))
+        h = fnv(h, "\n")
+        n += 1
+    }
+    assert n == 61
+    assert h == 4074111681126030439
+}
+
+test "GLB and STL bytes are those of the Rust writers" {
+    let m = fixture()
+    let glb = try { glb_bytes(m)? } catch { _ => { assert false; return } }
+    assert fnv(SEED, glb) == 8432017584058972254
+    assert fnv(SEED, stl_bytes(m)) == 9646267028285139004
+}
+
+priv fn written(m: sight.mesh.Mesh, path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let _ = write_mesh(path, m)?
+        let bytes = std.sys.Fs.read(path)?
+        fnv(SEED, bytes)
+    } catch { _ => 0 }
+}
+
+test "each format writes the Rust bytes to disk and the PLY reads back" {
+    provide { std.sys.MemFs } {
+        let m = fixture()
+        assert written(m, "d/e/m.glb") == 8432017584058972254
+        assert written(m, "d/e/m.ply") == 13856394095441420185
+        assert written(m, "d/e/m.stl") == 9646267028285139004
+        assert written(m, "d/e/m.obj") == 7510675243354332906
+        let back = try { read_ply("d/e/m.ply")? } catch { _ => { assert false; return } }
+        assert back.points.len() == 300 && back.faces.len() == 400
+    }
+}
+
+priv fn format_or_refusal(path: str) -> str {
+    try { format_of(path)? } catch { e => e.message() }
+}
+
+test "the output format comes from the extension" {
+    assert format_or_refusal("a.GLB") == "glb"
+    assert format_or_refusal("a.Obj") == "obj"
+    assert format_or_refusal("x.stl/") == "stl"
+    assert format_or_refusal(".hidden.ply") == "ply"
+    let refused: [str; 5] = ["d/.ply", "a.ply.gz", "noext", "a.", "y/.."]
+    for p in refused {
+        assert format_or_refusal(p) == "$p: mesh output must end in .glb, .ply, .stl or .obj"
+    }
+}
+
+test "missing files and empty meshes are refused in the Rust words" {
+    provide { std.sys.SystemFs } {
+        let message = try {
+            let _ = read_ply("/nonexistent/x.ply")?
+            ""
+        } catch { e => e.message() }
+        assert message == "/nonexistent/x.ply: No such file or directory (os error 2)"
+    }
+    let empty = try {
+        let _ = glb_bytes(sight.mesh.Mesh.new())?
+        ""
+    } catch { e => e.message() }
+    assert empty == "mesh is empty"
+}
+
+test "an f32 prints as Rust prints it, ties included" {
+    let h = SEED
+    for i in 0..60000u32 {
+        let spread = i.wrapping_mul(2654435761)
+        let large = 0x4880_0000u32 + (spread >> 5)
+        let patterns: [u32; 3] = [spread, large, large | 0x8000_0000]
+        for bits in patterns {
+            h = fnv(h, f32_text(std.f32.from_bits(bits)))
+            h = fnv(h, "\n")
+        }
+    }
+    assert h == 16201852639962163620
+}
+
+test "CAD reads the declared vertices only" {
+    let raw = joined(header("ascii", "1", ""), "0 1 2\n")
+    let points = try { cad_points(raw)? } catch { _ => { assert false; return } }
+    assert points.len() == 1
+    assert points[0].xyz[0] == 0.0 && points[0].xyz[1] == 1.0 && points[0].xyz[2] == 2.0
+    assert points[0].rgb[0] == 160 && points[0].rgb[1] == 160 && points[0].rgb[2] == 160
+    assert outcome(raw) == "err PLY is truncated in element face"
+    let huge = try {
+        let _ = cad_points(bytes_of(header("ascii", "18446744073709551615", "")))?
+        false
+    } catch { _ => true }
+    assert huge
+}

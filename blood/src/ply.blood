@@ -1,0 +1,233 @@
+/// The PLY header, shared by the in-memory mesh decoder and the streaming tile reader.
+namespace sight.ply
+
+/// The scan for `end_header` never reads further than this.
+const HEADER_LIMIT: u64 = 1 << 20
+
+@derive(Copy, Eq)
+pub enum Scalar { I8, U8, I16, U16, I32, U32, F32, F64 }
+
+pub fn Scalar.parse(s: str) -> Option<Scalar> {
+    match s {
+        "char" | "int8" => .Some(.I8),
+        "uchar" | "uint8" => .Some(.U8),
+        "short" | "int16" => .Some(.I16),
+        "ushort" | "uint16" => .Some(.U16),
+        "int" | "int32" => .Some(.I32),
+        "uint" | "uint32" => .Some(.U32),
+        "float" | "float32" => .Some(.F32),
+        "double" | "float64" => .Some(.F64),
+        _ => .None,
+    }
+}
+
+pub fn Scalar.size(s: Scalar) -> u64 {
+    match s {
+        .I8 | .U8 => 1,
+        .I16 | .U16 => 2,
+        .I32 | .U32 | .F32 => 4,
+        .F64 => 8,
+    }
+}
+
+/// The little-endian value at `b[at..]`.
+pub fn Scalar.read(s: Scalar, b: [u8], at: u64) -> f64 {
+    match s {
+        .I8 => b[at].to_i8().to_f64(),
+        .U8 => b[at].to_f64(),
+        .I16 => std.bytes.load_u16_le(b, at).to_i16().to_f64(),
+        .U16 => std.bytes.load_u16_le(b, at).to_f64(),
+        .I32 => std.bytes.load_u32_le(b, at).to_i32().to_f64(),
+        .U32 => std.bytes.load_u32_le(b, at).to_f64(),
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64(),
+        .F64 => std.f64.from_bits(std.bytes.load_u64_le(b, at)),
+    }
+}
+
+pub fn Scalar.is_float(s: Scalar) -> bool { s is .F32 | .F64 }
+
+pub struct Property {
+    pub name: str
+    pub kind: Scalar
+    /// The type of the length that precedes a list property.
+    pub list: Option<Scalar>
+    pub offset: u64
+}
+
+pub struct Element {
+    pub name: str
+    pub count: u64
+    pub props: Vec<Property>
+}
+
+/// Bytes per record, unless a list property makes them vary.
+pub fn Element.stride(e: Element) -> Option<u64> {
+    let total: u64 = 0
+    for p in e.props {
+        if p.list.is_some() { return .None }
+        total += p.kind.size()
+    }
+    .Some(total)
+}
+
+/// Where the element's records end when they start at `start`.
+pub fn Element.end_offset(e: Element, start: u64) -> u64 fails { sight.Error } {
+    let .Some(stride) = e.stride() else { fail sight.invalid("PLY list element has variable length") }
+    if stride != 0 && e.count > (std.u64.MAX - start) / stride {
+        fail sight.invalid("PLY element byte count overflow")
+    }
+    start + stride * e.count
+}
+
+pub struct Header {
+    pub format: str
+    pub body_start: u64
+    pub elements: Vec<Element>
+    /// Index of the vertex element.
+    pub vi: u64
+    /// Property indices of the position, normal and colour channels of a vertex.
+    pub xyz: [u64; 3]
+    pub nrm: Option<[u64; 3]>
+    pub rgb: Option<[u64; 3]>
+}
+
+/// Bytes of the Unicode white space character at `b[i]`, 0 when there is none.
+priv fn space_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c < 0xc2 { return 0 }
+    if i + 1 >= b.len() { return 0 }
+    let d = b[i + 1]
+    if c == 0xc2 { return if d == 0x85 || d == 0xa0 { 2 } else { 0 } }
+    if i + 2 >= b.len() { return 0 }
+    let e = b[i + 2]
+    let three = (c == 0xe1 && d == 0x9a && e == 0x80)
+        || (c == 0xe2 && d == 0x80 && ((e >= 0x80 && e <= 0x8a) || e == 0xa8 || e == 0xa9 || e == 0xaf))
+        || (c == 0xe2 && d == 0x81 && e == 0x9f)
+        || (c == 0xe3 && d == 0x80 && e == 0x80)
+    if three { 3 } else { 0 }
+}
+
+/// The words of UTF-8 text, split at Unicode white space as Rust's `split_whitespace` does.
+pub fn words(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let n = space_len(b, i)
+        if n == 0 {
+            i += 1
+            continue
+        }
+        if i > start { out.push(text[start..i].clone()) }
+        i += n
+        start = i
+    }
+    if i > start { out.push(text[start..i].clone()) }
+    out
+}
+
+priv fn bad(text: str) -> sight.Error { sight.invalid(text) }
+
+priv fn word(w: [str], i: u64, missing: str) -> str fails { sight.Error } {
+    if i >= w.len() { fail bad(missing) }
+    w[i].clone()
+}
+
+priv fn property(w: [str], offset: u64) -> Property fails { sight.Error } {
+    let at: u64 = 1
+    let list: Option<Scalar> = .None
+    if at < w.len() && w[at] == "list" {
+        let count: Option<Scalar> = if w.len() > 2 { Scalar.parse(w[2]) } else { .None }
+        let .Some(c) = count else { fail bad("invalid PLY list count type") }
+        if c.is_float() { fail bad("PLY list count must be integral") }
+        list = .Some(c)
+        at = 3
+    }
+    let kind: Option<Scalar> = if at < w.len() { Scalar.parse(w[at]) } else { .None }
+    let .Some(k) = kind else { fail bad("unsupported PLY property type") }
+    let name = word(w, at + 1, "missing PLY property name")?
+    Property { name: move name, kind: k, list, offset }
+}
+
+priv fn element(w: [str]) -> Element fails { sight.Error } {
+    let name = word(w, 1, "missing PLY element name")?
+    let count: Option<u64> = if w.len() > 2 { (try std.num.parse_u64(w[2])).ok() } else { .None }
+    let .Some(n) = count else { fail bad("invalid PLY element count") }
+    Element { name: move name, count: n, props: [] }
+}
+
+/// The index of the first scalar property with one of `names`.
+priv fn channel(e: Element, names: [str]) -> Option<u64> {
+    for i in 0..e.props.len() {
+        if e.props[i].list.is_some() { continue }
+        for n in names { if e.props[i].name == n { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn channels(a: Option<u64>, b: Option<u64>, c: Option<u64>) -> Option<[u64; 3]> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    let .Some(z) = c else { return .None }
+    .Some([x, y, z])
+}
+
+/// The header at the front of `data`, which may hold the body too.
+pub fn Header.read(data: [u8]) -> Header fails { sight.Error } {
+    let limit = std.num.min(data.len(), HEADER_LIMIT)
+    let body_start: u64 = 0
+    let format: str = ""
+    let elements: Vec<Element> = []
+    let offset: u64 = 0
+    loop {
+        let end = body_start
+        while end < limit && data[end] != '\n' { end += 1 }
+        let terminated = end < limit
+        if terminated { end += 1 }
+        let line = try { std.text.from_utf8_slice(data[body_start..end])? } catch {
+            _ => { fail bad("invalid PLY header: stream did not contain valid UTF-8") },
+        }
+        if !terminated { fail bad("missing end_header within 1 MiB") }
+        let w = words(line)
+        if body_start == 0 && (w.len() != 1 || w[0] != "ply") { fail bad("not a PLY file") }
+        body_start = end
+        if w.len() == 0 { continue }
+        match w[0] {
+            "end_header" => { if w.len() == 1 { break } },
+            "format" => { format = word(w, 1, "missing PLY format")? },
+            "element" => {
+                elements.push(element(w)?)
+                offset = 0
+            },
+            "property" => {
+                if elements.len() == 0 { fail bad("PLY property before any element") }
+                let p = property(w, offset)?
+                offset += p.kind.size()
+                elements[elements.len() - 1].props.push(move p)
+            },
+            _ => (),
+        }
+    }
+    if format.len() == 0 { fail bad("PLY header has no format line") }
+    let found: Option<u64> = .None
+    for i in 0..elements.len() {
+        if elements[i].name == "vertex" {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(vi) = found else { fail bad("PLY has no vertex element") }
+    let v: view Element = elements[vi]
+    let xyz = channels(channel(v, ["x"]), channel(v, ["y"]), channel(v, ["z"]))
+    let nrm = channels(channel(v, ["nx", "normal_x"]), channel(v, ["ny", "normal_y"]), channel(v, ["nz", "normal_z"]))
+    let rgb = channels(
+        channel(v, ["red", "r", "diffuse_red"]),
+        channel(v, ["green", "g", "diffuse_green"]),
+        channel(v, ["blue", "b", "diffuse_blue"]),
+    )
+    let .Some(at) = xyz else { fail bad("PLY vertices have no x y z") }
+    if v.stride().is_none() { fail bad("PLY vertex list properties are unsupported") }
+    Header { format: move format, body_start, elements: move elements, vi, xyz: at, nrm, rgb }
+}

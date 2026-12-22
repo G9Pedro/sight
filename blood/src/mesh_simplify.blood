@@ -1,0 +1,459 @@
+/// Quadric error edge collapse.
+namespace sight.mesh_simplify
+
+/// A plane quadric: the upper triangle of a symmetric 4x4.
+@derive(Copy)
+struct Quadric { q: [f64; 10] }
+
+priv fn plane_quadric(a: f64, b: f64, c: f64, d: f64, w: f64) -> Quadric {
+    Quadric { q: [w * a * a, w * a * b, w * a * c, w * a * d, w * b * b, w * b * c, w * b * d, w * c * c, w * c * d, w * d * d] }
+}
+
+priv fn sum_quadric(a: Quadric, b: Quadric) -> Quadric {
+    let out = a
+    for k in 0..10 { out.q[k] = a.q[k] + b.q[k] }
+    out
+}
+
+/// The determinant of the 3x3 minor whose entries sit at `m` in the quadric.
+priv fn minor(q: Quadric, m: [u64; 9]) -> f64 {
+    let a11 = m[0]
+    let a12 = m[1]
+    let a13 = m[2]
+    let a21 = m[3]
+    let a22 = m[4]
+    let a23 = m[5]
+    let a31 = m[6]
+    let a32 = m[7]
+    let a33 = m[8]
+    q.q[a11] * q.q[a22] * q.q[a33] + q.q[a13] * q.q[a21] * q.q[a32] + q.q[a12] * q.q[a23] * q.q[a31]
+        - q.q[a13] * q.q[a22] * q.q[a31]
+        - q.q[a11] * q.q[a23] * q.q[a32]
+        - q.q[a12] * q.q[a21] * q.q[a33]
+}
+
+priv fn quadric_error(m: Quadric, p: [f64; 3]) -> f64 {
+    let (x, y, z) = (p[0], p[1], p[2])
+    let q = m.q
+    q[0] * x * x
+        + 2.0 * q[1] * x * y
+        + 2.0 * q[2] * x * z
+        + 2.0 * q[3] * x
+        + q[4] * y * y
+        + 2.0 * q[5] * y * z
+        + 2.0 * q[6] * y
+        + q[7] * z * z
+        + 2.0 * q[8] * z
+        + q[9]
+}
+
+priv fn unit_or_zero(a: [f64; 3]) -> [f64; 3] {
+    let l = sight.geom.dot(a, a).sqrt()
+    if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0; 3] }
+}
+
+@derive(Copy)
+struct Tri { v: [u32; 3], err: [f64; 4], n: [f64; 3], deleted: bool, dirty: bool }
+
+@derive(Copy)
+struct Vert {
+    p: [f64; 3]
+    q: Quadric
+    color: [f32; 3]
+    normal: [f32; 3]
+    tstart: u32
+    tcount: u32
+    border: bool
+}
+
+/// One corner of one triangle, listed under the vertex it names.
+@derive(Copy)
+struct Corner { tid: u32, tvertex: u8 }
+
+struct Simplifier {
+    tris: Vec<Tri>
+    verts: Vec<Vert>
+    refs: Vec<Corner>
+    stamp: Vec<u32>
+    epoch: u32
+}
+
+priv fn Simplifier.corner(s: Simplifier, v: Vert, k: u64) -> Corner { s.refs[v.tstart.to_u64() + k] }
+
+/// The cost of collapsing the edge and where the surviving vertex goes.
+priv fn Simplifier.edge_error(s: Simplifier, i0: u32, i1: u32) -> (f64, [f64; 3]) {
+    let a = s.verts[i0.to_u64()]
+    let b = s.verts[i1.to_u64()]
+    let q = sum_quadric(a.q, b.q)
+    let border = a.border && b.border
+    let d = minor(q, [0, 1, 2, 1, 4, 5, 2, 5, 7])
+    let mid: [f64; 3] = [(a.p[0] + b.p[0]) * 0.5, (a.p[1] + b.p[1]) * 0.5, (a.p[2] + b.p[2]) * 0.5]
+    if !border && d.abs() > 1e-10 {
+        let p: [f64; 3] = [
+            -minor(q, [1, 2, 3, 4, 5, 6, 5, 7, 8]) / d,
+            minor(q, [0, 2, 3, 1, 5, 6, 2, 7, 8]) / d,
+            -minor(q, [0, 1, 3, 1, 4, 6, 2, 5, 8]) / d,
+        ]
+        let edge = sight.geom.sub(a.p, b.p)
+        let edge2 = sight.geom.dot(edge, edge)
+        let off = sight.geom.sub(p, mid)
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && sight.geom.dot(off, off) <= 4.0 * edge2 {
+            return (std.f64.max(quadric_error(q, p), 0.0), p)
+        }
+    }
+    let best: f64 = std.f64.INFINITY
+    let at = mid
+    let candidates: [[f64; 3]; 3] = [a.p, b.p, mid]
+    for p in candidates {
+        let e = std.f64.max(quadric_error(q, p), 0.0)
+        if e < best {
+            best = e
+            at = p
+        }
+    }
+    (best, at)
+}
+
+priv fn Simplifier.triangle_normal(s: Simplifier, v: [u32; 3]) -> [f64; 3] {
+    let p0 = s.verts[v[0].to_u64()].p
+    let p1 = s.verts[v[1].to_u64()].p
+    let p2 = s.verts[v[2].to_u64()].p
+    unit_or_zero(sight.geom.cross(sight.geom.sub(p1, p0), sight.geom.sub(p2, p0)))
+}
+
+priv fn Simplifier.errors(s: Simplifier, v: [u32; 3]) -> [f64; 4] {
+    let e0 = s.edge_error(v[0], v[1]).0
+    let e1 = s.edge_error(v[1], v[2]).0
+    let e2 = s.edge_error(v[2], v[0]).0
+    [e0, e1, e2, std.f64.min(std.f64.min(e0, e1), e2)]
+}
+
+/// Whether moving `i0` to `p` folds a triangle over. Fills `deleted` with the triangles that the
+/// collapse of the edge to `i1` removes.
+priv fn Simplifier.flipped(s: Simplifier, p: [f64; 3], i0: u32, i1: u32, mut deleted: Vec<bool>) -> bool {
+    let v0 = s.verts[i0.to_u64()]
+    deleted.clear()
+    for k in 0..v0.tcount.to_u64() {
+        let r = s.corner(v0, k)
+        let t = s.tris[r.tid.to_u64()]
+        if t.deleted {
+            deleted.push(false)
+            continue
+        }
+        let at = r.tvertex.to_u64()
+        let id1 = t.v[(at + 1) % 3]
+        let id2 = t.v[(at + 2) % 3]
+        if id1 == i1 || id2 == i1 {
+            deleted.push(true)
+            continue
+        }
+        deleted.push(false)
+        let d1 = unit_or_zero(sight.geom.sub(s.verts[id1.to_u64()].p, p))
+        let d2 = unit_or_zero(sight.geom.sub(s.verts[id2.to_u64()].p, p))
+        if sight.geom.dot(d1, d2).abs() > 0.999 { return true }
+        if sight.geom.dot(unit_or_zero(sight.geom.cross(d1, d2)), t.n) < 0.2 { return true }
+    }
+    false
+}
+
+priv fn Simplifier.common_neighbours(mut s: Simplifier, i0: u32, i1: u32) -> u64 {
+    s.epoch += 2
+    let e = s.epoch
+    let v0 = s.verts[i0.to_u64()]
+    for k in 0..v0.tcount.to_u64() {
+        let t = s.tris[s.corner(v0, k).tid.to_u64()]
+        if t.deleted { continue }
+        for u in t.v { s.stamp[u.to_u64()] = e }
+    }
+    let v1 = s.verts[i1.to_u64()]
+    let common: u64 = 0
+    for k in 0..v1.tcount.to_u64() {
+        let t = s.tris[s.corner(v1, k).tid.to_u64()]
+        if t.deleted { continue }
+        for u in t.v {
+            if u != i0 && u != i1 && s.stamp[u.to_u64()] == e {
+                s.stamp[u.to_u64()] = e + 1
+                common += 1
+            }
+        }
+    }
+    common
+}
+
+/// Re-points the triangles around `from` at `i0`, appending their corners to `refs`.
+priv fn Simplifier.update_triangles(mut s: Simplifier, i0: u32, from: u32, deleted: [bool], mut removed: u64) {
+    let v = s.verts[from.to_u64()]
+    for k in 0..v.tcount.to_u64() {
+        let r = s.corner(v, k)
+        let tid = r.tid.to_u64()
+        if s.tris[tid].deleted { continue }
+        if deleted[k] {
+            s.tris[tid].deleted = true
+            removed += 1
+            continue
+        }
+        let corners = s.tris[tid].v
+        corners[r.tvertex.to_u64()] = i0
+        let err = s.errors(corners)
+        let n = s.triangle_normal(corners)
+        s.tris[tid].v = corners
+        s.tris[tid].dirty = true
+        s.tris[tid].err = err
+        s.tris[tid].n = n
+        s.refs.push(r)
+    }
+}
+
+/// Drops dead triangles and lists every vertex's corners again.
+priv fn Simplifier.rebuild(mut s: Simplifier) {
+    let live: u64 = 0
+    for i in 0..s.tris.len() {
+        if !s.tris[i].deleted {
+            s.tris[live] = s.tris[i]
+            live += 1
+        }
+    }
+    s.tris.truncate(live)
+    for i in 0..s.verts.len() {
+        s.verts[i].tstart = 0
+        s.verts[i].tcount = 0
+    }
+    for t in s.tris {
+        for v in t.v { s.verts[v.to_u64()].tcount += 1 }
+    }
+    let start: u32 = 0
+    for i in 0..s.verts.len() {
+        s.verts[i].tstart = start
+        start += s.verts[i].tcount
+        s.verts[i].tcount = 0
+    }
+    s.refs.clear()
+    for _ in 0..start.to_u64() { s.refs.push(Corner { tid: 0, tvertex: 0 }) }
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        for j in 0..3 {
+            let vi = t.v[j].to_u64()
+            let at = (s.verts[vi].tstart + s.verts[vi].tcount).to_u64()
+            s.refs[at] = Corner { tid: i.to_u32(), tvertex: j.to_u8() }
+            s.verts[vi].tcount += 1
+        }
+    }
+}
+
+/// Vertex quadrics from the faces around them, plus a wall along every open border.
+priv fn Simplifier.init(mut s: Simplifier) {
+    for i in 0..s.tris.len() {
+        let v = s.tris[i].v
+        let n = s.triangle_normal(v)
+        s.tris[i].n = n
+        let d = -sight.geom.dot(n, s.verts[v[0].to_u64()].p)
+        let q = plane_quadric(n[0], n[1], n[2], d, 1.0)
+        for k in v { s.verts[k.to_u64()].q = sum_quadric(s.verts[k.to_u64()].q, q) }
+    }
+    s.rebuild()
+    // (neighbour, times seen, a triangle that holds the edge)
+    let seen: Vec<(u32, u32, u32)> = []
+    for i in 0..s.verts.len() {
+        let v = s.verts[i]
+        seen.clear()
+        for k in 0..v.tcount.to_u64() {
+            let r = s.corner(v, k)
+            for u in s.tris[r.tid.to_u64()].v {
+                if u.to_u64() == i { continue }
+                let found = false
+                for j in 0..seen.len() {
+                    if seen[j].0 == u {
+                        seen[j].1 += 1
+                        found = true
+                        break
+                    }
+                }
+                if !found { seen.push((u, 1, r.tid)) }
+            }
+        }
+        for entry in seen {
+            let (u, count, tid) = (entry.0, entry.1, entry.2)
+            if count != 1 { continue }
+            s.verts[i].border = true
+            let edge = sight.geom.sub(s.verts[u.to_u64()].p, s.verts[i].p)
+            let m = unit_or_zero(sight.geom.cross(edge, s.tris[tid.to_u64()].n))
+            if m[0] == 0.0 && m[1] == 0.0 && m[2] == 0.0 { continue }
+            let d = -sight.geom.dot(m, s.verts[i].p)
+            s.verts[i].q = sum_quadric(s.verts[i].q, plane_quadric(m[0], m[1], m[2], d, 8.0))
+        }
+    }
+    for i in 0..s.tris.len() { s.tris[i].err = s.errors(s.tris[i].v) }
+}
+
+/// Collapses the first edge of triangle `i` that is cheap and safe enough.
+priv fn Simplifier.collapse(mut s: Simplifier, i: u64, threshold: f64, mut deleted0: Vec<bool>, mut deleted1: Vec<bool>, mut removed: u64) -> bool {
+    for j in 0..3 {
+        if s.tris[i].err[j] >= threshold { continue }
+        let i0 = s.tris[i].v[j]
+        let i1 = s.tris[i].v[(j + 1) % 3]
+        let b0 = s.verts[i0.to_u64()].border
+        let b1 = s.verts[i1.to_u64()].border
+        if b0 != b1 { continue }
+        let p = s.edge_error(i0, i1).1
+        if s.flipped(p, i0, i1, mut deleted0) || s.flipped(p, i1, i0, mut deleted1) { continue }
+        let shared: u64 = 0
+        for d in deleted0 { if d { shared += 1 } }
+        let expected: u64 = if b0 { 1 } else { 2 }
+        if shared != expected || s.common_neighbours(i0, i1) != shared { continue }
+        let pa = s.verts[i0.to_u64()].p
+        let pb = s.verts[i1.to_u64()].p
+        let ab = sight.geom.sub(pb, pa)
+        let along = std.f64.clamp(sight.geom.dot(sight.geom.sub(p, pa), ab) / std.f64.max(sight.geom.dot(ab, ab), 1e-30), 0.0, 1.0).to_f32()
+        let other = s.verts[i1.to_u64()]
+        let at = i0.to_u64()
+        s.verts[at].p = p
+        s.verts[at].q = sum_quadric(s.verts[at].q, other.q)
+        for k in 0..3 {
+            s.verts[at].color[k] += along * (other.color[k] - s.verts[at].color[k])
+            s.verts[at].normal[k] += along * (other.normal[k] - s.verts[at].normal[k])
+        }
+        let tstart = s.refs.len()
+        s.update_triangles(i0, i0, deleted0, mut removed)
+        s.update_triangles(i0, i1, deleted1, mut removed)
+        let tcount = s.refs.len() - tstart
+        if tcount <= s.verts[at].tcount.to_u64() {
+            let dst = s.verts[at].tstart.to_u64()
+            for k in 0..tcount { s.refs[dst + k] = s.refs[tstart + k] }
+            s.refs.truncate(tstart)
+        } else {
+            s.verts[at].tstart = tstart.to_u32()
+        }
+        s.verts[at].tcount = tcount.to_u32()
+        return true
+    }
+    false
+}
+
+priv fn Simplifier.run(mut s: Simplifier, target: u64) {
+    s.init()
+    let start_count = s.tris.len()
+    let removed: u64 = 0
+    let deleted0: Vec<bool> = []
+    let deleted1: Vec<bool> = []
+    for iter in 0..120u64 {
+        if start_count - removed <= target { break }
+        if iter > 0 && iter % 4 == 0 { s.rebuild() }
+        for i in 0..s.tris.len() { s.tris[i].dirty = false }
+        let k = (iter + 3).to_f64()
+        let threshold = 1e-6 * (k * k * k * k * k)
+        let before = removed
+        for i in 0..s.tris.len() {
+            let t = s.tris[i]
+            if t.err[3] > threshold || t.deleted || t.dirty { continue }
+            if s.collapse(i, threshold, mut deleted0, mut deleted1, mut removed) && start_count - removed <= target {
+                break
+            }
+        }
+        if removed == before && threshold > 1e3 { break }
+    }
+    s.rebuild()
+}
+
+/// The mean edge length, the unit the simplifier works in.
+priv fn mean_edge(mesh: sight.mesh.Mesh) -> f64 {
+    let edges: f64 = 0.0
+    for t in mesh.triangles {
+        for k in 0..3 {
+            let a = mesh.positions[t[k].to_u64()]
+            let b = mesh.positions[t[(k + 1) % 3].to_u64()]
+            let ss: f64 = -0.0
+            for c in 0..3 {
+                let d = (a[c] - b[c]).to_f64()
+                ss += d * d
+            }
+            edges += ss.sqrt()
+        }
+    }
+    edges / (3.0 * mesh.triangles.len().to_f64())
+}
+
+priv fn build(mesh: sight.mesh.Mesh, centre: [f64; 3], scale: f64) -> Simplifier {
+    let verts: Vec<Vert> = Vec.with_capacity(mesh.positions.len())
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i]
+        let color: [f32; 3] = if i < mesh.colors.len() {
+            let c = mesh.colors[i]
+            [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()]
+        } else {
+            [200.0; 3]
+        }
+        let normal: [f32; 3] = if i < mesh.normals.len() { mesh.normals[i] } else { [0.0; 3] }
+        verts.push(Vert {
+            p: [(p[0].to_f64() - centre[0]) / scale, (p[1].to_f64() - centre[1]) / scale, (p[2].to_f64() - centre[2]) / scale],
+            q: Quadric { q: [0.0; 10] },
+            color,
+            normal,
+            tstart: 0,
+            tcount: 0,
+            border: false,
+        })
+    }
+    let tris: Vec<Tri> = []
+    for t in mesh.triangles {
+        if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+            tris.push(Tri { v: t, err: [0.0; 4], n: [0.0; 3], deleted: false, dirty: false })
+        }
+    }
+    let stamp: Vec<u32> = Vec.filled(verts.len(), 0u32)
+    Simplifier { tris, verts, refs: [], stamp, epoch: 0 }
+}
+
+/// Writes the simplified vertices and triangles back over `mesh`.
+priv fn store(s: Simplifier, mut mesh: sight.mesh.Mesh, centre: [f64; 3], scale: f64, had_normals: bool) {
+    mesh.positions.clear()
+    mesh.colors.clear()
+    mesh.normals.clear()
+    mesh.triangles.clear()
+    for v in s.verts {
+        mesh.positions.push([
+            (v.p[0] * scale + centre[0]).to_f32(),
+            (v.p[1] * scale + centre[1]).to_f32(),
+            (v.p[2] * scale + centre[2]).to_f32(),
+        ])
+        mesh.colors.push([channel(v.color[0]), channel(v.color[1]), channel(v.color[2])])
+        if had_normals { mesh.normals.push(v.normal) }
+    }
+    for t in s.tris { mesh.triangles.push(t.v) }
+}
+
+priv fn channel(v: f32) -> u8 { v.round().to_u8() }
+
+/// Keeps the carried normals where they still say something and takes the faces' elsewhere.
+priv fn blend_normals(mut mesh: sight.mesh.Mesh) {
+    let faces = sight.mesh.Mesh.new()
+    faces.positions = mesh.positions.clone()
+    faces.triangles = mesh.triangles.clone()
+    sight.mesh.compute_normals(mut faces)
+    for i in 0..std.num.min(mesh.normals.len(), faces.normals.len()) {
+        let n = mesh.normals[i]
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        mesh.normals[i] = if l > 0.3 { [n[0] / l, n[1] / l, n[2] / l] } else { faces.normals[i] }
+    }
+}
+
+/// Simplifies `mesh` to about `target_triangles`.
+pub fn decimate(mut mesh: sight.mesh.Mesh, target_triangles: u64) {
+    if mesh.triangles.len() <= target_triangles || mesh.positions.len() == 0 { return }
+    let n = mesh.positions.len().to_f64()
+    let centre: [f64; 3] = [0.0; 3]
+    for p in mesh.positions {
+        for k in 0..3 { centre[k] += p[k].to_f64() / n }
+    }
+    let scale = mean_edge(mesh)
+    if scale <= 0.0 || !scale.is_finite() { return }
+    let s = build(mesh, centre, scale)
+    s.run(target_triangles)
+    let had_normals = mesh.normals.len() == s.verts.len()
+    store(s, mut mesh, centre, scale, had_normals)
+    sight.mesh.compact(mut mesh)
+    if had_normals {
+        blend_normals(mut mesh)
+    } else {
+        sight.mesh.compute_normals(mut mesh)
+    }
+}

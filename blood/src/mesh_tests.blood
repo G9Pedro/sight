@@ -1,0 +1,311 @@
+/// Every line asserted here was printed by `oracle/mesh.rs` against the Rust release.
+namespace sight.mesh
+
+const SEED: u64 = 14695981039346656037
+
+priv fn eat(mut h: u64, v: u32) { h = (h ^ v.to_u64()).wrapping_mul(1099511628211) }
+
+priv fn text_digest(h: u64, s: str) -> u64 {
+    let out = h
+    let b: [u8] = s
+    for c in b { eat(mut out, c.to_u32()) }
+    out
+}
+
+priv fn unit(mut s: u64) -> f64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (s >> 11).to_f64() / (1u64 << 53).to_f64()
+}
+
+priv fn gauss(mut s: u64) -> f64 {
+    let total: f64 = 0.0
+    for _ in 0..12 { total += unit(mut s) }
+    total - 6.0
+}
+
+priv fn point(p: [f64; 3], n: [f64; 3], rgb: [u8; 3]) -> sight.auto_types.DensePoint {
+    sight.auto_types.DensePoint {
+        xyz: [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()],
+        normal: [n[0].to_f32(), n[1].to_f32(), n[2].to_f32()],
+        rgb,
+        sigma_m: 0.0,
+    }
+}
+
+priv fn sphere(count: u64, noise: f64, seed: u64) -> Vec<sight.auto_types.DensePoint> {
+    let s = seed
+    let out: Vec<sight.auto_types.DensePoint> = []
+    while out.len() < count {
+        let q: [f64; 3] = [0.0; 3]
+        for k in 0..3 { q[k] = 2.0 * unit(mut s) - 1.0 }
+        let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt()
+        if l > 1.0 || l < 0.1 { continue }
+        let n: [f64; 3] = [q[0] / l, q[1] / l, q[2] / l]
+        let d = 1.0 + noise * gauss(mut s)
+        let rgb: [u8; 3] = if n[0] > 0.0 { [220, 40, 30] } else { [30, 40, 220] }
+        out.push(point([n[0] * d, n[1] * d, n[2] * d], n, rgb))
+    }
+    out
+}
+
+priv fn turned(p: [f64; 3]) -> [f64; 3] {
+    let q: [f64; 3] = [p[0] * 0.8 - p[1] * 0.6, p[0] * 0.6 + p[1] * 0.8, p[2]]
+    [q[0], q[1] * 0.96 - q[2] * 0.28, q[1] * 0.28 + q[2] * 0.96]
+}
+
+priv fn boxed(count: u64, noise: f64, seed: u64) -> Vec<sight.auto_types.DensePoint> {
+    let s = seed
+    let h: [f64; 3] = [1.0, 0.6, 0.4]
+    let out: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..count {
+        let axis = i % 3
+        let sign: f64 = if unit(mut s) < 0.5 { -1.0 } else { 1.0 }
+        let p: [f64; 3] = [0.0; 3]
+        let n: [f64; 3] = [0.0; 3]
+        for k in 0..3u64 {
+            p[k] = if k == axis { sign * h[k] + noise * gauss(mut s) } else { (2.0 * unit(mut s) - 1.0) * h[k] }
+        }
+        n[axis] = sign
+        out.push(point(turned(p), turned(n), [180, 170, 150]))
+    }
+    out
+}
+
+priv fn plane(count: u64, noise: f64, seed: u64) -> Vec<sight.auto_types.DensePoint> {
+    let s = seed
+    let out: Vec<sight.auto_types.DensePoint> = []
+    for _ in 0..count {
+        let x = unit(mut s)
+        let y = unit(mut s)
+        let z = noise * gauss(mut s)
+        out.push(point([x, y, z], [0.0, 0.0, 1.0], [90, 160, 60]))
+    }
+    out
+}
+
+priv fn specks() -> Vec<sight.auto_types.DensePoint> {
+    let out = sphere(15000, 0.003, 5)
+    let s: u64 = 9
+    for _ in 0..200 {
+        let x = 3.0 + 0.05 * unit(mut s)
+        let y = 0.05 * unit(mut s)
+        let z = 0.001 * gauss(mut s)
+        out.push(point([x, y, z], [0.0, 0.0, 1.0], [255; 3]))
+    }
+    out.push(point([std.f64.NAN, 0.0, 0.0], [0.0, 0.0, 1.0], [1, 2, 3]))
+    out
+}
+
+priv fn digest(name: str, m: Mesh) -> str {
+    let h = SEED
+    for v in m.positions { for x in v { eat(mut h, x.to_bits()) } }
+    let p = h
+    for v in m.normals { for x in v { eat(mut h, x.to_bits()) } }
+    for v in m.colors { for x in v { eat(mut h, x.to_u32()) } }
+    let a = h
+    for v in m.triangles { for x in v { eat(mut h, x) } }
+    "$name ${m.positions.len()} ${m.triangles.len()} $p $a $h"
+}
+
+priv fn copy_of(m: Mesh) -> Mesh {
+    let out = Mesh.new()
+    out.positions = m.positions.clone()
+    out.normals = m.normals.clone()
+    out.colors = m.colors.clone()
+    out.triangles = m.triangles.clone()
+    out
+}
+
+priv fn decimated(name: str, m: Mesh, target: u64) -> str {
+    let c = copy_of(m)
+    sight.mesh_simplify.decimate(mut c, target)
+    digest(name, c)
+}
+
+priv fn timeless(v: sight.json.Value) -> str fails { sight.Error } {
+    let out = sight.json.Map.new()
+    if v.as_object() is .Some(m) {
+        for k in m.keys() {
+            if k == "seconds" { continue }
+            if m.get(k) is .Some(x) { out.set(k, x.to_owned()) }
+        }
+    }
+    sight.json.Value.Object(move out).compact()?
+}
+
+/// Reconstructs, records the mesh and folds the statistics into `stats`.
+priv fn run(
+    name: str,
+    cloud: [sight.auto_types.DensePoint],
+    opt: MeshOptions,
+    mut out: Vec<str>,
+    mut stats: u64,
+) -> Mesh needs { sight.Par, std.sys.Clock } {
+    try {
+        let (mesh, st) = reconstruct(cloud, opt)?
+        out.push(digest(name, mesh))
+        let json = timeless(st.to_json())?
+        stats = text_digest(stats, "$name stats $json\n")
+        mesh
+    } catch { e => {
+        out.push("$name err ${e.message()}")
+        Mesh.new()
+    } }
+}
+
+priv fn options(voxel: Option<f64>, depth: Option<u32>, target: Option<u64>) -> MeshOptions {
+    let o = MeshOptions.new()
+    o.voxel = voxel
+    o.depth = depth
+    o.target_triangles = target
+    o
+}
+
+priv fn expected() -> Vec<str> {
+    let text = """
+sphere 8764 17524 8416790128016950234 176507144091486523 4362085176334061720
+decimate2000 1002 2000 8552504150335835385 4447279189268316244 14391643935908650493
+decimate300 152 300 11766017385498506677 968534057020529275 926827897933773434
+decimate4 41 78 6588732549902181311 10508197640748833950 17674074861431343043
+bare 502 1000 7468310186986194313 8731079962085766251 3389998691532924138
+target 1002 2000 8552504150335835385 4447279189268316244 14391643935908650493
+box 13449 24894 1035366786014210955 13819215884716403779 17066583476122948667
+plane 3940 7577 2717244569561071228 3907875396529073312 8653467722965323464
+sheet400 261 399 4351498957432588782 16776340259646863503 13909649485175726700
+specks 6346 12688 11546929815232276267 6042167652462056658 775605920042752865
+voxel 1912 3820 9938509359824535010 10964344106170004322 14003934400959795362
+depth 1191 2374 17934671128501870268 16266156736823655543 1712401867857874969
+tuned 31563 54420 13975635949866882251 7255553972987782832 8394317655074838205
+four err surface reconstruction needs oriented points: 4 of 4 points have a position and a normal
+flat err surface reconstruction needs oriented points: 0 of 20000 points have a position and a normal
+none err surface reconstruction needs oriented points: 0 of 0 points have a position and a normal
+tiny err surface reconstruction: voxel 0.000000 is too small for a cloud 2.014 wide; give a larger --voxel or a smaller --depth
+huge 20 28 4235290110416805700 247501995695079851 3861806667197271896
+faces 50 75 16878938041857148349 3060552519798652673 3251259834678698504
+flags None None 6 4 2 300 None
+flags Some(0.05) None 3 12 0 5 Some(10)
+flags None Some(7) 6 1 2 300 None
+flags err --voxel must be above zero
+flags err --voxel "-1" is not a positive number
+flags err --voxel "inf" is not a positive number
+flags err give --voxel or --depth, not both
+flags err --depth "x" is not a count
+flags err --target-tris "-3" is not a count
+flags err --density "nan" is not a positive number
+flags None None 6 4 2 300 None
+"""
+    std.text.lines(text)
+}
+
+priv fn check(got: [str], want: [str], from: u64) {
+    for i in 0..got.len() { assert got[i] == want[from + i].trim() }
+}
+
+test "surfaces and their simplifications are those of the Rust release" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.Clock.Live } {
+        let out: Vec<str> = []
+        let stats = SEED
+        let ball = sphere(20000, 0.004, 7)
+        let full = run("sphere", ball, MeshOptions.new(), mut out, mut stats)
+        let targets: [u64; 3] = [2000, 300, 4]
+        for target in targets { out.push(decimated("decimate$target", full, target)) }
+        let bare = copy_of(full)
+        bare.normals.clear()
+        bare.colors.clear()
+        out.push(decimated("bare", bare, 1000))
+        let _ = run("target", ball, options(.None, .None, .Some(2000)), mut out, mut stats)
+        let _ = run("box", boxed(30000, 0.003, 11), MeshOptions.new(), mut out, mut stats)
+        let sheet = run("plane", plane(15000, 0.002, 3), MeshOptions.new(), mut out, mut stats)
+        out.push(decimated("sheet400", sheet, 400))
+        let cloud = specks()
+        let _ = run("specks", cloud, MeshOptions.new(), mut out, mut stats)
+        let _ = run("voxel", cloud, options(.Some(0.1), .None, .None), mut out, mut stats)
+        let _ = run("depth", cloud, options(.None, .Some(5), .None), mut out, mut stats)
+        let tuned = MeshOptions.new()
+        tuned.points_per_voxel = 2.0
+        tuned.levels = 2
+        tuned.min_density = 0.5
+        tuned.min_component = 4
+        let _ = run("tuned", cloud, tuned, mut out, mut stats)
+        let _ = run("four", ball[..4], MeshOptions.new(), mut out, mut stats)
+        let flat: Vec<sight.auto_types.DensePoint> = []
+        for p in ball { flat.push(sight.auto_types.DensePoint { xyz: p.xyz, normal: [0.0; 3], rgb: p.rgb, sigma_m: p.sigma_m }) }
+        let _ = run("flat", flat, MeshOptions.new(), mut out, mut stats)
+        let _ = run("none", [], MeshOptions.new(), mut out, mut stats)
+        let _ = run("tiny", ball, options(.Some(1e-7), .None, .None), mut out, mut stats)
+        let _ = run("huge", ball, options(.Some(100.0), .None, .None), mut out, mut stats)
+
+        let points: Vec<sight.auto_types.DensePoint> = []
+        for i in 0..50u64 {
+            points.push(sight.auto_types.DensePoint { xyz: full.positions[i], normal: [0.0; 3], rgb: [9, 8, 7], sigma_m: 0.0 })
+        }
+        let faces: Vec<[u32; 3]> = []
+        for i in 0..80u32 { faces.push([i % 50, (i * 3 + 1) % 50, (i * 7 + 2) % 53]) }
+        out.push(digest("faces", from_faces(sight.auto_types.DenseCloud { points: move points, faces: move faces, kind: "ply" })))
+
+        assert out.len() == 19
+        check(out, expected(), 0)
+        assert stats == 12795426426244635795
+    }
+}
+
+priv fn number_text(x: Option<f64>) -> str {
+    match x {
+        .Some(v) => "Some(${sight.fmt.debug(v)})",
+        .None => "None",
+    }
+}
+
+priv fn parsed_flags(case: [(str, Option<str>)]) -> str {
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    for entry in case { let _ = flags.insert(entry.0.clone(), entry.1.clone()) }
+    try {
+        let o = options_from_flags(flags)?
+        let depth: str = match o.depth { .Some(d) => "Some($d)", .None => "None" }
+        let target: str = match o.target_triangles { .Some(t) => "Some($t)", .None => "None" }
+        "flags ${number_text(o.voxel)} $depth ${sight.fmt.display(o.points_per_voxel)} ${o.levels} ${sight.fmt.display(o.min_density)} ${o.min_component} $target"
+    } catch { e => "flags err ${e.message()}" }
+}
+
+test "mesh flags are read and refused as the Rust release does" {
+    let out: Vec<str> = []
+    out.push(parsed_flags([]))
+    out.push(parsed_flags([
+        ("voxel", .Some("0.05")), ("levels", .Some("99")), ("target-tris", .Some("10")),
+        ("density", .Some("3")), ("trim", .Some("0")), ("min-component", .Some("5")),
+    ]))
+    out.push(parsed_flags([("depth", .Some("7")), ("levels", .Some("0"))]))
+    out.push(parsed_flags([("voxel", .Some("0"))]))
+    out.push(parsed_flags([("voxel", .Some("-1"))]))
+    out.push(parsed_flags([("voxel", .Some("inf"))]))
+    out.push(parsed_flags([("voxel", .Some("1")), ("depth", .Some("3"))]))
+    out.push(parsed_flags([("depth", .Some("x"))]))
+    out.push(parsed_flags([("target-tris", .Some("-3"))]))
+    out.push(parsed_flags([("density", .Some("nan"))]))
+    out.push(parsed_flags([("trim", .None)]))
+    check(out, expected(), 19)
+}
+
+test "the command names what it needs and reports what it wrote" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.Clock.Live, std.sys.MemFs } {
+        let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+        let _ = flags.insert("out", .None)
+        let refusal = try {
+            let _ = run_cli("x.ply", flags)?
+            ""
+        } catch { e => e.message() }
+        assert refusal == "sight mesh: give --out <mesh.glb|.ply|.stl|.obj>"
+        try {
+            sight.auto_types.write_ply("in.ply", sphere(3000, 0.002, 13), [])?
+            let _ = flags.insert("out", .Some("o/mesh.stl"))
+            let v = run_cli("in.ply", flags)?
+            let bytes = std.sys.Fs.read("o/mesh.stl")?
+            let .Some(n) = v.get("triangles") else { assert false; return }
+            let .Some(size) = v.get("bytes") else { assert false; return }
+            let .Some(format) = v.get("format") else { assert false; return }
+            assert size.as_u64() == .Some(bytes.len())
+            assert n.as_u64() == .Some((bytes.len() - 84) / 50)
+            assert format.as_str().is_some()
+        } catch { _ => { assert false } }
+    }
+}

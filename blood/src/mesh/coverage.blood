@@ -1,0 +1,126 @@
+/// Close small gaps and remove coarse faces covered by finer levels.
+namespace sight.mesh
+
+/// Fills each simple border loop of at most `PINHOLE_EDGES` edges with a fan around its centroid.
+priv fn fill_pinholes(mut surface: Mesh) -> u64 {
+    let edges: Vec<u64> = Vec.with_capacity(3 * surface.triangles.len())
+    for t in surface.triangles {
+        for k in 0..3 { edges.push((t[k].to_u64() << 32) | t[(k + 1) % 3].to_u64()) }
+    }
+    edges.sort_unstable()
+    let border: Vec<u64> = []
+    for e in edges {
+        if find_key(edges, (e >> 32) | (e << 32)).is_none() { border.push(e) }
+    }
+    let next: Map<u32, u32> = Map.new()
+    let pinched: Set<u32> = Set.new()
+    for e in border {
+        let from = (e >> 32).to_u32()
+        if next.contains(from) { let _ = pinched.insert(from) }
+        next.insert(from, e.to_u32())
+    }
+    let seen: Set<u32> = Set.new()
+    let filled: u64 = 0
+    for e in border {
+        let start = (e >> 32).to_u32()
+        if seen.contains(start) { continue }
+        let ring: Vec<u32> = [start]
+        let at = e.to_u32()
+        while at != start && ring.len() <= PINHOLE_EDGES && !holds(ring, at) {
+            ring.push(at)
+            let .Some(n) = next.get_view(at) else { break }
+            at = n.to_owned()
+        }
+        for v in ring { let _ = seen.insert(v) }
+        if at != start || ring.len() < 3 || ring.len() > PINHOLE_EDGES { continue }
+        let open = false
+        for v in ring { if pinched.contains(v) { open = true } }
+        if open { continue }
+        fan(mut surface, ring)
+        filled += 1
+    }
+    filled
+}
+
+priv fn holds(ring: [u32], v: u32) -> bool {
+    for x in ring { if x == v { return true } }
+    false
+}
+
+priv fn fan(mut surface: Mesh, ring: [u32]) {
+    let n = ring.len().to_f32()
+    let pos: [f32; 3] = [0.0; 3]
+    let nrm: [f32; 3] = [0.0; 3]
+    let rgb: [f32; 3] = [0.0; 3]
+    for v in ring {
+        for k in 0..3 {
+            pos[k] += surface.positions[v.to_u64()][k] / n
+            nrm[k] += surface.normals[v.to_u64()][k]
+            rgb[k] += surface.colors[v.to_u64()][k].to_f32() / n
+        }
+    }
+    let l = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt()
+    let centre = surface.positions.len().to_u32()
+    surface.positions.push(pos)
+    if l > 1e-6 {
+        surface.normals.push([nrm[0] / l, nrm[1] / l, nrm[2] / l])
+    } else {
+        let first = surface.normals[ring[0].to_u64()]
+        surface.normals.push(first)
+    }
+    surface.colors.push([rgb[0].round().to_u8(), rgb[1].round().to_u8(), rgb[2].round().to_u8()])
+    for i in 0..ring.len() { surface.triangles.push([ring[(i + 1) % ring.len()], ring[i], centre]) }
+}
+
+priv fn cover_cell(p: [f32; 3], inv: f32) -> [i32; 3] {
+    [(p[0] * inv + MARGIN_CELLS).to_i32(), (p[1] * inv + MARGIN_CELLS).to_i32(), (p[2] * inv + MARGIN_CELLS).to_i32()]
+}
+
+priv fn is_covered(p: [f32; 3], finer: [[f32; 3]], order: [(u64, u32)], runs: Runs, inv: f32, r2: f32) -> bool {
+    let c = cover_cell(p, inv)
+    for k in 0..27i32 {
+        let .Some((a, b)) = runs.find(pack(c[0] + k % 3 - 1, c[1] + (k / 3) % 3 - 1, c[2] + k / 9 - 1)) else { continue }
+        for i in a..b {
+            if dist2(finer[order[i].1.to_u64()], p) <= r2 { return true }
+        }
+    }
+    false
+}
+
+/// Drops the triangles of `surface` that the finer vertices already cover, keeping one ring of
+/// overlap. Returns how many went.
+priv fn remove_covered(mut surface: Mesh, finer: [[f32; 3]], scale: f32) -> u64 needs { sight.Par } {
+    if finer.len() == 0 || surface.triangles.len() == 0 { return 0 }
+    let inv = 1.0 / scale
+    let order: Vec<(u64, u32)> = sight.scheduler.map_min<(u64, u32)>(finer.len(), 4096, |i| {
+        let c = cover_cell(finer[i], inv)
+        (pack(c[0], c[1], c[2]), i.to_u32())
+    })
+    order.sort_unstable()
+    let runs = Runs.new()
+    let start: u64 = 0
+    for i in 1..order.len() + 1 {
+        if i == order.len() || order[i].0 != order[start].0 {
+            runs.push(order[start].0, start, i)
+            start = i
+        }
+    }
+    let r = COVER_RADIUS * scale
+    let r2 = r * r
+    let covered: Vec<bool> = sight.scheduler.map_min<bool>(surface.positions.len(), 1024, |i| {
+        is_covered(surface.positions[i], finer, order, runs, inv, r2)
+    })
+    let deep = covered.clone()
+    for t in surface.triangles {
+        if !(covered[t[0].to_u64()] && covered[t[1].to_u64()] && covered[t[2].to_u64()]) {
+            for v in t { deep[v.to_u64()] = false }
+        }
+    }
+    let before = surface.triangles.len()
+    let kept: Vec<[u32; 3]> = []
+    for t in surface.triangles {
+        if !(deep[t[0].to_u64()] && deep[t[1].to_u64()] && deep[t[2].to_u64()]) { kept.push(t) }
+    }
+    surface.triangles = move kept
+    before - surface.triangles.len()
+}

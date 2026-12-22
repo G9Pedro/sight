@@ -1,0 +1,104 @@
+/// Filter connected components and rebuild indexed vertex attributes.
+namespace sight.mesh
+
+priv fn find_root(mut parent: [u32], start: u32) -> u32 {
+    let i = start
+    while parent[i.to_u64()] != i {
+        parent[i.to_u64()] = parent[parent[i.to_u64()].to_u64()]
+        i = parent[i.to_u64()]
+    }
+    i
+}
+
+/// `0..n` as `u32`, each its own root.
+priv fn singletons(n: u64) -> Vec<u32> {
+    let parent: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { parent.push(i.to_u32()) }
+    parent
+}
+
+/// Drops the triangles of components with fewer than `min_triangles` (the largest component always
+/// stays). Returns how many went.
+pub fn remove_small_components(mut triangles: Vec<[u32; 3]>, vertex_count: u64, min_triangles: u64) -> u64 {
+    let parent = singletons(vertex_count)
+    for t in triangles {
+        let a = find_root(mut parent, t[0])
+        for k in 1..3 {
+            let b = find_root(mut parent, t[k])
+            if a != b { parent[b.to_u64()] = a }
+        }
+    }
+    let count: Vec<u32> = Vec.filled(vertex_count, 0u32)
+    for t in triangles { count[find_root(mut parent, t[0]).to_u64()] += 1 }
+    let largest: u32 = 0
+    for c in count { largest = std.num.max(largest, c) }
+    let limit = std.num.min(std.num.min(min_triangles, 0xffff_ffff).to_u32(), largest)
+    let before = triangles.len()
+    let kept: Vec<[u32; 3]> = []
+    for t in triangles {
+        if count[find_root(mut parent, t[0]).to_u64()] >= limit { kept.push(t) }
+    }
+    triangles = move kept
+    before - triangles.len()
+}
+
+/// Rows of `src` moved to their new indices; unused rows drop out.
+priv fn remapped(src: [[f32; 3]], remap: [u32], n: u64) -> Vec<[f32; 3]> {
+    let dst: Vec<[f32; 3]> = Vec.filled(n, [0.0f32; 3])
+    for i in 0..remap.len() {
+        if remap[i] != 0xffff_ffff && i < src.len() { dst[remap[i].to_u64()] = src[i] }
+    }
+    dst
+}
+
+/// Drops unused vertices and numbers the rest in order of first use.
+pub fn compact(mut mesh: Mesh) {
+    let remap: Vec<u32> = Vec.filled(mesh.positions.len(), 0xffff_ffffu32)
+    let next: u32 = 0
+    for t in mesh.triangles {
+        for v in t {
+            if remap[v.to_u64()] == 0xffff_ffff {
+                remap[v.to_u64()] = next
+                next += 1
+            }
+        }
+    }
+    let n = next.to_u64()
+    let colors: Vec<[u8; 3]> = Vec.filled(n, [0u8; 3])
+    for i in 0..remap.len() {
+        if remap[i] != 0xffff_ffff && i < mesh.colors.len() { colors[remap[i].to_u64()] = mesh.colors[i] }
+    }
+    mesh.positions = remapped(mesh.positions, remap, n)
+    if mesh.normals.len() > 0 { mesh.normals = remapped(mesh.normals, remap, n) }
+    mesh.colors = move colors
+    for i in 0..mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        mesh.triangles[i] = [remap[t[0].to_u64()], remap[t[1].to_u64()], remap[t[2].to_u64()]]
+    }
+}
+
+/// Area-weighted vertex normals.
+pub fn compute_normals(mut mesh: Mesh) {
+    let acc: Vec<[f64; 3]> = Vec.filled(mesh.positions.len(), [0.0f64; 3])
+    for t in mesh.triangles {
+        let p: [[f64; 3]; 3] = [wide(mesh.positions[t[0].to_u64()]), wide(mesh.positions[t[1].to_u64()]), wide(mesh.positions[t[2].to_u64()])]
+        let e1 = sight.geom.sub(p[1], p[0])
+        let e2 = sight.geom.sub(p[2], p[0])
+        let n = sight.geom.cross(e1, e2)
+        for v in t {
+            for k in 0..3 { acc[v.to_u64()][k] += n[k] }
+        }
+    }
+    let normals: Vec<[f32; 3]> = Vec.with_capacity(acc.len())
+    for n in acc {
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        if l > 0.0 && l.is_finite() {
+            normals.push([(n[0] / l).to_f32(), (n[1] / l).to_f32(), (n[2] / l).to_f32()])
+        } else {
+            normals.push([0.0, 0.0, 1.0])
+        }
+    }
+    mesh.normals = move normals
+}
+
+priv fn wide(p: [f32; 3]) -> [f64; 3] { [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()] }
