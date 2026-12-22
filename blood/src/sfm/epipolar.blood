@@ -1,0 +1,381 @@
+/// Robust epipolar estimation: the eight-point fit, the Sampson error and RANSAC over them,
+/// with the small 3x3 decompositions they need.
+namespace sight.sfm
+
+pub const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+@inline pub fn scale3(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+@inline pub fn col(m: [f64; 9], j: u64) -> [f64; 3] { [m[j], m[3 + j], m[6 + j]] }
+@inline
+pub fn from_cols(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 9] {
+    [a[0], b[0], c[0], a[1], b[1], c[1], a[2], b[2], c[2]]
+}
+
+pub fn det3(m: [f64; 9]) -> f64 {
+    m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6])
+}
+
+/// Eigenvalues of a symmetric 3x3 in falling order, and their vectors.
+pub fn sym_eig3(m: [f64; 9]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let a = m
+    let v = IDENTITY
+    let scale: f64 = 0.0
+    for i in 0..9 { scale = std.f64.max(scale, a[i].abs()) }
+    scale = std.f64.max(scale, 1e-300)
+    let pairs: [[u64; 2]; 3] = [[0, 1], [0, 2], [1, 2]]
+    for _ in 0..60 {
+        let off = a[1] * a[1] + a[2] * a[2] + a[5] * a[5]
+        if off < 1e-30 * scale * scale { break }
+        for pair in 0..3 {
+            let p = pairs[pair][0]
+            let q = pairs[pair][1]
+            let apq = a[3 * p + q]
+            if apq.abs() < 1e-300 { continue }
+            let theta = (a[3 * q + q] - a[3 * p + p]) / (2.0 * apq)
+            let t = std.f64.copysign(1.0, theta) / (theta.abs() + (theta * theta + 1.0).sqrt())
+            let c = 1.0 / (t * t + 1.0).sqrt()
+            let s = t * c
+            for k in 0..3 {
+                let akp = a[3 * k + p]
+                let akq = a[3 * k + q]
+                a[3 * k + p] = c * akp - s * akq
+                a[3 * k + q] = s * akp + c * akq
+            }
+            for k in 0..3 {
+                let apk = a[3 * p + k]
+                let aqk = a[3 * q + k]
+                a[3 * p + k] = c * apk - s * aqk
+                a[3 * q + k] = s * apk + c * aqk
+            }
+            for k in 0..3 {
+                let vkp = v[3 * k + p]
+                let vkq = v[3 * k + q]
+                v[3 * k + p] = c * vkp - s * vkq
+                v[3 * k + q] = s * vkp + c * vkq
+            }
+        }
+    }
+    let idx: [u64; 3] = [0, 1, 2]
+    // A stable insertion sort, largest diagonal first.
+    for i in 1..3 {
+        let j: u64 = i
+        while j > 0 && a[4 * idx[j]] > a[4 * idx[j - 1]] {
+            let held = idx[j]
+            idx[j] = idx[j - 1]
+            idx[j - 1] = held
+            j -= 1
+        }
+    }
+    let vals = [a[4 * idx[0]], a[4 * idx[1]], a[4 * idx[2]]]
+    let vecs = [col(v, idx[0]), col(v, idx[1]), col(v, idx[2])]
+    (vals, vecs)
+}
+
+pub fn any_perpendicular(u: [f64; 3]) -> [f64; 3] {
+    let ax: [f64; 3] = if u[0].abs() < 0.6 {
+        [1.0, 0.0, 0.0]
+    } else if u[1].abs() < 0.6 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+    sight.geom.unit(sight.geom.cross(u, ax))
+}
+
+/// `a = u diag(s) v^T`, singular values falling.
+pub fn svd3(a: [f64; 9]) -> ([f64; 9], [f64; 3], [f64; 9]) {
+    let ata = sight.geom.mul3(sight.geom.tr3(a), a)
+    let (_, ev) = sym_eig3(ata)
+    let v0 = sight.geom.unit(ev[0])
+    let w1 = sight.geom.sub(ev[1], scale3(v0, sight.geom.dot(ev[1], v0)))
+    let v1: [f64; 3] = if sight.geom.norm(w1) > 1e-12 { sight.geom.unit(w1) } else { any_perpendicular(v0) }
+    let v2 = sight.geom.cross(v0, v1)
+    let av0 = sight.geom.mv3(a, v0)
+    let s0 = sight.geom.norm(av0)
+    let u0: [f64; 3] = if s0 > 1e-300 { scale3(av0, 1.0 / s0) } else { [1.0, 0.0, 0.0] }
+    let av1 = sight.geom.mv3(a, v1)
+    let av1p = sight.geom.sub(av1, scale3(u0, sight.geom.dot(u0, av1)))
+    let s1 = sight.geom.norm(av1p)
+    let u1: [f64; 3] = if s1 > 1e-14 * std.f64.max(s0, 1e-300) {
+        scale3(av1p, 1.0 / s1)
+    } else {
+        any_perpendicular(u0)
+    }
+    let u2 = sight.geom.cross(u0, u1)
+    let s2 = sight.geom.dot(u2, sight.geom.mv3(a, v2))
+    (from_cols(u0, u1, u2), [s0, s1, s2], from_cols(v0, v1, v2))
+}
+
+/// `u diag(s) v^T`.
+pub fn compose(u: [f64; 9], s: [f64; 3], v: [f64; 9]) -> [f64; 9] {
+    let us: [f64; 9] = [
+        u[0] * s[0], u[1] * s[1], u[2] * s[2],
+        u[3] * s[0], u[4] * s[1], u[5] * s[2],
+        u[6] * s[0], u[7] * s[1], u[8] * s[2],
+    ]
+    sight.geom.mul3(us, sight.geom.tr3(v))
+}
+
+pub fn frob_normalize(m: [f64; 9]) -> [f64; 9] {
+    let sum: f64 = -0.0
+    for i in 0..9 { sum += m[i] * m[i] }
+    let n = std.f64.max(sum.sqrt(), 1e-300)
+    let out = m
+    for i in 0..9 { out[i] = m[i] / n }
+    out
+}
+
+/// The nearest essential matrix: two equal singular values and a zero.
+pub fn to_essential(f: [f64; 9]) -> [f64; 9] {
+    let (u, _, v) = svd3(f)
+    compose(u, [1.0, 1.0, 0.0], v)
+}
+
+/// The similarity that centers the points and gives them a mean radius of sqrt 2.
+priv fn normalizer(p: [[f64; 2]]) -> [f64; 9] {
+    let n = std.num.max(p.len(), 1).to_f64()
+    let sx: f64 = -0.0
+    let sy: f64 = -0.0
+    for i in 0..p.len() {
+        sx += p[i][0]
+        sy += p[i][1]
+    }
+    let cx = sx / n
+    let cy = sy / n
+    let sd: f64 = -0.0
+    for i in 0..p.len() { sd += (p[i][0] - cx).hypot(p[i][1] - cy) }
+    let d = sd / n
+    let s = if d > 1e-300 { 1.4142135623730951 / d } else { 1.0 }
+    [s, 0.0, -s * cx, 0.0, s, -s * cy, 0.0, 0.0, 1.0]
+}
+
+priv fn apply_h(t: [f64; 9], p: [f64; 2]) -> [f64; 2] {
+    let w = t[6] * p[0] + t[7] * p[1] + t[8]
+    [(t[0] * p[0] + t[1] * p[1] + t[2]) / w, (t[3] * p[0] + t[4] * p[1] + t[5]) / w]
+}
+
+/// The one-dimensional null space of the rows by Gauss-Jordan, or `None` when it is larger.
+priv fn nullspace_rows(move m: Vec<[f64; 9]>) -> Option<[f64; 9]> {
+    let nr = m.len()
+    let scale: f64 = 0.0
+    for i in 0..nr { for c in 0..9 { scale = std.f64.max(scale, m[i][c].abs()) } }
+    scale = std.f64.max(scale, 1e-300)
+    let pivot_col: Vec<u64> = Vec.filled(nr, 9)
+    let is_pivot: [bool; 9] = [false; 9]
+    let r: u64 = 0
+    for c in 0..9 {
+        if r >= nr { break }
+        let p = r
+        for i in r + 1..nr { if m[i][c].abs() > m[p][c].abs() { p = i } }
+        if m[p][c].abs() < 1e-11 * scale { continue }
+        let lead = m[p]
+        m[p] = m[r]
+        let pivot_row = lead
+        let pv = lead[c]
+        for k in 0..9 { pivot_row[k] = lead[k] / pv }
+        m[r] = pivot_row
+        for i in 0..nr {
+            if i == r { continue }
+            let row = m[i]
+            let f = row[c]
+            if f != 0.0 {
+                for k in 0..9 { row[k] = row[k] - f * pivot_row[k] }
+                m[i] = row
+            }
+        }
+        pivot_col[r] = c
+        is_pivot[c] = true
+        r += 1
+    }
+    let free: u64 = 0
+    let fc: u64 = 0
+    for c in 0..9 {
+        if !is_pivot[c] {
+            free += 1
+            fc = c
+        }
+    }
+    if free != 1 { return .None }
+    let x: [f64; 9] = [0.0; 9]
+    x[fc] = 1.0
+    for i in 0..r { x[pivot_col[i]] = -m[i][fc] }
+    .Some(x)
+}
+
+/// The normalized eight-point fit of `b^T F a = 0`; with `essential`, on the essential manifold.
+pub fn eight_point(p1: [[f64; 2]], p2: [[f64; 2]], essential: bool) -> Option<[f64; 9]> {
+    let n = p1.len()
+    if n < 8 || p2.len() != n { return .None }
+    let t1 = normalizer(p1)
+    let t2 = normalizer(p2)
+    let rows: Vec<[f64; 9]> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = apply_h(t1, p1[i])
+        let b = apply_h(t2, p2[i])
+        rows.push([b[0] * a[0], b[0] * a[1], b[0], b[1] * a[0], b[1] * a[1], b[1], a[0], a[1], 1.0])
+    }
+    let f: [f64; 9] = [0.0; 9]
+    if n == 8 {
+        match nullspace_rows(move rows) {
+            .Some(x) => { f = x },
+            .None => { return .None },
+        }
+    } else {
+        let ata: Vec<Vec<f64>> = Vec.with_capacity(9)
+        for _ in 0..9 { ata.push(Vec.filled(9, 0.0)) }
+        for k in 0..n {
+            let r = rows[k]
+            for i in 0..9 { for j in i..9 { ata[i][j] += r[i] * r[j] } }
+        }
+        sight.linalg.mirror_upper(mut ata)
+        let (_, vecs) = sight.linalg.sym_eig(ata)
+        for i in 0..9 { f[i] = vecs[0][i] }
+    }
+    let (u, s, v) = svd3(f)
+    let fr = compose(u, [s[0], s[1], 0.0], v)
+    let out = sight.geom.mul3(sight.geom.mul3(sight.geom.tr3(t2), fr), t1)
+    if essential { out = to_essential(out) }
+    out = frob_normalize(out)
+    for i in 0..9 { if !out[i].is_finite() { return .None } }
+    .Some(out)
+}
+
+/// The first-order geometric error of a correspondence, squared.
+@inline
+pub fn sampson2(f: [f64; 9], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let fa = [
+        f[0] * a[0] + f[1] * a[1] + f[2],
+        f[3] * a[0] + f[4] * a[1] + f[5],
+        f[6] * a[0] + f[7] * a[1] + f[8],
+    ]
+    let ftb = [f[0] * b[0] + f[3] * b[1] + f[6], f[1] * b[0] + f[4] * b[1] + f[7]]
+    let num = b[0] * fa[0] + b[1] * fa[1] + fa[2]
+    let den = fa[0] * fa[0] + fa[1] * fa[1] + ftb[0] * ftb[0] + ftb[1] * ftb[1]
+    if den <= 1e-300 { return std.f64.INFINITY }
+    num * num / den
+}
+
+pub struct RansacOut { pub model: [f64; 9], pub inliers: Vec<bool>, pub count: u64 }
+
+priv fn msac_score(f: [f64; 9], p1: [[f64; 2]], p2: [[f64; 2]], thr2: f64) -> (f64, u64) {
+    let s: f64 = 0.0
+    let c: u64 = 0
+    for i in 0..std.num.min(p1.len(), p2.len()) {
+        let e = sampson2(f, p1[i], p2[i])
+        if e < thr2 {
+            s += e
+            c += 1
+        } else {
+            s += thr2
+        }
+    }
+    (s, c)
+}
+
+priv fn inlier_mask(f: [f64; 9], p1: [[f64; 2]], p2: [[f64; 2]], thr2: f64) -> Vec<bool> {
+    let n = std.num.min(p1.len(), p2.len())
+    let mask: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n { mask.push(sampson2(f, p1[i], p2[i]) < thr2) }
+    mask
+}
+
+/// Fill `out` with `k` different indices below `n`.
+pub fn sample_distinct(mut rng: sight.geom.Rng, n: u64, k: u64, mut out: Vec<u64>) {
+    out.clear()
+    while out.len() < k {
+        let i = std.num.min((rng.next_f64() * n.to_f64()).to_u64(), n - 1)
+        let seen = false
+        for j in 0..out.len() { if out[j] == i { seen = true } }
+        if !seen { out.push(i) }
+    }
+}
+
+/// How many samples of `k` reach confidence `conf` at this inlier ratio, at most `cap`.
+pub fn ransac_iters(inlier_ratio: f64, k: i32, conf: f64, cap: u64) -> u64 {
+    let base = std.f64.clamp(inlier_ratio, 1e-6, 1.0 - 1e-12)
+    let w: f64 = 1.0
+    let e = k
+    loop {
+        if e % 2 != 0 { w = w * base }
+        e = e / 2
+        if e == 0 { break }
+        base = base * base
+    }
+    if w >= 1.0 - 1e-12 { return 1 }
+    let n = ((1.0 - conf).ln() / (1.0 - w).ln()).ceil()
+    if n.is_finite() && n > 0.0 { std.num.min(n.to_u64(), cap) } else { cap }
+}
+
+/// MSAC over eight-point samples, each improvement refitted on its own inliers.
+pub fn ransac_epipolar(
+    p1: [[f64; 2]], p2: [[f64; 2]], thr: f64, seed: u64, essential: bool, max_iters: u64,
+) -> Option<RansacOut> {
+    let n = p1.len()
+    if n < 8 { return .None }
+    let thr2 = thr * thr
+    let rng = sight.geom.Rng.new(seed)
+    let found = false
+    let best: [f64; 9] = [0.0; 9]
+    let best_score: f64 = 0.0
+    let needed = max_iters
+    let sample: Vec<u64> = Vec.with_capacity(8)
+    let s1: Vec<[f64; 2]> = Vec.with_capacity(8)
+    let s2: Vec<[f64; 2]> = Vec.with_capacity(8)
+    let it: u64 = 0
+    while it < std.num.min(std.num.max(needed, 30), max_iters) {
+        it += 1
+        sample_distinct(mut rng, n, 8, mut sample)
+        s1.clear()
+        s2.clear()
+        for j in 0..sample.len() {
+            s1.push(p1[sample[j]])
+            s2.push(p2[sample[j]])
+        }
+        let f: [f64; 9] = [0.0; 9]
+        match eight_point(s1, s2, essential) {
+            .Some(x) => { f = x },
+            .None => { continue },
+        }
+        let (score, count) = msac_score(f, p1, p2, thr2)
+        if found && !(score < best_score) { continue }
+        let cur = f
+        let cur_score = score
+        let cur_count = count
+        if count >= 12 {
+            for _ in 0..3 {
+                let mask = inlier_mask(cur, p1, p2, thr2)
+                let i1: Vec<[f64; 2]> = Vec.with_capacity(n)
+                let i2: Vec<[f64; 2]> = Vec.with_capacity(n)
+                for i in 0..n {
+                    if mask[i] {
+                        i1.push(p1[i])
+                        i2.push(p2[i])
+                    }
+                }
+                let g: [f64; 9] = [0.0; 9]
+                match eight_point(i1, i2, essential) {
+                    .Some(x) => { g = x },
+                    .None => { break },
+                }
+                let (sc, c) = msac_score(g, p1, p2, thr2)
+                if sc < cur_score {
+                    cur = g
+                    cur_score = sc
+                    cur_count = c
+                } else {
+                    break
+                }
+            }
+        }
+        needed = ransac_iters(cur_count.to_f64() / n.to_f64(), 8, 0.9995, max_iters)
+        found = true
+        best = cur
+        best_score = cur_score
+    }
+    if !found { return .None }
+    let inliers = inlier_mask(best, p1, p2, thr2)
+    let count: u64 = 0
+    for i in 0..inliers.len() { if inliers[i] { count += 1 } }
+    .Some(RansacOut { model: best, inliers: move inliers, count })
+}
