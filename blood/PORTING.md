@@ -146,3 +146,7 @@ overrides it. Attributes always name `Encode`, also for decoding.
 - Tests use `std.sys.MemFs`; each needs its own scratch directory. Only the real `main` provides host
   services. For a large dump, write a temporary `main` in your VPS copy.
 - `blood test -k TEXT` narrows by name. Give long tests `--timeout` and `--release`.
+- A literal `$` in text is `$$`. `push_f64_sci` rounds ties up (Rust: to even), 18 digits at most.
+- `f64` has no `.powf`: use `std.f64.pow`. A `()` function that ends in a call with a value needs
+  `let _ =`. `Vec.insert` can fail. `std.Map.get_view` gives a view.
+- Blood has no mutable statics, so a wasm export cannot keep a buffer between calls.
