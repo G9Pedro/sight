@@ -1,0 +1,48 @@
+/// The one place the container meets the picture decoders.
+namespace sight.video
+
+/// One of the three predictive decoders, with the references it keeps between access units.
+pub struct Decoder {
+    avc: Vec<sight.video.avc.Decoder>,
+    hevc: Vec<sight.video.hevc.Decoder>,
+    mpeg4: Vec<sight.video.mpeg4.Decoder>,
+}
+
+pub fn Decoder.new(codec: [u8; 4], config: [u8]) -> Decoder fails { sight.Error } {
+    let out = Decoder { avc: [], hevc: [], mpeg4: [] }
+    if is_code(codec, "avc1") || is_code(codec, "avc3") {
+        out.avc.push(sight.video.avc.Decoder.new(config)?)
+    } else if is_code(codec, "hvc1") || is_code(codec, "hev1") {
+        out.hevc.push(sight.video.hevc.Decoder.new(config)?)
+    } else if is_code(codec, "mp4v") {
+        out.mpeg4.push(sight.video.mpeg4.Decoder.new(config)?)
+    } else {
+        fail sight.invalid("unsupported predictive video codec")
+    }
+    out
+}
+
+/// Decodes the next access unit. The picture comes back only when `export` asks for it.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], export: bool) -> Option<Yuv420> needs { sight.Par } fails { sight.Error } {
+    if d.avc.len() > 0 { return d.avc[0].decode(data, export, true)? }
+    if d.hevc.len() > 0 { return d.hevc[0].decode(data, export)? }
+    d.mpeg4[0].decode(data, export)?
+}
+
+/// A sync AVC sample on its own.
+pub fn decode_idr(config: [u8], data: [u8]) -> Yuv420 needs { sight.Par } fails { sight.Error } {
+    sight.video.avc.decode(config, data)?
+}
+
+pub fn probe_motion(config: [u8], data: [u8]) -> Option<PictureMotion> needs { sight.Par } fails { sight.Error } {
+    sight.video.avc.probe(config, data)?
+}
+
+pub fn mpeg4_config(esds: [u8]) -> Vec<u8> fails { sight.Error } {
+    sight.video.mpeg4.config(esds)?
+}
+
+pub fn decode_still(data: [u8]) -> sight.image.Img fails { sight.Error } {
+    let (img, _) = sight.codec.decode(data, false)?
+    img
+}

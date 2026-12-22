@@ -1,0 +1,179 @@
+/// DJI DVTM WM169 product schema, ClipMeta and FrameMetaOfIMU. Field numbers follow
+/// dvtm_wm169.proto and dvtm_library.proto. Unknown schemas cannot safely share these
+/// device-specific field numbers.
+namespace sight.video
+
+pub struct Dji {
+    pub focal_pixels: Option<f32>,
+    /// Raw SensorFrameReadOutTime. No conversion without a confirmed timebase.
+    pub readout_ticks: Option<u64>,
+    pub imu_rate_hz: Option<u64>,
+    pub attitudes: Vec<AttitudePacket>,
+}
+
+pub struct AttitudePacket {
+    pub pts: f64,
+    pub timestamp: Option<u64>,
+    pub vsync: Option<u64>,
+    pub offset: Option<f32>,
+    pub wxyz: Vec<[f32; 4]>,
+}
+
+@derive(Copy)
+priv enum Wire {
+    Int { value: u64 },
+    Float { value: f32 },
+    /// The payload is `from..to` of the message.
+    Message { from: u64, to: u64 },
+    Other,
+}
+
+@derive(Copy)
+priv struct Field { key: u64, wire: Wire }
+
+/// Steps over `n` bytes and answers where they start.
+priv fn skip(s: [u8], mut at: u64, n: u64) -> u64 fails { sight.Error } {
+    if n > s.len() - at { fail sight.invalid("truncated DJI field") }
+    let from = at
+    at += n
+    from
+}
+
+priv fn integer(s: [u8], mut at: u64) -> u64 fails { sight.Error } {
+    let v: u64 = 0
+    for i in 0..10u64 {
+        let x = s[skip(s, mut at, 1)?]
+        check(i < 9 || x < 2, "DVTM integer overflow")?
+        v |= (x & 127).to_u64() << (7 * i)
+        if x < 128 { return v }
+    }
+    fail sight.invalid("unterminated DVTM integer")
+}
+
+/// The field at `at`; `seen` counts the fields of this message.
+priv fn next_field(s: [u8], mut at: u64, mut seen: u64) -> Field fails { sight.Error } {
+    seen += 1
+    check(seen <= 65536, "too many DVTM fields")?
+    let tag = integer(s, mut at)?
+    check(tag >= 8 && tag <= 4_294_967_295, "invalid DVTM tag")?
+    let kind = tag & 7
+    let wire: Wire = if kind == 0 {
+        .Int(integer(s, mut at)?)
+    } else if kind == 1 {
+        let _ = skip(s, mut at, 8)?
+        .Other
+    } else if kind == 2 {
+        let len = integer(s, mut at)?
+        let from = skip(s, mut at, len)?
+        .Message { from, to: at }
+    } else if kind == 5 {
+        let p = skip(s, mut at, 4)?
+        let bits = s[p].to_u32() | (s[p + 1].to_u32() << 8) | (s[p + 2].to_u32() << 16) | (s[p + 3].to_u32() << 24)
+        .Float(std.f32.from_bits(bits))
+    } else {
+        fail sight.invalid("unsupported DVTM wire type")
+    }
+    Field { key: tag >> 3, wire }
+}
+
+/// The range of the nested message at `path`: the last occurrence at each level.
+priv fn message(data: [u8], path: [u64]) -> Option<(u64, u64)> fails { sight.Error } {
+    let lo: u64 = 0
+    let hi = data.len()
+    for key in path {
+        let s: [u8] = data[lo..hi]
+        let found: Option<(u64, u64)> = .None
+        let at: u64 = 0
+        let seen: u64 = 0
+        while at < s.len() {
+            let f = next_field(s, mut at, mut seen)?
+            if f.key == key {
+                if f.wire is .Message { from, to } { found = .Some((lo + from, lo + to)) }
+            }
+        }
+        let .Some(range) = found else { return .None }
+        lo = range.0
+        hi = range.1
+    }
+    .Some((lo, hi))
+}
+
+/// Folds the clip-wide values of message `[1, id]` into `out`.
+priv fn clip_values(mut out: Dji, id: u64, v: [u8]) fails { sight.Error } {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < v.len() {
+        let f = next_field(v, mut at, mut seen)?
+        if f.key != 1 { continue }
+        if f.wire is .Int(n) {
+            if id == 4 { out.readout_ticks = .Some(n) }
+            if id == 10 && n > 0 { out.imu_rate_hz = .Some(n) }
+        }
+        if f.wire is .Float(x) {
+            if id == 8 && x.is_finite() && x > 0.0 { out.focal_pixels = .Some(x) }
+        }
+    }
+}
+
+priv fn quaternion(quat: [u8]) -> [f32; 4] fails { sight.Error } {
+    let q: [f32; 4] = [0.0; 4]
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < quat.len() {
+        let f = next_field(quat, mut at, mut seen)?
+        if f.key >= 1 && f.key <= 4 {
+            if f.wire is .Float(v) { q[f.key - 1] = v }
+        }
+    }
+    let norm: f32 = -0.0
+    for v in q { norm += v * v }
+    check(norm >= 0.98 && norm <= 1.02, "invalid DJI attitude quaternion")?
+    q
+}
+
+priv fn attitude(v: [u8], pts: f64) -> AttitudePacket fails { sight.Error } {
+    let p = AttitudePacket { pts, timestamp: .None, vsync: .None, offset: .None, wxyz: [] }
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < v.len() {
+        let f = next_field(v, mut at, mut seen)?
+        if f.wire is .Int(t) {
+            if f.key == 1 { p.timestamp = .Some(t) }
+            if f.key == 2 { p.vsync = .Some(t) }
+        }
+        if f.wire is .Float(x) {
+            if f.key == 4 && x.is_finite() { p.offset = .Some(x) }
+        }
+        if f.wire is .Message { from, to } {
+            if f.key == 3 { p.wxyz.push(quaternion(v[from..to])?) }
+        }
+    }
+    p
+}
+
+priv fn known_schema(name: str) -> bool {
+    let lower: Vec<u8> = []
+    let b: [u8] = name
+    for c in b { lower.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    let s = std.text.from_utf8_lossy(lower)
+    s == "dvtm_wm169.proto" || s == "wm169.proto"
+}
+
+/// Reads one `djmd` sample into `dji`, which the first sample must declare.
+pub fn dji_packet(data: [u8], pts: f64, mut dji: Option<Dji>) fails { sight.Error } {
+    if message(data, [1, 1, 1])? is .Some(name) {
+        check(known_schema(metadata_string(data[name.0..name.1])), "unsupported DJI DVTM product schema")?
+        dji = .Some(Dji { focal_pixels: .None, readout_ticks: .None, imu_rate_hz: .None, attitudes: [] })
+    }
+    let held = std.mem.take(mut dji)
+    let .Some(out) = move held else { fail sight.invalid("missing DJI WM169 schema declaration") }
+    for id in [4u64, 8, 10] {
+        if message(data, [1, id])? is .Some(v) { clip_values(mut out, id, data[v.0..v.1])? }
+    }
+    if message(data, [3, 3, 2])? is .Some(v) {
+        let p = attitude(data[v.0..v.1], pts)?
+        check(out.attitudes.len() < 500_000, "excessive DJI packets")?
+        out.attitudes.push(move p)
+    }
+    dji = .Some(move out)
+}

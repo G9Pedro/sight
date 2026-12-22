@@ -1,0 +1,235 @@
+/// ISO-BMFF fragmented runs. Defaults and decode timelines are resolved before any access unit is
+/// exposed. Payloads remain in the original seekable input.
+namespace sight.video
+
+/// Where one `moof` box is in the file.
+@derive(Copy)
+pub struct Fragment { pub at: u64, pub header: u64, pub length: u64 }
+
+@derive(Copy)
+priv struct Defaults {
+    id: u64,
+    description: u64,
+    duration: u64,
+    size: u64,
+    flags: u64,
+}
+
+/// The samples one fragmented track has gathered.
+pub struct FragmentTrack {
+    pub id: u64,
+    time: f64,
+    shift: f64,
+    next: Option<u64>,
+    pub samples: Vec<Sample>,
+    description: u64,
+    duration: u64,
+    size: u64,
+    flags: u64,
+}
+
+priv fn track_id(track: [u8]) -> u64 fails { sight.Error } {
+    let h = get(track, "tkhd")?
+    let version = u8at(h, 0)?
+    check(version <= 1, "unknown track version")?
+    num(h, 12 + 8 * version.to_u64())?
+}
+
+/// The next 32-bit field at `at`.
+priv fn take_field(s: [u8], mut at: u64) -> u64 fails { sight.Error } {
+    let x = num(s, at)?
+    at += 4
+    x
+}
+
+/// The next field when its flag is set, else `fallback`.
+priv fn optional_field(s: [u8], mut at: u64, flag: u64, fallback: u64) -> u64 fails { sight.Error } {
+    if flag == 0 { fallback } else { take_field(s, mut at)? }
+}
+
+/// Appends the runs of one `traf` and answers where its data ends.
+priv fn append_fragment(
+    mut track: FragmentTrack,
+    traf: [u8],
+    moof: u64,
+    implicit: u64,
+    ranges: Vec<Extent>,
+    mut remaining: u64,
+) -> u64 fails { sight.Error } {
+    let h = get(traf, "tfhd")?
+    let flags = num(h, 0)?
+    check((flags & (0xffff_ffff ^ 0x03003b)) == 0, "unsupported fragment header flags")?
+    let at: u64 = 8 // the caller has read the track ID
+    let base: u64 = implicit
+    if (flags & 1) != 0 {
+        base = wide(h, at)?
+        at += 8
+    } else if (flags & 0x020000) != 0 {
+        base = moof
+    }
+    let description = optional_field(h, mut at, flags & 2, track.description)?
+    check(description == 1, "fragment sample description change")?
+    let duration = optional_field(h, mut at, flags & 8, track.duration)?
+    let size = optional_field(h, mut at, flags & 16, track.size)?
+    let default_flags = optional_field(h, mut at, flags & 32, track.flags)?
+    check(at == h.len(), "trailing track fragment fields")?
+    let tick: u64 = track.next ?? 0
+    if opt(traf, "tfdt")? is .Some(a) {
+        let t: [u8] = traf[a.from..a.to]
+        let version = num(t, 0)?
+        if version == 0 {
+            tick = num(t, 4)?
+        } else if version == 0x0100_0000 {
+            tick = wide(t, 4)?
+        } else {
+            fail sight.invalid("unsupported fragment time version")
+        }
+    }
+    check(if track.next is .Some(t) { tick >= t } else { true }, "overlapping fragment timeline")?
+    let data = base
+    for a in boxes(traf)? {
+        if !is_code(a.kind, "trun") { continue }
+        data = append_run(
+            mut track, traf[a.from..a.to], flags, base, data, mut tick, ranges, mut remaining,
+            RunDefaults { duration, size, flags: default_flags },
+        )?
+    }
+    track.next = .Some(tick)
+    data
+}
+
+@derive(Copy)
+priv struct RunDefaults { duration: u64, size: u64, flags: u64 }
+
+priv fn append_run(
+    mut track: FragmentTrack,
+    run: [u8],
+    header_flags: u64,
+    base: u64,
+    start: u64,
+    mut tick: u64,
+    ranges: Vec<Extent>,
+    mut remaining: u64,
+    d: RunDefaults,
+) -> u64 fails { sight.Error } {
+    let at: u64 = 0
+    let data = start
+    let mask = take_field(run, mut at)?
+    check((mask & (0xffff_ffff ^ 0x0100_0f05)) == 0 && (mask & 0x404) != 0x404, "invalid run flags")?
+    let count = take_field(run, mut at)?
+    check(
+        count <= remaining && ((header_flags & 0x010000) == 0 || count == 0),
+        "invalid fragment sample count",
+    )?
+    remaining -= count
+    if (mask & 1) != 0 {
+        let offset = signed32(take_field(run, mut at)?)
+        if offset < 0 {
+            let back = (0 - offset).to_u64()
+            if back > base { fail sight.invalid("fragment offset overflow") }
+            data = base - back
+        } else {
+            if offset.to_u64() > std.u64.MAX - base { fail sight.invalid("fragment offset overflow") }
+            data = base + offset.to_u64()
+        }
+    }
+    let first = optional_field(run, mut at, mask & 4, d.flags)?
+    for i in 0..count {
+        let dt = optional_field(run, mut at, mask & 0x100, d.duration)?
+        let bytes = optional_field(run, mut at, mask & 0x200, d.size)?
+        let flags = optional_field(run, mut at, mask & 0x400, if i == 0 { first } else { d.flags })?
+        let cts = optional_field(run, mut at, mask & 0x800, 0)?
+        let offset: f64 = if (mask >> 24) == 1 { signed32(cts).to_f64() } else { cts.to_f64() }
+        let pts = (tick.to_f64() + offset + track.shift * track.time) / track.time
+        let found = extent_end(ranges, data)
+        let .Some(limit) = found else { fail sight.invalid("fragment outside media data") }
+        check(bytes <= limit - data && dt > 0, "invalid fragment size or duration")?
+        track.samples.push(Sample {
+            offset: data,
+            size: bytes,
+            pts,
+            duration: dt.to_f64() / track.time,
+            sync: (flags & 0x10000) == 0 && ((flags >> 24) & 3) != 1,
+        })
+        if dt > std.u64.MAX - tick { fail sight.invalid("fragment timestamp overflow") }
+        tick += dt
+        data += bytes
+    }
+    check(at == run.len(), "trailing run fields")?
+    data
+}
+
+priv fn track_of(tracks: Vec<FragmentTrack>, id: u64) -> Option<u64> {
+    for i in 0..tracks.len() { if tracks[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn track_defaults(moov: [u8]) -> Vec<Defaults> fails { sight.Error } {
+    let mvex = get(moov, "mvex")?
+    let defaults: Vec<Defaults> = []
+    for a in boxes(mvex)? {
+        if !is_code(a.kind, "trex") { continue }
+        let d: [u8] = mvex[a.from..a.to]
+        let description = num(d, 8)?
+        let duration = num(d, 12)?
+        let size = num(d, 16)?
+        let flags = num(d, 20)?
+        let id = num(d, 4)?
+        let duplicate = false
+        for other in defaults { if other.id == id { duplicate = true } }
+        check(!duplicate, "duplicate track defaults")?
+        defaults.push(Defaults { id, description, duration, size, flags })
+    }
+    defaults
+}
+
+/// The samples of every fragmented track, from all `moof` boxes in file order.
+pub fn fragment_index(
+    source: Source,
+    moov: [u8],
+    movie: f64,
+    fragments: Vec<Fragment>,
+    ranges: Vec<Extent>,
+    mut remaining: u64,
+) -> Vec<FragmentTrack> needs { std.sys.Fs } fails { sight.Error } {
+    let defaults = track_defaults(moov)?
+    let tracks: Vec<FragmentTrack> = []
+    for a in boxes(moov)? {
+        if !is_code(a.kind, "trak") { continue }
+        let t: [u8] = moov[a.from..a.to]
+        let id = track_id(t)?
+        for d in defaults {
+            if d.id != id { continue }
+            let time = scale(get(get(t, "mdia")?, "mdhd")?)?
+            let edit = edits(t, movie, time)?
+            check(track_of(tracks, id) is .None, "duplicate fragment track")?
+            tracks.push(FragmentTrack {
+                id, time, shift: edit.shift, next: .None, samples: [],
+                description: d.description, duration: d.duration, size: d.size, flags: d.flags,
+            })
+        }
+    }
+    for f in fragments {
+        let data = source.read_at(f.at + f.header, f.length)?
+        let implicit = f.at
+        for a in boxes(data)? {
+            if !is_code(a.kind, "traf") { continue }
+            let traf: [u8] = data[a.from..a.to]
+            let found = track_of(tracks, num(get(traf, "tfhd")?, 4)?)
+            let .Some(i) = found else { fail sight.invalid("missing fragment track defaults") }
+            implicit = append_fragment(mut tracks[i], traf, f.at, implicit, ranges, mut remaining)?
+        }
+    }
+    tracks
+}
+
+/// Gives a track the samples its fragments hold. Decode order is kept until presentation sorts.
+pub fn attach(t: [u8], mut tr: Track, mut indexed: Vec<FragmentTrack>) fails { sight.Error } {
+    let found = track_of(indexed, track_id(t)?)
+    let .Some(i) = found else { return }
+    check(tr.samples.len() == 0 || indexed[i].samples.len() == 0, "mixed regular and fragmented tracks unsupported")?
+    for s in indexed[i].samples { tr.samples.push(s) }
+    // Each track takes its samples once.
+    indexed[i].id = std.u64.MAX
+    indexed[i].samples = []
+}

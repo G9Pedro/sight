@@ -1,0 +1,460 @@
+/// Sensor values retain their source order and units. Packet timing does not establish IMU to
+/// exposure synchronization or camera-axis alignment.
+namespace sight.video
+
+pub struct MotionSample {
+    pub time: f64,
+    pub value: [f64; 3],
+    pub units: str,
+    pub orientation: Option<str>,
+}
+
+pub struct MetadataValue {
+    pub time: f64,
+    pub key: str,
+    pub value: Vec<u8>,
+}
+
+pub struct Telemetry {
+    pub dji: Option<Dji>,
+    pub gyro: Vec<MotionSample>,
+    pub accel: Vec<MotionSample>,
+    pub fields: Vec<MetadataValue>,
+    pub unsupported: Vec<str>,
+}
+
+pub fn Telemetry.empty() -> Telemetry { Telemetry { dji: .None, gyro: [], accel: [], fields: [], unsupported: [] } }
+
+/// The samples of `[start, end]`, checked to cover it, as an index range.
+priv fn window(samples: Vec<MotionSample>, start: f64, end: f64) -> (u64, u64) fails { sight.Error } {
+    let ordered = true
+    for s in samples { if !s.time.is_finite() { ordered = false } }
+    for i in 1..samples.len() { if !(samples[i - 1].time < samples[i].time) { ordered = false } }
+    check(ordered, "ambiguous sensor timeline")?
+    let lo = partition_point(samples.len(), |i| samples[i].time < start)
+    let hi = partition_point(samples.len(), |i| samples[i].time <= end)
+    let covered = hi >= lo + 10 && samples[lo].time - start <= 0.05 && end - samples[hi - 1].time <= 0.05
+    if covered {
+        for i in lo + 1..hi { if !(samples[i].time - samples[i - 1].time <= 0.05) { covered = false } }
+        for i in lo..hi { if !same_orientation(samples[i].orientation, samples[lo].orientation) { covered = false } }
+    }
+    check(covered, "incomplete sensor coverage or inconsistent axes")?
+    (lo, hi)
+}
+
+pub fn same_orientation(a: Option<str>, b: Option<str>) -> bool {
+    if a is .Some(x) && b is .Some(y) { return x == y }
+    a is .None && b is .None
+}
+
+/// Mean camera-frame specific force over a caller-confirmed stationary interval. A motionless
+/// accelerometer points up. Constant acceleration cannot be distinguished from gravity by IMU
+/// samples alone. `axes` maps the recorded accelerometer order into camera coordinates.
+pub fn Telemetry.stationary_up(t: Telemetry, start: f64, end: f64, axes: [f64; 9]) -> [f64; 3] fails { sight.Error } {
+    check(start.is_finite() && end.is_finite() && end - start >= 0.5, "need at least half a second at rest")?
+    let a = sight.geom.row(axes, 0)
+    let b = sight.geom.row(axes, 1)
+    let c = sight.geom.row(axes, 2)
+    check(
+        (sight.geom.norm(a) - 1.0).abs() < 1e-6 && (sight.geom.norm(b) - 1.0).abs() < 1e-6
+            && (sight.geom.norm(c) - 1.0).abs() < 1e-6
+            && (sight.geom.dot(sight.geom.cross(a, b), c) - 1.0).abs() < 1e-6,
+        "expected accelerometer-to-camera rotation",
+    )?
+    let (from, to) = window(t.gyro, start, end)?
+    let still = true
+    for i in from..to {
+        if !(t.gyro[i].units == "rad/s" && sight.geom.norm(t.gyro[i].value) <= 0.03) { still = false }
+    }
+    check(still, "rotation or unknown gyro units")?
+    let (lo, hi) = window(t.accel, start, end)?
+    let mean: [f64; 3] = [0.0; 3]
+    for i in lo..hi {
+        let units: view str = t.accel[i].units
+        check(units == "m/s²" || units == "m/s2" || units == "m/s^2", "unknown acceleration units")?
+        for k in 0..3u64 { mean[k] += t.accel[i].value[k] }
+    }
+    for k in 0..3u64 { mean[k] /= (hi - lo).to_f64() }
+    let g = sight.geom.norm(mean)
+    let steady = g >= 9.5 && g <= 10.1
+    if steady {
+        for i in lo..hi { if !(sight.geom.norm(sight.geom.sub(t.accel[i].value, mean)) <= 0.35) { steady = false } }
+    }
+    check(steady, "acceleration inconsistent with rest")?
+    sight.geom.mv3(axes, [mean[0] / g, mean[1] / g, mean[2] / g])
+}
+
+pub fn Telemetry.summary(t: Telemetry) -> str {
+    let attitudes: u64 = if t.dji is .Some(d) { d.attitudes.len() } else { 0 }
+    let tracks: str = "["
+    for i in 0..t.unsupported.len() {
+        if i > 0 { tracks.push(", ") }
+        push_quoted(mut tracks, t.unsupported[i])
+    }
+    tracks.push("]")
+    "${t.gyro.len()} gyro and ${t.accel.len()} acceleration samples (packet-interpolated timestamps), ${t.fields.len()} metadata fields, $attitudes DJI attitude packets, unsupported tracks $tracks."
+}
+
+/// `{:?}` of a track code: quoted, with control characters and quotes escaped.
+priv fn push_quoted(mut out: str, s: str) {
+    let b: [u8] = s
+    let q: Vec<u8> = ['"']
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        // C1 controls, the no-break space and the soft hyphen are escaped too.
+        if c == 0xC2 && i + 1 < b.len() && (b[i + 1] <= 0xA0 || b[i + 1] == 0xAD) {
+            push_escape(mut q, b[i + 1])
+            i += 2
+            continue
+        }
+        if c == '"' || c == '\\' {
+            q.push('\\')
+            q.push(c)
+        } else if c == '\t' {
+            push_pair(mut q, 't')
+        } else if c == '\n' {
+            push_pair(mut q, 'n')
+        } else if c == '\r' {
+            push_pair(mut q, 'r')
+        } else if c == 0 {
+            push_pair(mut q, '0')
+        } else if c < 32 || c == 127 {
+            push_escape(mut q, c)
+        } else {
+            q.push(c)
+        }
+        i += 1
+    }
+    q.push('"')
+    out.push(std.text.from_utf8_lossy(q))
+}
+
+priv fn push_pair(mut q: Vec<u8>, c: u8) {
+    q.push('\\')
+    q.push(c)
+}
+
+/// `\u{hex}`.
+priv fn push_escape(mut q: Vec<u8>, c: u8) {
+    let hex: str = "0123456789abcdef"
+    let digits: [u8] = hex
+    push_pair(mut q, 'u')
+    q.push('{')
+    if c >= 16 { q.push(digits[(c >> 4).to_u64()]) }
+    q.push(digits[(c & 15).to_u64()])
+    q.push('}')
+}
+
+priv fn add_field(mut out: Telemetry, time: f64, key: str, value: [u8]) fails { sight.Error } {
+    check(out.fields.len() < 100_000, "too many metadata fields")?
+    out.fields.push(MetadataValue { time, key: key.clone(), value: owned_bytes(value) })
+}
+
+/// Unicode `White_Space`, as `str::trim` sees it.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// The scalar value of the well-formed UTF-8 sequence `b`.
+priv fn scalar(b: [u8]) -> u32 {
+    if b.len() == 1 { return b[0].to_u32() }
+    let v: u32 = (b[0] & (0x7f >> b.len().to_u8())).to_u32()
+    for i in 1..b.len() { v = (v << 6) | (b[i] & 0x3f).to_u32() }
+    v
+}
+
+/// `s` without surrounding white space.
+pub fn trimmed(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi {
+        let n: u64 = if b[lo] < 0x80 { 1 } else if b[lo] < 0xE0 { 2 } else if b[lo] < 0xF0 { 3 } else { 4 }
+        if !is_space(scalar(b[lo..lo + n])) { break }
+        lo += n
+    }
+    while hi > lo {
+        let at = hi - 1
+        while at > lo && (b[at] & 0xC0) == 0x80 { at -= 1 }
+        if !is_space(scalar(b[at..hi])) { break }
+        hi = at
+    }
+    let kept: view str = s[lo..hi]
+    kept.to_owned()
+}
+
+/// A metadata string: lossy UTF-8 without surrounding NULs, then white space.
+pub fn metadata_string(s: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(s)
+    let b: [u8] = text
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && b[lo] == 0 { lo += 1 }
+    while hi > lo && b[hi - 1] == 0 { hi -= 1 }
+    let kept: view str = text[lo..hi]
+    trimmed(kept.to_owned())
+}
+
+priv fn scalar_width(ty: u8) -> u64 fails { sight.Error } {
+    if ty == 'b' || ty == 'B' { return 1 }
+    if ty == 's' || ty == 'S' { return 2 }
+    if ty == 'l' || ty == 'L' || ty == 'f' { return 4 }
+    if ty == 'd' { return 8 }
+    fail sight.invalid("unsupported GPMF scalar")
+}
+
+/// A GPMF vector of scalar type `ty`, widened to `f64`.
+priv fn numbers(ty: u8, v: [u8]) -> Vec<f64> fails { sight.Error } {
+    let width = scalar_width(ty)?
+    check(v.len() % width == 0 && v.len() <= 64, "invalid GPMF vector")?
+    let out: Vec<f64> = []
+    for i in 0..v.len() / width {
+        let a: [u8] = v[i * width..(i + 1) * width]
+        let x: f64 = if ty == 'b' {
+            let n = a[0].to_i64()
+            (if n < 128 { n } else { n - 256 }).to_f64()
+        } else if ty == 'B' {
+            a[0].to_f64()
+        } else if ty == 's' {
+            let n = u16at(a, 0)?.to_i64()
+            (if n < 32768 { n } else { n - 65536 }).to_f64()
+        } else if ty == 'S' {
+            u16at(a, 0)?.to_f64()
+        } else if ty == 'l' {
+            signed32(num(a, 0)?).to_f64()
+        } else if ty == 'L' {
+            num(a, 0)?.to_f64()
+        } else if ty == 'f' {
+            std.f32.from_bits(num(a, 0)?.to_u32()).to_f64()
+        } else {
+            std.f64.from_bits(wide(a, 0)?)
+        }
+        check(x.is_finite(), "non-finite GPMF scalar")?
+        out.push(x)
+    }
+    out
+}
+
+/// What the records before a motion record say about it, within one nesting level.
+priv struct Stream {
+    scale: Vec<f64>,
+    units: str,
+    orientation: Option<str>,
+}
+
+priv fn motion(
+    mut list: Vec<MotionSample>,
+    stream: Stream,
+    sample: Sample,
+    ty: u8,
+    stride: u64,
+    n: u64,
+    data: [u8],
+) fails { sight.Error } {
+    check(list.len() + n <= 500_000, "too many IMU samples")?
+    for i in 0..n {
+        let values = numbers(ty, data[i * stride..(i + 1) * stride])?
+        check(values.len() == 3, "expected 3-axis sensor")?
+        let value: [f64; 3] = [0.0; 3]
+        for j in 0..3u64 { value[j] = values[j] / stream.scale[j % stream.scale.len()] }
+        check(value[0].is_finite() && value[1].is_finite() && value[2].is_finite(), "invalid scaled motion")?
+        list.push(MotionSample {
+            time: sample.pts + sample.duration * i.to_f64() / n.to_f64(),
+            value,
+            units: stream.units.clone(),
+            orientation: stream.orientation.clone(),
+        })
+    }
+}
+
+priv fn is_field_key(key: [u8; 4]) -> bool {
+    is_code(key, "FOVL") || is_code(key, "LENS") || is_code(key, "STMP") || is_code(key, "SHUT")
+        || is_code(key, "CORI") || is_code(key, "GRAV") || is_code(key, "FOVS") || is_code(key, "FOCL")
+}
+
+/// Latin-1 `m/s²`, which GoPro uses in its SI unit tag, with or without a closing NUL.
+priv fn is_latin_acceleration(data: [u8]) -> bool {
+    let n = data.len()
+    if n > 0 && data[n - 1] == 0 { n -= 1 }
+    n == 4 && data[0] == 'm' && data[1] == '/' && data[2] == 's' && data[3] == 0xb2
+}
+
+priv fn gpmf(s: [u8], sample: Sample, mut out: Telemetry, depth: u64) fails { sight.Error } {
+    check(depth <= 8, "excessive GPMF nesting")?
+    let stream = Stream { scale: [1.0], units: "", orientation: .None }
+    let at: u64 = 0
+    while at < s.len() {
+        let r: [u8] = s[at..]
+        let key = four(r, 0)?
+        let ty = u8at(r, 4)?
+        let stride = u8at(r, 5)?.to_u64()
+        let n = u16at(r, 6)?.to_u64()
+        let len = stride * n
+        if r.len() < 8 + len { fail sight.invalid("truncated GPMF record") }
+        let data: [u8] = r[8..8 + len]
+        let padded = 8 + (len + 3) / 4 * 4
+        if r.len() < padded { fail sight.invalid("short GPMF padding") }
+        at += padded
+        if ty == 0 {
+            gpmf(data, sample, mut out, depth + 1)?
+        } else if is_code(key, "SCAL") {
+            stream.scale = numbers(ty, data)?
+            let zero = false
+            for v in stream.scale { if v == 0.0 { zero = true } }
+            check(!zero, "zero GPMF scale")?
+        } else if is_code(key, "SIUN") || is_code(key, "UNIT") {
+            check(len < 256, "oversized GPMF unit")?
+            stream.units = if is_latin_acceleration(data) { "m/s²" } else { metadata_string(data) }
+        } else if is_code(key, "ORIN") {
+            check(len <= 16, "invalid GPMF orientation")?
+            stream.orientation = .Some(metadata_string(data))
+        } else if is_code(key, "GYRO") || is_code(key, "ACCL") {
+            check(stride > 0 && (stream.scale.len() == 1 || stream.scale.len() == 3), "invalid GPMF motion scale")?
+            if is_code(key, "GYRO") {
+                motion(mut out.gyro, stream, sample, ty, stride, n, data)?
+            } else {
+                motion(mut out.accel, stream, sample, ty, stride, n, data)?
+            }
+        } else if is_field_key(key) {
+            let name: [u8; 4] = key
+            add_field(mut out, sample.pts, metadata_string(name), data)?
+        }
+    }
+}
+
+priv fn is_subtitle_key(k: str) -> bool {
+    k == "iso" || k == "shutter" || k == "fnum" || k == "focal_len" || k == "latitude" || k == "longitude"
+        || k == "rel_alt" || k == "abs_alt" || k == "gb_yaw" || k == "gb_pitch" || k == "gb_roll"
+}
+
+/// The first index of `c` in `b[from..to]`.
+priv fn find(b: [u8], c: u8, from: u64, to: u64) -> Option<u64> {
+    for i in from..to { if b[i] == c { return .Some(i) } }
+    .None
+}
+
+/// `[key: value]` pairs of a timed-text sample.
+priv fn subtitle(s: [u8], time: f64, mut out: Telemetry) fails { sight.Error } {
+    let n = u16at(s, 0)?.to_u64()
+    if s.len() < 2 + n { fail sight.invalid("short timed text") }
+    let b: [u8] = s[2..2 + n]
+    if !std.bytes.is_valid_utf8(b) { fail sight.invalid("unsupported timed text encoding") }
+    let next = find(b, '[', 0, n)
+    while next is .Some(open) {
+        next = find(b, '[', open + 1, n)
+        let end = next ?? n
+        let found = find(b, ']', open + 1, end)
+        let .Some(close) = found else { continue }
+        let split = find(b, ':', open + 1, close)
+        let .Some(colon) = split else { continue }
+        let key = trimmed(std.text.from_utf8_lossy(b[open + 1..colon]))
+        if is_subtitle_key(key) {
+            let value = trimmed(std.text.from_utf8_lossy(b[colon + 1..close]))
+            add_field(mut out, time, key, value)?
+        }
+    }
+}
+
+priv struct AppleKey { id: [u8; 4], name: str }
+
+/// The key names a `mebx` sample description declares.
+priv fn apple_keys(config: [u8]) -> Vec<AppleKey> fails { sight.Error } {
+    if config.len() < 8 { fail sight.invalid("short mebx") }
+    let table = get(config[8..], "keys")?
+    let keys: Vec<AppleKey> = []
+    for a in boxes(table)? {
+        let key = get(table[a.from..a.to], "keyd")?
+        check(key.len() >= 4 && key.len() <= 512, "invalid QuickTime key")?
+        keys.push(AppleKey { id: a.kind, name: "${metadata_string(key[..4])}:${metadata_string(key[4..])}" })
+    }
+    keys
+}
+
+/// The values of one `mebx` sample, named by the last declaration of each id.
+priv fn apple_values(keys: Vec<AppleKey>, data: [u8], time: f64, mut out: Telemetry) fails { sight.Error } {
+    for a in boxes(data)? {
+        let found: Option<u64> = .None
+        for i in 0..keys.len() { if keys[i].id == a.kind { found = .Some(i) } }
+        let .Some(i) = found else { fail sight.invalid("unknown QuickTime key") }
+        add_field(mut out, time, keys[i].name, data[a.from..a.to])?
+    }
+}
+
+/// Decodes the supported timed tracks. Unknown vendor keys stay opaque.
+pub fn Movie.telemetry(m: Movie) -> Telemetry needs { std.sys.Fs } fails { sight.Error } {
+    let out = Telemetry.empty()
+    let budget = LIMIT
+    for t in 0..m.metadata.len() {
+        let codec = m.metadata[t].codec
+        let keys: Vec<AppleKey> = if is_code(codec, "mebx") { apple_keys(m.metadata[t].config)? } else { [] }
+        let gpmd = is_code(codec, "gpmd")
+        let text = is_code(codec, "tx3g") || is_code(codec, "text")
+        if !(gpmd || text || is_code(codec, "mebx") || is_code(codec, "djmd")) {
+            let name: [u8; 4] = codec
+            out.unsupported.push(metadata_string(name))
+            continue
+        }
+        for i in 0..m.metadata[t].samples.len() {
+            let sample = m.metadata[t].samples[i]
+            if sample.size == 0 { continue }
+            if sample.size > budget { fail sight.invalid("telemetry exceeds 64 MiB") }
+            budget -= sample.size
+            let data = m.source.read_at(sample.offset, sample.size)?
+            if is_code(codec, "djmd") {
+                dji_packet(data, sample.pts, mut out.dji)?
+            } else if gpmd {
+                gpmf(data, sample, mut out, 0)?
+            } else if text {
+                subtitle(data, sample.pts, mut out)?
+            } else {
+                apple_values(keys, data, sample.pts, mut out)?
+            }
+        }
+    }
+    out.gyro.sort_by_key(|s| total_key(s.time))
+    out.accel.sort_by_key(|s| total_key(s.time))
+    out
+}
+
+/// Calibration for a rectified pinhole image. The caller supplies a measured constant
+/// camera-frame angular velocity in rad/s and signed row readout (positive for top-to-bottom).
+/// The reference exposure is the middle row.
+pub struct Shutter {
+    pub focal: f64,
+    pub center: [f64; 2],
+    pub readout_s: f64,
+    pub omega: [f64; 3],
+}
+
+/// Maps an observed sensor location to its middle-row image coordinate.
+pub fn Shutter.rectify(sh: Shutter, point: [f64; 2], height: u64) -> [f64; 2] fails { sight.Error } {
+    let cx = sh.center[0]
+    let cy = sh.center[1]
+    let u = point[0]
+    let v = point[1]
+    let x = sh.omega[0]
+    let y = sh.omega[1]
+    let z = sh.omega[2]
+    let f = sh.focal
+    let finite = true
+    for value in [cx, cy, u, v, x, y, z, f, sh.readout_s] { if !value.is_finite() { finite = false } }
+    check(height > 1 && f > 0.0 && finite, "invalid shutter calibration")?
+    let dt = (v / (height - 1).to_f64() - 0.5) * sh.readout_s
+    let speed = x.hypot(y).hypot(z)
+    if speed == 0.0 || dt == 0.0 { return point }
+    let (s, c) = (speed * dt).sin_cos()
+    let a = x / speed
+    let b = y / speed
+    let d = z / speed
+    let i = (u - cx) / f
+    let j = (v - cy) / f
+    let dot = (a * i + b * j + d) * (1.0 - c)
+    let xx = i * c + s * (b - d * j) + a * dot
+    let yy = j * c + s * (d * i - a) + b * dot
+    let zz = c + s * (a * j - b * i) + d * dot
+    let out: [f64; 2] = [cx + f * xx / zz, cy + f * yy / zz]
+    check(zz > 0.0 && out[0].is_finite() && out[1].is_finite(), "shutter projection outside camera")?
+    out
+}

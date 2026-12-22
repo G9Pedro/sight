@@ -1,0 +1,100 @@
+/// Choosing frames by time and by how far the picture moved between sync samples.
+namespace sight.video
+
+pub struct MotionSelection {
+    pub indices: Vec<u64>,
+    pub p_frames: u64,
+    pub b_frames: u64,
+    pub fallback: Option<str>,
+}
+
+/// Analyzes a non-sync sample. `.None` identifies a B picture.
+pub fn Movie.picture_motion(m: Movie, index: u64) -> Option<PictureMotion> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    check(is_code(m.video.codec, "avc1"), "motion requires fixed avc1 configuration")?
+    if index >= m.video.samples.len() { fail sight.invalid("video sample index") }
+    let s = m.video.samples[index]
+    check(!s.sync, "expected non-sync sample")?
+    probe_motion(m.video.config, m.sample_data(s)?)?
+}
+
+/// The mean vector length of the first P picture between two sync samples, counting what was
+/// probed. `.None` leaves the reason in `out.fallback` when a sample failed.
+priv fn Movie.gap_motion(m: Movie, from: u64, to: u64, mut out: MotionSelection) -> Option<f64> needs { std.sys.Fs, sight.Par } {
+    for i in from + 1..to {
+        try {
+            let probed = m.picture_motion(i)?
+            if probed is .Some(motion) {
+                out.p_frames += 1
+                return motion.mean_pixels()
+            }
+            out.b_frames += 1
+        } catch {
+            e => {
+                out.fallback = .Some("sample $i: ${e.message()}")
+                return .None
+            },
+        }
+    }
+    .None
+}
+
+/// Probes the first P picture in presentation order in each sync gap. Counts cover probes only.
+/// Any missing measurement invalidates the entire motion pass, preserving timestamp selection and
+/// reporting the reason.
+pub fn Movie.select_motion(
+    m: Movie,
+    start: f64,
+    end: f64,
+    want: u64,
+) -> MotionSelection needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let ids = m.select_samples(start, end, std.u64.MAX, false)?
+    let out = MotionSelection { indices: [], p_frames: 0, b_frames: 0, fallback: .None }
+    if ids.len() <= want || want <= 2 {
+        out.indices = m.select(start, end, want)?
+        return out
+    }
+    let lengths: Vec<f64> = []
+    for k in 1..ids.len() {
+        let measured = m.gap_motion(ids[k - 1], ids[k], mut out)
+        if measured is .Some(length) {
+            lengths.push(length)
+        } else {
+            if out.fallback is .None {
+                out.fallback = .Some("no P vectors between sync samples ${ids[k - 1]} and ${ids[k]}")
+            }
+            out.indices = m.select(start, end, want)?
+            return out
+        }
+    }
+    let sum: f64 = -0.0
+    for length in lengths { sum += length }
+    let first = m.video.samples[ids[0]].pts
+    let span = m.video.samples[ids[ids.len() - 1]].pts - first
+    if sum == 0.0 || span == 0.0 {
+        out.indices = m.select(start, end, want)?
+        return out
+    }
+    // Equal shares for elapsed time and accumulated probe displacement.
+    let path: Vec<f64> = [0.0]
+    let distance: f64 = 0.0
+    for i in 0..lengths.len() {
+        distance += lengths[i]
+        path.push(0.5 * ((m.video.samples[ids[i + 1]].pts - first) / span + distance / sum))
+    }
+    let lo: u64 = 0
+    for i in 0..want {
+        let target = i.to_f64() / (want - 1).to_f64()
+        let hi = ids.len() - want + i
+        let j = std.num.min(lo + partition_point(hi + 1 - lo, |k| path[lo + k] < target), hi)
+        let best = if i + 1 == want {
+            hi
+        } else if j > lo && target - path[j - 1] <= path[j] - target {
+            j - 1
+        } else {
+            j
+        }
+        out.indices.push(ids[best])
+        lo = best + 1
+    }
+    out
+}

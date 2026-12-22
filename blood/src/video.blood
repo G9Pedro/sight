@@ -1,0 +1,711 @@
+/// Seekable ISO BMFF ingestion. Only the movie index and selected access units need to reside in
+/// memory. Times are presentation seconds on the movie clock.
+namespace sight.video
+
+const LIMIT: u64 = 67_108_864
+const MAX_SAMPLES: u64 = 2_000_000
+
+@derive(Copy)
+pub struct Sample {
+    pub offset: u64,
+    pub size: u64,
+    pub pts: f64,
+    pub duration: f64,
+    pub sync: bool,
+}
+
+pub struct Track {
+    pub codec: [u8; 4],
+    pub samples: Vec<Sample>,
+    pub config: Vec<u8>,
+    pub rotation: u16,
+}
+
+/// Where the sample bytes are. A file is opened for each read, so a movie holds no descriptor.
+pub enum Source {
+    Memory { data: Vec<u8> },
+    File { path: str },
+}
+
+/// The container's sample order is decode order. Edits can hide reference pictures, and
+/// composition offsets can reorder them before presentation.
+pub struct VideoSeek {
+    /// Empty until the first predictive decode, then one decoder.
+    pub decoder: Vec<Decoder>,
+    pub next: u64,
+    pub pending: Vec<Pending>,
+}
+
+/// A reordered picture decoded ahead of its turn.
+pub struct Pending {
+    pub index: u64,
+    pub yuv: Yuv420,
+}
+
+pub fn VideoSeek.empty() -> VideoSeek { VideoSeek { decoder: [], next: 0, pending: [] } }
+
+pub struct Movie {
+    pub coded: Vec<Sample>,
+    pub presentation: Vec<u64>,
+    pub seek: VideoSeek,
+    pub source: Source,
+    pub video: Track,
+    pub metadata: Vec<Track>,
+    pub duration: f64,
+}
+
+pub fn is_code(code: [u8; 4], name: str) -> bool {
+    let b: [u8] = name
+    code[0] == b[0] && code[1] == b[1] && code[2] == b[2] && code[3] == b[3]
+}
+
+pub fn owned_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for v in s { out.push(v) }
+    out
+}
+
+pub fn four(s: [u8], p: u64) -> [u8; 4] fails { sight.Error } {
+    let _ = num(s, p)?
+    [s[p], s[p + 1], s[p + 2], s[p + 3]]
+}
+
+/// The kind, header length and total length of the box at the start of `s`, of which `len`
+/// bytes exist.
+priv fn header(s: [u8], len: u64) -> ([u8; 4], u64, u64) fails { sight.Error } {
+    let size = num(s, 0)?
+    let h: u64 = if size == 1 { 16 } else { 8 }
+    let n: u64 = if size == 0 { len } else if size == 1 { wide(s, 8)? } else { size }
+    check(n >= h && n <= len, "invalid movie box size")?
+    (four(s, 4)?, h, n)
+}
+
+/// One child box: its payload is `from..to` of the parent.
+@derive(Copy)
+pub struct Atom { pub kind: [u8; 4], pub from: u64, pub to: u64 }
+
+pub fn boxes(s: [u8]) -> Vec<Atom> fails { sight.Error } {
+    let out: Vec<Atom> = []
+    let at: u64 = 0
+    while at < s.len() {
+        check(out.len() < 65536, "too many boxes")?
+        let (kind, h, n) = header(s[at..], s.len() - at)?
+        out.push(Atom { kind, from: at + h, to: at + n })
+        at += n
+    }
+    out
+}
+
+/// The payload of the first child called `key`, as a range of `s`.
+pub fn opt(s: [u8], key: str) -> Option<Atom> fails { sight.Error } {
+    for a in boxes(s)? { if is_code(a.kind, key) { return .Some(a) } }
+    .None
+}
+
+pub fn get(s: [u8], key: str) -> [u8] from { s } fails { sight.Error } {
+    let found = opt(s, key)?
+    let .Some(a) = found else { fail sight.invalid("missing $key box") }
+    s[a.from..a.to]
+}
+
+/// The row count of a full-box table of `stride`-byte rows; row `i` starts at `8 + i * stride`.
+pub fn rows(s: [u8], stride: u64) -> u64 fails { sight.Error } {
+    let n = num(s, 4)?
+    check(n <= MAX_SAMPLES && s.len() - 8 == n * stride, "invalid table length")?
+    n
+}
+
+pub fn row(s: [u8], stride: u64, i: u64) -> [u8] from { s } {
+    s[8 + i * stride..8 + (i + 1) * stride]
+}
+
+pub fn scale(s: [u8]) -> f64 fails { sight.Error } {
+    let v = u8at(s, 0)?
+    check(v <= 1, "unknown header version")?
+    let t = num(s, 12 + 8 * v.to_u64())?
+    check(t > 0, "zero timescale")?
+    t.to_f64()
+}
+
+/// The two's complement reading of a 32-bit field.
+pub fn signed32(v: u64) -> i64 {
+    if v < 2_147_483_648 { v.to_i64() } else { v.to_i64() - 4_294_967_296 }
+}
+
+@derive(Copy)
+pub struct Edits { pub shift: f64, pub start: f64, pub end: f64 }
+
+/// The presentation shift and visible interval of a track's edit list.
+pub fn edits(t: [u8], movie: f64, media: f64) -> Edits fails { sight.Error } {
+    let found = opt(t, "edts")?
+    let .Some(a) = found else { return Edits { shift: 0.0, start: 0.0, end: std.f64.INFINITY } }
+    let e = get(t[a.from..a.to], "elst")?
+    let v = u8at(e, 0)?
+    check(v <= 1, "unknown edit version")?
+    let delay: f64 = 0.0
+    let edit: Option<Edits> = .None
+    let stride: u64 = 12 + 8 * v.to_u64()
+    for i in 0..rows(e, stride)? {
+        let r = row(e, stride, i)
+        check(edit is .None && num(r, r.len() - 4)? == 65536, "unsupported multiple or non-unit media edits")?
+        let len: f64 = if v == 0 { num(r, 0)?.to_f64() } else { wide(r, 0)?.to_f64() }
+        // A start of -1 is an empty edit; any other negative start is refused.
+        let start: u64 = if v == 0 { num(r, 4)? } else { wide(r, 8)? }
+        let minus_one: u64 = if v == 0 { 4_294_967_295 } else { std.u64.MAX }
+        let negative: u64 = if v == 0 { 2_147_483_648 } else { 9_223_372_036_854_775_808 }
+        if start == minus_one {
+            delay += len / movie
+        } else {
+            check(start < negative, "negative edit")?
+            edit = .Some(Edits { shift: delay - start.to_f64() / media, start: delay, end: delay + len / movie })
+        }
+    }
+    let .Some(out) = edit else { fail sight.invalid("empty edit list") }
+    out
+}
+
+priv fn rotation(t: [u8]) -> u16 fails { sight.Error } {
+    let found = opt(t, "tkhd")?
+    let .Some(a) = found else { return 0 }
+    let s: [u8] = t[a.from..a.to]
+    let p: u64 = if u8at(s, 0)? == 1 { 52 } else { 40 }
+    let m: [u64; 4] = [num(s, p)?, num(s, p + 4)?, num(s, p + 12)?, num(s, p + 16)?]
+    let one: u64 = 65536
+    let minus: u64 = 4_294_901_760
+    if m == [one, 0, 0, one] { return 0 }
+    if m == [0, one, minus, 0] { return 90 }
+    if m == [minus, 0, 0, minus] { return 180 }
+    if m == [0, minus, one, 0] { return 270 }
+    fail sight.invalid("unsupported video display matrix")
+}
+
+priv struct IndexedTrack {
+    video: bool,
+    track: Track,
+    start: f64,
+    end: f64,
+}
+
+/// A byte range of the file that holds media data.
+@derive(Copy)
+pub struct Extent { pub lo: u64, pub hi: u64 }
+
+/// The end of the media extent that holds `pos`, if one does.
+pub fn extent_end(ranges: Vec<Extent>, pos: u64) -> Option<u64> {
+    let i = partition_point(ranges.len(), |k| ranges[k].hi <= pos)
+    if i < ranges.len() && ranges[i].lo <= pos { return .Some(ranges[i].hi) }
+    .None
+}
+
+/// The first of `0..n` for which `before` is false.
+pub fn partition_point(n: u64, before: |u64| -> bool) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if before(mid) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn codec_config(codec: [u8; 4], entry: [u8], video: bool) -> Vec<u8> fails { sight.Error } {
+    if is_code(codec, "avc1") || is_code(codec, "avc3") {
+        if entry.len() < 78 { fail sight.invalid("short video entry") }
+        return owned_bytes(get(entry[78..], "avcC")?)
+    }
+    if is_code(codec, "hvc1") || is_code(codec, "hev1") {
+        if entry.len() < 78 { fail sight.invalid("short HEVC entry") }
+        return owned_bytes(get(entry[78..], "hvcC")?)
+    }
+    if is_code(codec, "mp4v") {
+        if entry.len() < 78 { fail sight.invalid("short MPEG-4 entry") }
+        return mpeg4_config(get(entry[78..], "esds")?)?
+    }
+    if !video { return owned_bytes(entry) }
+    []
+}
+
+priv fn is_metadata_handler(handler: [u8; 4]) -> bool {
+    is_code(handler, "meta") || is_code(handler, "text") || is_code(handler, "sbtl") || is_code(handler, "subt")
+        || is_code(handler, "mdta") || is_code(handler, "data") || is_code(handler, "gpmd")
+}
+
+/// The samples of one `trak`, or nothing for a track that is neither video nor metadata.
+priv fn track(
+    t: [u8],
+    movie: f64,
+    ranges: Vec<Extent>,
+    mut remaining: u64,
+) -> Option<IndexedTrack> fails { sight.Error } {
+    let m = get(t, "mdia")?
+    let handler = four(get(m, "hdlr")?, 8)?
+    let video = is_code(handler, "vide")
+    if !video && !is_metadata_handler(handler) { return .None }
+    let s = get(get(m, "minf")?, "stbl")?
+    let stsd = get(s, "stsd")?
+    check(num(stsd, 4)? == 1, "unsupported sample description changes")?
+    let entries = boxes(stsd[8..])?
+    check(entries.len() == 1, "invalid sample description count")?
+    let codec = entries[0].kind
+    let config = codec_config(codec, stsd[8 + entries[0].from..8 + entries[0].to], video)?
+    let time = scale(get(m, "mdhd")?)?
+    let edit = edits(t, movie, time)?
+
+    let compact = opt(s, "stsz")? is .None
+    let sz = if compact { get(s, "stz2")? } else { get(s, "stsz")? }
+    let fixed: u64 = if compact { 0 } else { num(sz, 4)? }
+    let bits: u64 = if compact { num(sz, 4)? } else { 32 }
+    if compact { check(bits == 4 || bits == 8 || bits == 16, "invalid compact sample size")? }
+    let n = num(sz, 8)?
+    check(
+        n <= remaining && sz.len() == 12 + if fixed == 0 { (n * bits + 7) / 8 } else { 0 },
+        "invalid or excessive sample count",
+    )?
+    remaining -= n
+
+    let samples: Vec<Sample> = Vec.with_capacity(n)
+    let tick: u64 = 0
+    let every_sync = opt(s, "stss")? is .None
+    let stts = get(s, "stts")?
+    for i in 0..rows(stts, 8)? {
+        let r = row(stts, 8, i)
+        let count = num(r, 0)?
+        let dt = num(r, 4)?
+        check(count <= n - samples.len(), "time count exceeds samples")?
+        for _ in 0..count {
+            samples.push(Sample {
+                offset: 0, size: 0, pts: tick.to_f64(), duration: dt.to_f64() / time, sync: every_sync,
+            })
+            tick += dt
+        }
+    }
+    check(samples.len() == n, "incomplete decode times")?
+    if opt(s, "ctts")? is .Some(a) {
+        let c: [u8] = s[a.from..a.to]
+        check(c.len() > 0 && c[0] <= 1, "unknown composition version")?
+        let i: u64 = 0
+        for k in 0..rows(c, 8)? {
+            let r = row(c, 8, k)
+            let count = num(r, 0)?
+            check(count <= n - i, "composition count exceeds samples")?
+            let d = num(r, 4)?
+            let offset: f64 = if c[0] == 1 { signed32(d).to_f64() } else { d.to_f64() }
+            for x in i..i + count { samples[x].pts += offset }
+            i += count
+        }
+        check(i == n, "incomplete composition times")?
+    }
+    if opt(s, "stss")? is .Some(a) {
+        let ss: [u8] = s[a.from..a.to]
+        for k in 0..rows(ss, 4)? {
+            let id = num(row(ss, 4, k), 0)?
+            check(id >= 1 && id <= n, "invalid sync index")?
+            samples[id - 1].sync = true
+        }
+    }
+
+    let long = opt(s, "co64")? is .Some(_)
+    let width: u64 = if long { 8 } else { 4 }
+    let co = if long { get(s, "co64")? } else { get(s, "stco")? }
+    let chunks = rows(co, width)?
+    let stsc = get(s, "stsc")?
+    let runs = rows(stsc, 12)?
+    let run: u64 = 0
+    let per: u64 = 0
+    let i: u64 = 0
+    for j in 0..chunks {
+        if run < runs {
+            let next = row(stsc, 12, run)
+            if num(next, 0)? == j + 1 {
+                per = num(next, 4)?
+                check(num(next, 8)? == 1, "unsupported sample description")?
+                run += 1
+            }
+        }
+        check(per > 0 && per <= n - i, "invalid chunk mapping")?
+        let r = row(co, width, j)
+        let pos: u64 = if long { wide(r, 0)? } else { num(r, 0)? }
+        let found = extent_end(ranges, pos)
+        let .Some(limit) = found else { fail sight.invalid("chunk outside media data") }
+        for _ in 0..per {
+            samples[i].offset = pos
+            let size: u64 = if fixed > 0 {
+                fixed
+            } else if bits == 4 {
+                (sz[12 + i / 2].to_u64() >> (4 * (1 - i % 2))) & 15
+            } else if bits == 8 {
+                sz[12 + i].to_u64()
+            } else if bits == 16 {
+                u16at(sz, 12 + 2 * i)?.to_u64()
+            } else {
+                num(sz, 12 + 4 * i)?
+            }
+            samples[i].size = size
+            check(size <= limit - pos, "sample outside media data")?
+            pos += size
+            i += 1
+        }
+    }
+    check(i == n && run == runs, "incomplete chunk mapping")?
+    for k in 0..n { samples[k].pts = (samples[k].pts + edit.shift * time) / time }
+    let turn: u16 = if video { rotation(t)? } else { 0 }
+    .Some(IndexedTrack {
+        video,
+        start: edit.start,
+        end: edit.end,
+        track: Track { codec, config: move config, samples: move samples, rotation: turn },
+    })
+}
+
+priv fn os_error(e: std.sys.IoError) -> sight.Error {
+    let code: i32 = match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .Other(c) => c,
+        _ => 0,
+    }
+    .Io { path: .None, text: "${e.kind.message()} (os error $code)" }
+}
+
+priv fn short_read() -> sight.Error { .Io { path: .None, text: "failed to fill whole buffer" } }
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.size(fd)?
+}
+
+priv fn file_read(path: str, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.read_exact_at(fd, at, n)?
+}
+
+priv fn Source.size(s: Source) -> u64 needs { std.sys.Fs } fails { sight.Error } {
+    match s {
+        .Memory(data) => data.len(),
+        .File(path) => try { file_size(path)? } catch { e => fail os_error(e) },
+    }
+}
+
+/// The `n` bytes at `p`.
+pub fn Source.read_at(s: Source, p: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { sight.Error } {
+    check(n <= LIMIT, "movie index or sample exceeds 64 MiB")?
+    match s {
+        .Memory(data) => {
+            if p > data.len() || data.len() - p < n { fail short_read() }
+            owned_bytes(data[p..p + n])
+        },
+        .File(path) => try { file_read(path, p, n)? } catch {
+            e => if e.kind is .UnexpectedEof { fail short_read() } else { fail os_error(e) },
+        },
+    }
+}
+
+pub fn Movie.open(path: str) -> Movie needs { std.sys.Fs } fails { sight.Error } {
+    Movie.read(.File(path.clone()))?
+}
+
+pub fn Movie.from_bytes(data: [u8]) -> Movie needs { std.sys.Fs } fails { sight.Error } {
+    Movie.read(.Memory(owned_bytes(data)))?
+}
+
+pub fn Movie.read(move source: Source) -> Movie needs { std.sys.Fs } fails { sight.Error } {
+    let len = source.size()?
+    let p: u64 = 0
+    let moov: Option<Vec<u8>> = .None
+    let ranges: Vec<Extent> = []
+    let fragments: Vec<Fragment> = []
+    let fragment_bytes: u64 = 0
+    let count: u64 = 0
+    while p < len {
+        count += 1
+        check(count <= 65536, "too many top-level boxes")?
+        let (kind, h, n) = header(source.read_at(p, std.num.min(len - p, 16))?, len - p)?
+        if is_code(kind, "moov") {
+            check(moov is .None && n <= LIMIT, "duplicate or excessive movie index")?
+            moov = .Some(source.read_at(p + h, n - h)?)
+        } else if is_code(kind, "mdat") {
+            ranges.push(Extent { lo: p + h, hi: p + n })
+        } else if is_code(kind, "moof") {
+            fragment_bytes += n
+            check(fragment_bytes <= LIMIT, "excessive fragment index")?
+            fragments.push(Fragment { at: p, header: h, length: n - h })
+        }
+        p += n
+    }
+    let found = move moov
+    let .Some(index) = found else { fail sight.invalid("expected MP4/MOV movie index (moov)") }
+    movie_from_index(move source, index, ranges, fragments)?
+}
+
+priv fn movie_from_index(
+    move source: Source,
+    moov: Vec<u8>,
+    ranges: Vec<Extent>,
+    fragments: Vec<Fragment>,
+) -> Movie needs { std.sys.Fs } fails { sight.Error } {
+    let movie = scale(get(moov, "mvhd")?)?
+    let video: Vec<IndexedTrack> = []
+    let metadata: Vec<Track> = []
+    let remaining = MAX_SAMPLES
+    let fragmented: Vec<FragmentTrack> = if fragments.len() == 0 {
+        []
+    } else {
+        fragment_index(source, moov, movie, fragments, ranges, mut remaining)?
+    }
+    for a in boxes(moov)? {
+        if !is_code(a.kind, "trak") { continue }
+        let t: [u8] = moov[a.from..a.to]
+        let parsed = track(t, movie, ranges, mut remaining)?
+        if parsed is .None { continue }
+        let found = move parsed
+        let .Some(tr) = found else { continue }
+        if fragments.len() > 0 { attach(t, mut tr.track, mut fragmented)? }
+        if !tr.video {
+            metadata.push(visible_metadata(move tr))
+        } else if video.len() == 0 {
+            video.push(move tr)
+        }
+    }
+    if video.len() == 0 { fail sight.invalid("no video track") }
+    let first = std.mem.replace(mut video[0], IndexedTrack {
+        video: true, start: 0.0, end: 0.0, track: Track { codec: [0; 4], samples: [], config: [], rotation: 0 },
+    })
+    let start = first.start
+    let end = first.end
+    let coded = std.mem.replace(mut first.track.samples, [])
+    // Decode hidden preroll and postroll when visible samples reference them.
+    let presentation: Vec<u64> = []
+    for i in 0..coded.len() {
+        if coded[i].pts + 1e-9 >= start && coded[i].pts < end - 1e-9 { presentation.push(i) }
+    }
+    presentation.sort_by_key(|i| total_key(coded[i].pts))
+    let duration: f64 = 0.0
+    let visible: Vec<Sample> = []
+    for i in presentation {
+        let sample = coded[i]
+        sample.pts = std.f64.max(sample.pts, start)
+        sample.duration = std.f64.min(sample.duration, end - sample.pts)
+        duration = std.f64.max(duration, sample.pts + sample.duration)
+        visible.push(sample)
+    }
+    check(duration > 0.0, "empty video track")?
+    let video_track = std.mem.replace(mut first.track, Track { codec: [0; 4], samples: [], config: [], rotation: 0 })
+    video_track.samples = move visible
+    Movie {
+        source: move source,
+        video: move video_track,
+        metadata: move metadata,
+        duration,
+        coded: move coded,
+        presentation: move presentation,
+        seek: VideoSeek.empty(),
+    }
+}
+
+/// An integer that orders like `f64::total_cmp`.
+pub fn total_key(x: f64) -> u64 {
+    let b = x.to_bits()
+    if (b >> 63) != 0 { b ^ std.u64.MAX } else { b | (1u64 << 63) }
+}
+
+priv fn visible_metadata(move tr: IndexedTrack) -> Track {
+    let start = tr.start
+    let end = tr.end
+    let out = std.mem.replace(mut tr.track, Track { codec: [0; 4], samples: [], config: [], rotation: 0 })
+    out.samples.retain(|s| s.pts + 1e-9 >= start && s.pts < end - 1e-9)
+    for i in 0..out.samples.len() { out.samples[i].pts = std.f64.max(out.samples[i].pts, start) }
+    out.samples.sort_by_key(|s| total_key(s.pts))
+    out
+}
+
+pub fn Movie.sample_data(m: Movie, s: Sample) -> Vec<u8> needs { std.sys.Fs } fails { sight.Error } {
+    m.source.read_at(s.offset, s.size)?
+}
+
+pub fn Movie.select(m: Movie, start: f64, end: f64, want: u64) -> Vec<u64> fails { sight.Error } {
+    m.select_samples(start, end, want, true)?
+}
+
+priv fn samples_between(samples: Vec<Sample>, start: f64, end: f64, sync_only: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..samples.len() {
+        let s = samples[i]
+        if (s.sync || !sync_only) && s.pts >= start && s.pts < end { ids.push(i) }
+    }
+    ids
+}
+
+priv fn predictive(codec: [u8; 4]) -> bool {
+    is_code(codec, "avc1") || is_code(codec, "avc3") || is_code(codec, "hvc1") || is_code(codec, "hev1")
+        || is_code(codec, "mp4v")
+}
+
+/// Sync samples of the interval, or every sample of a predictive codec when `inter` allows it and
+/// there are too few, thinned to `want` evenly in time.
+pub fn Movie.select_samples(
+    m: Movie,
+    start: f64,
+    end: f64,
+    want: u64,
+    inter: bool,
+) -> Vec<u64> fails { sight.Error } {
+    check(
+        start.is_finite() && end.is_finite() && start >= 0.0 && start < end && want > 0,
+        "invalid video interval or budget",
+    )?
+    let ids = samples_between(m.video.samples, start, end, true)
+    if inter && ids.len() < want && predictive(m.video.codec) {
+        ids = samples_between(m.video.samples, start, end, false)
+    }
+    check(ids.len() > 0 || !inter, "no video frames in interval")?
+    if ids.len() <= want { return ids }
+    // Anchor each time target to a distinct sample, preferring larger access units only as a
+    // tie-breaker. Byte count is not a blur estimate.
+    let out: Vec<u64> = Vec.with_capacity(want)
+    let lo: u64 = 0
+    for i in 0..want {
+        let target: f64 = if want == 1 {
+            start
+        } else {
+            start + (std.f64.min(end, m.duration) - start) * i.to_f64() / (want - 1).to_f64()
+        }
+        let hi = ids.len() - want + i
+        let j = std.num.min(lo + partition_point(hi + 1 - lo, |k| m.video.samples[ids[lo + k]].pts < target), hi)
+        let best = std.num.max(if j == 0 { 0 } else { j - 1 }, lo)
+        for c in best + 1..j + 1 {
+            let a = m.video.samples[ids[c]]
+            let b = m.video.samples[ids[best]]
+            let da = total_key((a.pts - target).abs())
+            let db = total_key((b.pts - target).abs())
+            if da < db || (da == db && a.size > b.size) { best = c }
+        }
+        out.push(ids[best])
+        lo = best + 1
+    }
+    out
+}
+
+/// The coded samples needed to decode the presented picture `index`: `[first, last]`.
+pub fn Movie.decode_range(m: Movie, index: u64) -> (u64, u64) fails { sight.Error } {
+    if index >= m.presentation.len() { fail sight.invalid("video sample index") }
+    let last = m.presentation[index]
+    // Leading pictures associated with a CRA can need the previous GOP.
+    let k = last + 1
+    while k > 0 {
+        k -= 1
+        if m.coded[k].sync && m.coded[k].pts <= m.coded[last].pts { return (k, last) }
+    }
+    fail sight.invalid("no sync sample before requested picture")
+}
+
+priv fn planes_len(y: Yuv420) -> u64 { y.planes[0].len() + y.planes[1].len() + y.planes[2].len() }
+
+priv fn Movie.take_pending(mut m: Movie, target: u64) -> Option<Yuv420> {
+    for i in 0..m.seek.pending.len() {
+        if m.seek.pending[i].index == target {
+            let found = (try m.seek.pending.swap_remove(i)).ok()
+            let .Some(p) = found else { return .None }
+            return .Some(p.into_yuv())
+        }
+    }
+    .None
+}
+
+priv fn Pending.into_yuv(move p: Pending) -> Yuv420 {
+    std.mem.replace(mut p.yuv, Yuv420 { width: 0, height: 0, planes: [[], [], []], full_range: false, matrix_coefficients: 0 })
+}
+
+priv fn Movie.predictive_yuv(mut m: Movie, index: u64) -> Yuv420 needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let (first, target) = m.decode_range(index)?
+    if m.take_pending(target) is .Some(ready) { return ready.clone() }
+    // Take the cursor out until the whole seek succeeds. A failed access unit must never leave
+    // partially reconstructed references in the DPB.
+    let state = std.mem.replace(mut m.seek, VideoSeek.empty())
+    if state.next < first || state.next > target || state.decoder.len() == 0 {
+        state = VideoSeek { decoder: [Decoder.new(m.video.codec, m.video.config)?], next: first, pending: [] }
+    }
+    let pts = m.coded[target].pts
+    state.pending.retain(|p| m.coded[p.index].pts > pts)
+    // B pictures require future anchors. Save bounded reordered output separately from the
+    // reference store to avoid replaying the GOP.
+    let bytes: u64 = 0
+    for p in state.pending { bytes += planes_len(p.yuv) }
+    for d in state.next..target + 1 {
+        let sample = m.coded[d]
+        let data = m.source.read_at(sample.offset, sample.size)?
+        let export = d == target || (sample.pts > pts && state.pending.len() < 16 && bytes < LIMIT)
+        let decoded = try { state.decoder[0].decode(data, export)? } catch { e => fail e.context("coded sample $d") }
+        if decoded is .None { continue }
+        let found = move decoded
+        let .Some(yuv) = found else { continue }
+        if d == target {
+            state.next = d + 1
+            m.seek = move state
+            return yuv
+        }
+        bytes += planes_len(yuv)
+        if bytes <= LIMIT { state.pending.push(Pending { index: d, yuv: move yuv }) }
+    }
+    fail sight.invalid("missing decoded picture")
+}
+
+pub fn Movie.decode_yuv(mut m: Movie, index: u64) -> Yuv420 needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    if is_code(m.video.codec, "avc1") || is_code(m.video.codec, "avc3") {
+        if index >= m.presentation.len() { fail sight.invalid("video sample index") }
+        let target = m.presentation[index]
+        if m.coded[target].sync {
+            let sample = m.coded[target]
+            return decode_idr(m.video.config, m.source.read_at(sample.offset, sample.size)?)?
+        }
+        return m.predictive_yuv(index)?
+    }
+    if predictive(m.video.codec) { return m.predictive_yuv(index)? }
+    fail sight.invalid("expected AVC, HEVC, or MPEG-4 video")
+}
+
+pub fn Movie.decode(
+    mut m: Movie,
+    index: u64,
+    max_height: Option<u32>,
+) -> sight.image.Img needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let img = if predictive(m.video.codec) {
+        m.decode_yuv(index)?.rgb()
+    } else if is_code(m.video.codec, "jpeg") || is_code(m.video.codec, "png ") {
+        if index >= m.video.samples.len() { fail sight.invalid("video sample index") }
+        let s = m.video.samples[index]
+        check(s.sync, "inter-frame decode unsupported")?
+        decode_still(m.sample_data(s)?)?
+    } else {
+        let code: [u8; 4] = m.video.codec
+        fail sight.format("unsupported video codec ${std.text.from_utf8_lossy(code)}")
+    }
+    display(move img, m.video.rotation, max_height)
+}
+
+/// The sensor raster turned by the track rotation and shrunk to at most `max_height` rows.
+pub fn display(move img: sight.image.Img, rot: u16, max_height: Option<u32>) -> sight.image.Img {
+    let w = if rot % 180 == 0 { img.w } else { img.h }
+    let h = if rot % 180 == 0 { img.h } else { img.w }
+    let oh = std.num.min(h, std.num.max(max_height ?? std.u32.MAX, 1).to_u64())
+    if rot == 0 && oh == h { return img }
+    let ow = std.num.max((w * oh + h / 2) / h, 1)
+    let out = sight.image.Img.new(ow, oh, [0, 0, 0])
+    let a = img.w.to_f64() - 1.0
+    let b = img.h.to_f64() - 1.0
+    for y in 0..oh {
+        for x in 0..ow {
+            let u = (x.to_f64() + 0.5) * w.to_f64() / ow.to_f64() - 0.5
+            let v = (y.to_f64() + 0.5) * h.to_f64() / oh.to_f64() - 0.5
+            let x0: f64 = if rot == 90 { v } else if rot == 180 { a - u } else if rot == 270 { a - v } else { u }
+            let y0: f64 = if rot == 90 { b - u } else if rot == 180 { b - v } else if rot == 270 { u } else { v }
+            out.set(x.to_i64(), y.to_i64(), img.sample(x0, y0))
+        }
+    }
+    out
+}
