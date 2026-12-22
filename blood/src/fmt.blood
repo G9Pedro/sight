@@ -78,8 +78,32 @@ priv fn decimal(x: f64) -> (bool, str, i64) {
     let n = digits.len()
     let d: [u8] = digits
     while n > 1 && d[n - 1] == '0' { n -= 1 }
-    let kept: view str = digits[0..n]
-    (neg, kept.to_owned(), point + exponent)
+    point += exponent
+    let whole: u64 = 0
+    for i in 0..n { whole = whole * 10 + (d[i] - '0').to_u64() }
+    let kept: str = ""
+    kept.push_u64(if n >= 15 && stops_half_way(x, whole, n.to_i64() - point + 1) { whole + 1 } else { whole })
+    (neg, kept, point)
+}
+
+/// Whether `x` lies exactly half way above its shortest digits, which is when the odd number
+/// `10 * digits + 5` is `x * 10^places`. There Blood rounds to even and Rust rounds up.
+priv fn stops_half_way(x: f64, digits: u64, places: i64) -> bool {
+    let bits = x.abs().to_bits()
+    let m = if bits >> 52 == 0 { bits } else { bits & 0xF_FFFF_FFFF_FFFF | 1 << 52 }
+    let e = std.num.max((bits >> 52).to_i64(), 1) - 1075
+    while m & 1 == 0 {
+        m >>= 1
+        e += 1
+    }
+    if e != 0 - places { return false }
+    let tie = digits * 10 + 5
+    for _ in 0..places.abs() {
+        let whole = if places > 0 { tie } else { m }
+        if whole % 5 != 0 { return false }
+        if places > 0 { tie = whole / 5 } else { m = whole / 5 }
+    }
+    tie == m
 }
 
 priv fn push_plain(mut out: str, digits: str, point: i64) {

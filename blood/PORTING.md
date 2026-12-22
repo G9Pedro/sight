@@ -122,3 +122,27 @@ overrides it. Attributes always name `Encode`, also for decoding.
   `needs { .. }`.
 - C libraries: `extern service` plus `ffi` in `package.blood` (`docs/guide/ffi.md`). When Blood
   lacks a whole library, make it a package under `blood/pkg/NAME`.
+
+## Traps earlier authors hit
+
+- `sight.geom.RAD` is 180/π. Rust's `x.to_radians()` is `x * (std.f64.PI / 180.0)`.
+- Numbers in text go through `sight.fmt` (`display` = `{x}`, `debug` = `{x:?}`, `fixed` =
+  `{x:.n}`), which matches Rust. Blood's own shortest digits differ on exact ties.
+- `priv` hides a name outside its file, but names must still be unique across every file of a
+  namespace, tests included.
+- `needs { .. }` comes before `fails { .. }`. `assert` takes no message. `test` is a keyword.
+- No integer `!` (write `x ^ MAX`), byte literals, `+|`, or compile-time file embedding. Bytes of a
+  text: `std.bytes.of_str(s)`. `is` does not match tuples. `@derive(Default)` refuses array fields.
+- Bind the result of `try` before you call a method on it. `match try { f()? } { .Ok(v) => ..,
+  .Err(e) => .. }` works. `.to_owned()` exists only on views.
+- A mutable subslice goes straight into the call: `f(mut x[a..b])`.
+- A view of a local cannot reach a returned tuple, even through a helper that returns an owned
+  `str`. Build a fresh value instead.
+- An `@overflow(wrap)` function cannot give a closure to a generic std function.
+- A parallel closure can use a service only if the service is `shareable`.
+- `blood check` passes things that `blood test` and `blood build` reject. Run all three once.
+- A `.blood` file anywhere in the tree is loaded. When you use `sync.sh` with a file list, list new
+  directories and test data too.
+- Tests use `std.sys.MemFs`; each needs its own scratch directory. Only the real `main` provides host
+  services. For a large dump, write a temporary `main` in your VPS copy.
+- `blood test -k TEXT` narrows by name. Give long tests `--timeout` and `--release`.

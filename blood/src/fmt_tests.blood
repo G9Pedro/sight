@@ -9,3 +9,30 @@ test "display and debug follow the reference layout" {
     assert fixed(0.125, 2) == "0.12"
     assert fixed(-1.005, 1) == "-1.0"
 }
+
+fn eat(mut h: u64, s: str) {
+    for b in std.bytes.of_str(s) { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    h = (h ^ 10).wrapping_mul(1099511628211)
+}
+test "floats print as Rust prints them, exact ties included" {
+    let h: u64 = 14695981039346656037
+    let scale: [f64; 5] = [1.0, 0.25, 8.0, 1e-3, 1e17]
+    for i in -400..400i64 {
+        for k in 0..5u64 {
+            let x = i.to_f64() / 32.0 * scale[k]
+            for p in 0..6u8 { eat(mut h, fixed(x, p)) }
+            eat(mut h, "${display(x)} ${debug(x)}")
+            let y = x.to_f32().to_f64()
+            eat(mut h, "${display(y)} ${debug(y)}")
+        }
+    }
+    let s: u64 = 1
+    for _ in 0..1000u64 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let x = std.f64.from_bits(s)
+        if x.is_finite() { eat(mut h, "${display(x)} ${debug(x)}") }
+        let y = (s >> 40).to_f64() / 65536.0
+        eat(mut h, "${display(y)} ${fixed(y, 3)} ${fixed(y, 7)}")
+    }
+    assert h == 17487281598246772992
+}

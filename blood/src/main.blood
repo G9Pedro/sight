@@ -1,4 +1,4 @@
-namespace sight.main
+namespace sight
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("sight 0.1.3\n")?
