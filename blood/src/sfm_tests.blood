@@ -749,3 +749,124 @@ test "takes without visual overlap are not falsely merged" {
         for i in 0..14 { assert model.poses[i].registered == (i < 8) }
     }
 }
+
+priv fn blob_texture(w: u64, h: u64, seed: u64) -> Vec<f64> {
+    let rng = sight.geom.Rng.new(seed)
+    let v: Vec<f64> = Vec.filled(w * h, 0.5)
+    for _ in 0..500 {
+        let cx = rng.range(-20.0, w.to_f64() + 20.0)
+        let cy = rng.range(-20.0, h.to_f64() + 20.0)
+        let s = rng.range(2.0, 9.0)
+        let a = rng.range(-0.45, 0.45)
+        let r = (3.0 * s).to_i64()
+        let y = std.num.max(cy.to_i64() - r, 0i64)
+        while y < std.num.min(cy.to_i64() + r, h.to_i64()) {
+            let x = std.num.max(cx.to_i64() - r, 0i64)
+            while x < std.num.min(cx.to_i64() + r, w.to_i64()) {
+                let dx = x.to_f64() - cx
+                let dy = y.to_f64() - cy
+                v[y.to_u64() * w + x.to_u64()] += a * (-(dx * dx + dy * dy) / (2.0 * s * s)).exp()
+                x += 1
+            }
+            y += 1
+        }
+    }
+    v
+}
+
+priv fn bilinear_at(v: [f64], w: u64, h: u64, x: f64, y: f64) -> f64 {
+    if x < 0.0 || y < 0.0 || x > (w - 1).to_f64() || y > (h - 1).to_f64() { return 0.5 }
+    let x0 = x.floor().to_u64()
+    let y0 = y.floor().to_u64()
+    let x1 = std.num.min(x0 + 1, w - 1)
+    let y1 = std.num.min(y0 + 1, h - 1)
+    let fx = x - x0.to_f64()
+    let fy = y - y0.to_f64()
+    v[y0 * w + x0] * (1.0 - fx) * (1.0 - fy) + v[y0 * w + x1] * fx * (1.0 - fy)
+        + v[y1 * w + x0] * (1.0 - fx) * fy + v[y1 * w + x1] * fx * fy
+}
+
+priv fn paint(mut img: sight.image.Img, x: u64, y: u64, level: f64) {
+    let g = (std.f64.clamp(level, 0.0, 1.0) * 255.0).round().to_u8()
+    img.set(x.to_i64(), y.to_i64(), [g, g / 2 + 60, 255 - g])
+}
+
+/// The position in the second image of `(x, y)` of the first: a 6 degree turn, 4% zoom and a shift.
+priv fn warped(x: f64, y: f64) -> [f64; 2] {
+    let ang = 6.0 * (std.f64.PI / 180.0)
+    let (sa, ca) = ang.sin_cos()
+    let dx = x - 160.0
+    let dy = y - 120.0
+    [160.0 + 1.04 * (ca * dx - sa * dy) + 6.0, 120.0 + 1.04 * (sa * dx + ca * dy) - 4.0]
+}
+
+priv fn unwarped(x: f64, y: f64) -> [f64; 2] {
+    let ang = 6.0 * (std.f64.PI / 180.0)
+    let (sa, ca) = ang.sin_cos()
+    let dx = (x - 166.0) / 1.04
+    let dy = (y - 116.0) / 1.04
+    [160.0 + ca * dx + sa * dy, 120.0 - sa * dx + ca * dy]
+}
+
+priv fn check_warped_match() needs { std.sys.Fs, sight.Par, sight.gpu.Gpu } fails { sight.Error } {
+    let w: u64 = 320
+    let h: u64 = 240
+    let tex = blob_texture(w, h, 51)
+    let a = sight.image.Img.new(w, h, [0u8, 0u8, 0u8])
+    let b = sight.image.Img.new(w, h, [0u8, 0u8, 0u8])
+    for y in 0..h {
+        for x in 0..w {
+            paint(mut a, x, y, bilinear_at(tex, w, h, x.to_f64(), y.to_f64()))
+            let p = unwarped(x.to_f64(), y.to_f64())
+            paint(mut b, x, y, bilinear_at(tex, w, h, p[0], p[1]))
+        }
+    }
+    sight.image.save_png(a, "/sfm_warp_a.png")?
+    sight.image.save_png(b, "/sfm_warp_b.png")?
+    let frames: Vec<sight.auto_types.FrameEntry> = [
+        sight.auto_types.FrameEntry { id: "a", path: "/sfm_warp_a.png", width: 320, height: 240, sharpness: 1.0 },
+        sight.auto_types.FrameEntry { id: "b", path: "/sfm_warp_b.png", width: 320, height: 240, sharpness: 1.0 },
+    ]
+    let packet = sight.auto_types.IngestedPacket {
+        feature_cache: sight.features.FeatureCache.new(), frames: move frames, masks: [.None, .None],
+    }
+    let (feats, matches) = sight.features.extract_and_match(mut packet)?
+    assert feats.len() == 2 && feats[0].keypoints.len() > 100
+    for i in 0..feats[0].keypoints.len() {
+        let n: f32 = 0.0
+        for v in feats[0].keypoints[i].descriptor { n += v * v }
+        assert (n - 1.0f32).abs() < 1e-3f32
+    }
+    assert matches.len() == 1 && matches[0].inlier_f.is_some()
+    let found = matches[0].correspondences.len()
+    assert found >= 40
+    let good: u64 = 0
+    for i in 0..found {
+        let c = matches[0].correspondences[i]
+        let ka = feats[0].keypoints[c[0].to_u64()]
+        let kb = feats[1].keypoints[c[1].to_u64()]
+        let p = warped(ka.x.to_f64(), ka.y.to_f64())
+        if (p[0] - kb.x.to_f64()).hypot(p[1] - kb.y.to_f64()) < 3.0 { good += 1 }
+    }
+    assert good.to_f64() >= 0.9 * found.to_f64()
+    let samples = sight.features.frame_samples(mut packet, 1)?
+    assert samples.xy.len() == feats[1].keypoints.len()
+}
+
+test "features match a warped texture" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let run = try { check_warped_match()? }
+        assert run is .Ok(_)
+    }
+}
+
+test "footprints parse polygons and multipolygons" {
+    let text = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"id\":\"tower\",\"properties\":{\"height\":\"64\",\"building\":\"yes\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,0.0]]]}},{\"type\":\"Feature\",\"properties\":{\"building:levels\":3,\"building\":\"house\"},\"geometry\":{\"type\":\"MultiPolygon\",\"coordinates\":[[[[0.0,0.0],[1.0,0.0],[0.0,1.0],[0.0,0.0]]],[[[2.0,2.0],[3.0,2.0],[2.0,3.0],[2.0,2.0]]]]}}]}"
+    let parsed = try { sight.json.parse(text)? }
+    let .Ok(v) = move parsed else { assert false; return }
+    let fp = sight.ingest.parse_footprints(v)
+    assert fp.len() == 3
+    assert fp[0].height_m == .Some(64.0) && fp[1].height_m == .Some(9.0)
+    assert fp[1].kind == .Some("house")
+    assert fp[1].id != fp[2].id
+}
