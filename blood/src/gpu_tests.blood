@@ -1,0 +1,413 @@
+/// Values are what `oracle/gpu.rs` prints from the Rust release on PoCL (`pocl/env.sh` on the dev
+/// VPS), with both programs taking every device type. Without a device these tests return early.
+namespace sight.gpu
+
+priv struct Fnv { h: u64 }
+
+priv fn fnv() -> Fnv { Fnv { h: 14695981039346656037 } }
+
+priv fn Fnv.word(mut f: Fnv, v: u64) {
+    f.h = (f.h ^ v).wrapping_mul(1099511628211)
+}
+
+priv fn Fnv.floats(mut f: Fnv, v: [f32]) {
+    for i in 0..v.len() { f.word(v[i].to_bits().to_u64()) }
+}
+
+priv fn Fnv.table(mut f: Fnv, t: [(f32, f32, u32)]) {
+    for i in 0..t.len() {
+        let (a, b, j) = t[i]
+        f.word(a.to_bits().to_u64())
+        f.word(b.to_bits().to_u64())
+        f.word(j.to_u64())
+    }
+}
+
+priv fn hash_floats(v: [f32]) -> u64 {
+    let f = fnv()
+    f.floats(v)
+    f.h
+}
+
+priv fn hash_matches(m: DescriptorMatches) -> u64 {
+    let f = fnv()
+    f.table(m.rows)
+    f.table(m.cols)
+    f.h
+}
+
+priv fn hash_quads(v: Vec<[f32; 4]>) -> u64 {
+    let f = fnv()
+    for i in 0..v.len() {
+        for k in 0..4 { f.word(v[i][k].to_bits().to_u64()) }
+    }
+    f.h
+}
+
+priv fn descriptors(seed: u64, n: u64) -> Vec<f32> {
+    let rng = sight.geom.Rng.new(seed)
+    let out: Vec<f32> = Vec.filled(n * 128, 0.0)
+    for i in 0..n {
+        for k in 0..128 { out[i * 128 + k] = rng.next_f64().to_f32() }
+        let sum: f32 = 0.0
+        for k in 0..128 { sum += out[i * 128 + k] * out[i * 128 + k] }
+        let norm = std.f32.sqrt(sum)
+        for k in 0..128 { out[i * 128 + k] = out[i * 128 + k] / norm }
+    }
+    out
+}
+
+priv fn open_any() -> Option<GpuContext> needs { Os, std.sys.Clock } {
+    try { .Some(GpuContext.open(DEVICE_ALL)?) } catch { _ => .None }
+}
+
+priv fn check_matching(gpu: GpuContext) needs { std.test.Asserts, Os, std.sys.Clock } fails { sight.Error } {
+    let m = gpu.match_descriptors_128(descriptors(3, 300), descriptors(4, 400))?
+    std.test.assert_eq("rows", m.rows.len(), 300)
+    std.test.assert_eq("cols", m.cols.len(), 400)
+    std.test.assert_eq("match", hash_matches(m), 14519932932411969683)
+
+    let views: Vec<Vec<f32>> = [descriptors(5, 200), descriptors(6, 350), []]
+    let batch = gpu.match_pairs_batch_128(views, [(0, 1), (1, 2), (1, 0), (0, 0)])?
+    std.test.assert_eq("batch 0", hash_matches(batch[0]), 12590241359672823346)
+    std.test.assert_eq("batch 1", batch[1].rows.len() + batch[1].cols.len(), 0)
+    std.test.assert_eq("batch 2", hash_matches(batch[2]), 2117113334317978142)
+    std.test.assert_eq("batch 3", hash_matches(batch[3]), 17199838081225100309)
+
+    let bench = gpu.benchmark_matcher(512)?
+    let text = bench.compact()?
+    std.test.assert_eq("bench ok", text.contains("\"ok\":true"), true)
+}
+
+test "device matching and batched matching give the Rust release's tables" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                if open_any() is .Some(gpu) {
+                    try { check_matching(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                    gpu.close()
+                }
+            }
+        }
+    }
+}
+
+priv fn texels(mut out: Vec<f32>, w: u64, h: u64, shift: u64) {
+    for y in 0..h {
+        for x in 0..w {
+            let u = x + shift
+            let v = ((u * 71 + y * 37 + (u * y) % 29) % 103).to_f32() / 103.0
+            out.push(v)
+            for _k in 0..4 { out.push(0.0) }
+            out.push(1.0)
+        }
+    }
+}
+
+priv fn source(mut out: Vec<f32>, tx: f32, w: u64, h: u64, off: u64) {
+    let head: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, tx, 0.0, 0.0]
+    for k in 0..12 { out.push(head[k]) }
+    out.push(40.0)
+    out.push(w.to_f32() / 2.0)
+    out.push(h.to_f32() / 2.0)
+    out.push(w.to_f32())
+    out.push(h.to_f32())
+    out.push(off.to_f32())
+}
+
+priv fn job(n_src: u64, seed: u32, move init: Option<Vec<[f32; 4]>>, src: Vec<f32>) -> PmViewJob {
+    PmViewJob {
+        ref_off: 0,
+        rw: 64,
+        rh: 48,
+        rfocal: 40.0,
+        rcx: 32.0,
+        rcy: 24.0,
+        src_params: src.slice(0, n_src * 18),
+        n_src,
+        d_min: 1.0,
+        d_max: 20.0,
+        init_steps: 4,
+        iters: 3,
+        dil: 1,
+        seed,
+        init_planes: init,
+    }
+}
+
+priv fn check_map(label: str, map: PlaneCostMap, planes: u64, costs: u64, good: u64) needs { std.test.Asserts } {
+    std.test.assert_eq("$label planes", hash_quads(map.planes), planes)
+    std.test.assert_eq("$label costs", hash_floats(map.costs), costs)
+    let below: u64 = 0
+    for c in map.costs { if c < 0.5 { below += 1 } }
+    std.test.assert_eq("$label good", below, good)
+}
+
+priv fn check_patchmatch(gpu: GpuContext) needs { std.test.Asserts, Os } fails { sight.Error } {
+    let tex: Vec<f32> = []
+    texels(mut tex, 64, 48, 0)
+    texels(mut tex, 64, 48, 2)
+    texels(mut tex, 64, 48, 4)
+    let src: Vec<f32> = []
+    source(mut src, -0.25, 64, 48, 3072)
+    source(mut src, -0.5, 64, 48, 6144)
+    let jobs: Vec<PmViewJob> = [job(2, 7, .None, src), job(0, 0, .None, src), job(1, 11, .None, src)]
+    let first = gpu.solve_patchmatch_level(tex, jobs, true)?
+    check_map("level 0", first[0], 12054610559200721384, 13087593991900244478, 1646)
+    check_map("level 1", first[1], 16192074794880852773, 15719765573287351077, 0)
+    check_map("level 2", first[2], 1070088245627747875, 8510495231943182875, 1845)
+    let warm: Vec<PmViewJob> = [job(2, 9, .Some(first[0].planes.clone()), src)]
+    let second = gpu.solve_patchmatch_level(tex, warm, false)?
+    check_map("warm", second[0], 13411509246403411806, 9143512992545022511, 1667)
+}
+
+test "a PatchMatch level gives the Rust release's planes and costs" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                if open_any() is .Some(gpu) {
+                    try { check_patchmatch(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                    gpu.close()
+                }
+            }
+        }
+    }
+}
+
+priv fn check_splat(gpu: GpuContext) needs { std.test.Asserts, Os } fails { sight.Error } {
+    let rng = sight.geom.Rng.new(17)
+    let cloud = SplatCloud {
+        pos_xyz: [], scales: [], opacities: [], colors: [],
+        m_col: Vec.filled(120, 0.0), v_col: Vec.filled(120, 0.0),
+        m_opa: Vec.filled(40, 0.0), v_opa: Vec.filled(40, 0.0),
+        m_scl: Vec.filled(40, 0.0), v_scl: Vec.filled(40, 0.0),
+    }
+    for _i in 0..40 {
+        cloud.pos_xyz.push(rng.range(-1.5, 1.5).to_f32())
+        cloud.pos_xyz.push(rng.range(-1.0, 1.0).to_f32())
+        cloud.pos_xyz.push(rng.range(3.0, 6.0).to_f32())
+        cloud.scales.push(rng.range(0.05, 0.3).to_f32())
+        cloud.opacities.push(rng.range(0.2, 0.9).to_f32())
+        for _k in 0..3 { cloud.colors.push(rng.next_f64().to_f32()) }
+    }
+    let view = SplatView {
+        r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        t_w2c: [0.1, -0.05, 0.2],
+        fx: 30.0, fy: 31.0, cx: 20.0, cy: 16.0, w: 40, h: 33,
+    }
+    let target: Vec<f32> = [(i % 17).to_f32() / 17.0 for i in 0..3960]
+    let pixels: [u64; 6] = [10783681695818690649, 12929681684062809074, 3769167429033949035, 2332470185101698540, 4355553258929592228, 16779950397635998387]
+    let states: [u64; 6] = [14019232578802617489, 17285218323435646114, 9886644281528073078, 17835046326797907061, 15420083708900948643, 15420083708900948643]
+    for step in 0..6 {
+        let goal: Option<Vec<f32>> = if step < 5 { .Some(target.clone()) } else { .None }
+        let px = gpu.splat_render_and_optionally_step(mut cloud, view, goal, step, 0.02)?
+        std.test.assert_eq("splat $step pixels", hash_quads(px), pixels[step])
+        let f = fnv()
+        f.floats(cloud.scales)
+        f.floats(cloud.opacities)
+        f.floats(cloud.colors)
+        f.floats(cloud.m_col)
+        f.floats(cloud.v_col)
+        f.floats(cloud.m_opa)
+        f.floats(cloud.v_opa)
+        f.floats(cloud.m_scl)
+        f.floats(cloud.v_scl)
+        std.test.assert_eq("splat $step state", f.h, states[step])
+    }
+}
+
+test "splatting and its optimizer steps give the Rust release's pixels and Gaussians" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                if open_any() is .Some(gpu) {
+                    try { check_splat(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                    gpu.close()
+                }
+            }
+        }
+    }
+}
+
+// The Rust release's gpu/tests.rs and gpu/benchmark.rs.
+
+priv fn check_runtime(gpu: GpuContext) needs { std.test.Asserts, Os, std.sys.Clock } fails { sight.Error } {
+    let buf = gpu.alloc_copy_u8([11], MEM_READ_ONLY)?
+    let value: Vec<u8> = [0]
+    gpu.read_u8(buf, mut value)?
+    gpu.release_buffer(buf)
+    std.test.assert_eq("round trip", value[0], 11)
+    let long: Vec<f32> = Vec.filled(129, 1.0)
+    let short: Vec<f32> = Vec.filled(128, 0.0)
+    let ragged = try gpu.match_descriptors_128(long, short)
+    std.test.assert_eq("ragged table", ragged.is_err(), true)
+    let tables: Vec<Vec<f32>> = [Vec.filled(256, 1.0), Vec.filled(384, 0.5)]
+    let batch = gpu.match_pairs_batch_128(tables, [(0, 1)])?
+    let one = gpu.match_descriptors_128(tables[0], tables[1])?
+    std.test.assert_eq("batch is single", hash_matches(batch[0]), hash_matches(one))
+}
+
+test "the device round trips a byte, refuses a ragged table and batches as it matches one pair" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                if open_any() is .Some(gpu) {
+                    try { check_runtime(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                    gpu.close()
+                }
+            }
+        }
+    }
+}
+
+priv fn base_job() -> PmViewJob {
+    let params: Vec<f32> = Vec.filled(18, 0.0)
+    params[15] = 2.0
+    params[16] = 2.0
+    params[17] = 4.0
+    PmViewJob {
+        ref_off: 0, rw: 2, rh: 2, rfocal: 2.0, rcx: 1.0, rcy: 1.0, src_params: params, n_src: 1,
+        d_min: 1.0, d_max: 2.0, init_steps: 1, iters: 1, dil: 1, seed: 0, init_planes: .None,
+    }
+}
+
+priv fn refused(job: PmViewJob, texels: u64) -> bool {
+    let found = try job.validate(texels)
+    found.is_err()
+}
+
+test "rejects invalid patchmatch offsets before dispatch" {
+    let job = base_job()
+    std.test.assert_eq("valid", refused(job, 48), false)
+    let offsets: [f32; 4] = [5.0, 0.1, -1.0, std.f32.NAN]
+    for k in 0..4 {
+        job.src_params[17] = offsets[k]
+        std.test.assert_eq("offset $k", refused(job, 48), true)
+    }
+    job.src_params[17] = 4.0
+    let max = std.u64.MAX
+    let sizes: [(u64, u64); 5] = [(0, 2), (2, 0), (max, 0), (max, 2), (2, max)]
+    for k in 0..5 {
+        let (w, h) = sizes[k]
+        job.rw = w
+        job.rh = h
+        std.test.assert_eq("size $k", refused(job, 48), true)
+    }
+    job.rw = 2
+    job.rh = 2
+    let lengths: [u64; 5] = [0, 23, 47, 49, max]
+    for k in 0..5 { std.test.assert_eq("length $k", refused(job, lengths[k]), true) }
+    let dils: [i32; 3] = [0, -1, 2147483647]
+    for k in 0..3 {
+        job.dil = dils[k]
+        std.test.assert_eq("dil $k", refused(job, 48), true)
+    }
+    job.dil = 1
+    job.init_planes = .Some(Vec.filled(3, [0.0, 0.0, 0.0, 0.0]))
+    std.test.assert_eq("short planes", refused(job, 48), true)
+    job.init_planes = .None
+    let extents: [f32; 6] = [0.0, -1.0, 0.5, std.f32.INFINITY, std.f32.MAX, 2147483647.0]
+    for k in 0..6 {
+        job.src_params[15] = extents[k]
+        std.test.assert_eq("extent $k", refused(job, 48), true)
+    }
+    job.src_params[15] = 2.0
+    let repeated: Vec<f32> = [job.src_params[i % 18] for i in 0..162]
+    job.src_params = move repeated
+    job.n_src = 9
+    std.test.assert_eq("nine sources", refused(job, 48), true)
+    job.n_src = max
+    std.test.assert_eq("source overflow", refused(job, 48), true)
+}
+
+priv fn check_odd(gpu: GpuContext) needs { std.test.Asserts, Os } fails { sight.Error } {
+    let tex: Vec<f32> = []
+    for i in 0..255 {
+        tex.push(((i * 71) % 103).to_f32() / 103.0)
+        for _k in 0..4 { tex.push(0.0) }
+        tex.push(1.0)
+    }
+    let params: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 12.0, 8.0, 7.0, 17.0, 15.0, 0.0]
+    let found = gpu.solve_patchmatch_view(tex, PmViewJob {
+        ref_off: 0, rw: 17, rh: 15, rfocal: 12.0, rcx: 8.0, rcy: 7.0, src_params: params, n_src: 1,
+        d_min: 0.1, d_max: 1.0, init_steps: 3, iters: 1, dil: 1, seed: 7, init_planes: .None,
+    })?
+    std.test.assert_eq("planes", found.planes.len(), 255)
+    std.test.assert_eq("costs", found.costs.len(), 255)
+    for c in found.costs { std.test.assert_eq("finite cost", c.is_finite(), true) }
+    for p in found.planes {
+        for k in 0..4 { std.test.assert_eq("finite plane", p[k].is_finite(), true) }
+    }
+    std.test.assert_eq("centre matches", found.costs[127] < 0.1, true)
+    let cloud = SplatCloud {
+        pos_xyz: [0.0, 0.0, 1.0], scales: [-1.0], opacities: [1.0], colors: Vec.filled(3, 0.0),
+        m_col: Vec.filled(3, 0.0), v_col: Vec.filled(3, 0.0), m_opa: [0.0], v_opa: [0.0], m_scl: [0.0], v_scl: [0.0],
+    }
+    let view = SplatView {
+        r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], t_w2c: [0.0, 0.0, 0.0],
+        fx: 12.0, fy: 12.0, cx: 8.0, cy: 7.0, w: 17, h: 15,
+    }
+    let pixels = gpu.splat_render_and_optionally_step(mut cloud, view, .Some(Vec.filled(765, 0.0)), 0, 0.01)?
+    std.test.assert_eq("pixels", pixels.len(), 255)
+    for p in pixels {
+        for k in 0..4 { std.test.assert_eq("finite pixel", p[k].is_finite(), true) }
+    }
+    std.test.assert_eq("centre covered", pixels[127][3] < 1.0, true)
+}
+
+test "odd image patchmatch and splat dispatches" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                if open_any() is .Some(gpu) {
+                    try { check_odd(gpu)? } catch { e => std.test.assert_eq("error", e.message(), "") }
+                    gpu.close()
+                }
+            }
+        }
+    }
+}
+
+priv fn damaged(actual: [(f32, f32, u32)]) -> bool {
+    let expected: [(f32, f32, u32); 1] = [(1.0, 0.25, 0)]
+    let found = try compare(actual, expected)
+    found.is_err()
+}
+
+test "rejects damaged match tables" {
+    std.test.assert_eq("empty", damaged([]), true)
+    std.test.assert_eq("nan", damaged([(std.f32.NAN, 0.25, 0)]), true)
+    std.test.assert_eq("index", damaged([(1.0, 0.25, 1)]), true)
+    let err = try { compare([(1.0, 0.0, 0)], [(1.0, 0.25, 0)])? } catch { _ => -1.0 }
+    std.test.assert_eq("error", err, 0.25)
+}
+
+test "a library without the OpenCL symbols is refused and closed" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                let library = opencl.open(c"libm.so.6")
+                std.test.assert_eq("libm opens", library != 0, true)
+                let message = try {
+                    let _ = bind(library)?
+                    "bound"
+                } catch { e => e.message() }
+                std.test.assert_eq("missing", message.starts_with("OpenCL symbol missing: clGetPlatformIDs"), true)
+            }
+        }
+    }
+}
+
+test "choosing the processor skips the device probe" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { opencl.Sys } {
+                provide { sight.gpu.Gpu.OpenCl(DEVICE_ALL, "CPU") } {
+                    std.test.assert_eq("preference", sight.gpu.Gpu.preference(), "cpu")
+                    std.test.assert_eq("no device", sight.gpu.Gpu.device_name().is_none(), true)
+                    std.test.assert_eq("disabled", sight.gpu.Gpu.probe_status().compact()?, "{\"available\":false,\"disabledBy\":\"SIGHT_DEVICE=cpu\"}")
+                }
+            }
+        }
+    }
+}
