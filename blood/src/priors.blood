@@ -64,7 +64,7 @@ pub struct Known {
 }
 
 /// `s` without leading or trailing Unicode whitespace.
-priv fn trim_unicode(s: str) -> str {
+fn trim_unicode(s: str) -> str {
     let start: u64 = s.len()
     let end: u64 = 0
     for (at, c) in s.char_indices() {

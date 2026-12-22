@@ -1,0 +1,628 @@
+/// Carries the metric constraints to the points that no pick places.
+namespace sight.problem
+
+/// Positions known so far, in plan and in height apart.
+priv struct Partial {
+    xy: Vec<Option<[f64; 2]>>,
+    z: Vec<Option<f64>>,
+    progress: bool,
+}
+
+priv fn Partial.set_xy(mut s: Partial, r: u64, q: [f64; 2]) {
+    s.xy[r] = .Some(q)
+    s.progress = true
+}
+
+priv fn Partial.set_z(mut s: Partial, r: u64, z: f64) {
+    s.z[r] = .Some(z)
+    s.progress = true
+}
+
+/// Records the points that now have both parts.
+priv fn Partial.sync(s: Partial, mut x: Vec<Option<[f64; 3]>>) {
+    for r in 0..x.len() {
+        if x[r].is_some() { continue }
+        if s.xy[r] is .Some(q) {
+            if s.z[r] is .Some(z) { x[r] = .Some([q[0], q[1], z]) }
+        }
+    }
+}
+
+/// The unit normal of the line from `u0` to `u1` with the offset that passes it through `pt`.
+priv fn normal_line(pt: [f64; 2], u0: [f64; 2], u1: [f64; 2]) -> Option<[f64; 3]> {
+    let d = (u1[0] - u0[0]).hypot(u1[1] - u0[1])
+    if d > 1e-9 {
+        let nx = -(u1[1] - u0[1]) / d
+        let ny = (u1[0] - u0[0]) / d
+        return .Some([nx, ny, nx * pt[0] + ny * pt[1]])
+    }
+    .None
+}
+
+/// The line through `at` whose normal runs from `at` to `toward`.
+priv fn square_line(at: [f64; 2], toward: [f64; 2]) -> Option<[f64; 3]> {
+    let d = (toward[0] - at[0]).hypot(toward[1] - at[1])
+    if d > 1e-9 {
+        let wx = (toward[0] - at[0]) / d
+        let wy = (toward[1] - at[1]) / d
+        return .Some([wx, wy, wx * at[0] + wy * at[1]])
+    }
+    .None
+}
+
+priv fn push_line(line: Option<[f64; 3]>, mut lines: Vec<[f64; 3]>) {
+    if line is .Some(l) { lines.push(l) }
+}
+
+/// The lines in plan that walls, right angles and parallels put point `r` on, each as `nx, ny, d`.
+priv fn lines_through(c: Compiled, r: u64, xy: [Option<[f64; 2]>]) -> Vec<[f64; 3]> {
+    let lines: Vec<[f64; 3]> = []
+    for i in 0..c.planes.len() {
+        if !member(c.planes[i].refs, r) { continue }
+        let .Some(pt) = xy[c.planes[i].through] else { continue }
+        let .Some(u0) = xy[c.planes[i].u0] else { continue }
+        let .Some(u1) = xy[c.planes[i].u1] else { continue }
+        push_line(normal_line(pt, u0, u1), mut lines)
+    }
+    for t in c.angles {
+        let (a, b, cc) = (t[0], t[1], t[2])
+        if a == r {
+            let .Some(pb) = xy[b] else { continue }
+            let .Some(pc) = xy[cc] else { continue }
+            push_line(square_line(pb, pc), mut lines)
+        } else if cc == r {
+            let .Some(pb) = xy[b] else { continue }
+            let .Some(pa) = xy[a] else { continue }
+            push_line(square_line(pb, pa), mut lines)
+        }
+    }
+    for i in 0..c.parallel.len() {
+        let a0 = c.parallel[i].a[0]
+        let a1 = c.parallel[i].a[1]
+        let b0 = c.parallel[i].b[0]
+        let b1 = c.parallel[i].b[1]
+        let roles: [[u64; 4]; 4] = [[a0, a1, b0, b1], [a1, a0, b0, b1], [b0, b1, a0, a1], [b1, b0, a0, a1]]
+        for role in roles {
+            if role[0] != r { continue }
+            let .Some(pp) = xy[role[1]] else { continue }
+            let .Some(q0) = xy[role[2]] else { continue }
+            let .Some(q1) = xy[role[3]] else { continue }
+            push_line(normal_line(pp, q0, q1), mut lines)
+        }
+    }
+    move lines
+}
+
+priv fn extend(mut out: Vec<u64>, refs: [u64]) {
+    for o in refs { out.push(o) }
+}
+
+priv fn add_pair_neighbours(a: [u64; 2], b: [u64; 2], r: u64, mut nb: Vec<u64>) {
+    if member(a, r) || member(b, r) {
+        extend(mut nb, a)
+        extend(mut nb, b)
+    }
+}
+
+/// Every point that shares a constraint with `r`, repeated once for each.
+priv fn neighbours_of(c: Compiled, r: u64) -> Vec<u64> {
+    let nb: Vec<u64> = []
+    for (a, b, _) in c.verticals {
+        if a == r {
+            nb.push(b)
+        } else if b == r {
+            nb.push(a)
+        }
+    }
+    for i in 0..c.bars.len() {
+        if c.bars[i].a == r {
+            nb.push(c.bars[i].b)
+        } else if c.bars[i].b == r {
+            nb.push(c.bars[i].a)
+        }
+    }
+    for i in 0..c.levels.len() {
+        if member(c.levels[i].refs, r) { extend(mut nb, c.levels[i].refs) }
+    }
+    for i in 0..c.planes.len() {
+        let through = c.planes[i].through
+        let u0 = c.planes[i].u0
+        let u1 = c.planes[i].u1
+        if member(c.planes[i].refs, r) || through == r || u0 == r || u1 == r {
+            nb.push(through)
+            nb.push(u0)
+            nb.push(u1)
+            extend(mut nb, c.planes[i].refs)
+        }
+    }
+    for i in 0..c.rects.len() {
+        if member(c.rects[i].pts, r) { extend(mut nb, c.rects[i].pts) }
+    }
+    for i in 0..c.coplanar.len() {
+        if member(c.coplanar[i].refs, r) { extend(mut nb, c.coplanar[i].refs) }
+    }
+    for t in c.angles { if member(t, r) { extend(mut nb, t) } }
+    for t in c.angles_3d { if member(t, r) { extend(mut nb, t) } }
+    for i in 0..c.parallel.len() { add_pair_neighbours(c.parallel[i].a, c.parallel[i].b, r, mut nb) }
+    for i in 0..c.equal.len() { add_pair_neighbours(c.equal[i].a, c.equal[i].b, r, mut nb) }
+    for i in 0..c.shadows.len() {
+        if c.shadows[i].top == r {
+            nb.push(c.shadows[i].tip)
+        } else if c.shadows[i].tip == r {
+            nb.push(c.shadows[i].top)
+        }
+    }
+    for i in 0..c.curves.len() {
+        if member(c.curves[i].refs, r) { extend(mut nb, c.curves[i].refs) }
+    }
+    for i in 0..c.bays.len() {
+        if member(c.bays[i].refs, r) { extend(mut nb, c.bays[i].refs) }
+    }
+    let others: Vec<u64> = []
+    for o in nb { if o != r { others.push(o) } }
+    move others
+}
+
+/// The mean direction from shadow tips to tops in each sun group.
+priv fn sun_directions(c: Compiled, x: [Option<[f64; 3]>]) -> Vec<Option<[f64; 3]>> {
+    let out: Vec<Option<[f64; 3]>> = []
+    for g in 0..c.sun_groups.len() {
+        let acc: [f64; 3] = [0.0, 0.0, 0.0]
+        let count: u64 = 0
+        for i in 0..c.shadows.len() {
+            if c.shadows[i].group != g { continue }
+            let .Some(pt) = x[c.shadows[i].top] else { continue }
+            let .Some(ps) = x[c.shadows[i].tip] else { continue }
+            let d = sight.geom.sub(pt, ps)
+            let l = sight.geom.norm(d)
+            if l > 1e-6 {
+                acc = sight.geom.add(acc, d, 1.0 / l)
+                count += 1
+            }
+        }
+        let dir: Option<[f64; 3]> = .None
+        if count > 0 && sight.geom.norm(acc) > 1e-6 { dir = .Some(sight.geom.unit(acc)) }
+        out.push(dir)
+    }
+    move out
+}
+
+priv fn from_controls(c: Compiled, r: u64, mut s: Partial) {
+    for ctl in c.controls {
+        if ctl.r != r { continue }
+        if s.xy[r].is_none() {
+            if ctl.xy is .Some(q) { s.set_xy(r, q) }
+        }
+        if s.z[r].is_none() {
+            if ctl.z is .Some(cz) { s.set_z(r, cz) }
+        }
+    }
+}
+
+priv fn from_verticals(c: Compiled, r: u64, mut s: Partial) {
+    if s.xy[r].is_some() { return }
+    for (a, b, _) in c.verticals {
+        if a == r {
+            if s.xy[b] is .Some(q) {
+                s.set_xy(r, q)
+                return
+            }
+        }
+        if b == r {
+            if s.xy[a] is .Some(q) {
+                s.set_xy(r, q)
+                return
+            }
+        }
+    }
+}
+
+/// An upright rectangle puts its corners over each other, its height apart, on level edges.
+priv fn from_upright_rect(pts: [u64; 4], h: f64, r: u64, mut s: Partial) {
+    let sides: [(u64, u64); 2] = [(pts[0], pts[3]), (pts[1], pts[2])]
+    for (a, b) in sides {
+        if s.xy[r].is_none() {
+            let other: Option<[f64; 2]> = if a == r && s.xy[b].is_some() {
+                s.xy[b]
+            } else if b == r && s.xy[a].is_some() {
+                s.xy[a]
+            } else {
+                .None
+            }
+            if other is .Some(q) { s.set_xy(r, q) }
+        }
+        if s.z[r].is_none() {
+            if a == r && s.z[b].is_some() {
+                if s.z[b] is .Some(height) { s.set_z(r, height - h) }
+            } else if b == r && s.z[a].is_some() {
+                if s.z[a] is .Some(height) { s.set_z(r, height + h) }
+            }
+        }
+    }
+    if s.z[r].is_none() {
+        let edges: [(u64, u64); 2] = [(pts[0], pts[1]), (pts[3], pts[2])]
+        for (a, b) in edges {
+            if a == r && s.z[b].is_some() {
+                if s.z[b] is .Some(height) { s.set_z(r, height) }
+            } else if b == r && s.z[a].is_some() {
+                if s.z[a] is .Some(height) { s.set_z(r, height) }
+            }
+        }
+    }
+}
+
+priv fn known_heights(z: [Option<f64>], refs: [u64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for o in refs { if z[o] is .Some(height) { out.push(height) } }
+    move out
+}
+
+/// The fourth corner of a parallelogram from the other three: `pts[t]`, its two neighbours and the
+/// corner opposite.
+priv fn from_parallelogram(pts: [u64; 4], r: u64, mut s: Partial) {
+    let quads: [[u64; 4]; 4] = [
+        [pts[0], pts[1], pts[3], pts[2]],
+        [pts[1], pts[0], pts[2], pts[3]],
+        [pts[2], pts[1], pts[3], pts[0]],
+        [pts[3], pts[0], pts[2], pts[1]],
+    ]
+    for quad in quads {
+        if quad[0] != r { continue }
+        let (a, b, opp) = (quad[1], quad[2], quad[3])
+        if s.xy[r].is_none() {
+            if s.xy[a] is .Some(qa) {
+                if s.xy[b] is .Some(qb) {
+                    if s.xy[opp] is .Some(qo) { s.set_xy(r, [qa[0] + qb[0] - qo[0], qa[1] + qb[1] - qo[1]]) }
+                }
+            }
+        }
+        if s.z[r].is_none() {
+            if s.z[a] is .Some(za) {
+                if s.z[b] is .Some(zb) {
+                    if s.z[opp] is .Some(zo) { s.set_z(r, za + zb - zo) }
+                }
+            }
+        }
+    }
+}
+
+priv fn from_rects(c: Compiled, r: u64, mut s: Partial) {
+    for i in 0..c.rects.len() {
+        let pts: [u64; 4] = c.rects[i].pts
+        if !member(pts, r) { continue }
+        match c.rects[i].orient {
+            .Vertical => from_upright_rect(pts, c.rects[i].h, r, mut s),
+            .Horizontal => {
+                if s.z[r].is_none() {
+                    let zs = known_heights(s.z, pts)
+                    if zs.len() > 0 { s.set_z(r, average(zs)) }
+                }
+            }
+            .Any => {}
+        }
+        if s.xy[r].is_none() || s.z[r].is_none() { from_parallelogram(pts, r, mut s) }
+    }
+}
+
+priv fn from_levels(c: Compiled, r: u64, mut s: Partial) {
+    if s.z[r].is_some() { return }
+    for i in 0..c.levels.len() {
+        if !member(c.levels[i].refs, r) { continue }
+        let zs = known_heights(s.z, c.levels[i].refs)
+        if zs.len() > 0 {
+            s.set_z(r, average(zs))
+            return
+        }
+        if c.levels[i].z is .Some(lz) {
+            let dz: Option<f64> = if c.abs_z { .Some(0.0) } else { s.z[c.datum_ref] }
+            if dz is .Some(dz0) {
+                s.set_z(r, dz0 + lz)
+                return
+            }
+        }
+    }
+}
+
+/// The other end of bar `i` when it has `r` at one end.
+priv fn across_bar(c: Compiled, i: u64, r: u64) -> Option<u64> {
+    if c.bars[i].a == r {
+        .Some(c.bars[i].b)
+    } else if c.bars[i].b == r {
+        .Some(c.bars[i].a)
+    } else {
+        .None
+    }
+}
+
+priv fn hangs_above(c: Compiled, r: u64, o: u64) -> bool {
+    for (a, b, _) in c.verticals { if a == r && b == o { return true } }
+    false
+}
+
+/// A height from a bar whose other end is placed, once the plan position is known.
+priv fn height_from_bar(c: Compiled, r: u64, x: [Option<[f64; 3]>], mut s: Partial) {
+    let .Some(q) = s.xy[r] else { return }
+    if s.z[r].is_some() { return }
+    for i in 0..c.bars.len() {
+        let .Some(o) = across_bar(c, i, r) else { continue }
+        let .Some(po) = x[o] else { continue }
+        let h = (q[0] - po[0]).hypot(q[1] - po[1])
+        let l = c.bars[i].l
+        if l >= h - 1e-6 {
+            let rise = std.f64.max(l * l - h * h, 0.0).sqrt()
+            let sign = if hangs_above(c, r, o) { -1.0 } else { 1.0 }
+            s.set_z(r, po[2] + sign * rise)
+            return
+        }
+    }
+}
+
+/// Where the placed points of bay `bi` put `r`, by a straight line against the bay index.
+priv fn bay_estimate(c: Compiled, bi: u64, r: u64, x: [Option<[f64; 3]>]) -> Option<[f64; 3]> {
+    let pos: Option<u64> = .None
+    for i in 0..c.bays[bi].refs.len() {
+        if c.bays[bi].refs[i] == r {
+            pos = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = pos else { return .None }
+    let indices: Vec<f64> = []
+    let points: Vec<[f64; 3]> = []
+    for i in 0..std.num.min(c.bays[bi].refs.len(), c.bays[bi].indices.len()) {
+        if x[c.bays[bi].refs[i]] is .Some(p) {
+            indices.push(c.bays[bi].indices[i])
+            points.push(p)
+        }
+    }
+    if points.len() < 2 { return .None }
+    let count = points.len().to_f64()
+    let im = average(indices)
+    let pm: [f64; 3] = [0.0, 0.0, 0.0]
+    for p in points { pm = sight.geom.add(pm, p, 1.0 / count) }
+    let den: f64 = -0.0
+    for i in indices { den += (i - im) * (i - im) }
+    if !(den > 1e-9) { return .None }
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..points.len() {
+        for k in 0..3 { v[k] += (indices[i] - im) * (points[i][k] - pm[k]) / den }
+    }
+    .Some(sight.geom.add(pm, v, c.bays[bi].indices[at] - im))
+}
+
+priv fn from_bays(c: Compiled, r: u64, x: [Option<[f64; 3]>], mut s: Partial) {
+    if s.xy[r].is_some() && s.z[r].is_some() { return }
+    for i in 0..c.bays.len() {
+        if bay_estimate(c, i, r, x) is .Some(est) {
+            if s.xy[r].is_none() { s.set_xy(r, [est[0], est[1]]) }
+            if s.z[r].is_none() { s.set_z(r, est[2]) }
+        }
+    }
+}
+
+/// The least-squares crossing of the lines in plan through `r`.
+priv fn from_lines(c: Compiled, r: u64, mut s: Partial) {
+    if s.xy[r].is_some() { return }
+    let lines = lines_through(c, r, s.xy)
+    if lines.len() < 2 { return }
+    let a00: f64 = 0.0
+    let a01: f64 = 0.0
+    let a11: f64 = 0.0
+    let b0: f64 = 0.0
+    let b1: f64 = 0.0
+    for l in lines {
+        a00 += l[0] * l[0]
+        a01 += l[0] * l[1]
+        a11 += l[1] * l[1]
+        b0 += l[0] * l[2]
+        b1 += l[1] * l[2]
+    }
+    let det = a00 * a11 - a01 * a01
+    if det > 0.01 { s.set_xy(r, [(a11 * b0 - a01 * b1) / det, (a00 * b1 - a01 * b0) / det]) }
+}
+
+/// Where a bar of known length meets the first line through `r`, at the known height.
+priv fn from_line_and_bar(c: Compiled, r: u64, x: [Option<[f64; 3]>], mut s: Partial) {
+    if s.xy[r].is_some() { return }
+    let .Some(zr) = s.z[r] else { return }
+    let lines = lines_through(c, r, s.xy)
+    if lines.len() == 0 { return }
+    let l = lines[0]
+    for i in 0..c.bars.len() {
+        let .Some(o) = across_bar(c, i, r) else { continue }
+        let .Some(po) = x[o] else { continue }
+        let rise = zr - po[2]
+        let rh2 = c.bars[i].l * c.bars[i].l - rise * rise
+        if rh2 >= 0.0 {
+            let d_perp = l[0] * po[0] + l[1] * po[1] - l[2]
+            let t2 = rh2 - d_perp * d_perp
+            if t2 >= 0.0 {
+                let foot: [f64; 2] = [po[0] - d_perp * l[0], po[1] - d_perp * l[1]]
+                let t = t2.sqrt()
+                s.set_xy(r, [foot[0] - l[1] * t, foot[1] + l[0] * t])
+                return
+            }
+        }
+    }
+}
+
+priv fn from_shadows(c: Compiled, r: u64, x: [Option<[f64; 3]>], suns: [Option<[f64; 3]>], mut s: Partial) {
+    for i in 0..c.shadows.len() {
+        let .Some(sv) = suns[c.shadows[i].group] else { continue }
+        let flat = sv[0].hypot(sv[1])
+        if c.shadows[i].top == r {
+            let .Some(tip) = x[c.shadows[i].tip] else { continue }
+            if s.xy[r] is .Some(q) {
+                if s.z[r].is_none() && flat > 1e-4 && sv[2] > 1e-4 {
+                    let h = (q[0] - tip[0]).hypot(q[1] - tip[1])
+                    s.set_z(r, tip[2] + h * sv[2] / flat)
+                }
+            } else if s.z[r] is .Some(zr) {
+                if sv[2].abs() > 1e-4 {
+                    let t = (zr - tip[2]) / sv[2]
+                    s.set_xy(r, [tip[0] + t * sv[0], tip[1] + t * sv[1]])
+                }
+            }
+        } else if c.shadows[i].tip == r {
+            let .Some(top) = x[c.shadows[i].top] else { continue }
+            if s.xy[r] is .Some(q) {
+                if s.z[r].is_none() && flat > 1e-4 && sv[2] > 1e-4 {
+                    let h = (top[0] - q[0]).hypot(top[1] - q[1])
+                    s.set_z(r, top[2] - h * sv[2] / flat)
+                }
+            } else if s.z[r] is .Some(zr) {
+                if sv[2].abs() > 1e-4 {
+                    let t = (top[2] - zr) / sv[2]
+                    s.set_xy(r, [top[0] - t * sv[0], top[1] - t * sv[1]])
+                }
+            }
+        }
+    }
+}
+
+priv fn from_coplanar(c: Compiled, r: u64, x: [Option<[f64; 3]>], mut s: Partial) {
+    let .Some(q) = s.xy[r] else { return }
+    if s.z[r].is_some() { return }
+    for i in 0..c.coplanar.len() {
+        if !member(c.coplanar[i].refs, r) { continue }
+        let known: Vec<[f64; 3]> = []
+        for o in c.coplanar[i].refs { if x[o] is .Some(p) { known.push(p) } }
+        if known.len() < 3 { continue }
+        let mu = centroid3(known)
+        let (_, vecs) = sight.linalg.sym_eig(scatter3(known, mu))
+        let n: [f64; 3] = [vecs[0][0], vecs[0][1], vecs[0][2]]
+        if n[2].abs() > 0.1 {
+            s.set_z(r, mu[2] - (n[0] * (q[0] - mu[0]) + n[1] * (q[1] - mu[1])) / n[2])
+            return
+        }
+    }
+}
+
+/// Applies every constraint until none of them places anything more.
+priv fn propagate(c: Compiled, mut x: Vec<Option<[f64; 3]>>, mut s: Partial) {
+    let n = c.n()
+    for _ in 0..(4 * n + 12) {
+        s.sync(mut x)
+        s.progress = false
+        let suns = sun_directions(c, x)
+        for r in 0..n {
+            if s.xy[r].is_some() && s.z[r].is_some() { continue }
+            from_controls(c, r, mut s)
+            from_verticals(c, r, mut s)
+            from_rects(c, r, mut s)
+            from_levels(c, r, mut s)
+            height_from_bar(c, r, x, mut s)
+            from_bays(c, r, x, mut s)
+            from_lines(c, r, mut s)
+            from_line_and_bar(c, r, x, mut s)
+            from_shadows(c, r, x, suns, mut s)
+            from_coplanar(c, r, x, mut s)
+        }
+        if !s.progress { break }
+    }
+}
+
+/// A shadow top with a plan position but no height stands at least a metre over its tip.
+priv fn guess_shadow_top(c: Compiled, r: u64, x: [Option<[f64; 3]>], mut s: Partial) -> bool {
+    for i in 0..c.shadows.len() {
+        if c.shadows[i].top != r || s.z[r].is_some() { continue }
+        let .Some(tip) = x[c.shadows[i].tip] else { continue }
+        let .Some(q) = s.xy[r] else { continue }
+        let h = (q[0] - tip[0]).hypot(q[1] - tip[1])
+        s.z[r] = .Some(tip[2] + std.f64.max(h, 1.0))
+        return true
+    }
+    false
+}
+
+/// A plan position among the neighbours, on the first line through `r` and clear of bar ends.
+priv fn guess_xy(c: Compiled, r: u64, neighbours: [u64], s: Partial) -> [f64; 2] {
+    let near: Vec<[f64; 2]> = []
+    for o in neighbours { if s.xy[o] is .Some(p) { near.push(p) } }
+    let all: Vec<[f64; 2]> = []
+    for p in s.xy { if p is .Some(q) { all.push(q) } }
+    let q: [f64; 2] = [0.0, 0.0]
+    if near.len() > 0 {
+        q = sight.geom.centroid2(near)
+    } else if all.len() > 0 {
+        q = sight.geom.centroid2(all)
+    }
+    let lines = lines_through(c, r, s.xy)
+    if lines.len() > 0 {
+        let l = lines[0]
+        let d = l[0] * q[0] + l[1] * q[1] - l[2]
+        q = [q[0] - d * l[0], q[1] - d * l[1]]
+    }
+    for i in 0..c.bars.len() {
+        let .Some(o) = across_bar(c, i, r) else { continue }
+        let .Some(qo) = s.xy[o] else { continue }
+        if (q[0] - qo[0]).hypot(q[1] - qo[1]) < 1e-4 {
+            let dir: [f64; 2] = if lines.len() > 0 { [-lines[0][1], lines[0][0]] } else { [1.0, 0.0] }
+            q = [qo[0] + dir[0] * c.bars[i].l, qo[1] + dir[1] * c.bars[i].l]
+        }
+    }
+    q
+}
+
+/// A height over or under a vertical partner, else among the neighbours, else the datum's.
+priv fn guess_z(c: Compiled, r: u64, neighbours: [u64], s: Partial) -> f64 {
+    for (a, b, _) in c.verticals {
+        if b == r {
+            if s.z[a] is .Some(low) { return low + 1.0 }
+        }
+    }
+    for (a, b, _) in c.verticals {
+        if a == r {
+            if s.z[b] is .Some(high) { return high - 1.0 }
+        }
+    }
+    let near = known_heights(s.z, neighbours)
+    if near.len() > 0 { return average(near) }
+    if c.abs_z { return 0.0 }
+    match s.z[c.datum_ref] {
+        .Some(z) => z,
+        .None => 0.0,
+    }
+}
+
+/// Fills in every point of `x` that the constraints can reach, guessing one point at a time where
+/// they leave a choice.
+pub fn Compiled.seed_unpicked_metric(c: Compiled, mut x: Vec<Option<[f64; 3]>>) {
+    let n = c.n()
+    let s = Partial { xy: [], z: [], progress: false }
+    for p in x {
+        let q: Option<[f64; 2]> = match p {
+            .Some(v) => .Some([v[0], v[1]]),
+            .None => .None,
+        }
+        let z: Option<f64> = match p {
+            .Some(v) => .Some(v[2]),
+            .None => .None,
+        }
+        s.xy.push(q)
+        s.z.push(z)
+    }
+    for _ in 0..(2 * n + 8) {
+        propagate(c, mut x, mut s)
+        s.sync(mut x)
+        let unresolved: Option<u64> = .None
+        for r in 0..n {
+            if s.xy[r].is_none() || s.z[r].is_none() {
+                unresolved = .Some(r)
+                break
+            }
+        }
+        let .Some(r) = unresolved else { break }
+        if guess_shadow_top(c, r, x, mut s) { continue }
+        let neighbours = neighbours_of(c, r)
+        if s.xy[r].is_none() {
+            let q = guess_xy(c, r, neighbours, s)
+            s.xy[r] = .Some(q)
+        }
+        if s.z[r].is_none() {
+            let z = guess_z(c, r, neighbours, s)
+            s.z[r] = .Some(z)
+        }
+    }
+    s.sync(mut x)
+}

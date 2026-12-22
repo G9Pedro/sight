@@ -1,0 +1,94 @@
+/// Weighted sparse rows for the optimiser and the covariance. `Problem.residuals` is the independent
+/// derivative oracle, so both keep one factor order and one whitening.
+namespace sight.problem
+
+/// What every factor shares at one iterate.
+struct Iterate {
+    cams: Vec<sight.geom.Camera>,
+    rotation_jacobians: Vec<[f64; 9]>,
+    ranges: Vec<f64>,
+    centers: Vec<[f64; 3]>,
+    dz: f64,
+    dz_idx: u64,
+}
+
+/// A row and its label always receive the same index.
+struct Assembly {
+    rows: Vec<sight.linalg.SparseRow>,
+    labels: Vec<Label>,
+    named: bool,
+}
+
+fn Assembly.push(mut a: Assembly, res: f64, move entries: Vec<(u64, f64)>, class: Class, item: || -> str) {
+    a.rows.push(sight.linalg.SparseRow { res, weight: 1.0, entries: move entries })
+    if a.named { a.labels.push(Label { class, item: item() }) }
+}
+
+/// Adds `val` to the entry of column `idx`, creating it at the end.
+fn add_entry(mut entries: Vec<(u64, f64)>, idx: u64, val: f64) {
+    for i in 0..entries.len() {
+        if entries[i].0 == idx {
+            entries[i].1 += val
+            return
+        }
+    }
+    entries.push((idx, val))
+}
+
+/// `add_entry` for terms where a zero leaves no column behind.
+fn add_term(mut entries: Vec<(u64, f64)>, idx: u64, val: f64) {
+    if val != 0.0 { add_entry(mut entries, idx, val) }
+}
+
+fn iterate(prob: Problem, c: Compiled, p: [f64]) -> Iterate {
+    let at = Iterate {
+        cams: [],
+        rotation_jacobians: [],
+        ranges: [],
+        centers: [],
+        dz: if c.abs_z { 0.0 } else { p[prob.xo + 3 * c.datum_ref + 2] },
+        dz_idx: prob.xo + 3 * c.datum_ref + 2,
+    }
+    for v in 0..c.nv() {
+        let cam = prob.cam(c, p, v)
+        at.cams.push(cam)
+        at.rotation_jacobians.push(sight.geom.so3_left_jac([p[7 * v], p[7 * v + 1], p[7 * v + 2]]))
+        at.ranges.push(p[7 * v + 6].exp())
+        at.centers.push(cam.center())
+    }
+    move at
+}
+
+/// The rows, their labels when asked, and how many of them are data rather than gauges.
+pub fn Problem.linearize_sparse(
+    prob: Problem,
+    c: Compiled,
+    p: [f64],
+    need_labels: bool,
+) -> (Vec<sight.linalg.SparseRow>, Vec<Label>, u64) {
+    let at = iterate(prob, c, p)
+    let out = Assembly { rows: Vec.with_capacity(2 * c.obs.len() + 64), labels: [], named: need_labels }
+    observation_factors(prob, c, p, at, mut out)
+    rim_factors(prob, c, p, mut out)
+    level_factors(prob, c, p, at, mut out)
+    distance_factors(prob, c, p, mut out)
+    flat_factors(prob, c, p, mut out)
+    angle_factors(prob, c, p, mut out)
+    plane_factors(prob, c, p, mut out)
+    parallel_factors(prob, c, p, mut out)
+    equal_factors(prob, c, p, mut out)
+    shadow_factors(prob, c, p, mut out)
+    curve_factors(prob, c, p, mut out)
+    bay_factors(prob, c, p, mut out)
+    cylinder_factors(prob, c, p, at, mut out)
+    horizon_factors(c, p, at, mut out)
+    camera_factors(prob, c, p, at, mut out)
+    depth_factors(prob, c, p, at, mut out)
+    let data_rows = control_factors(prob, c, p, at, mut out)
+    if prob.weights.len() > 0 {
+        let count = std.num.min(out.rows.len(), prob.weights.len())
+        for i in 0..count { out.rows[i].weight = prob.weights[i] }
+    }
+    let Assembly { rows, labels, .. } = out
+    (rows, labels, data_rows)
+}

@@ -1,0 +1,924 @@
+/// Weak-perspective cameras from the picks, triangulated points, and the scale.
+namespace sight.problem
+
+/// `Iterator::sum` for floats, which starts at negative zero.
+fn total(list: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for x in list { s += x }
+    s
+}
+
+fn average(list: [f64]) -> f64 { total(list) / list.len().to_f64() }
+
+fn seen_point(c: Compiled, v: u64, r: u64) -> Option<[f64; 2]> {
+    let .Some(q) = c.seen[v].get_view(r) else { return .None }
+    .Some([q[0], q[1]])
+}
+
+/// The points seen in view `v`, in the order they were recorded.
+fn seen_list(c: Compiled, v: u64) -> Vec<(u64, [f64; 2])> {
+    let out: Vec<(u64, [f64; 2])> = []
+    for i in 0..c.seen[v].len() {
+        let .Some(r) = c.seen[v].key_view_at(i) else { break }
+        let .Some(q) = c.seen[v].value_view_at(i) else { break }
+        out.push((r.to_owned(), [q[0], q[1]]))
+    }
+    move out
+}
+
+/// The sum of the image directions from `a` to `b` for the pairs a view sees far enough apart.
+priv fn add_upright(c: Compiled, v: u64, a: u64, b: u64, mut sum: [f64; 2]) {
+    let .Some(pa) = seen_point(c, v, a) else { return }
+    let .Some(pb) = seen_point(c, v, b) else { return }
+    if sight.geom.dist2(pa, pb) > 8.0 {
+        sum[0] += pb[0] - pa[0]
+        sum[1] += pb[1] - pa[1]
+    }
+}
+
+/// The edges of a cylinder's limbs, turned to point up the image.
+priv fn add_limb_edges(c: Compiled, v: u64, mut sum: [f64; 2]) {
+    for ci in 0..c.cylinders.len() {
+        for limb in c.cylinders[ci].limbs {
+            if limb.v != v { continue }
+            let edges: [[[f64; 2]; 2]; 2] = [limb.left, limb.right]
+            for edge in edges {
+                if sight.geom.dist2(edge[0], edge[1]) > 8.0 {
+                    let dx = edge[1][0] - edge[0][0]
+                    let dy = edge[1][1] - edge[0][1]
+                    if dy > 0.0 {
+                        dx = -dx
+                        dy = -dy
+                    }
+                    sum[0] += dx
+                    sum[1] += dy
+                }
+            }
+        }
+    }
+}
+
+/// The image direction that is up in view `v`, when something in the scene tells.
+priv fn up_direction(c: Compiled, v: u64) -> Option<[f64; 2]> {
+    let found: Option<[f64; 2]> = .None
+    if c.specs[v].up is .Some(pair) {
+        let a: [f64; 2] = [pair[0][0], pair[0][1]]
+        let b: [f64; 2] = [pair[1][0], pair[1][1]]
+        let d = sight.geom.dist2(a, b)
+        if d > 0.0 { found = .Some([(b[0] - a[0]) / d, (b[1] - a[1]) / d]) }
+    } else {
+        let sum: [f64; 2] = [0.0, 0.0]
+        for (a, b, _) in c.verticals { add_upright(c, v, a, b, mut sum) }
+        for i in 0..c.rects.len() {
+            if c.rects[i].orient == .Vertical {
+                add_upright(c, v, c.rects[i].pts[0], c.rects[i].pts[3], mut sum)
+                add_upright(c, v, c.rects[i].pts[1], c.rects[i].pts[2], mut sum)
+            }
+        }
+        if sum[0].hypot(sum[1]) == 0.0 { add_limb_edges(c, v, mut sum) }
+        let h = sum[0].hypot(sum[1])
+        if h > 0.0 { found = .Some([sum[0] / h, sum[1] / h]) }
+    }
+    if found.is_none() { found = horizon_up(c, v) }
+    found
+}
+
+/// Up as the normal of the picked horizon, from its leftmost to its rightmost point.
+priv fn horizon_up(c: Compiled, v: u64) -> Option<[f64; 2]> {
+    let .Some(picked) = c.specs[v].horizon.clone() else { return .None }
+    if picked.len() < 2 { return .None }
+    let hz = move picked
+    hz.sort_by(|a, b| sight.linalg.total_order(a[0], b[0]))
+    let a = hz[0]
+    let b = hz[hz.len() - 1]
+    let d = sight.geom.dist2(a, b)
+    if d > 0.0 { .Some([(b[1] - a[1]) / d, -(b[0] - a[0]) / d]) } else { .None }
+}
+
+/// The largest ellipse of a level circle seen most of the way round.
+priv fn level_ellipse(c: Compiled, v: u64) -> Option<sight.geom.Ellipse> {
+    let best: Option<sight.geom.Ellipse> = .None
+    for ci in 0..c.circles.len() {
+        if c.circles[ci].vertical { continue }
+        for ri in 0..c.circles[ci].rims.len() {
+            if c.circles[ci].rims[ri].v != v || c.circles[ci].rims[ri].arc < 200.0 { continue }
+            if c.circles[ci].rims[ri].ellipse is .Some(e) {
+                let larger = match best {
+                    .Some(x) => e.a > x.a,
+                    .None => true,
+                }
+                if larger { best = .Some(e) }
+            }
+        }
+    }
+    best
+}
+
+/// The tilt that puts a camera of the stated field of view level with its picked horizon.
+priv fn horizon_tilt(c: Compiled, v: u64) -> Option<f64> {
+    let .Some(hz) = c.specs[v].horizon.clone() else { return .None }
+    let .Some(fov) = c.specs[v].fov_deg else { return .None }
+    if hz.len() == 0 { return .None }
+    let w = c.sizes[v][0]
+    let h = c.sizes[v][1]
+    let f = w / 2.0 / (fov / 2.0 / sight.geom.RAD).tan()
+    let ys: Vec<f64> = []
+    for q in hz { ys.push(q[1]) }
+    let hy = average(ys)
+    .Some(std.num.clamp(90.0 - ((h / 2.0 - hy) / f).atan() * sight.geom.RAD, 5.0, 89.0))
+}
+
+priv fn view_hint(c: Compiled, v: u64) -> Hint {
+    let up = up_direction(c, v)
+    let ell = level_ellipse(c, v)
+    let tilt: Option<f64> = c.specs[v].tilt_deg
+    if tilt.is_none() { tilt = horizon_tilt(c, v) }
+    let roll_free = false
+    let rolls: Vec<f64> = []
+    if ell is .Some(e) {
+        tilt = .Some(std.f64.min(e.b / e.a, 1.0).acos() * sight.geom.RAD)
+        let far: [f64; 2] = [-e.major[1], e.major[0]]
+        let g: [f64; 2] = up ?? [0.0, -1.0]
+        if far[0] * g[0] + far[1] * g[1] < 0.0 { far = [-far[0], -far[1]] }
+        let roll = far[0].atan2(-far[1]) * sight.geom.RAD
+        rolls.push(roll)
+        if up.is_none() { rolls.push(roll + 180.0) }
+    } else if up is .Some(u) {
+        rolls.push(u[0].atan2(-u[1]) * sight.geom.RAD)
+    } else {
+        rolls.push(0.0)
+        rolls.push(-8.0)
+        rolls.push(8.0)
+        roll_free = true
+    }
+    Hint { tilt, rolls: move rolls, sure: up.is_some(), has_ellipse: ell.is_some(), roll_free }
+}
+
+pub fn Compiled.hints(c: Compiled) -> Vec<Hint> {
+    let out: Vec<Hint> = []
+    for v in 0..c.nv() { out.push(view_hint(c, v)) }
+    move out
+}
+
+/// The view to start from: one with a known tilt if any, then the one that sees most.
+pub fn Compiled.seed_view(c: Compiled, hints: [Hint]) -> u64 {
+    let best: u64 = 0
+    let top: u64 = 0
+    for v in 0..c.nv() {
+        let score = (if hints[v].tilt.is_some() { 1000u64 } else { 0 }) + c.seen[v].len()
+        if v == 0 || score > top {
+            best = v
+            top = score
+        }
+    }
+    best
+}
+
+/// How well an orientation explains a view, against points already placed or against one camera.
+priv enum Score {
+    /// Points with a position, the pixels they are seen at and both means.
+    Known { points: Vec<[f64; 3]>, pixels: Vec<[f64; 2]>, xm: [f64; 3], qm: [f64; 2] }
+    /// Pixels shared with a reference camera: its rays, direction and the pixels of this view.
+    Shared { rays: Vec<[f64; 3]>, pixels: Vec<[f64; 2]>, bm: [f64; 2], a0: [f64; 3], da: [f64; 3] }
+}
+
+/// The cost, scale and image offset of an orientation.
+@derive(Copy)
+priv struct Fit {
+    cost: f64,
+    s: f64,
+    o: [f64; 2],
+}
+
+priv fn fit(score: Score, r: [f64; 9]) -> Option<Fit> {
+    let r0 = sight.geom.row(r, 0)
+    let r1 = sight.geom.row(r, 1)
+    match score {
+        .Known { points, pixels, xm, qm } => known_fit(r0, r1, points, pixels, xm, qm),
+        .Shared { rays, pixels, bm, a0, da } => shared_fit(r0, r1, rays, pixels, bm, a0, da),
+    }
+}
+
+priv fn known_fit(
+    r0: [f64; 3],
+    r1: [f64; 3],
+    points: [[f64; 3]],
+    pixels: [[f64; 2]],
+    xm: [f64; 3],
+    qm: [f64; 2],
+) -> Option<Fit> {
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    let pps: Vec<[f64; 2]> = Vec.with_capacity(points.len())
+    let qqs: Vec<[f64; 2]> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let d = sight.geom.sub(points[i], xm)
+        let pp: [f64; 2] = [sight.geom.dot(r0, d), sight.geom.dot(r1, d)]
+        let qq: [f64; 2] = [pixels[i][0] - qm[0], pixels[i][1] - qm[1]]
+        num += qq[0] * pp[0] + qq[1] * pp[1]
+        den += qq[0] * qq[0] + qq[1] * qq[1]
+        pps.push(pp)
+        qqs.push(qq)
+    }
+    let kk = num / den
+    if kk.is_nan() || kk <= 0.0 { return .None }
+    let sum: f64 = -0.0
+    for i in 0..pps.len() {
+        let dx = kk * qqs[i][0] - pps[i][0]
+        let dy = kk * qqs[i][1] - pps[i][1]
+        sum += dx * dx + dy * dy
+    }
+    let cost = (sum / pps.len().to_f64()).sqrt() / kk
+    let s = 1.0 / kk
+    .Some(Fit { cost, s, o: [qm[0] - s * sight.geom.dot(r0, xm), qm[1] - s * sight.geom.dot(r1, xm)] })
+}
+
+priv fn shared_fit(
+    r0: [f64; 3],
+    r1: [f64; 3],
+    rays: [[f64; 3]],
+    pixels: [[f64; 2]],
+    bm: [f64; 2],
+    a0: [f64; 3],
+    da: [f64; 3],
+) -> Option<Fit> {
+    let e: [f64; 2] = [sight.geom.dot(r0, da), sight.geom.dot(r1, da)]
+    let en = e[0].hypot(e[1])
+    if en < 0.08 { return .None }
+    let nn: [f64; 2] = [-e[1] / en, e[0] / en]
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    let uw: Vec<[f64; 2]> = Vec.with_capacity(rays.len())
+    for i in 0..rays.len() {
+        let u = nn[0] * (pixels[i][0] - bm[0]) + nn[1] * (pixels[i][1] - bm[1])
+        let w = nn[0] * sight.geom.dot(r0, rays[i]) + nn[1] * sight.geom.dot(r1, rays[i])
+        num += u * w
+        den += u * u
+        uw.push([u, w])
+    }
+    let kk = num / den
+    if kk.is_nan() || kk <= 0.0 { return .None }
+    let sum: f64 = -0.0
+    for pair in uw {
+        let d = kk * pair[0] - pair[1]
+        sum += d * d
+    }
+    let cost = (sum / uw.len().to_f64()).sqrt() / kk
+    let s = 1.0 / kk
+    .Some(Fit { cost, s, o: [bm[0] - s * sight.geom.dot(r0, a0), bm[1] - s * sight.geom.dot(r1, a0)] })
+}
+
+/// The orientation at `x`, which holds azimuth, tilt and roll; a tilt or roll the hint settles stays
+/// at the best of the grid.
+priv fn oriented(h: Hint, best_roll: f64, best_tilt: f64, x: [f64]) -> [f64; 9] {
+    sight.geom.rot_of(
+        if h.roll_free { x[2] } else { best_roll },
+        if h.tilt.is_none() { std.num.clamp(x[1], 0.0, 89.0) } else { best_tilt },
+        x[0],
+    )
+}
+
+/// A grid over roll, tilt and azimuth, refined by Nelder-Mead.
+priv fn scan(h: Hint, score: Score) -> Option<Wp> {
+    let tilts: Vec<f64> = []
+    if h.tilt is .Some(t) {
+        tilts.push(t)
+    } else {
+        for i in 1u64..18 { tilts.push(5.0 * i.to_f64()) }
+    }
+    let found = false
+    let cost: f64 = 0.0
+    let best_roll: f64 = 0.0
+    let best_tilt: f64 = 0.0
+    let best_azimuth: f64 = 0.0
+    for roll in h.rolls {
+        for tilt in tilts {
+            for az in 0u64..360 {
+                if fit(score, sight.geom.rot_of(roll, tilt, az.to_f64())) is .Some(f) {
+                    if !found || f.cost < cost {
+                        found = true
+                        cost = f.cost
+                        best_roll = roll
+                        best_tilt = tilt
+                        best_azimuth = az.to_f64()
+                    }
+                }
+            }
+        }
+    }
+    if !found { return .None }
+    let start: [f64; 3] = [best_azimuth, best_tilt, best_roll]
+    let steps: [f64; 3] = [0.7, if h.tilt.is_none() { 2.0 } else { 0.0 }, if h.roll_free { 2.0 } else { 0.0 }]
+    let (x, _) = sight.geom.nelder_mead(start, steps, 300, 1e-9, |x| {
+        match fit(score, oriented(h, best_roll, best_tilt, x)) {
+            .Some(f) => f.cost,
+            .None => 1e9,
+        }
+    })
+    let r = oriented(h, best_roll, best_tilt, x)
+    let .Some(f) = fit(score, r) else { return .None }
+    .Some(Wp { r, s: f.s, o: f.o })
+}
+
+/// Point `r` by least squares from the views placed so far that see it, when they differ enough.
+priv fn triangulate(c: Compiled, wps: [Option<Wp>], done: [u64], r: u64) -> Option<[f64; 3]> {
+    let views: Vec<u64> = []
+    for v in done { if c.seen[v].contains(r) { views.push(v) } }
+    if views.len() < 2 { return .None }
+    let spread: f64 = 0.0
+    for a in views {
+        for b in views {
+            let .Some(wa) = wps[a] else { return .None }
+            let .Some(wb) = wps[b] else { return .None }
+            let cos = std.f64.min(sight.geom.dot(sight.geom.row(wa.r, 2), sight.geom.row(wb.r, 2)).abs(), 1.0)
+            spread = std.f64.max(spread, cos.acos() * sight.geom.RAD)
+        }
+    }
+    if spread < 3.0 { return .None }
+    let a: Vec<Vec<f64>> = [Vec.filled(3, 0.0), Vec.filled(3, 0.0), Vec.filled(3, 0.0)]
+    let b: Vec<f64> = Vec.filled(3, 0.0)
+    for v in views {
+        let .Some(cam) = wps[v] else { return .None }
+        let .Some(q) = seen_point(c, v, r) else { return .None }
+        for k in 0u64..2 {
+            let row = sight.geom.row(cam.r, k)
+            let p: [f64; 3] = [row[0] * cam.s, row[1] * cam.s, row[2] * cam.s]
+            let rhs = q[k] - cam.o[k]
+            for i in 0..3 {
+                b[i] += p[i] * rhs
+                for j in 0..3 { a[i][j] += p[i] * p[j] }
+            }
+        }
+    }
+    let .Some(x) = sight.linalg.solve_small(a, b) else { return .None }
+    if sight.linalg.all_finite(x) { .Some([x[0], x[1], x[2]]) } else { .None }
+}
+
+priv fn triangulate_all(c: Compiled, wps: [Option<Wp>], done: [u64]) -> Vec<Option<[f64; 3]>> {
+    let out: Vec<Option<[f64; 3]>> = []
+    for r in 0..c.n() { out.push(triangulate(c, wps, done, r)) }
+    move out
+}
+
+/// The next view to place, and the reference view to place it against when it sees too few points.
+priv fn next_view(c: Compiled, hints: [Hint], done: [u64], x: [Option<[f64; 3]>]) -> Option<(u64, Option<u64>)> {
+    let pick: Option<(u64, Option<u64>)> = .None
+    let top: u64 = 0
+    for v in 0..c.nv() {
+        if member(done, v) { continue }
+        let seen = seen_list(c, v)
+        let known: u64 = 0
+        for (r, _) in seen { if x[r].is_some() { known += 1 } }
+        if known >= 4 || (known >= 3 && done.len() >= 2) {
+            if pick.is_none() || known + 100 > top {
+                pick = .Some((v, .None))
+                top = known + 100
+            }
+            continue
+        }
+        for a in done {
+            let k: u64 = 0
+            for (r, _) in seen { if c.seen[a].contains(r) { k += 1 } }
+            let rank = k + if hints[v].tilt.is_some() { 50u64 } else { 0 }
+            if k >= 4 && (pick.is_none() || rank > top) {
+                pick = .Some((v, .Some(a)))
+                top = rank
+            }
+        }
+    }
+    pick
+}
+
+/// What view `v` is scored against when its points already have positions.
+priv fn known_score(c: Compiled, v: u64, x: [Option<[f64; 3]>]) -> Score {
+    let points: Vec<[f64; 3]> = []
+    let pixels: Vec<[f64; 2]> = []
+    for (r, q) in seen_list(c, v) {
+        if x[r] is .Some(p) {
+            points.push(p)
+            pixels.push(q)
+        }
+    }
+    let k = points.len().to_f64()
+    let xm: [f64; 3] = [0.0, 0.0, 0.0]
+    for p in points { xm = sight.geom.add(xm, p, 1.0 / k) }
+    let qm = sight.geom.centroid2(pixels)
+    .Known { points: move points, pixels: move pixels, xm, qm }
+}
+
+/// What view `v` is scored against when it can only be matched with the camera `wa` of view `a`.
+priv fn shared_score(c: Compiled, v: u64, a: u64, wa: Wp) -> Score {
+    let there: Vec<[f64; 2]> = []
+    let pixels: Vec<[f64; 2]> = []
+    for (r, q) in seen_list(c, v) {
+        if seen_point(c, a, r) is .Some(qa) {
+            there.push(qa)
+            pixels.push(q)
+        }
+    }
+    let am = sight.geom.centroid2(there)
+    let bm = sight.geom.centroid2(pixels)
+    let da = sight.geom.row(wa.r, 2)
+    let (a0, _) = wp_ray(wa, am)
+    let rays: Vec<[f64; 3]> = []
+    for q in there {
+        let (o, _) = wp_ray(wa, q)
+        rays.push(sight.geom.sub(o, a0))
+    }
+    .Shared { rays: move rays, pixels: move pixels, bm, a0, da }
+}
+
+/// The names of the views not placed, quoted and joined.
+priv fn unplaced(c: Compiled, done: [u64]) -> str {
+    let left: Vec<str> = []
+    for v in 0..c.nv() { if !member(done, v) { left.push("\"${c.views[v]}\"") } }
+    std.text.join(left, ", ")
+}
+
+/// A weak-perspective camera for every view, grown from the seed, with the points they triangulate.
+priv fn weak_cameras(
+    c: Compiled,
+    hints: [Hint],
+    seed: u64,
+    seed_tilt: f64,
+    seed_roll: f64,
+) -> (Vec<Wp>, Vec<Option<[f64; 3]>>) fails { sight.Error } {
+    let nv = c.nv()
+    let wps: Vec<Option<Wp>> = []
+    for _ in 0..nv { wps.push(.None) }
+    let picks: Vec<[f64; 2]> = []
+    for (_, q) in seen_list(c, seed) { picks.push(q) }
+    let mean: [f64; 2] = [c.sizes[seed][0] / 2.0, c.sizes[seed][1] / 2.0]
+    if picks.len() > 0 { mean = sight.geom.centroid2(picks) }
+    wps[seed] = .Some(Wp { r: sight.geom.rot_of(seed_roll, seed_tilt, 0.0), s: 1.0, o: mean })
+    let done: Vec<u64> = [seed]
+    let x = triangulate_all(c, wps, done)
+    while done.len() < nv {
+        let .Some(pick) = next_view(c, hints, done, x) else {
+            fail sight.geometry("view ${unplaced(c, done)} shares too few points with the others: a view needs 4 points (a circle's middle counts) that another view also has")
+        }
+        let (v, reference) = pick
+        let score = match reference {
+            .None => known_score(c, v, x),
+            .Some(a) => {
+                let .Some(wa) = wps[a] else { fail sight.invalid("uninitialized reference view") }
+                shared_score(c, v, a, wa)
+            }
+        }
+        let .Some(wp) = scan(hints[v], score) else {
+            fail sight.geometry("no camera for view \"${c.views[v]}\" agrees with the others: check that its points are the same features")
+        }
+        wps[v] = .Some(wp)
+        done.push(v)
+        x = triangulate_all(c, wps, done)
+    }
+    let cameras: Vec<Wp> = []
+    for wp in wps {
+        let .Some(w) = wp else { fail sight.invalid("incomplete camera initialization") }
+        cameras.push(w)
+    }
+    (move cameras, move x)
+}
+
+priv fn view_of(c: Compiled, r: u64) -> Option<u64> {
+    for v in 0..c.nv() { if c.seen[v].contains(r) { return .Some(v) } }
+    .None
+}
+
+/// The ray of the first view that sees point `r`.
+priv fn ray_of(c: Compiled, wps: [Wp], r: u64) -> Option<([f64; 3], [f64; 3])> {
+    let .Some(v) = view_of(c, r) else { return .None }
+    let .Some(q) = seen_point(c, v, r) else { return .None }
+    .Some(wp_ray(wps[v], q))
+}
+
+/// Where the ray of point `r` meets the level plane at `z`.
+priv fn on_plane(c: Compiled, wps: [Wp], r: u64, z: f64) -> Option<[f64; 3]> {
+    let .Some(ray) = ray_of(c, wps, r) else { return .None }
+    let (a, d) = ray
+    if d[2].abs() < 0.03 { return .None }
+    .Some(sight.geom.add(a, d, (z - a[2]) / d[2]))
+}
+
+/// The heights of those of the points that have a position.
+priv fn heights(x: [Option<[f64; 3]>], refs: [u64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in refs { if x[r] is .Some(p) { out.push(p[2]) } }
+    move out
+}
+
+priv fn vertical_partner(c: Compiled, x: [Option<[f64; 3]>], r: u64) -> Option<[f64; 3]> {
+    for (a, b, _) in c.verticals {
+        if a == r {
+            if x[b] is .Some(p) { return .Some(p) }
+        } else if b == r {
+            if x[a] is .Some(p) { return .Some(p) }
+        }
+    }
+    .None
+}
+
+/// The point above or below `r` in a vertical rectangle.
+priv fn rect_partner(c: Compiled, x: [Option<[f64; 3]>], r: u64) -> Option<[f64; 3]> {
+    for i in 0..c.rects.len() {
+        if c.rects[i].orient != .Vertical { continue }
+        let pts = c.rects[i].pts
+        let sides: [(u64, u64); 2] = [(pts[0], pts[3]), (pts[1], pts[2])]
+        for (a, b) in sides {
+            if a == r && x[b].is_some() { return x[b] }
+            if b == r && x[a].is_some() { return x[a] }
+        }
+    }
+    .None
+}
+
+/// The mean height of the first level group, else horizontal rectangle, that holds `r` and has a
+/// placed point.
+priv fn group_height(c: Compiled, x: [Option<[f64; 3]>], r: u64, level: bool) -> Option<f64> {
+    if level {
+        for i in 0..c.levels.len() {
+            if !member(c.levels[i].refs, r) { continue }
+            let zs = heights(x, c.levels[i].refs)
+            if zs.len() > 0 { return .Some(average(zs)) }
+        }
+    } else {
+        for i in 0..c.rects.len() {
+            if c.rects[i].orient != .Horizontal || !member(c.rects[i].pts, r) { continue }
+            let zs = heights(x, c.rects[i].pts)
+            if zs.len() > 0 { return .Some(average(zs)) }
+        }
+    }
+    .None
+}
+
+/// Where the ray of `r` meets the vertical through `other`.
+priv fn beside(c: Compiled, wps: [Wp], r: u64, other: [f64; 3]) -> Option<[f64; 3]> fails { sight.Error } {
+    let .Some(ray) = ray_of(c, wps, r) else { fail sight.invalid("missing initialization ray") }
+    let (a, d) = ray
+    let dd = d[0] * d[0] + d[1] * d[1]
+    if dd > 1e-4 {
+        return .Some(sight.geom.add(a, d, ((other[0] - a[0]) * d[0] + (other[1] - a[1]) * d[1]) / dd))
+    }
+    .None
+}
+
+/// Where the ray of `r` meets the first wall plane holding it whose three points are placed.
+priv fn on_wall(c: Compiled, wps: [Wp], x: [Option<[f64; 3]>], r: u64) -> Option<[f64; 3]> fails { sight.Error } {
+    for i in 0..c.planes.len() {
+        let pl: view Plane = c.planes[i]
+        if !member(pl.refs, r) { continue }
+        let .Some(pa) = x[pl.through] else { continue }
+        let .Some(u0) = x[pl.u0] else { continue }
+        let .Some(u1) = x[pl.u1] else { continue }
+        let .Some(ray) = ray_of(c, wps, r) else { fail sight.invalid("missing initialization ray") }
+        let (a, d) = ray
+        if plane_normal(u0, u1) is .Some(nn) {
+            let nd = nn[0] * d[0] + nn[1] * d[1]
+            if nd.abs() > 0.03 {
+                return .Some(sight.geom.add(a, d, (nn[0] * (pa[0] - a[0]) + nn[1] * (pa[1] - a[1])) / nd))
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// A position for point `r` from what its neighbours already have.
+priv fn placement(c: Compiled, wps: [Wp], x: [Option<[f64; 3]>], r: u64) -> Option<[f64; 3]> fails { sight.Error } {
+    if view_of(c, r).is_none() {
+        let .Some(other) = vertical_partner(c, x, r) else { return .None }
+        for i in 0..c.levels.len() {
+            if !member(c.levels[i].refs, r) { continue }
+            let zs = heights(x, c.levels[i].refs)
+            if zs.len() > 0 { return .Some([other[0], other[1], average(zs)]) }
+        }
+        return .None
+    }
+    if group_height(c, x, r, true) is .Some(z) {
+        if on_plane(c, wps, r, z) is .Some(p) { return .Some(p) }
+    }
+    if group_height(c, x, r, false) is .Some(z) {
+        if on_plane(c, wps, r, z) is .Some(p) { return .Some(p) }
+    }
+    if on_wall(c, wps, x, r)? is .Some(p) { return .Some(p) }
+    if vertical_partner(c, x, r) is .Some(other) {
+        if beside(c, wps, r, other)? is .Some(p) { return .Some(p) }
+    }
+    if rect_partner(c, x, r) is .Some(other) {
+        if beside(c, wps, r, other)? is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// Keeps the point paired with the constraint that states its height: a point may also belong to
+/// an earlier level group with no elevation.
+fn stated_level(points: [u64], levels: [Level]) -> Option<(u64, f64)> {
+    for r in points {
+        for i in 0..levels.len() {
+            if !member(levels[i].refs, r) { continue }
+            if levels[i].z is .Some(z) { return .Some((r, z)) }
+        }
+    }
+    .None
+}
+
+/// What the solve has to tie down weakly, and why.
+priv struct Loose {
+    orphans: Vec<u64>,
+    loose: Vec<u64>,
+    notes: Vec<str>,
+}
+
+priv fn level_of(c: Compiled, r: u64) -> Option<u64> {
+    for i in 0..c.levels.len() { if member(c.levels[i].refs, r) { return .Some(i) } }
+    .None
+}
+
+/// The next point to put on the datum's plane when nothing places the rest.
+priv fn datum_choice(c: Compiled, left: [u64], stated: Option<(u64, f64)>) -> u64 {
+    if stated is .Some(found) { return found.0 }
+    if member(left, c.datum_ref) { return c.datum_ref }
+    for r in left { if level_of(c, r).is_some() { return r } }
+    left[0]
+}
+
+/// Records why point `r`, just put at the datum's height, has no measured one.
+priv fn note_guess(c: Compiled, r: u64, mut out: Loose) {
+    let metres = sight.fmt.display(LOOSE_M)
+    let level = level_of(c, r)
+    if level is .Some(i) {
+        if !is_datum(c, c.levels[i].name) {
+            out.loose.push(r)
+            out.notes.push("level group \"${c.levels[i].name}\" is tied to nothing else (no point of it is in two views, straight above or below a known point, or given a z): its height above the datum is taken as 0 +- $metres m. Give it `z` and `zSigma` to narrow lengths measured in it")
+            return
+        }
+    } else {
+        for i in 0..c.circles.len() {
+            if c.circles[i].r != r { continue }
+            out.loose.push(r)
+            let name: str = c.circles[i].name.clone()
+            out.notes.push("circle \"$name\" is tied to nothing else: its height above the datum is taken as 0 +- $metres m. Put \"$name.center\" (or \"$name\") in a level group")
+            return
+        }
+        for i in 0..c.rects.len() { if member(c.rects[i].pts, r) { return } }
+        out.orphans.push(r)
+        out.notes.push("\"${c.refs[r]}\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured")
+    }
+}
+
+/// Places the points no two views triangulate, falling back to the datum's plane one at a time.
+priv fn place_points(c: Compiled, wps: [Wp], mut x: Vec<Option<[f64; 3]>>, mut out: Loose) fails { sight.Error } {
+    let n = c.n()
+    for _ in 0..(4 * n + 8) {
+        let progress = false
+        for r in 0..n {
+            if x[r].is_some() { continue }
+            if placement(c, wps, x, r)? is .Some(p) {
+                x[r] = .Some(p)
+                progress = true
+            }
+        }
+        if progress { continue }
+        let left: Vec<u64> = []
+        for r in 0..n { if x[r].is_none() && view_of(c, r).is_some() { left.push(r) } }
+        if left.len() == 0 { break }
+        let dz: f64 = 0.0
+        if !c.abs_z {
+            if x[c.datum_ref] is .Some(p) { dz = p[2] }
+        }
+        let stated = stated_level(left, c.levels)
+        let r = datum_choice(c, left, stated)
+        let height: f64 = match stated {
+            .Some(found) => found.1,
+            .None => 0.0,
+        }
+        let z = dz + height
+        let placed = match on_plane(c, wps, r, z) {
+            .Some(p) => p,
+            .None => {
+                let .Some(ray) = ray_of(c, wps, r) else { fail sight.invalid("missing datum ray") }
+                ray.0
+            }
+        }
+        x[r] = .Some(placed)
+        if stated.is_none() && r != c.datum_ref { note_guess(c, r, mut out) }
+    }
+}
+
+/// Circle radii in weak-perspective units, averaged over the views with an ellipse.
+priv fn weak_radii(c: Compiled, wps: [Wp]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..c.circles.len() {
+        let each: Vec<f64> = []
+        for ri in 0..c.circles[i].rims.len() {
+            let v = c.circles[i].rims[ri].v
+            if c.circles[i].rims[ri].ellipse is .Some(e) { each.push(e.a / wps[v].s) }
+        }
+        out.push(total(each) / std.num.max(each.len(), 1).to_f64())
+    }
+    move out
+}
+
+/// `length` over the distance between two placed points, when they are apart.
+priv fn add_ratio(x: [Option<[f64; 3]>], a: u64, b: u64, length: f64, mut ratios: Vec<f64>) {
+    let .Some(pa) = x[a] else { return }
+    let .Some(pb) = x[b] else { return }
+    let d = sight.geom.norm(sight.geom.sub(pa, pb))
+    if d > 1e-9 { ratios.push(length / d) }
+}
+
+priv fn both_picked(c: Compiled, a: u64, b: u64) -> bool { !member(c.unpicked, a) && !member(c.unpicked, b) }
+
+/// Metres per weak-perspective unit from every length the picks measure.
+priv fn measured_ratios(c: Compiled, wps: [Wp], x: [Option<[f64; 3]>], radii: [f64], mut ratios: Vec<f64>) {
+    for i in 0..c.bars.len() {
+        let b: view Bar = c.bars[i]
+        if both_picked(c, b.a, b.b) { add_ratio(x, b.a, b.b, b.l, mut ratios) }
+    }
+    for i in 0..c.rects.len() {
+        let rc: view Rect = c.rects[i]
+        let sides: [(u64, u64, f64); 4] = [
+            (rc.pts[0], rc.pts[1], rc.w),
+            (rc.pts[2], rc.pts[3], rc.w),
+            (rc.pts[1], rc.pts[2], rc.h),
+            (rc.pts[3], rc.pts[0], rc.h),
+        ]
+        for (a, b, len) in sides { if both_picked(c, a, b) { add_ratio(x, a, b, len, mut ratios) } }
+    }
+    for i in 0..c.circles.len() {
+        if c.circles[i].diameter is .Some(d) {
+            if radii[i] > 1e-9 { ratios.push(d / (2.0 * radii[i])) }
+        }
+    }
+    for i in 0..c.cylinders.len() {
+        if c.cylinders[i].diameter is .Some(diam) {
+            for limb in c.cylinders[i].limbs {
+                let w_px = limb_pixel_width(limb)
+                if w_px > 1e-6 && wps[limb.v].s > 1e-12 { ratios.push(diam / (w_px / wps[limb.v].s)) }
+            }
+        }
+    }
+    for i in 0..c.bays.len() { bay_ratios(c, x, i, mut ratios) }
+}
+
+priv fn bay_ratios(c: Compiled, x: [Option<[f64; 3]>], bi: u64, mut ratios: Vec<f64>) {
+    let bay: view Bay = c.bays[bi]
+    let .Some(pitch) = bay.pitch else { return }
+    for i in 0..bay.refs.len() {
+        for j in i + 1..bay.refs.len() {
+            let a = bay.refs[i]
+            let b = bay.refs[j]
+            let di = (bay.indices[j] - bay.indices[i]).abs()
+            if di > 1e-6 && both_picked(c, a, b) { add_ratio(x, a, b, pitch * di, mut ratios) }
+        }
+    }
+}
+
+/// Scale from the map positions of controls.
+priv fn control_ratios(c: Compiled, x: [Option<[f64; 3]>], mut ratios: Vec<f64>) {
+    let maps: Vec<[f64; 2]> = []
+    let weak: Vec<[f64; 3]> = []
+    for k in c.controls {
+        let .Some(xy) = k.xy else { continue }
+        let .Some(p) = x[k.r] else { continue }
+        maps.push(xy)
+        weak.push(p)
+    }
+    for i in 0..maps.len() {
+        for j in i + 1..maps.len() {
+            let d_m = sight.geom.dist2(maps[i], maps[j])
+            let d_wp = (weak[i][0] - weak[j][0]).hypot(weak[i][1] - weak[j][1])
+            if d_m > 1e-6 && d_wp > 1e-9 { ratios.push(d_m / d_wp) }
+        }
+    }
+}
+
+/// A bar from a shadowed top to the ground also measures the top to its shadow tip, roughly.
+priv fn shadow_ratios(c: Compiled, x: [Option<[f64; 3]>], mut ratios: Vec<f64>) {
+    for i in 0..c.bars.len() {
+        for j in 0..c.shadows.len() {
+            let top = c.shadows[j].top
+            let tip = c.shadows[j].tip
+            let a = c.bars[i].a
+            let b = c.bars[i].b
+            if top == a {
+                add_ratio(x, b, tip, c.bars[i].l, mut ratios)
+            } else if top == b {
+                add_ratio(x, a, tip, c.bars[i].l, mut ratios)
+            }
+        }
+    }
+}
+
+/// The last resort: the first bar against the widest span of the placed points.
+priv fn span_ratio(c: Compiled, x: [Option<[f64; 3]>], mut ratios: Vec<f64>) {
+    let known: Vec<[f64; 3]> = []
+    for p in x { if p is .Some(q) { known.push(q) } }
+    let span: f64 = 0.0
+    for i in 0..known.len() {
+        for j in i + 1..known.len() {
+            span = std.f64.max(span, sight.geom.norm(sight.geom.sub(known[i], known[j])))
+        }
+    }
+    if span > 1e-9 { ratios.push(c.bars[0].l / span) }
+}
+
+/// Metres per weak-perspective unit: the middle of the best evidence there is.
+priv fn scale_of(
+    c: Compiled,
+    wps: [Wp],
+    x: [Option<[f64; 3]>],
+    radii: [f64],
+    seed: u64,
+) -> f64 fails { sight.Error } {
+    let ratios: Vec<f64> = []
+    measured_ratios(c, wps, x, radii, mut ratios)
+    if ratios.len() == 0 { control_ratios(c, x, mut ratios) }
+    if ratios.len() == 0 {
+        if c.specs[seed].range_m is .Some(rm) {
+            if c.specs[seed].fov_deg is .Some(fov) {
+                let f = c.sizes[seed][0] / 2.0 / (fov / 2.0 / sight.geom.RAD).tan()
+                if f > 1e-9 && rm > 1e-9 { ratios.push(rm / f * wps[seed].s) }
+            }
+        }
+    }
+    if ratios.len() == 0 { shadow_ratios(c, x, mut ratios) }
+    if ratios.len() == 0 {
+        for i in 0..c.bars.len() { add_ratio(x, c.bars[i].a, c.bars[i].b, c.bars[i].l, mut ratios) }
+    }
+    if ratios.len() == 0 && c.bars.len() > 0 { span_ratio(c, x, mut ratios) }
+    ratios.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let k: f64 = std.f64.NAN
+    if ratios.len() > 0 { k = ratios[ratios.len() / 2] }
+    if !(k > 0.0 && k.is_finite()) {
+        fail sight.invalid("the bars or scale anchors have no length in the first guess: their end points fall on each other")
+    }
+    k
+}
+
+/// A first guess in metres, turned and shifted so that the origin, datum and x axis are where the
+/// scene puts them.
+pub fn Compiled.initialize(
+    c: Compiled,
+    hints: [Hint],
+    seed: u64,
+    seed_tilt: f64,
+    seed_roll: f64,
+) -> Start fails { sight.Error } {
+    let n = c.n()
+    let (wps, x) = weak_cameras(c, hints, seed, seed_tilt, seed_roll)?
+    let out = Loose { orphans: [], loose: [], notes: [] }
+    place_points(c, wps, mut x, mut out)?
+    let radii = weak_radii(c, wps)
+    let k = scale_of(c, wps, x, radii, seed)?
+    let fallback: [f64; 3] = [0.0, 0.0, 0.0]
+    for p in x {
+        if p is .Some(q) {
+            fallback = q
+            break
+        }
+    }
+    let o = x[c.origin_ref] ?? fallback
+    let under = x[c.datum_ref] ?? o
+    let shift: [f64; 3] = [o[0], o[1], under[2]]
+    let turn: f64 = 0.0
+    if c.x_axis is .Some(xa) {
+        if x[xa] is .Some(px) { turn = (px[1] - o[1]).atan2(px[0] - o[0]) * sight.geom.RAD }
+    }
+    let rw = sight.geom.rz(-turn)
+    let turned: Vec<Option<[f64; 3]>> = []
+    for r in 0..n {
+        let value: Option<[f64; 3]> = .None
+        if !member(c.unpicked, r) {
+            if x[r] is .Some(p) {
+                let m = sight.geom.mv3(rw, sight.geom.sub(p, shift))
+                value = .Some([m[0] * k, m[1] * k, m[2] * k])
+            }
+        }
+        turned.push(value)
+    }
+    c.seed_unpicked_metric(mut turned)
+    let points: Vec<[f64; 3]> = []
+    for p in turned { points.push(p ?? [0.0, 0.0, 0.0]) }
+    let cameras: Vec<Wp> = []
+    for w in wps {
+        cameras.push(Wp { r: sight.geom.mul3(w.r, sight.geom.tr3(rw)), s: w.s / k, o: wp_project(w, shift) })
+    }
+    let metric: Vec<f64> = []
+    for r in radii { metric.push(r * k) }
+    let Loose { orphans, loose, notes } = out
+    let sorted_orphans = move orphans
+    sorted_orphans.sort()
+    let sorted_loose = move loose
+    sorted_loose.sort()
+    Start {
+        wps: move cameras,
+        x: move points,
+        radii: move metric,
+        orphans: move sorted_orphans,
+        loose: move sorted_loose,
+        notes: move notes,
+        ranges: .None,
+        cams: .None,
+    }
+}

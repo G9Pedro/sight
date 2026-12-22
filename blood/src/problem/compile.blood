@@ -1,0 +1,868 @@
+/// Resolve named observations, constraints, scale anchors and per-view metadata.
+namespace sight.problem
+
+
+/// The names of points and circle centres, in the order their indices run.
+priv struct Refs {
+    names: Vec<str>,
+    index: std.Map<str, u64>,
+}
+
+priv fn Refs.add(mut refs: Refs, name: str) -> u64 fails { sight.Error } {
+    if refs.index.contains_str(name) { fail sight.invalid("\"$name\" is named twice") }
+    let at = refs.names.len()
+    refs.index.insert(name.clone(), at)
+    refs.names.push(name.clone())
+    at
+}
+
+/// An index by name, where `x.center` also means the circle `x`.
+priv fn Refs.lookup(refs: Refs, name: str) -> Option<u64> {
+    if refs.index.lookup_str(name) is .Some(r) { return .Some(r) }
+    match (try name.strip_suffix(".center")).ok() {
+        .Some(base) => refs.index.lookup_str(base),
+        .None => .None,
+    }
+}
+
+/// Gives a named but unpicked point its own index.
+priv fn Refs.ensure(mut refs: Refs, name: str) {
+    if refs.index.contains_str(name) { return }
+    if refs.lookup(name) is .Some(r) {
+        refs.index.insert(name.clone(), r)
+        return
+    }
+    refs.index.insert(name.clone(), refs.names.len())
+    refs.names.push(name.clone())
+}
+
+priv fn Refs.ensure_all(mut refs: Refs, names: [str]) {
+    for i in 0..names.len() { refs.ensure(names[i]) }
+}
+
+priv fn Refs.get(refs: Refs, name: str, what: str) -> u64 fails { sight.Error } {
+    let .Some(r) = refs.lookup(name) else { fail sight.invalid("$what: no point or circle named \"$name\"") }
+    r
+}
+
+priv fn Refs.get_all(refs: Refs, names: [str], what: str) -> Vec<u64> fails { sight.Error } {
+    let out: Vec<u64> = Vec.with_capacity(names.len())
+    for i in 0..names.len() { out.push(refs.get(names[i], what)?) }
+    out
+}
+
+priv fn Refs.get3(refs: Refs, names: [str; 3], what: str) -> [u64; 3] fails { sight.Error } {
+    [refs.get(names[0], what)?, refs.get(names[1], what)?, refs.get(names[2], what)?]
+}
+
+priv fn view_index(views: [str], name: str) -> Option<u64> {
+    for i in 0..views.len() { if views[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn name_or(name: Option<str>, fallback: str) -> str {
+    match name {
+        .Some(s) => s.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+pub fn Compiled.new(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    priors: sight.priors.Priors,
+) -> Compiled fails { sight.Error } {
+    let click = sc.click()
+    let views: Vec<str> = Vec.with_capacity(sc.views.len())
+    for name in sc.views.keys() { views.push(name.clone()) }
+    if views.len() == 0 { fail sight.invalid("no views: add one with `sight view <scene> <name> --frame <png>`") }
+    let refs = Refs { names: [], index: std.Map.new() }
+    let obs = observations(sc, views, mut refs, click)?
+    let circles = circles(sc, views, mut refs, priors)?
+    named_refs(sc, mut refs)
+    let n = refs.names.len()
+    if n == 0 { fail sight.invalid("no points or circles to fit") }
+    let unpicked = unpicked_refs(n, obs, circles)
+    let levels = levels(sc, refs)?
+    let verticals = verticals(sc, refs)?
+    let bars = bars(sc, refs, priors)?
+    let rects = rects(sc, refs, priors)?
+    check_distances(refs.names, bars, rects)?
+    let coplanar = coplanar(sc, refs)?
+    let angles: Vec<[u64; 3]> = []
+    for i in 0..sc.right_angles.len() { angles.push(refs.get3(sc.right_angles[i], "rightAngles")?) }
+    let angles_3d: Vec<[u64; 3]> = []
+    for i in 0..sc.right_angles_3d.len() { angles_3d.push(refs.get3(sc.right_angles_3d[i], "rightAngles3d")?) }
+    let planes = planes(sc, refs)?
+    let parallel = pairs(sc.parallel, refs, "parallel", 1.0)?
+    let equal = pairs(sc.equal, refs, "equal", 0.05)?
+    let sun_groups: Vec<str> = []
+    let shadows = shadows(sc, views, refs, mut sun_groups)?
+    let curves = curves(sc, refs)?
+    let bays = bays(sc, refs, priors)?
+    let cylinders = cylinders(sc, views, refs, priors)?
+    if !has_scale(sc, bars, rects, circles, cylinders, bays) {
+        fail sight.invalid("nothing gives the scale: `sight bar <scene> A B <meters|object.dim>` between two picked points (sight priors lists objects of published size), `sight rect`, a circle or cylinder with --diameter, a bay pitch, or two map control points")
+    }
+    let seen = seen_pixels(views, obs, circles, cylinders)?
+    let datum_name: Option<str> = match sc.datum {
+        .Some(d) => .Some(d.clone()),
+        .None => if levels.len() > 0 { .Some(levels[0].name.clone()) } else { .None },
+    }
+    let datum_level: Option<u64> = level_named(levels, datum_name)
+    let origin_ref = match sc.origin {
+        .Some(o) => refs.get(o, "origin")?,
+        .None => default_origin(n, circles, levels, datum_level, unpicked),
+    }
+    let datum_ref = match datum_level {
+        .Some(l) => match first_picked(levels[l].refs, unpicked) { .Some(r) => r, .None => levels[l].refs[0] },
+        .None => match datum_name {
+            .Some(d) => refs.get(d, "datum")?,
+            .None => origin_ref,
+        },
+    }
+    let x_axis: Option<u64> = match sc.x_axis {
+        .Some(x) => .Some(refs.get(x, "xAxis")?),
+        .None => .None,
+    }
+    let specs: Vec<sight.scene.ViewSpec> = Vec.with_capacity(views.len())
+    let sz: Vec<[f64; 2]> = Vec.with_capacity(views.len())
+    for i in 0..views.len() {
+        let .Some(spec) = sc.views.value_view_at(i) else { break }
+        specs.push(spec.to_owned())
+        let .Some(size) = sizes.get_view(views[i]) else {
+            fail sight.invalid("view \"${views[i]}\" has no frame or size: give --frame <image> or --size W,H")
+        }
+        sz.push([size[0], size[1]])
+    }
+    let horizons: Vec<(u64, Vec<[f64; 2]>, f64)> = []
+    let held: Vec<(u64, f64, f64)> = []
+    let same_lens: Vec<(u64, u64, f64)> = []
+    view_constraints(specs, views, mut horizons, mut held, mut same_lens)?
+    let geo_origin = geo_origin(sc)
+    let datums: Vec<(str, f64)> = Vec.with_capacity(sc.datums.len())
+    for (name, sigma) in sc.datums.entries() { datums.push((name.clone(), sigma)) }
+    let controls = controls(sc, refs, datums, geo_origin)?
+    let k1: Vec<Option<f64>> = Vec.with_capacity(specs.len())
+    let k1_fixed: Vec<f64> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        k1.push(fitted_k1(specs[i]))
+        k1_fixed.push(fixed_k1(specs[i]))
+    }
+    let abs_z = false
+    for i in 0..controls.len() { if controls[i].z.is_some() { abs_z = true } }
+    let robust_mode: RobustMode = match sc.robust {
+        .Some(s) if s == "none" => .None,
+        .Some(s) if s == "tukey" => .Tukey,
+        .Some(s) if s == "auto" => .Auto,
+        _ => .Huber,
+    }
+    Compiled {
+        views: move views,
+        specs: move specs,
+        sizes: move sz,
+        refs: refs.names.clone(),
+        ref_index: refs.index.clone(),
+        obs: move obs,
+        circles: move circles,
+        levels: move levels,
+        verticals: move verticals,
+        bars: move bars,
+        rects: move rects,
+        coplanar: move coplanar,
+        angles: move angles,
+        angles_3d: move angles_3d,
+        angle_sigma: (sc.angle_sigma_deg ?? 1.0) / sight.geom.RAD,
+        planes: move planes,
+        parallel: move parallel,
+        equal: move equal,
+        shadows: move shadows,
+        sun_groups: move sun_groups,
+        curves: move curves,
+        bays: move bays,
+        cylinders: move cylinders,
+        unpicked: move unpicked,
+        horizons: move horizons,
+        held: move held,
+        same_lens: move same_lens,
+        seen: move seen,
+        datum_name: move datum_name,
+        origin_ref,
+        datum_ref,
+        abs_z,
+        x_axis,
+        click,
+        robust: robust_mode != .None,
+        robust_mode,
+        controls: move controls,
+        datums: move datums,
+        geo_origin,
+        k1: move k1,
+        k1_fixed: move k1_fixed,
+    }
+}
+
+priv fn observations(sc: sight.scene.Scene, views: [str], mut refs: Refs, click: f64) -> Vec<Obs> fails { sight.Error } {
+    let obs: Vec<Obs> = []
+    for i in 0..sc.points.len() {
+        let .Some(name_key) = sc.points.key_view_at(i) else { break }
+        let name: str = name_key.to_owned()
+        let r = refs.add(name)?
+        let .Some(spec) = sc.points.value_view_at(i) else { break }
+        let sg = match spec.get_view("sigmaPx") {
+            .Some(v) => v.as_f64() ?? click,
+            .None => click,
+        }
+        for j in 0..spec.len() {
+            let .Some(k_key) = spec.key_view_at(j) else { break }
+        let k: str = k_key.to_owned()
+            if k == "sigmaPx" || k == "snap" { continue }
+            let .Some(v) = view_index(views, k) else {
+                fail sight.invalid("point \"$name\": no view named \"$k\" (views: ${std.text.join(views.to_vec(), ", ")})")
+            }
+            if !sg.is_finite() || sg <= 0.0 { fail sight.invalid("point \"$name\": pick uncertainty must be positive") }
+            let .Some(val) = spec.value_view_at(j) else { break }
+            let q: [f64; 2] = [0.0, 0.0]
+            let whitening: [[f64; 2]; 2] = [[1.0 / sg, 0.0], [0.0, 1.0 / sg]]
+            if val.is_object() {
+                let edge = edge_pick(val, name, k)?
+                let (nx, ny) = (edge.normal[0], edge.normal[1])
+                let sn = edge.sigma_normal_px
+                if sn <= 0.0 || (nx.hypot(ny) - 1.0).abs() > 1e-6 {
+                    fail sight.invalid("point \"$name\" in view \"$k\": expected a unit normal and positive sigmaNormalPx")
+                }
+                q = edge.xy
+                whitening = [[nx / sn, ny / sn], [-ny / sg, nx / sg]]
+            } else {
+                let .Some(pixel) = sc.point_pixel(name, k) else {
+                    fail sight.invalid("point \"$name\" in view \"$k\": give [x, y]")
+                }
+                q = pixel
+            }
+            obs.push(Obs { v, r, q, whitening })
+        }
+    }
+    obs
+}
+
+priv fn edge_pick(val: sight.json.Value, name: str, k: str) -> sight.scene.EdgePick fails { sight.Error } {
+    try {
+        decode_pick(val)?
+    } catch {
+        e => fail sight.invalid("point \"$name\" in view \"$k\": invalid edge pick: ${e.message()}"),
+    }
+}
+
+priv fn decode_pick(v: sight.json.Value) -> sight.scene.EdgePick fails { sight.Error } {
+    sight.json.Decode.decode(v)?
+}
+
+/// The metres, source and sigma a stated size stands for.
+priv struct Size {
+    meters: Option<f64>,
+    source: Option<str>,
+    sigma: Option<f64>,
+}
+
+priv fn stated_size(v: Option<sight.json.Value>, priors: sight.priors.Priors) -> Size fails { sight.Error } {
+    let .Some(x) = v else { return Size { meters: .None, source: .None, sigma: .None } }
+    let k = priors.length(x)?
+    Size { meters: .Some(k.meters), source: .Some(k.source.clone()), sigma: k.sigma }
+}
+
+priv fn circles(
+    sc: sight.scene.Scene,
+    views: [str],
+    mut refs: Refs,
+    priors: sight.priors.Priors,
+) -> Vec<Circ> fails { sight.Error } {
+    let out: Vec<Circ> = []
+    for i in 0..sc.circles.len() {
+        let .Some(name_key) = sc.circles.key_view_at(i) else { break }
+        let name: str = name_key.to_owned()
+        let .Some(c) = sc.circles.value_view_at(i) else { break }
+        let r = refs.add("$name.center")?
+        if !refs.index.contains_str(name) { refs.index.insert(name.clone(), r) }
+        let rims: Vec<Rim> = []
+        for j in 0..c.rim.len() {
+            let .Some(k_key) = c.rim.key_view_at(j) else { break }
+        let k: str = k_key.to_owned()
+            let .Some(v) = view_index(views, k) else { fail sight.invalid("circle \"$name\": no view named \"$k\"") }
+            let .Some(picks) = c.rim.value_view_at(j) else { break }
+            let pts: Vec<[f64; 2]> = picks.to_owned()
+            let ellipse = sight.geom.fit_ellipse(pts)
+            let arc = match ellipse { .Some(e) => sight.geom.arc_covered(e, pts), .None => 0.0 }
+            rims.push(Rim { v, pts: move pts, ellipse, arc })
+        }
+        let fitted = false
+        for j in 0..rims.len() { if rims[j].ellipse.is_some() { fitted = true } }
+        if !fitted {
+            fail sight.invalid("circle \"$name\": give 6 or more rim points, spread round the rim, in at least one view")
+        }
+        let size = stated_size(c.diameter, priors)?
+        let vertical = match c.orientation {
+            .Some(o) => std.text.ascii_lower_str(o.clone()) == "vertical",
+            .None => false,
+        }
+        out.push(Circ {
+            name: move name,
+            r,
+            rims: move rims,
+            diameter: size.meters,
+            source: size.source.clone(),
+            sigma: c.sigma ?? size.sigma ?? 0.05,
+            vertical,
+        })
+    }
+    out
+}
+
+/// Every point a constraint names, whether or not it was picked.
+priv fn named_refs(sc: sight.scene.Scene, mut refs: Refs) {
+    for i in 0..sc.level.len() {
+        let .Some(spec) = sc.level.value_view_at(i) else { break }
+        refs.ensure_all(spec.points())
+    }
+    for i in 0..sc.vertical.len() {
+        let (a, b, _) = sc.vertical[i].pair()
+        refs.ensure(a)
+        refs.ensure(b)
+    }
+    for i in 0..sc.bars.len() {
+        refs.ensure(sc.bars[i].a)
+        refs.ensure(sc.bars[i].b)
+    }
+    for i in 0..sc.rects.len() { refs.ensure_all(sc.rects[i].points) }
+    for i in 0..sc.coplanar.len() { refs.ensure_all(sc.coplanar[i].points) }
+    for i in 0..sc.right_angles.len() { refs.ensure_all(sc.right_angles[i]) }
+    for i in 0..sc.right_angles_3d.len() { refs.ensure_all(sc.right_angles_3d[i]) }
+    for i in 0..sc.planes.len() {
+        refs.ensure(sc.planes[i].through)
+        refs.ensure_all(sc.planes[i].along)
+        refs.ensure_all(sc.planes[i].points)
+    }
+    for i in 0..sc.parallel.len() {
+        refs.ensure_all(sc.parallel[i].a)
+        refs.ensure_all(sc.parallel[i].b)
+    }
+    for i in 0..sc.equal.len() {
+        refs.ensure_all(sc.equal[i].a)
+        refs.ensure_all(sc.equal[i].b)
+    }
+    for i in 0..sc.shadows.len() {
+        refs.ensure(sc.shadows[i].top)
+        refs.ensure(sc.shadows[i].tip)
+    }
+    for i in 0..sc.curves.len() {
+        refs.ensure_all(sc.curves[i].points)
+        if sc.curves[i].plane is .Some(plane) { refs.ensure_all(plane) }
+    }
+    for i in 0..sc.bays.len() { refs.ensure_all(sc.bays[i].points) }
+    for i in 0..sc.cylinders.len() {
+        let .Some(cy) = sc.cylinders.value_view_at(i) else { break }
+        if cy.axis_point is .Some(ap) { refs.ensure(ap.clone()) }
+    }
+}
+
+priv fn unpicked_refs(n: u64, obs: [Obs], circles: [Circ]) -> Vec<u64> {
+    let picked: Vec<bool> = Vec.filled(n, false)
+    for o in obs { picked[o.r] = true }
+    for i in 0..circles.len() { picked[circles[i].r] = true }
+    let out: Vec<u64> = []
+    for r in 0..n { if !picked[r] { out.push(r) } }
+    out
+}
+
+priv fn levels(sc: sight.scene.Scene, refs: Refs) -> Vec<Level> fails { sight.Error } {
+    let out: Vec<Level> = []
+    for i in 0..sc.level.len() {
+        let .Some(name_key) = sc.level.key_view_at(i) else { break }
+        let name: str = name_key.to_owned()
+        let .Some(spec) = sc.level.value_view_at(i) else { break }
+        let pts = spec.points()
+        if pts.len() == 0 { fail sight.invalid("level group \"$name\" has no points") }
+        let sigma: Option<f64> = .None
+        let z: Option<f64> = .None
+        let zs: Option<f64> = .None
+        match spec {
+            .List(_) => (),
+            .Full { sigma: s, z: height, z_sigma, .. } => {
+                sigma = s
+                z = height
+                zs = z_sigma
+            },
+        }
+        let members = refs.get_all(pts, "level group \"$name\"")?
+        out.push(Level { name: move name, refs: move members, sigma: sigma ?? 0.03, z, z_sigma: zs ?? 1.0 })
+    }
+    out
+}
+
+priv fn verticals(sc: sight.scene.Scene, refs: Refs) -> Vec<(u64, u64, f64)> fails { sight.Error } {
+    let out: Vec<(u64, u64, f64)> = []
+    for i in 0..sc.vertical.len() {
+        let (a, b, s) = sc.vertical[i].pair()
+        out.push((refs.get(a, "vertical")?, refs.get(b, "vertical")?, s ?? 0.03))
+    }
+    out
+}
+
+priv fn bars(sc: sight.scene.Scene, refs: Refs, priors: sight.priors.Priors) -> Vec<Bar> fails { sight.Error } {
+    let out: Vec<Bar> = []
+    for i in 0..sc.bars.len() {
+        let b: view sight.scene.BarSpec = sc.bars[i]
+        let k = priors.length(b.length)?
+        out.push(Bar {
+            name: name_or(b.name, "${b.a} to ${b.b}"),
+            a: refs.get(b.a, "bar")?,
+            b: refs.get(b.b, "bar")?,
+            l: k.meters,
+            sigma: b.sigma ?? k.sigma ?? 0.05,
+            source: k.source.clone(),
+        })
+    }
+    out
+}
+
+priv fn rect_orient(o: Option<str>) -> RectOrient {
+    let .Some(s) = o else { return .Any }
+    let lower = std.text.ascii_lower_str(s)
+    if lower == "horizontal" || lower == "level" { return .Horizontal }
+    if lower == "vertical" || lower == "wall" { return .Vertical }
+    .Any
+}
+
+priv fn rects(sc: sight.scene.Scene, refs: Refs, priors: sight.priors.Priors) -> Vec<Rect> fails { sight.Error } {
+    let out: Vec<Rect> = []
+    for i in 0..sc.rects.len() {
+        let rc: view sight.scene.RectSpec = sc.rects[i]
+        let name = name_or(rc.name, "rect ${i + 1}")
+        let pts: [u64; 4] = [
+            refs.get(rc.points[0], name)?,
+            refs.get(rc.points[1], name)?,
+            refs.get(rc.points[2], name)?,
+            refs.get(rc.points[3], name)?,
+        ]
+        let kw = priors.length(rc.width)?
+        let kh = priors.length(rc.height)?
+        out.push(Rect {
+            name: move name,
+            pts,
+            w: kw.meters,
+            h: kh.meters,
+            w_sigma: rc.sigma ?? kw.sigma ?? 0.01,
+            h_sigma: rc.sigma ?? kh.sigma ?? 0.01,
+            orient: rect_orient(rc.orientation.clone()),
+            source: "${kw.source} x ${kh.source}",
+        })
+    }
+    out
+}
+
+priv fn coplanar(sc: sight.scene.Scene, refs: Refs) -> Vec<Coplanar> fails { sight.Error } {
+    let out: Vec<Coplanar> = []
+    for i in 0..sc.coplanar.len() {
+        let cp: view sight.scene.CoplanarSpec = sc.coplanar[i]
+        let name = name_or(cp.name, "coplanar ${i + 1}")
+        if cp.points.len() < 4 { fail sight.invalid("$name: give 4 or more points") }
+        let members = refs.get_all(cp.points, name)?
+        out.push(Coplanar { name: move name, refs: move members, sigma: cp.sigma ?? 0.02 })
+    }
+    out
+}
+
+priv fn planes(sc: sight.scene.Scene, refs: Refs) -> Vec<Plane> fails { sight.Error } {
+    let out: Vec<Plane> = []
+    for i in 0..sc.planes.len() {
+        let pl: view sight.scene.PlaneSpec = sc.planes[i]
+        let wh = "plane ${name_or(pl.name, "${i + 1}")}"
+        let members = refs.get_all(pl.points, wh)?
+        out.push(Plane {
+            name: wh.clone(),
+            through: refs.get(pl.through, wh)?,
+            u0: refs.get(pl.along[0], wh)?,
+            u1: refs.get(pl.along[1], wh)?,
+            refs: move members,
+            sigma: pl.sigma ?? 0.05,
+        })
+    }
+    out
+}
+
+priv fn pairs(list: [sight.scene.PairSpec], refs: Refs, kind: str, def: f64) -> Vec<Pair> fails { sight.Error } {
+    let out: Vec<Pair> = []
+    for i in 0..list.len() {
+        let p: view sight.scene.PairSpec = list[i]
+        out.push(Pair {
+            name: name_or(p.name, "$kind ${p.a[0]}-${p.a[1]} ${p.b[0]}-${p.b[1]}"),
+            a: [refs.get(p.a[0], kind)?, refs.get(p.a[1], kind)?],
+            b: [refs.get(p.b[0], kind)?, refs.get(p.b[1], kind)?],
+            sigma: p.sigma ?? def,
+        })
+    }
+    out
+}
+
+/// The text without surrounding white space, unless that leaves nothing.
+priv fn filled(s: Option<str>) -> Option<str> {
+    let .Some(text) = s else { return .None }
+    let t = sight.priors.trim_unicode(text)
+    if t.len() == 0 { .None } else { .Some(move t) }
+}
+
+priv fn captured(sc: sight.scene.Scene, v: u64) -> Option<str> {
+    let .Some(spec) = sc.views.value_view_at(v) else { return .None }
+    filled(spec.utc.clone())
+}
+
+/// Shadows that share a sun: by their group, else the view's capture time, else the view.
+priv fn shadows(
+    sc: sight.scene.Scene,
+    views: [str],
+    refs: Refs,
+    mut sun_groups: Vec<str>,
+) -> Vec<Shadow> fails { sight.Error } {
+    let out: Vec<Shadow> = []
+    for i in 0..sc.shadows.len() {
+        let sh: view sight.scene.ShadowSpec = sc.shadows[i]
+        let .Some(v) = view_index(views, sh.view) else { fail sight.invalid("shadow: no view named \"${sh.view}\"") }
+        let gname: str = match filled(sh.group.clone()) {
+            .Some(g) => g.clone(),
+            .None => match captured(sc, v) {
+                .Some(u) => u.clone(),
+                .None => sh.view.clone(),
+            },
+        }
+        let group: u64 = match view_index(sun_groups, gname) {
+            .Some(at) => at,
+            .None => {
+                sun_groups.push(move gname)
+                sun_groups.len() - 1
+            },
+        }
+        out.push(Shadow {
+            top: refs.get(sh.top, "shadow")?,
+            tip: refs.get(sh.tip, "shadow")?,
+            view: v,
+            group,
+            sigma: (sh.sigma_deg ?? 0.5) / sight.geom.RAD,
+        })
+    }
+    out
+}
+
+priv fn curve_kind(kind: str, name: str) -> CurveKind fails { sight.Error } {
+    let lower = std.text.ascii_lower_str(kind)
+    if lower == "parabola" { return .Parabola }
+    if lower == "circle" { return .Circle }
+    if lower == "catenary" { return .Catenary }
+    fail sight.invalid("$name: unknown curve kind \"$lower\" (use parabola, circle, or catenary)")
+}
+
+priv fn curves(sc: sight.scene.Scene, refs: Refs) -> Vec<Curve> fails { sight.Error } {
+    let out: Vec<Curve> = []
+    for i in 0..sc.curves.len() {
+        let cv: view sight.scene.CurveSpec = sc.curves[i]
+        let name = name_or(cv.name, "curve ${i + 1}")
+        let kind = curve_kind(cv.kind, name)?
+        let min_pts: u64 = if cv.plane.is_some() { 3 } else { 4 }
+        if cv.points.len() < min_pts { fail sight.invalid("$name: give $min_pts or more points") }
+        let members = refs.get_all(cv.points, name)?
+        let plane: Option<[u64; 3]> = match cv.plane {
+            .Some(p) => .Some(refs.get3([p[0].clone(), p[1].clone(), p[2].clone()], name)?),
+            .None => .None,
+        }
+        out.push(Curve { name: move name, kind, refs: move members, plane, sigma: cv.sigma ?? 0.03 })
+    }
+    out
+}
+
+priv fn bays(sc: sight.scene.Scene, refs: Refs, priors: sight.priors.Priors) -> Vec<Bay> fails { sight.Error } {
+    let out: Vec<Bay> = []
+    for i in 0..sc.bays.len() {
+        let bay: view sight.scene.BaySpec = sc.bays[i]
+        let name = name_or(bay.name, "bay ${i + 1}")
+        let count = bay.points.len()
+        if count < 2 { fail sight.invalid("$name: give 2 or more points") }
+        let members = refs.get_all(bay.points, name)?
+        let indices: Vec<f64> = []
+        match bay.indices {
+            .Some(idx) => {
+                if idx.len() != count {
+                    fail sight.invalid("$name: indices length (${idx.len()}) must match points length ($count)")
+                }
+                for x in idx { indices.push(x) }
+            },
+            .None => { for k in 0..count { indices.push(k.to_f64()) } },
+        }
+        let size = stated_size(bay.pitch, priors)?
+        let sigma = bay.sigma ?? 0.03
+        out.push(Bay {
+            name: move name,
+            refs: move members,
+            indices: move indices,
+            pitch: size.meters,
+            pitch_sigma: size.sigma ?? sigma,
+            source: size.source.clone(),
+            sigma,
+        })
+    }
+    out
+}
+
+priv fn cylinders(
+    sc: sight.scene.Scene,
+    views: [str],
+    refs: Refs,
+    priors: sight.priors.Priors,
+) -> Vec<Cyl> fails { sight.Error } {
+    let out: Vec<Cyl> = []
+    for i in 0..sc.cylinders.len() {
+        let .Some(name_key) = sc.cylinders.key_view_at(i) else { break }
+        let name: str = name_key.to_owned()
+        let .Some(cy) = sc.cylinders.value_view_at(i) else { break }
+        if cy.limbs.len() == 0 { fail sight.invalid("cylinder \"$name\": give limb edges in at least one view") }
+        let limbs: Vec<CylLimb> = []
+        for j in 0..cy.limbs.len() {
+            let .Some(k_key) = cy.limbs.key_view_at(j) else { break }
+        let k: str = k_key.to_owned()
+            let .Some(v) = view_index(views, k) else { fail sight.invalid("cylinder \"$name\": no view named \"$k\"") }
+            let .Some(edges) = cy.limbs.value_view_at(j) else { break }
+            limbs.push(CylLimb { v, left: edges[0], right: edges[1] })
+        }
+        let size = stated_size(cy.diameter, priors)?
+        let axis_point: Option<u64> = match cy.axis_point {
+            .Some(ap) => .Some(refs.get(ap, "cylinder \"$name\"")?),
+            .None => .None,
+        }
+        out.push(Cyl {
+            name: move name,
+            limbs: move limbs,
+            diameter: size.meters,
+            source: size.source.clone(),
+            sigma: cy.sigma ?? size.sigma ?? 0.05,
+            axis_point,
+        })
+    }
+    out
+}
+
+priv fn has_scale(
+    sc: sight.scene.Scene,
+    bars: [Bar],
+    rects: [Rect],
+    circles: [Circ],
+    cylinders: [Cyl],
+    bays: [Bay],
+) -> bool {
+    if bars.len() > 0 || rects.len() > 0 { return true }
+    for i in 0..circles.len() { if circles[i].diameter.is_some() { return true } }
+    for i in 0..cylinders.len() { if cylinders[i].diameter.is_some() { return true } }
+    for i in 0..bays.len() { if bays[i].pitch.is_some() { return true } }
+    let mapped: u64 = 0
+    for i in 0..sc.control.len() {
+        if sc.control[i].xy.is_some() || sc.control[i].lng_lat.is_some() { mapped += 1 }
+    }
+    mapped >= 2
+}
+
+/// Each view's pixel of every point picked in it, circle centres included.
+priv fn seen_pixels(
+    views: [str],
+    obs: [Obs],
+    circles: [Circ],
+    cylinders: [Cyl],
+) -> Vec<std.OrderedMap<u64, [f64; 2]>> fails { sight.Error } {
+    let seen: Vec<std.OrderedMap<u64, [f64; 2]>> = []
+    for _ in 0..views.len() { seen.push(std.OrderedMap.new()) }
+    for o in obs { seen[o.v].insert(o.r, o.q) }
+    for i in 0..circles.len() {
+        for j in 0..circles[i].rims.len() {
+            if circles[i].rims[j].ellipse is .Some(e) { seen[circles[i].rims[j].v].insert(circles[i].r, e.center) }
+        }
+    }
+    for v in 0..views.len() {
+        if seen[v].len() == 0 && !has_limb(cylinders, v) { fail sight.invalid("view \"${views[v]}\" has no points") }
+    }
+    seen
+}
+
+priv fn has_limb(cylinders: [Cyl], v: u64) -> bool {
+    for i in 0..cylinders.len() {
+        for limb in cylinders[i].limbs { if limb.v == v { return true } }
+    }
+    false
+}
+
+priv fn level_named(levels: [Level], name: Option<str>) -> Option<u64> {
+    let .Some(d) = name else { return .None }
+    for i in 0..levels.len() { if levels[i].name == d { return .Some(i) } }
+    .None
+}
+
+/// The first of `rs` that was picked, else the first of all.
+priv fn first_picked(rs: [u64], unpicked: [u64]) -> Option<u64> {
+    for r in rs { if !member(unpicked, r) { return .Some(r) } }
+    if rs.len() > 0 { .Some(rs[0]) } else { .None }
+}
+
+priv fn default_origin(
+    n: u64,
+    circles: [Circ],
+    levels: [Level],
+    datum_level: Option<u64>,
+    unpicked: [u64],
+) -> u64 {
+    if circles.len() > 0 { return circles[0].r }
+    if datum_level is .Some(l) && first_picked(levels[l].refs, unpicked) is .Some(r) { return r }
+    for r in 0..n { if !member(unpicked, r) { return r } }
+    0
+}
+
+priv fn view_constraints(
+    specs: [sight.scene.ViewSpec],
+    views: [str],
+    mut horizons: Vec<(u64, Vec<[f64; 2]>, f64)>,
+    mut held: Vec<(u64, f64, f64)>,
+    mut same_lens: Vec<(u64, u64, f64)>,
+) fails { sight.Error } {
+    for v in 0..specs.len() {
+        let sp: view sight.scene.ViewSpec = specs[v]
+        let name: str = views[v].clone()
+        if sp.horizon is .Some(h) {
+            if h.len() < 2 { fail sight.invalid("view \"$name\": give two or more horizon points") }
+            let pts: Vec<[f64; 2]> = []
+            for q in h { pts.push(q) }
+            horizons.push((v, move pts, (sp.horizon_sigma_deg ?? 0.3) / sight.geom.RAD))
+        }
+        if sp.tilt_sigma_deg is .Some(ts) {
+            let .Some(t) = sp.tilt_deg else { fail sight.invalid("view \"$name\": tiltSigmaDeg needs tiltDeg") }
+            if ts <= 0.0 { fail sight.invalid("view \"$name\": tiltSigmaDeg must be above 0") }
+            held.push((v, t / sight.geom.RAD, ts / sight.geom.RAD))
+        }
+        if sp.lens is .Some(l) {
+            let other = view_index(views, l)
+            if other is .Some(u) && u != v {
+                same_lens.push((v, u, sp.lens_sigma ?? 0.02))
+            } else {
+                fail sight.invalid("view \"$name\": \"lens\" names another view shot through the same lens; \"$l\" is not one")
+            }
+        }
+    }
+}
+
+priv fn geo_origin(sc: sight.scene.Scene) -> Option<[f64; 2]> {
+    if sc.geo_origin is .Some(o) { return .Some(o) }
+    let x = -0.0
+    let y = -0.0
+    let count: u64 = 0
+    for i in 0..sc.control.len() {
+        if sc.control[i].lng_lat is .Some(q) {
+            x += q[0]
+            y += q[1]
+            count += 1
+        }
+    }
+    if count == 0 { return .None }
+    .Some([x / count.to_f64(), y / count.to_f64()])
+}
+
+priv fn datum_index(datums: [(str, f64)], name: str) -> Option<u64> {
+    for i in 0..datums.len() { if datums[i].0 == name { return .Some(i) } }
+    .None
+}
+
+priv fn controls(
+    sc: sight.scene.Scene,
+    refs: Refs,
+    datums: [(str, f64)],
+    geo_origin: Option<[f64; 2]>,
+) -> Vec<Ctl> fails { sight.Error } {
+    let out: Vec<Ctl> = []
+    for i in 0..sc.control.len() {
+        let k: view sight.scene.ControlSpec = sc.control[i]
+        let .Some(r) = refs.index.lookup_str(k.point) else { continue }
+        let xy: Option<[f64; 2]> = match k.xy {
+            .Some(q) => .Some(q),
+            .None => match (geo_origin, k.lng_lat) {
+                (.Some(o), .Some(ll)) => .Some(enu(o, ll)),
+                _ => .None,
+            },
+        }
+        let datum: Option<u64> = match k.datum {
+            .Some(d) => {
+                let .Some(at) = datum_index(datums, d) else {
+                    fail sight.invalid("control \"${k.point}\": datum \"$d\" is not in \"datums\" (give \"datums\": {\"$d\": <sigma m>})")
+                }
+                .Some(at)
+            },
+            .None => .None,
+        }
+        out.push(Ctl { r, xy, z: k.z, sigma: k.sigma, z_sigma: k.z_sigma ?? k.sigma, datum })
+    }
+    out
+}
+
+/// The prior sigma of a fitted lens term, when the view asks for one.
+priv fn fitted_k1(sp: sight.scene.ViewSpec) -> Option<f64> {
+    let .Some(v) = sp.k1 else { return .None }
+    if v.as_str() is .Some(s) { return if s == "auto" { .Some(0.05) } else { .None } }
+    match v.get("sigma") { .Some(x) => x.as_f64(), .None => .None }
+}
+
+priv fn fixed_k1(sp: sight.scene.ViewSpec) -> f64 {
+    let .Some(v) = sp.k1 else { return 0.0 }
+    if v.as_f64() is .Some(x) { return x }
+    match v.get("value") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
+}
+
+/// Reject mutually exclusive dimensions before optimization can compromise between them.
+/// Reversing the endpoints does not change the observation.
+priv fn check_distances(refs: [str], bars: [Bar], rects: [Rect]) fails { sight.Error } {
+    let seen: std.Map<str, Vec<sight.ScaleReading>> = std.Map.new()
+    for i in 0..bars.len() {
+        let b: view Bar = bars[i]
+        record(mut seen, refs, b.a, b.b, b.name, b.l, b.sigma)?
+    }
+    for i in 0..rects.len() {
+        let rc: view Rect = rects[i]
+        let (a, b, c, d) = (rc.pts[0], rc.pts[1], rc.pts[2], rc.pts[3])
+        record(mut seen, refs, a, b, rc.name, rc.w, rc.w_sigma)?
+        record(mut seen, refs, c, d, rc.name, rc.w, rc.w_sigma)?
+        record(mut seen, refs, b, c, rc.name, rc.h, rc.h_sigma)?
+        record(mut seen, refs, a, d, rc.name, rc.h, rc.h_sigma)?
+        let diag = rc.w.hypot(rc.h)
+        let sd = rc.w_sigma.hypot(rc.h_sigma)
+        record(mut seen, refs, a, c, rc.name, diag, sd)?
+        record(mut seen, refs, b, d, rc.name, diag, sd)?
+    }
+}
+
+priv fn record(
+    mut seen: std.Map<str, Vec<sight.ScaleReading>>,
+    refs: [str],
+    a: u64,
+    b: u64,
+    name: str,
+    meters: f64,
+    sigma: f64,
+) fails { sight.Error } {
+    if a == b || !meters.is_finite() || meters <= 0.0 || !sigma.is_finite() || sigma <= 0.0 {
+        fail sight.invalid("invalid scale $name: require distinct endpoints, positive length and positive sigma")
+    }
+    let edge = "${std.num.min(a, b)} ${std.num.max(a, b)}"
+    let readings: Vec<sight.ScaleReading> = seen.remove(edge) ?? []
+    for i in 0..readings.len() {
+        let prior: view sight.ScaleReading = readings[i]
+        let combined = (prior.meters - meters).abs() / prior.sigma.hypot(sigma)
+        if combined > 5.0 {
+            fail .Conflict(Box.new(sight.ScaleConflict {
+                endpoints: [refs[a].clone(), refs[b].clone()],
+                readings: [prior.to_owned(), sight.ScaleReading { name: name.clone(), meters, sigma }],
+                combined_sigma: combined,
+            }))
+        }
+    }
+    readings.push(sight.ScaleReading { name: name.clone(), meters, sigma })
+    seen.insert(move edge, move readings)
+}

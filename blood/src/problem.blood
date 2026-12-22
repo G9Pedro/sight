@@ -1,0 +1,716 @@
+/// A scene compiled into factors, with the parameter vector and geometry the objective shares.
+namespace sight.problem
+
+
+/// The height a loosely tied point is held to the datum with, in metres.
+pub const LOOSE_M: f64 = 10.0
+pub const EARTH_R: f64 = 6378137.0
+/// How far the mean direction of rim picks may exceed that of the arc they cover.
+pub const RIM_SPREAD: f64 = 0.3
+const RING: u64 = 96
+const TAU: f64 = 2.0 * std.f64.PI
+
+/// One clicked pixel, with the matrix that turns a pixel error into standard deviations.
+@derive(Copy)
+pub struct Obs {
+    pub v: u64,
+    pub r: u64,
+    pub q: [f64; 2],
+    pub whitening: [[f64; 2]; 2],
+}
+
+@inline
+pub fn Obs.whiten(o: Obs, d: [f64; 2]) -> [f64; 2] {
+    let w = o.whitening
+    [w[0][0] * d[0] + w[0][1] * d[1], w[1][0] * d[0] + w[1][1] * d[1]]
+}
+
+@inline
+pub fn Obs.residual(o: Obs, q: [f64; 2]) -> [f64; 2] { o.whiten([q[0] - o.q[0], q[1] - o.q[1]]) }
+
+pub struct Rim {
+    pub v: u64,
+    pub pts: Vec<[f64; 2]>,
+    pub ellipse: Option<sight.geom.Ellipse>,
+    pub arc: f64,
+}
+
+pub struct Circ {
+    pub name: str,
+    pub r: u64,
+    pub rims: Vec<Rim>,
+    pub diameter: Option<f64>,
+    pub source: Option<str>,
+    pub sigma: f64,
+    pub vertical: bool,
+}
+
+pub struct Level {
+    pub name: str,
+    pub refs: Vec<u64>,
+    pub sigma: f64,
+    pub z: Option<f64>,
+    pub z_sigma: f64,
+}
+
+pub struct Bar {
+    pub name: str,
+    pub a: u64,
+    pub b: u64,
+    pub l: f64,
+    pub sigma: f64,
+    pub source: str,
+}
+
+@derive(Copy, Eq)
+pub enum RectOrient {
+    Any
+    Horizontal
+    Vertical
+}
+
+pub struct Rect {
+    pub name: str,
+    pub pts: [u64; 4],
+    pub w: f64,
+    pub h: f64,
+    pub w_sigma: f64,
+    pub h_sigma: f64,
+    pub orient: RectOrient,
+    pub source: str,
+}
+
+pub struct Coplanar {
+    pub name: str,
+    pub refs: Vec<u64>,
+    pub sigma: f64,
+}
+
+pub struct Plane {
+    pub name: str,
+    pub through: u64,
+    pub u0: u64,
+    pub u1: u64,
+    pub refs: Vec<u64>,
+    pub sigma: f64,
+}
+
+pub struct Pair {
+    pub name: str,
+    pub a: [u64; 2],
+    pub b: [u64; 2],
+    pub sigma: f64,
+}
+
+pub struct Shadow {
+    pub top: u64,
+    pub tip: u64,
+    pub view: u64,
+    pub group: u64,
+    pub sigma: f64,
+}
+
+@derive(Copy, Eq)
+pub enum CurveKind {
+    Parabola
+    Circle
+    Catenary
+}
+
+pub fn CurveKind.as_str(k: CurveKind) -> str {
+    match k {
+        .Parabola => "parabola",
+        .Circle => "circle",
+        .Catenary => "catenary",
+    }
+}
+
+pub struct Curve {
+    pub name: str,
+    pub kind: CurveKind,
+    pub refs: Vec<u64>,
+    pub plane: Option<[u64; 3]>,
+    pub sigma: f64,
+}
+
+pub struct Bay {
+    pub name: str,
+    pub refs: Vec<u64>,
+    pub indices: Vec<f64>,
+    pub pitch: Option<f64>,
+    pub pitch_sigma: f64,
+    pub source: Option<str>,
+    pub sigma: f64,
+}
+
+@derive(Copy)
+pub struct CylLimb {
+    pub v: u64,
+    pub left: [[f64; 2]; 2],
+    pub right: [[f64; 2]; 2],
+}
+
+pub struct Cyl {
+    pub name: str,
+    pub limbs: Vec<CylLimb>,
+    pub diameter: Option<f64>,
+    pub source: Option<str>,
+    pub sigma: f64,
+    pub axis_point: Option<u64>,
+}
+
+@derive(Copy, Eq)
+pub enum RobustMode {
+    None
+    Huber
+    Tukey
+    Auto
+}
+
+@derive(Copy, Eq)
+pub enum Class {
+    Click
+    Rim
+    Level
+    Vertical
+    Scale
+    Rect
+    Coplanar
+    Angle
+    Plane
+    Parallel
+    Equal
+    Shadow
+    Curve
+    Bay
+    Cylinder
+    Horizon
+    Lens
+    Tilt
+    Depth
+    Gauge
+    Control
+    Datum
+}
+
+pub fn Class.name(c: Class) -> str {
+    match c {
+        .Click => "click",
+        .Rim => "rim",
+        .Level => "level",
+        .Vertical => "vertical",
+        .Scale => "scale",
+        .Rect => "rect",
+        .Coplanar => "coplanar",
+        .Angle => "right angle",
+        .Plane => "plane",
+        .Parallel => "parallel",
+        .Equal => "equal",
+        .Shadow => "shadow",
+        .Curve => "curve",
+        .Bay => "bay",
+        .Cylinder => "cylinder",
+        .Horizon => "horizon",
+        .Lens => "lens",
+        .Tilt => "tilt",
+        .Depth => "depth guess",
+        .Gauge => "gauge",
+        .Control => "map control",
+        .Datum => "imagery shift",
+    }
+}
+
+/// Which factor a residual row came from.
+pub struct Label {
+    pub class: Class,
+    pub item: str,
+}
+
+/// A map position or height that a point is held to.
+@derive(Copy)
+pub struct Ctl {
+    pub r: u64,
+    pub xy: Option<[f64; 2]>,
+    pub z: Option<f64>,
+    pub sigma: f64,
+    pub z_sigma: f64,
+    pub datum: Option<u64>,
+}
+
+/// The scene with every name resolved to an index.
+pub struct Compiled {
+    pub views: Vec<str>,
+    pub specs: Vec<sight.scene.ViewSpec>,
+    pub sizes: Vec<[f64; 2]>,
+    pub refs: Vec<str>,
+    pub ref_index: std.Map<str, u64>,
+    pub obs: Vec<Obs>,
+    pub circles: Vec<Circ>,
+    pub levels: Vec<Level>,
+    pub verticals: Vec<(u64, u64, f64)>,
+    pub bars: Vec<Bar>,
+    pub rects: Vec<Rect>,
+    pub coplanar: Vec<Coplanar>,
+    pub angles: Vec<[u64; 3]>,
+    pub angles_3d: Vec<[u64; 3]>,
+    pub angle_sigma: f64,
+    pub planes: Vec<Plane>,
+    pub parallel: Vec<Pair>,
+    pub equal: Vec<Pair>,
+    pub shadows: Vec<Shadow>,
+    pub sun_groups: Vec<str>,
+    pub curves: Vec<Curve>,
+    pub bays: Vec<Bay>,
+    pub cylinders: Vec<Cyl>,
+    /// Points with no pick, in rising order.
+    pub unpicked: Vec<u64>,
+    /// View, picked pixels and sigma in radians.
+    pub horizons: Vec<(u64, Vec<[f64; 2]>, f64)>,
+    /// View, tilt and sigma in radians.
+    pub held: Vec<(u64, f64, f64)>,
+    pub same_lens: Vec<(u64, u64, f64)>,
+    /// The pixel of every point seen in each view.
+    pub seen: Vec<std.OrderedMap<u64, [f64; 2]>>,
+    pub datum_name: Option<str>,
+    pub origin_ref: u64,
+    pub datum_ref: u64,
+    pub abs_z: bool,
+    pub x_axis: Option<u64>,
+    pub click: f64,
+    pub robust: bool,
+    pub robust_mode: RobustMode,
+    pub controls: Vec<Ctl>,
+    pub datums: Vec<(str, f64)>,
+    pub geo_origin: Option<[f64; 2]>,
+    pub k1: Vec<Option<f64>>,
+    pub k1_fixed: Vec<f64>,
+}
+
+pub fn Compiled.n(c: Compiled) -> u64 { c.refs.len() }
+pub fn Compiled.nv(c: Compiled) -> u64 { c.views.len() }
+
+pub fn Compiled.has_up(c: Compiled) -> bool {
+    if c.levels.len() > 0 || c.verticals.len() > 0 || c.horizons.len() > 0 || c.planes.len() > 0 { return true }
+    if c.circles.len() > 0 || c.curves.len() > 0 || c.cylinders.len() > 0 || c.abs_z { return true }
+    for i in 0..c.rects.len() { if c.rects[i].orient != .Any { return true } }
+    for i in 0..c.specs.len() { if c.specs[i].tilt_deg.is_some() { return true } }
+    false
+}
+
+/// Metres east and north of `origin`, both given as longitude and latitude.
+pub fn enu(origin: [f64; 2], ll: [f64; 2]) -> [f64; 2] {
+    let k = std.f64.PI / 180.0
+    [(ll[0] - origin[0]) * k * EARTH_R * (origin[1] * k).cos(), (ll[1] - origin[1]) * k * EARTH_R]
+}
+
+pub fn lnglat(origin: [f64; 2], xy: [f64; 2]) -> [f64; 2] {
+    let k = std.f64.PI / 180.0
+    [origin[0] + xy[0] / (k * EARTH_R * (origin[1] * k).cos()), origin[1] + xy[1] / (k * EARTH_R)]
+}
+
+/// The horizontal unit normal of the line from `a` to `b`.
+fn plane_normal(a: [f64; 3], b: [f64; 3]) -> Option<[f64; 2]> {
+    let d = (b[0] - a[0]).hypot(b[1] - a[1])
+    if d > 1e-9 { .Some([-(b[1] - a[1]) / d, (b[0] - a[0]) / d]) } else { .None }
+}
+
+pub fn sun_vec(az: f64, el: f64) -> [f64; 3] {
+    let (sa, ca) = az.sin_cos()
+    let (se, ce) = el.sin_cos()
+    [ce * ca, ce * sa, se]
+}
+
+/// The sun direction and two unit vectors across it.
+pub fn sun_basis(az: f64, el: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let (sa, ca) = az.sin_cos()
+    let (se, ce) = el.sin_cos()
+    let s: [f64; 3] = [ce * ca, ce * sa, se]
+    let e1: [f64; 3] = [-sa, ca, 0.0]
+    let e2: [f64; 3] = [-se * ca, -se * sa, ce]
+    (s, e1, e2)
+}
+
+/// A catenary's height over its apex at `du`, with the derivatives by `du` and by `k`.
+pub fn catenary_term(k: f64, du: f64) -> (f64, f64, f64) {
+    let x = k * du
+    if x.abs() < 1e-4 {
+        let x2 = x * x
+        let f = 0.5 * k * du * du * (1.0 + x2 / 12.0 + x2 * x2 / 360.0)
+        let df_ddu = x * (1.0 + x2 / 6.0 + x2 * x2 / 120.0)
+        let df_dk = du * du * (0.5 + x2 / 8.0 + x2 * x2 / 144.0)
+        return (f, df_ddu, df_dk)
+    }
+    let xc = std.num.clamp(x, -20.0, 20.0)
+    let ch = xc.cosh()
+    let sh = xc.sinh()
+    let f = (ch - 1.0) / k
+    let df_ddu = if x.abs() <= 20.0 { sh } else { 0.0 }
+    let df_dk = if x.abs() <= 20.0 { (x * sh - (ch - 1.0)) / (k * k) } else { -(ch - 1.0) / (k * k) }
+    (f, df_ddu, df_dk)
+}
+
+@inline
+priv fn middle(e: [[f64; 2]; 2]) -> [f64; 2] { [0.5 * (e[0][0] + e[1][0]), 0.5 * (e[0][1] + e[1][1])] }
+
+/// The distance between the two edges of a limb, measured across their common direction.
+fn limb_pixel_width(limb: CylLimb) -> f64 {
+    let lm = middle(limb.left)
+    let rm = middle(limb.right)
+    let dl0: [f64; 2] = [limb.left[1][0] - limb.left[0][0], limb.left[1][1] - limb.left[0][1]]
+    let nl = dl0[0].hypot(dl0[1])
+    let dr0: [f64; 2] = [limb.right[1][0] - limb.right[0][0], limb.right[1][1] - limb.right[0][1]]
+    let nr = dr0[0].hypot(dr0[1])
+    if nl > 1e-9 && nr > 1e-9 {
+        let dl: [f64; 2] = [dl0[0] / nl, dl0[1] / nl]
+        let dr: [f64; 2] = [dr0[0] / nr, dr0[1] / nr]
+        if dl[0] * dr[0] + dl[1] * dr[1] < 0.0 { dr = [-dr[0], -dr[1]] }
+        let avg: [f64; 2] = [dl[0] + dr[0], dl[1] + dr[1]]
+        let na = avg[0].hypot(avg[1])
+        if na > 1e-9 {
+            let dir: [f64; 2] = [avg[0] / na, avg[1] / na]
+            return ((rm[0] - lm[0]) * dir[1] - (rm[1] - lm[1]) * dir[0]).abs()
+        }
+    }
+    sight.geom.dist2(lm, rm)
+}
+
+/// The outline of a vertical cylinder as one camera sees it, and the noise it is judged against.
+priv struct Outline {
+    cam: sight.geom.Camera,
+    u: [f64; 2],
+    s: f64,
+    c: f64,
+    click: f64,
+}
+
+/// Distances, in clicks, of two edge picks from the silhouette on one side.
+priv fn side_error(o: Outline, sgn: f64, pts: [[f64; 2]; 2]) -> [f64; 2] {
+    let (ux, uy) = (o.u[0], o.u[1])
+    let (vx, vy) = (-uy, ux)
+    let nw: [f64; 3] = [o.s * ux + sgn * o.c * vx, o.s * uy + sgn * o.c * vy, 0.0]
+    let gx = o.c * ux - sgn * o.s * vx
+    let gy = o.c * uy - sgn * o.s * vy
+    let nc = sight.geom.mv3(o.cam.r, nw)
+    let nxy = nc[0].hypot(nc[1])
+    if nxy.is_nan() || nxy <= 1e-12 { return [1e4, 1e4] }
+    let inv = 1.0 / (nxy * o.click)
+    let res: [f64; 2] = [0.0; 2]
+    for i in 0..2 {
+        let q = pts[i]
+        let ray = o.cam.ray(q)
+        if ray[0] * gx + ray[1] * gy <= 0.0 {
+            res[i] = 1e4
+            continue
+        }
+        let qu = o.cam.undistort(q)
+        res[i] = (nc[0] * (qu[0] - o.cam.cx) + nc[1] * (qu[1] - o.cam.cy) + o.cam.f * nc[2]) * inv
+    }
+    res
+}
+
+/// The four edge residuals of a limb against a vertical cylinder at `(cx, cy)` with radius `rad`.
+/// `flip` swaps which picked edge is which side.
+pub fn eval_cylinder_limb(
+    cam: sight.geom.Camera,
+    cx: f64,
+    cy: f64,
+    rad: f64,
+    limb: CylLimb,
+    flip: bool,
+    click: f64,
+) -> [f64; 4] {
+    let eye = cam.center()
+    let dx = cx - eye[0]
+    let dy = cy - eye[1]
+    let d = dx.hypot(dy)
+    if rad.is_nan() || rad <= 1e-6 || !(d > rad + 1e-6) || !d.is_finite() {
+        let pen = 1e4 * (1.0 + std.f64.max(rad - d, 0.0) + std.f64.max(1e-6 - rad, 0.0))
+        return [pen, pen, pen, pen]
+    }
+    let s = std.f64.min(rad / d, 1.0 - 1e-12)
+    let c = (1.0 - s * s).sqrt()
+    let outline = Outline { cam, u: [dx / d, dy / d], s, c, click }
+    let sgn_left = if flip { 1.0 } else { -1.0 }
+    let el = side_error(outline, sgn_left, limb.left)
+    let er = side_error(outline, -sgn_left, limb.right)
+    [el[0], el[1], er[0], er[1]]
+}
+
+/// A weak-perspective camera: rotation, pixels per metre and the pixel of the world origin.
+@derive(Copy)
+pub struct Wp {
+    pub r: [f64; 9],
+    pub s: f64,
+    pub o: [f64; 2],
+}
+
+fn wp_project(c: Wp, x: [f64; 3]) -> [f64; 2] {
+    [
+        c.o[0] + c.s * sight.geom.dot(sight.geom.row(c.r, 0), x),
+        c.o[1] + c.s * sight.geom.dot(sight.geom.row(c.r, 1), x),
+    ]
+}
+
+/// A point on the ray of pixel `q`, and the ray's direction.
+fn wp_ray(c: Wp, q: [f64; 2]) -> ([f64; 3], [f64; 3]) {
+    let r0 = sight.geom.row(c.r, 0)
+    let r1 = sight.geom.row(c.r, 1)
+    let d = sight.geom.row(c.r, 2)
+    let a = sight.geom.add(sight.geom.add([0.0, 0.0, 0.0], r0, (q[0] - c.o[0]) / c.s), r1, (q[1] - c.o[1]) / c.s)
+    (a, d)
+}
+
+/// What a view tells about its own orientation before solving.
+pub struct Hint {
+    pub tilt: Option<f64>,
+    pub rolls: Vec<f64>,
+    pub sure: bool,
+    pub has_ellipse: bool,
+    pub roll_free: bool,
+}
+
+/// A first guess: either weak-perspective cameras or full ones, with point positions.
+pub struct Start {
+    pub wps: Vec<Wp>,
+    pub x: Vec<[f64; 3]>,
+    pub radii: Vec<f64>,
+    /// In rising order.
+    pub orphans: Vec<u64>,
+    /// In rising order.
+    pub loose: Vec<u64>,
+    pub notes: Vec<str>,
+    pub ranges: Option<Vec<f64>>,
+    pub cams: Option<Vec<sight.geom.Camera>>,
+}
+
+@derive(Copy)
+pub struct ViewPrior {
+    pub lr: f64,
+    pub sigma: f64,
+    pub lf: Option<f64>,
+    pub f_sigma: f64,
+    pub has_explicit_range: bool,
+}
+
+/// The parameter layout and starting values of one solve.
+pub struct Problem {
+    pub r0: Vec<[f64; 9]>,
+    pub t0: Vec<[f64; 3]>,
+    pub start: Vec<f64>,
+    pub prior: Vec<ViewPrior>,
+    pub orphans: Vec<u64>,
+    pub loose: Vec<u64>,
+    pub yaw_ref: Option<u64>,
+    pub yaw0: f64,
+    pub xo: u64,
+    pub ro: u64,
+    pub dto: u64,
+    pub kidx: Vec<Option<u64>>,
+    pub azidx: Vec<Option<u64>>,
+    pub suno: u64,
+    pub curve_off: Vec<u64>,
+    pub curve_ref_xy: Vec<[f64; 2]>,
+    pub bayo: u64,
+    /// XY offset in the parameter vector, shared with a landmark or owned by the cylinder.
+    pub cyl_xy_idx: Vec<u64>,
+    pub cyl_rad_idx: Vec<u64>,
+    pub cyl_limb_flip: Vec<Vec<bool>>,
+    pub p: u64,
+    pub weights: Vec<f64>,
+    pub partition: sight.linalg.SchurPartition,
+}
+
+pub fn Problem.cyl_center_xy(prob: Problem, p: [f64], cyi: u64) -> [f64; 2] {
+    let i = prob.cyl_xy_idx[cyi]
+    [p[i], p[i + 1]]
+}
+
+pub fn Problem.curve_profile_off(prob: Problem, c: Compiled, ci: u64) -> u64 {
+    prob.curve_off[ci] + if c.curves[ci].plane.is_some() { 0u64 } else { 2 }
+}
+
+/// The curve's plane as an origin, tangent, normal and offset along the normal.
+pub fn Problem.curve_plane_basis(prob: Problem, c: Compiled, p: [f64], ci: u64) -> ([f64; 2], [f64; 2], [f64; 2], f64) {
+    if c.curves[ci].plane is .Some(plane) {
+        let pt = prob.at(p, plane[0])
+        let p0 = prob.at(p, plane[1])
+        let p1 = prob.at(p, plane[2])
+        let dx = p1[0] - p0[0]
+        let dy = p1[1] - p0[1]
+        let l = dx.hypot(dy)
+        let t: [f64; 2] = [1.0, 0.0]
+        let n: [f64; 2] = [0.0, 1.0]
+        if l > 1e-9 {
+            t = [dx / l, dy / l]
+            n = [-dy / l, dx / l]
+        }
+        return ([pt[0], pt[1]], t, n, 0.0)
+    }
+    let off = prob.curve_off[ci]
+    let (sp, cp) = p[off].sin_cos()
+    (prob.curve_ref_xy[ci], [cp, sp], [-sp, cp], p[off + 1])
+}
+
+/// The camera of view `v` at the parameters `p`.
+pub fn Problem.cam(prob: Problem, c: Compiled, p: [f64], v: u64) -> sight.geom.Camera {
+    let w: [f64; 3] = [p[7 * v], p[7 * v + 1], p[7 * v + 2]]
+    let r = sight.geom.mul3(sight.geom.rodrigues(w), prob.r0[v])
+    let range = p[7 * v + 6].exp()
+    let k1 = match prob.kidx[v] { .Some(i) => p[i], .None => c.k1_fixed[v] }
+    camera(c.sizes[v], r, prob.t0[v], [p[7 * v + 3], p[7 * v + 4]], p[7 * v + 5], range, k1)
+}
+
+/// A camera from the solve's parameterisation: rotation about the pivot `t0`, image-plane shift,
+/// log scale and range.
+fn camera(
+    size: [f64; 2],
+    r: [f64; 9],
+    t0: [f64; 3],
+    shift: [f64; 2],
+    log_scale: f64,
+    range: f64,
+    k1: f64,
+) -> sight.geom.Camera {
+    let rt = sight.geom.mv3(r, t0)
+    sight.geom.Camera {
+        f: log_scale.exp() * range,
+        cx: size[0] / 2.0,
+        cy: size[1] / 2.0,
+        r,
+        t: [shift[0] - rt[0], shift[1] - rt[1], range - rt[2]],
+        k1,
+    }
+}
+
+/// The point at angle `t` on the rim of circle `ci`.
+pub fn Problem.circle_point(prob: Problem, p: [f64], ci: u64, ctr: [f64; 3], rad: f64, t: f64) -> [f64; 3] {
+    if prob.azidx[ci] is .Some(ai) {
+        let (sa, ca) = p[ai].sin_cos()
+        let (st, ct) = t.sin_cos()
+        return [ctr[0] + rad * ct * ca, ctr[1] + rad * ct * sa, ctr[2] + rad * st]
+    }
+    [ctr[0] + rad * t.cos(), ctr[1] + rad * t.sin(), ctr[2]]
+}
+
+@inline
+pub fn Problem.at(prob: Problem, p: [f64], r: u64) -> [f64; 3] {
+    [p[prob.xo + 3 * r], p[prob.xo + 3 * r + 1], p[prob.xo + 3 * r + 2]]
+}
+
+/// One circle as the parameters place it.
+@derive(Copy)
+priv struct Disc {
+    ci: u64,
+    center: [f64; 3],
+    radius: f64,
+}
+
+priv fn Disc.pixel(d: Disc, prob: Problem, cam: sight.geom.Camera, p: [f64], t: f64) -> [f64; 2] {
+    let (q, _) = cam.project(prob.circle_point(p, d.ci, d.center, d.radius, t))
+    q
+}
+
+/// The rim point nearest to the pick `q`, and its angle: the closest of the coarse `ring`, then a
+/// ternary search around it.
+priv fn nearest_on_rim(
+    prob: Problem,
+    cam: sight.geom.Camera,
+    p: [f64],
+    disc: Disc,
+    q: [f64; 2],
+    ring: [[f64; 2]],
+) -> ([f64; 2], f64) {
+    let k0: u64 = 0
+    let best = sight.geom.dist2(ring[0], q)
+    for k in 1..RING {
+        let d = sight.geom.dist2(ring[k], q)
+        if sight.linalg.total_order(d, best) is .Less {
+            best = d
+            k0 = k
+        }
+    }
+    let step = TAU / RING.to_f64()
+    let lo = (k0.to_f64() - 1.0) * step
+    let hi = (k0.to_f64() + 1.0) * step
+    for _ in 0..30 {
+        let m1 = lo + (hi - lo) / 3.0
+        let m2 = hi - (hi - lo) / 3.0
+        if sight.geom.dist2(disc.pixel(prob, cam, p, m1), q) < sight.geom.dist2(disc.pixel(prob, cam, p, m2), q) {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    let t = (lo + hi) / 2.0
+    (disc.pixel(prob, cam, p, t), t)
+}
+
+/// The residuals of one view's rim picks: two per pick, and for picks most of the way round one
+/// more that penalises picks bunched on one side.
+fn rim_residuals(
+    prob: Problem,
+    cam: sight.geom.Camera,
+    c: Compiled,
+    p: [f64],
+    ci: u64,
+    rim_index: u64,
+) -> (Vec<[f64; 2]>, Option<f64>) {
+    let disc = Disc { ci, center: prob.at(p, c.circles[ci].r), radius: p[prob.ro + ci] }
+    let rim: view Rim = c.circles[ci].rims[rim_index]
+    let ring: Vec<[f64; 2]> = Vec.with_capacity(RING)
+    for k in 0..RING { ring.push(disc.pixel(prob, cam, p, k.to_f64() * TAU / RING.to_f64())) }
+    let around: [f64; 2] = [0.0, 0.0]
+    let count = rim.pts.len().to_f64()
+    let out: Vec<[f64; 2]> = Vec.with_capacity(rim.pts.len())
+    for q in rim.pts {
+        let (pp, t) = nearest_on_rim(prob, cam, p, disc, q, ring)
+        around[0] += t.cos() / count
+        around[1] += t.sin() / count
+        out.push([(pp[0] - q[0]) / c.click, (pp[1] - q[1]) / c.click])
+    }
+    let spread: Option<f64> = if rim.arc >= 200.0 {
+        let h = rim.arc / sight.geom.RAD / 2.0
+        .Some(std.f64.max(around[0].hypot(around[1]) - h.sin() / h - RIM_SPREAD, 0.0) / 0.05)
+    } else {
+        .None
+    }
+    (move out, spread)
+}
+
+/// The mean of the points, each weighted by one over their count as it is added.
+fn centroid3(pts: [[f64; 3]]) -> [f64; 3] {
+    let mu: [f64; 3] = [0.0, 0.0, 0.0]
+    let w = 1.0 / pts.len().to_f64()
+    for q in pts { mu = sight.geom.add(mu, q, w) }
+    mu
+}
+
+/// The 3 by 3 sum of outer products of the points about `mu`.
+fn scatter3(pts: [[f64; 3]], mu: [f64; 3]) -> Vec<Vec<f64>> {
+    let cov: Vec<Vec<f64>> = [Vec.filled(3, 0.0), Vec.filled(3, 0.0), Vec.filled(3, 0.0)]
+    for q in pts {
+        let d = sight.geom.sub(q, mu)
+        for i in 0..3 { for j in 0..3 { cov[i][j] += d[i] * d[j] } }
+    }
+    cov
+}
+
+/// `n` or its opposite, whichever points up, then towards +y, then +x.
+fn face_up(n: [f64; 3]) -> [f64; 3] {
+    if n[2] < 0.0 || (n[2] == 0.0 && (n[1] < 0.0 || (n[1] == 0.0 && n[0] < 0.0))) {
+        return [-n[0], -n[1], -n[2]]
+    }
+    n
+}
+
+/// The points named by `refs`.
+pub fn Problem.points(prob: Problem, p: [f64], refs: [u64]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(refs.len())
+    for r in refs { out.push(prob.at(p, r)) }
+    out
+}
+
+fn member(list: [u64], x: u64) -> bool {
+    for y in list { if y == x { return true } }
+    false
+}

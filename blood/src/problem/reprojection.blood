@@ -1,0 +1,75 @@
+/// The camera parameterisation that drives both the fit and its pixel uncertainty. Whitening acts on
+/// the lens columns before the chain rule; a prediction with no picked pixel stays in pixels.
+namespace sight.problem
+
+/// A point projected into one view, with the derivatives of both pixel rows.
+pub enum Reprojection {
+    Seen { pixel: [f64; 2], ex: Vec<(u64, f64)>, ey: Vec<(u64, f64)> }
+    /// The point is not in front of the camera; the residual that stands for it.
+    Behind(f64)
+}
+
+priv fn whitened(observation: Option<Obs>, d: [f64; 2]) -> [f64; 2] {
+    match observation {
+        .Some(pick) => pick.whiten(d),
+        .None => d,
+    }
+}
+
+pub fn Problem.reproject(
+    prob: Problem,
+    p: [f64],
+    v: u64,
+    cam: sight.geom.Camera,
+    rotation_jacobian: [f64; 9],
+    range: f64,
+    point: u64,
+    observation: Option<Obs>,
+) -> Reprojection {
+    let x = prob.at(p, point)
+    let rotated = sight.geom.mv3(cam.r, sight.geom.sub(x, prob.t0[v]))
+    let xc = rotated[0] + p[7 * v + 3]
+    let yc = rotated[1] + p[7 * v + 4]
+    let zc = rotated[2] + range
+    if zc <= 1e-4 || !zc.is_finite() { return .Behind(1e4 * (1.0 - std.f64.min(zc, 0.0))) }
+    let ix = cam.f * xc / zc
+    let iy = cam.f * yc / zc
+    let ideal: [f64; 2] = [cam.cx + ix, cam.cy + iy]
+    let (pixel, lens, dk1) = cam.distort_with_jac(ideal)
+    let across = whitened(observation, [lens[0][0], lens[1][0]])
+    let down = whitened(observation, [lens[0][1], lens[1][1]])
+    let jd: [[f64; 2]; 2] = [[across[0], down[0]], [across[1], down[1]]]
+    let j_xyz: [[f64; 3]; 2] = [[cam.f / zc, 0.0, -ix / zc], [0.0, cam.f / zc, -iy / zc]]
+    let m: [[f64; 3]; 2] = [[0.0; 3], [0.0; 3]]
+    for i in 0..2 {
+        for j in 0..3 { m[i][j] = jd[i][0] * j_xyz[0][j] + jd[i][1] * j_xyz[1][j] }
+    }
+    let ex: Vec<(u64, f64)> = Vec.with_capacity(11)
+    let ey: Vec<(u64, f64)> = Vec.with_capacity(11)
+    for k in 0..3 {
+        let turn = sight.geom.rotation_column(m, rotated, rotation_jacobian, k)
+        ex.push((7 * v + k, turn[0]))
+        ey.push((7 * v + k, turn[1]))
+    }
+    ex.push((7 * v + 3, m[0][0]))
+    ex.push((7 * v + 4, m[0][1]))
+    ey.push((7 * v + 3, m[1][0]))
+    ey.push((7 * v + 4, m[1][1]))
+    let d5x = jd[0][0] * ix + jd[0][1] * iy
+    let d5y = jd[1][0] * ix + jd[1][1] * iy
+    ex.push((7 * v + 5, d5x))
+    ey.push((7 * v + 5, d5y))
+    ex.push((7 * v + 6, d5x + m[0][2] * range))
+    ey.push((7 * v + 6, d5y + m[1][2] * range))
+    if prob.kidx[v] is .Some(ki) {
+        let dk = whitened(observation, dk1)
+        ex.push((ki, dk[0]))
+        ey.push((ki, dk[1]))
+    }
+    let world = sight.geom.world_jacobian(m, cam.r)
+    for k in 0..3 {
+        ex.push((prob.xo + 3 * point + k, world[0][k]))
+        ey.push((prob.xo + 3 * point + k, world[1][k]))
+    }
+    .Seen { pixel, ex: move ex, ey: move ey }
+}

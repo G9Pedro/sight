@@ -1,0 +1,295 @@
+/// Metric constraints and relationships between world points.
+namespace sight.problem
+
+/// The distance between two points and its gradient scaled by `inv_s`.
+fn distance_entries(prob: Problem, p: [f64], a: u64, b: u64, inv_s: f64) -> (f64, Vec<(u64, f64)>) {
+    let d = sight.geom.sub(prob.at(p, a), prob.at(p, b))
+    let len = sight.geom.norm(d)
+    if len > 1e-12 {
+        let u: [f64; 3] = [d[0] / len * inv_s, d[1] / len * inv_s, d[2] / len * inv_s]
+        let ia = prob.xo + 3 * a
+        let ib = prob.xo + 3 * b
+        let entries: Vec<(u64, f64)> = [
+            (ia, u[0]),
+            (ia + 1, u[1]),
+            (ia + 2, u[2]),
+            (ib, -u[0]),
+            (ib + 1, -u[1]),
+            (ib + 2, -u[2]),
+        ]
+        return (len, move entries)
+    }
+    (len, [])
+}
+
+/// The difference of two parameters as a row.
+fn gap_row(p: [f64], ia: u64, ib: u64, inv_s: f64) -> (f64, Vec<(u64, f64)>) {
+    let entries: Vec<(u64, f64)> = [(ia, inv_s), (ib, -inv_s)]
+    ((p[ia] - p[ib]) * inv_s, move entries)
+}
+
+fn level_factors(prob: Problem, c: Compiled, p: [f64], at: Iterate, mut out: Assembly) {
+    let xo = prob.xo
+    let dz_idx = at.dz_idx
+    for li in 0..c.levels.len() {
+        let l: view Level = c.levels[li]
+        let i0 = xo + 3 * l.refs[0] + 2
+        let z0 = p[i0]
+        let inv_s = 1.0 / l.sigma
+        for k in 1..l.refs.len() {
+            let (res, entries) = gap_row(p, xo + 3 * l.refs[k] + 2, i0, inv_s)
+            out.push(res, move entries, .Level, || c.levels[li].name.clone())
+        }
+        if l.z is .Some(z) {
+            if c.abs_z || !is_datum(c, l.name) {
+                let inv_zs = 1.0 / l.z_sigma
+                let entries: Vec<(u64, f64)> = []
+                if c.abs_z {
+                    entries.push((i0, inv_zs))
+                } else if i0 != dz_idx {
+                    entries.push((i0, inv_zs))
+                    entries.push((dz_idx, -inv_zs))
+                }
+                out.push((z0 - at.dz - z) * inv_zs, move entries, .Level, || "${c.levels[li].name} z")
+            }
+        }
+    }
+    for (a, b, s) in c.verticals {
+        let inv_s = 1.0 / s
+        for k in 0..2 {
+            let (res, entries) = gap_row(p, xo + 3 * a + k, xo + 3 * b + k, inv_s)
+            out.push(res, move entries, .Vertical, || "${c.refs[a]}-${c.refs[b]}")
+        }
+    }
+}
+
+fn distance_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    for bi in 0..c.bars.len() {
+        let b: view Bar = c.bars[bi]
+        let inv_s = 1.0 / b.sigma
+        let (len, entries) = distance_entries(prob, p, b.a, b.b, inv_s)
+        out.push((len - b.l) * inv_s, move entries, .Scale, || "bar ${c.bars[bi].name}")
+    }
+    for ri in 0..c.rects.len() { rect_factors(prob, c, p, ri, mut out) }
+}
+
+fn rect_factors(prob: Problem, c: Compiled, p: [f64], ri: u64, mut out: Assembly) {
+    let xo = prob.xo
+    let rc: view Rect = c.rects[ri]
+    let (p0, p1, p2, p3) = (rc.pts[0], rc.pts[1], rc.pts[2], rc.pts[3])
+    let diag = rc.w.hypot(rc.h)
+    let sd = rc.w_sigma.hypot(rc.h_sigma)
+    let sides: [(u64, u64, f64, f64); 6] = [
+        (p1, p0, rc.w, rc.w_sigma),
+        (p2, p3, rc.w, rc.w_sigma),
+        (p2, p1, rc.h, rc.h_sigma),
+        (p3, p0, rc.h, rc.h_sigma),
+        (p2, p0, diag, sd),
+        (p3, p1, diag, sd),
+    ]
+    for (a, b, target, sig) in sides {
+        let inv_s = 1.0 / sig
+        let (len, entries) = distance_entries(prob, p, a, b, inv_s)
+        out.push((len - target) * inv_s, move entries, .Rect, || "rect ${c.rects[ri].name}")
+    }
+    let inv_so = 1.0 / std.f64.max(std.f64.min(rc.w_sigma, rc.h_sigma), 0.005)
+    match rc.orient {
+        .Horizontal => {
+            let i0 = xo + 3 * p0 + 2
+            let corners: [u64; 3] = [p1, p2, p3]
+            for r in corners {
+                let (res, entries) = gap_row(p, xo + 3 * r + 2, i0, inv_so)
+                out.push(res, move entries, .Rect, || "rect ${c.rects[ri].name} level")
+            }
+        }
+        .Vertical => {
+            let gaps: [(u64, u64, u64); 6] = [(p3, p0, 0), (p3, p0, 1), (p2, p1, 0), (p2, p1, 1), (p1, p0, 2), (p2, p3, 2)]
+            for (a, b, k) in gaps {
+                let (res, entries) = gap_row(p, xo + 3 * a + k, xo + 3 * b + k, inv_so)
+                out.push(res, move entries, .Rect, || "rect ${c.rects[ri].name} vertical")
+            }
+        }
+        .Any => {}
+    }
+}
+
+/// Coplanar points against their best plane, then circle diameters.
+fn flat_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    for ci in 0..c.coplanar.len() { coplanar_factors(prob, c, p, ci, mut out) }
+    for i in 0..c.circles.len() {
+        if c.circles[i].diameter is .Some(d) {
+            let inv_s = 1.0 / c.circles[i].sigma
+            let entries: Vec<(u64, f64)> = [(prob.ro + i, 2.0 * inv_s)]
+            out.push((2.0 * p[prob.ro + i] - d) * inv_s, move entries, .Scale, || "diameter ${c.circles[i].name}")
+        }
+    }
+}
+
+fn coplanar_factors(prob: Problem, c: Compiled, p: [f64], ci: u64, mut out: Assembly) {
+    let cp: view Coplanar = c.coplanar[ci]
+    let k = cp.refs.len()
+    let pts = prob.points(p, cp.refs)
+    let mu = centroid3(pts)
+    let ds: Vec<[f64; 3]> = []
+    for q in pts { ds.push(sight.geom.sub(q, mu)) }
+    let (vals, vecs) = sight.linalg.sym_eig(scatter3(pts, mu))
+    let e0 = face_up([vecs[0][0], vecs[0][1], vecs[0][2]])
+    let e1: [f64; 3] = [vecs[1][0], vecs[1][1], vecs[1][2]]
+    let e2: [f64; 3] = [vecs[2][0], vecs[2][1], vecs[2][2]]
+    let inv_s = 1.0 / cp.sigma
+    let inv_k = 1.0 / k.to_f64()
+    let zs: Vec<f64> = []
+    let u1s: Vec<f64> = []
+    let u2s: Vec<f64> = []
+    for d in ds {
+        zs.push(sight.geom.dot(e0, d))
+        u1s.push(sight.geom.dot(e1, d))
+        u2s.push(sight.geom.dot(e2, d))
+    }
+    let d1 = vals[0] - vals[1]
+    let d2 = vals[0] - vals[2]
+    for i in 0..k {
+        let entries: Vec<(u64, f64)> = Vec.with_capacity(3 * k)
+        for j in 0..k {
+            let base = if i == j { 1.0 - inv_k } else { -inv_k }
+            let g: [f64; 3] = [base * e0[0], base * e0[1], base * e0[2]]
+            if d1.abs() > 1e-12 {
+                let f1 = u1s[i] / d1
+                for a in 0..3 { g[a] += f1 * (u1s[j] * e0[a] + zs[j] * e1[a]) }
+            }
+            if d2.abs() > 1e-12 {
+                let f2 = u2s[i] / d2
+                for a in 0..3 { g[a] += f2 * (u2s[j] * e0[a] + zs[j] * e2[a]) }
+            }
+            let rj = cp.refs[j]
+            for a in 0..3 { entries.push((prob.xo + 3 * rj + a, g[a] * inv_s)) }
+        }
+        out.push(zs[i] * inv_s, move entries, .Coplanar, || c.coplanar[ci].name.clone())
+    }
+}
+
+fn angle_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    let xo = prob.xo
+    let inv_as = 1.0 / c.angle_sigma
+    for t in c.angles {
+        let (a, b, cc) = (t[0], t[1], t[2])
+        let u = plan(prob, p, a, b)
+        let w = plan(prob, p, cc, b)
+        let lu = u[0].hypot(u[1])
+        let lw = w[0].hypot(w[1])
+        let cos_t = (u[0] * w[0] + u[1] * w[1]) / std.f64.max(lu * lw, 1e-9)
+        let entries: Vec<(u64, f64)> = Vec.with_capacity(6)
+        if lu > 1e-9 && lw > 1e-9 {
+            let uh: [f64; 2] = [u[0] / lu, u[1] / lu]
+            let wh: [f64; 2] = [w[0] / lw, w[1] / lw]
+            let du: [f64; 2] = [(wh[0] - cos_t * uh[0]) / lu * inv_as, (wh[1] - cos_t * uh[1]) / lu * inv_as]
+            let dw: [f64; 2] = [(uh[0] - cos_t * wh[0]) / lw * inv_as, (uh[1] - cos_t * wh[1]) / lw * inv_as]
+            entries.push((xo + 3 * a, du[0]))
+            entries.push((xo + 3 * a + 1, du[1]))
+            entries.push((xo + 3 * cc, dw[0]))
+            entries.push((xo + 3 * cc + 1, dw[1]))
+            entries.push((xo + 3 * b, -(du[0] + dw[0])))
+            entries.push((xo + 3 * b + 1, -(du[1] + dw[1])))
+        }
+        out.push(cos_t * inv_as, move entries, .Angle, || "${c.refs[a]}-${c.refs[b]}-${c.refs[cc]}")
+    }
+    for t in c.angles_3d {
+        let (a, b, cc) = (t[0], t[1], t[2])
+        let u = sight.geom.sub(prob.at(p, a), prob.at(p, b))
+        let w = sight.geom.sub(prob.at(p, cc), prob.at(p, b))
+        let lu = sight.geom.norm(u)
+        let lw = sight.geom.norm(w)
+        let cos_t = sight.geom.dot(u, w) / std.f64.max(lu * lw, 1e-9)
+        let entries: Vec<(u64, f64)> = Vec.with_capacity(9)
+        if lu > 1e-9 && lw > 1e-9 {
+            let uh: [f64; 3] = [u[0] / lu, u[1] / lu, u[2] / lu]
+            let wh: [f64; 3] = [w[0] / lw, w[1] / lw, w[2] / lw]
+            for k in 0..3 {
+                let duk = (wh[k] - cos_t * uh[k]) / lu * inv_as
+                let dwk = (uh[k] - cos_t * wh[k]) / lw * inv_as
+                entries.push((xo + 3 * a + k, duk))
+                entries.push((xo + 3 * cc + k, dwk))
+                entries.push((xo + 3 * b + k, -(duk + dwk)))
+            }
+        }
+        out.push(cos_t * inv_as, move entries, .Angle, || "3d ${c.refs[a]}-${c.refs[b]}-${c.refs[cc]}")
+    }
+}
+
+fn plane_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    let xo = prob.xo
+    for i in 0..c.planes.len() {
+        let pl: view Plane = c.planes[i]
+        let pu0 = prob.at(p, pl.u0)
+        let pu1 = prob.at(p, pl.u1)
+        let dx = pu1[0] - pu0[0]
+        let dy = pu1[1] - pu0[1]
+        let l = dx.hypot(dy)
+        let nn: [f64; 2] = [0.0, 0.0]
+        let tt: [f64; 2] = [0.0, 0.0]
+        if l > 1e-9 {
+            nn = [-dy / l, dx / l]
+            tt = [dx / l, dy / l]
+        }
+        let a = prob.at(p, pl.through)
+        let inv_s = 1.0 / pl.sigma
+        for r in pl.refs {
+            let ex = p[xo + 3 * r] - a[0]
+            let ey = p[xo + 3 * r + 1] - a[1]
+            let res = (nn[0] * ex + nn[1] * ey) * inv_s
+            let entries: Vec<(u64, f64)> = Vec.with_capacity(8)
+            if l > 1e-9 {
+                let te = (tt[0] * ex + tt[1] * ey) / l
+                add_entry(mut entries, xo + 3 * r, nn[0] * inv_s)
+                add_entry(mut entries, xo + 3 * r + 1, nn[1] * inv_s)
+                add_entry(mut entries, xo + 3 * pl.through, -nn[0] * inv_s)
+                add_entry(mut entries, xo + 3 * pl.through + 1, -nn[1] * inv_s)
+                add_entry(mut entries, xo + 3 * pl.u1, -te * nn[0] * inv_s)
+                add_entry(mut entries, xo + 3 * pl.u1 + 1, -te * nn[1] * inv_s)
+                add_entry(mut entries, xo + 3 * pl.u0, te * nn[0] * inv_s)
+                add_entry(mut entries, xo + 3 * pl.u0 + 1, te * nn[1] * inv_s)
+            }
+            out.push(res, move entries, .Plane, || c.planes[i].name.clone())
+        }
+    }
+}
+
+fn parallel_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    let xo = prob.xo
+    for i in 0..c.parallel.len() {
+        let pr: view Pair = c.parallel[i]
+        let u = plan(prob, p, pr.a[1], pr.a[0])
+        let w = plan(prob, p, pr.b[1], pr.b[0])
+        let lu = u[0].hypot(u[1])
+        let lw = w[0].hypot(w[1])
+        let inv_s = sight.geom.RAD / pr.sigma
+        let cr = (u[0] * w[1] - u[1] * w[0]) / std.f64.max(lu * lw, 1e-9)
+        let entries: Vec<(u64, f64)> = Vec.with_capacity(8)
+        if lu > 1e-9 && lw > 1e-9 {
+            let uh: [f64; 2] = [u[0] / lu, u[1] / lu]
+            let wh: [f64; 2] = [w[0] / lw, w[1] / lw]
+            let du: [f64; 2] = [(wh[1] - cr * uh[0]) / lu * inv_s, (-wh[0] - cr * uh[1]) / lu * inv_s]
+            let dw: [f64; 2] = [(-uh[1] - cr * wh[0]) / lw * inv_s, (uh[0] - cr * wh[1]) / lw * inv_s]
+            add_entry(mut entries, xo + 3 * pr.a[1], du[0])
+            add_entry(mut entries, xo + 3 * pr.a[1] + 1, du[1])
+            add_entry(mut entries, xo + 3 * pr.a[0], -du[0])
+            add_entry(mut entries, xo + 3 * pr.a[0] + 1, -du[1])
+            add_entry(mut entries, xo + 3 * pr.b[1], dw[0])
+            add_entry(mut entries, xo + 3 * pr.b[1] + 1, dw[1])
+            add_entry(mut entries, xo + 3 * pr.b[0], -dw[0])
+            add_entry(mut entries, xo + 3 * pr.b[0] + 1, -dw[1])
+        }
+        out.push(cr * inv_s, move entries, .Parallel, || c.parallel[i].name.clone())
+    }
+}
+
+fn equal_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    for i in 0..c.equal.len() {
+        let pr: view Pair = c.equal[i]
+        let inv_s = 1.0 / pr.sigma
+        let (la, entries) = distance_entries(prob, p, pr.a[0], pr.a[1], inv_s)
+        let (lb, other) = distance_entries(prob, p, pr.b[0], pr.b[1], -inv_s)
+        for (k, v) in other { add_entry(mut entries, k, v) }
+        out.push((la - lb) * inv_s, move entries, .Equal, || c.equal[i].name.clone())
+    }
+}

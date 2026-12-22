@@ -1,0 +1,199 @@
+/// Shadow, curve and repeated bay constraints.
+namespace sight.problem
+
+fn shadow_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    for i in 0..c.shadows.len() { shadow_factor(prob, c, p, i, mut out) }
+}
+
+fn shadow_factor(prob: Problem, c: Compiled, p: [f64], i: u64, mut out: Assembly) {
+    let sh: view Shadow = c.shadows[i]
+    let (top, tip, group) = (sh.top, sh.tip, sh.group)
+    let d = sight.geom.sub(prob.at(p, top), prob.at(p, tip))
+    let l = sight.geom.norm(d)
+    let az = p[prob.suno + 2 * group]
+    let el = p[prob.suno + 2 * group + 1]
+    let (s, e1, e2) = sun_basis(az, el)
+    let inv_s = 1.0 / sh.sigma
+    if l > 1e-12 {
+        let dh: [f64; 3] = [d[0] / l, d[1] / l, d[2] / l]
+        let c1 = sight.geom.dot(dh, e1)
+        let c2 = sight.geom.dot(dh, e2)
+        let de1_daz: [f64; 3] = [-az.cos(), -az.sin(), 0.0]
+        let se = el.sin()
+        let de2_daz: [f64; 3] = [-se * e1[0], -se * e1[1], 0.0]
+        let de2_del: [f64; 3] = [-s[0], -s[1], -s[2]]
+        let ent1: Vec<(u64, f64)> = Vec.with_capacity(8)
+        let ent2: Vec<(u64, f64)> = Vec.with_capacity(8)
+        for k in 0..3 {
+            let g1 = (e1[k] - c1 * dh[k]) / l * inv_s
+            let g2 = (e2[k] - c2 * dh[k]) / l * inv_s
+            add_term(mut ent1, prob.xo + 3 * top + k, g1)
+            add_term(mut ent1, prob.xo + 3 * tip + k, -g1)
+            add_term(mut ent2, prob.xo + 3 * top + k, g2)
+            add_term(mut ent2, prob.xo + 3 * tip + k, -g2)
+        }
+        add_term(mut ent1, prob.suno + 2 * group, sight.geom.dot(dh, de1_daz) * inv_s)
+        add_term(mut ent2, prob.suno + 2 * group, sight.geom.dot(dh, de2_daz) * inv_s)
+        add_term(mut ent2, prob.suno + 2 * group + 1, sight.geom.dot(dh, de2_del) * inv_s)
+        out.push(c1 * inv_s, move ent1, .Shadow, || "${c.refs[top]}-${c.refs[tip]}@${c.sun_groups[group]}")
+        out.push(c2 * inv_s, move ent2, .Shadow, || "${c.refs[top]}-${c.refs[tip]}@${c.sun_groups[group]}")
+    } else {
+        for _ in 0..2 {
+            out.push(0.0, [], .Shadow, || "${c.refs[top]}-${c.refs[tip]}@${c.sun_groups[group]}")
+        }
+    }
+}
+
+fn curve_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    for ci in 0..c.curves.len() { curve_factor(prob, c, p, ci, mut out) }
+}
+
+/// A curve profile's residual and its derivatives by position along the plane, height and the three
+/// profile parameters.
+@derive(Copy)
+struct Profile {
+    res: f64,
+    du: f64,
+    dz: f64,
+    dp: [f64; 3],
+}
+
+fn profile(kind: CurveKind, p: [f64; 3], u: f64, z: f64, inv_s: f64) -> Profile {
+    let (p0, p1, p2) = (p[0], p[1], p[2])
+    match kind {
+        .Parabola => Profile {
+            res: (z - (p0 + p1 * u + p2 * u * u)) * inv_s,
+            du: -(p1 + 2.0 * p2 * u) * inv_s,
+            dz: inv_s,
+            dp: [-inv_s, -u * inv_s, -(u * u) * inv_s],
+        },
+        .Circle => {
+            let du = u - p0
+            let dzc = z - p1
+            let rho = du.hypot(dzc)
+            let res = (rho - p2) * inv_s
+            if rho > 1e-12 {
+                Profile {
+                    res,
+                    du: (du / rho) * inv_s,
+                    dz: (dzc / rho) * inv_s,
+                    dp: [-(du / rho) * inv_s, -(dzc / rho) * inv_s, -inv_s],
+                }
+            } else {
+                Profile { res, du: 0.0, dz: 0.0, dp: [0.0, 0.0, -inv_s] }
+            }
+        }
+        .Catenary => {
+            let (rise, df_ddu, df_dk) = catenary_term(p2, u - p0)
+            Profile {
+                res: (z - (p1 + rise)) * inv_s,
+                du: -df_ddu * inv_s,
+                dz: inv_s,
+                dp: [df_ddu * inv_s, -inv_s, -df_dk * inv_s],
+            }
+        }
+    }
+}
+
+/// Two rows per point: its distance off the curve's plane, and off the profile within it.
+fn curve_factor(prob: Problem, c: Compiled, p: [f64], ci: u64, mut out: Assembly) {
+    let cv: view Curve = c.curves[ci]
+    let xo = prob.xo
+    let (orig, tang, normal, d_pl) = prob.curve_plane_basis(c, p, ci)
+    let poff = prob.curve_profile_off(c, ci)
+    let shape: [f64; 3] = [p[poff], p[poff + 1], p[poff + 2]]
+    let inv_s = 1.0 / cv.sigma
+    // A plane through two picked points moves with them; a free one has its own two parameters.
+    let plane: Option<[u64; 3]> = cv.plane
+    let length: f64 = 0.0
+    if plane is .Some(pl) {
+        let q0 = prob.at(p, pl[1])
+        let q1 = prob.at(p, pl[2])
+        length = (q1[0] - q0[0]).hypot(q1[1] - q0[1])
+    }
+    for r in cv.refs {
+        let pt = prob.at(p, r)
+        let ex = pt[0] - orig[0]
+        let ey = pt[1] - orig[1]
+        let u = tang[0] * ex + tang[1] * ey
+        let v = normal[0] * ex + normal[1] * ey
+        let e_pl: Vec<(u64, f64)> = Vec.with_capacity(8)
+        if plane is .Some(pl) && length > 1e-9 {
+            let (th, u0, u1) = (pl[0], pl[1], pl[2])
+            let ul = u / length
+            add_term(mut e_pl, xo + 3 * r, normal[0] * inv_s)
+            add_term(mut e_pl, xo + 3 * r + 1, normal[1] * inv_s)
+            add_term(mut e_pl, xo + 3 * th, -normal[0] * inv_s)
+            add_term(mut e_pl, xo + 3 * th + 1, -normal[1] * inv_s)
+            add_term(mut e_pl, xo + 3 * u1, -ul * normal[0] * inv_s)
+            add_term(mut e_pl, xo + 3 * u1 + 1, -ul * normal[1] * inv_s)
+            add_term(mut e_pl, xo + 3 * u0, ul * normal[0] * inv_s)
+            add_term(mut e_pl, xo + 3 * u0 + 1, ul * normal[1] * inv_s)
+        } else {
+            let off = prob.curve_off[ci]
+            add_term(mut e_pl, xo + 3 * r, normal[0] * inv_s)
+            add_term(mut e_pl, xo + 3 * r + 1, normal[1] * inv_s)
+            add_term(mut e_pl, off, -u * inv_s)
+            add_term(mut e_pl, off + 1, -inv_s)
+        }
+        out.push((v - d_pl) * inv_s, move e_pl, .Curve, || c.curves[ci].name.clone())
+        let pr = profile(cv.kind, shape, u, pt[2], inv_s)
+        let e_pr: Vec<(u64, f64)> = Vec.with_capacity(11)
+        if plane is .Some(pl) && length > 1e-9 {
+            let (th, u0, u1) = (pl[0], pl[1], pl[2])
+            let vl = v / length
+            add_term(mut e_pr, xo + 3 * r, pr.du * tang[0])
+            add_term(mut e_pr, xo + 3 * r + 1, pr.du * tang[1])
+            add_term(mut e_pr, xo + 3 * th, -pr.du * tang[0])
+            add_term(mut e_pr, xo + 3 * th + 1, -pr.du * tang[1])
+            add_term(mut e_pr, xo + 3 * u1, pr.du * vl * normal[0])
+            add_term(mut e_pr, xo + 3 * u1 + 1, pr.du * vl * normal[1])
+            add_term(mut e_pr, xo + 3 * u0, -pr.du * vl * normal[0])
+            add_term(mut e_pr, xo + 3 * u0 + 1, -pr.du * vl * normal[1])
+        } else {
+            let off = prob.curve_off[ci]
+            add_term(mut e_pr, xo + 3 * r, pr.du * tang[0])
+            add_term(mut e_pr, xo + 3 * r + 1, pr.du * tang[1])
+            add_term(mut e_pr, off, pr.du * v)
+        }
+        add_term(mut e_pr, xo + 3 * r + 2, pr.dz)
+        for k in 0..3 { add_term(mut e_pr, poff + k, pr.dp[k]) }
+        out.push(pr.res, move e_pr, .Curve, || c.curves[ci].name.clone())
+    }
+}
+
+fn bay_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    for bi in 0..c.bays.len() {
+        let bay: view Bay = c.bays[bi]
+        let bo = prob.bayo + 6 * bi
+        let orig: [f64; 3] = [p[bo], p[bo + 1], p[bo + 2]]
+        let (sa, ca) = p[bo + 3].sin_cos()
+        let (se, ce) = p[bo + 4].sin_cos()
+        let dir: [f64; 3] = [ce * ca, ce * sa, se]
+        let dd_daz: [f64; 3] = [-ce * sa, ce * ca, 0.0]
+        let dd_del: [f64; 3] = [-se * ca, -se * sa, ce]
+        let pitch = p[bo + 5]
+        let inv_s = 1.0 / bay.sigma
+        let count = std.num.min(bay.refs.len(), bay.indices.len())
+        for n in 0..count {
+            let r = bay.refs[n]
+            let ik = bay.indices[n]
+            let pt = prob.at(p, r)
+            let q = sight.geom.add(orig, dir, ik * pitch)
+            for k in 0..3 {
+                let entries: Vec<(u64, f64)> = Vec.with_capacity(5)
+                add_term(mut entries, prob.xo + 3 * r + k, inv_s)
+                add_term(mut entries, bo + k, -inv_s)
+                add_term(mut entries, bo + 3, -ik * pitch * dd_daz[k] * inv_s)
+                add_term(mut entries, bo + 4, -ik * pitch * dd_del[k] * inv_s)
+                add_term(mut entries, bo + 5, -ik * dir[k] * inv_s)
+                out.push((pt[k] - q[k]) * inv_s, move entries, .Bay, || c.bays[bi].name.clone())
+            }
+        }
+        if bay.pitch is .Some(pk) {
+            let inv_ps = 1.0 / bay.pitch_sigma
+            let entries: Vec<(u64, f64)> = [(bo + 5, inv_ps)]
+            out.push((pitch - pk) * inv_ps, move entries, .Scale, || "bay pitch ${c.bays[bi].name}")
+        }
+    }
+}

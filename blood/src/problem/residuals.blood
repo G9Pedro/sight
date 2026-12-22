@@ -1,0 +1,440 @@
+/// The objective without its Jacobian. Factor order and whitening are those of `linearize_sparse`.
+namespace sight.problem
+
+/// Residual rows as they accumulate, with their labels when `named`.
+priv struct Rows {
+    out: Vec<f64>,
+    labels: Vec<Label>,
+    named: bool,
+}
+
+/// Names the last `k` rows. The text is only built when labels are wanted.
+priv fn Rows.label(mut rows: Rows, k: u64, class: Class, item: || -> str) {
+    if rows.named {
+        let text = item()
+        for _ in 0..k { rows.labels.push(Label { class, item: text.clone() }) }
+    }
+}
+
+pub fn Problem.residuals(prob: Problem, c: Compiled, p: [f64]) -> Vec<f64> {
+    let rows = objective(prob, c, p, false)
+    let Rows { out, .. } = rows
+    out
+}
+
+/// The residuals with the factor each came from. Weights add no rows, so the labels line up.
+pub fn Problem.residual_labels(prob: Problem, c: Compiled, p: [f64]) -> (Vec<f64>, Vec<Label>) {
+    let rows = objective(prob, c, p, true)
+    let Rows { out, labels, .. } = rows
+    (out, labels)
+}
+
+priv fn objective(prob: Problem, c: Compiled, p: [f64], named: bool) -> Rows {
+    let rows = Rows { out: Vec.with_capacity(2 * c.obs.len() + 64), labels: [], named }
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..c.nv() { cams.push(prob.cam(c, p, v)) }
+    let dz = if c.abs_z { 0.0 } else { p[prob.xo + 3 * c.datum_ref + 2] }
+    click_rows(prob, c, p, cams, mut rows)
+    rim_rows(prob, c, p, cams, mut rows)
+    level_rows(prob, c, p, dz, mut rows)
+    distance_rows(prob, c, p, mut rows)
+    flat_rows(prob, c, p, mut rows)
+    angle_rows(prob, c, p, mut rows)
+    shadow_rows(prob, c, p, mut rows)
+    curve_rows(prob, c, p, mut rows)
+    bay_rows(prob, c, p, mut rows)
+    cylinder_rows(prob, c, p, cams, mut rows)
+    horizon_rows(c, cams, dz, mut rows)
+    camera_rows(prob, c, p, cams, mut rows)
+    depth_rows(prob, c, p, dz, mut rows)
+    control_rows(prob, c, p, dz, mut rows)
+    if prob.weights.len() > 0 {
+        let count = std.num.min(rows.out.len(), prob.weights.len())
+        for i in 0..count { rows.out[i] *= prob.weights[i] }
+    }
+    move rows
+}
+
+priv fn click_rows(prob: Problem, c: Compiled, p: [f64], cams: [sight.geom.Camera], mut rows: Rows) {
+    for o in c.obs {
+        let (q, z) = cams[o.v].project(prob.at(p, o.r))
+        if z.is_nan() || z <= 1e-4 || !q[0].is_finite() || !q[1].is_finite() {
+            let pen = 1e4 * (1.0 - std.f64.min(z, 0.0))
+            rows.out.push(pen)
+            rows.out.push(pen)
+        } else {
+            let e = o.residual(q)
+            rows.out.push(e[0])
+            rows.out.push(e[1])
+        }
+        rows.label(2, .Click, || "${c.refs[o.r]}@${c.views[o.v]}")
+    }
+}
+
+priv fn rim_rows(prob: Problem, c: Compiled, p: [f64], cams: [sight.geom.Camera], mut rows: Rows) {
+    for ci in 0..c.circles.len() {
+        for ri in 0..c.circles[ci].rims.len() {
+            let v = c.circles[ci].rims[ri].v
+            let (errors, spread) = rim_residuals(prob, cams[v], c, p, ci, ri)
+            for e in errors {
+                rows.out.push(e[0])
+                rows.out.push(e[1])
+            }
+            rows.label(2 * errors.len(), .Rim, || "${c.circles[ci].name}@${c.views[v]}")
+            if spread is .Some(s) {
+                rows.out.push(s)
+                rows.label(1, .Rim, || "${c.circles[ci].name} picked all round@${c.views[v]}")
+            }
+        }
+    }
+}
+
+priv fn level_rows(prob: Problem, c: Compiled, p: [f64], dz: f64, mut rows: Rows) {
+    let xo = prob.xo
+    for li in 0..c.levels.len() {
+        let l: view Level = c.levels[li]
+        let z0 = p[xo + 3 * l.refs[0] + 2]
+        for k in 1..l.refs.len() { rows.out.push((p[xo + 3 * l.refs[k] + 2] - z0) / l.sigma) }
+        rows.label(l.refs.len() - 1, .Level, || c.levels[li].name.clone())
+        if l.z is .Some(z) {
+            if c.abs_z || !is_datum(c, l.name) {
+                rows.out.push((z0 - dz - z) / l.z_sigma)
+                rows.label(1, .Level, || "${c.levels[li].name} z")
+            }
+        }
+    }
+    for (a, b, s) in c.verticals {
+        rows.out.push((p[xo + 3 * a] - p[xo + 3 * b]) / s)
+        rows.out.push((p[xo + 3 * a + 1] - p[xo + 3 * b + 1]) / s)
+        rows.label(2, .Vertical, || "${c.refs[a]}-${c.refs[b]}")
+    }
+}
+
+fn is_datum(c: Compiled, name: str) -> bool {
+    match c.datum_name {
+        .Some(d) => d == name,
+        .None => false,
+    }
+}
+
+/// How far apart two points are.
+priv fn span(prob: Problem, p: [f64], a: u64, b: u64) -> f64 {
+    sight.geom.norm(sight.geom.sub(prob.at(p, a), prob.at(p, b)))
+}
+
+priv fn distance_rows(prob: Problem, c: Compiled, p: [f64], mut rows: Rows) {
+    for bi in 0..c.bars.len() {
+        let b: view Bar = c.bars[bi]
+        rows.out.push((span(prob, p, b.a, b.b) - b.l) / b.sigma)
+        rows.label(1, .Scale, || "bar ${c.bars[bi].name}")
+    }
+    for ri in 0..c.rects.len() { rect_rows(prob, c, p, ri, mut rows) }
+}
+
+priv fn rect_rows(prob: Problem, c: Compiled, p: [f64], ri: u64, mut rows: Rows) {
+    let xo = prob.xo
+    let rc: view Rect = c.rects[ri]
+    let (p0, p1, p2, p3) = (rc.pts[0], rc.pts[1], rc.pts[2], rc.pts[3])
+    let diag = rc.w.hypot(rc.h)
+    let sd = rc.w_sigma.hypot(rc.h_sigma)
+    rows.out.push((span(prob, p, p1, p0) - rc.w) / rc.w_sigma)
+    rows.out.push((span(prob, p, p2, p3) - rc.w) / rc.w_sigma)
+    rows.out.push((span(prob, p, p2, p1) - rc.h) / rc.h_sigma)
+    rows.out.push((span(prob, p, p3, p0) - rc.h) / rc.h_sigma)
+    rows.out.push((span(prob, p, p2, p0) - diag) / sd)
+    rows.out.push((span(prob, p, p3, p1) - diag) / sd)
+    rows.label(6, .Rect, || "rect ${c.rects[ri].name}")
+    let so = std.f64.max(std.f64.min(rc.w_sigma, rc.h_sigma), 0.005)
+    match rc.orient {
+        .Horizontal => {
+            let z0 = p[xo + 3 * p0 + 2]
+            rows.out.push((p[xo + 3 * p1 + 2] - z0) / so)
+            rows.out.push((p[xo + 3 * p2 + 2] - z0) / so)
+            rows.out.push((p[xo + 3 * p3 + 2] - z0) / so)
+            rows.label(3, .Rect, || "rect ${c.rects[ri].name} level")
+        }
+        .Vertical => {
+            rows.out.push((p[xo + 3 * p3] - p[xo + 3 * p0]) / so)
+            rows.out.push((p[xo + 3 * p3 + 1] - p[xo + 3 * p0 + 1]) / so)
+            rows.out.push((p[xo + 3 * p2] - p[xo + 3 * p1]) / so)
+            rows.out.push((p[xo + 3 * p2 + 1] - p[xo + 3 * p1 + 1]) / so)
+            rows.out.push((p[xo + 3 * p1 + 2] - p[xo + 3 * p0 + 2]) / so)
+            rows.out.push((p[xo + 3 * p2 + 2] - p[xo + 3 * p3 + 2]) / so)
+            rows.label(6, .Rect, || "rect ${c.rects[ri].name} vertical")
+        }
+        .Any => {}
+    }
+}
+
+/// Coplanar points against their best plane, then circle diameters.
+priv fn flat_rows(prob: Problem, c: Compiled, p: [f64], mut rows: Rows) {
+    for ci in 0..c.coplanar.len() {
+        let pts = prob.points(p, c.coplanar[ci].refs)
+        let mu = centroid3(pts)
+        let (_, vecs) = sight.linalg.sym_eig(scatter3(pts, mu))
+        let n = face_up([vecs[0][0], vecs[0][1], vecs[0][2]])
+        let sigma = c.coplanar[ci].sigma
+        for q in pts { rows.out.push(sight.geom.dot(n, sight.geom.sub(q, mu)) / sigma) }
+        rows.label(pts.len(), .Coplanar, || c.coplanar[ci].name.clone())
+    }
+    for i in 0..c.circles.len() {
+        if c.circles[i].diameter is .Some(d) {
+            rows.out.push((2.0 * p[prob.ro + i] - d) / c.circles[i].sigma)
+            rows.label(1, .Scale, || "diameter ${c.circles[i].name}")
+        }
+    }
+}
+
+/// The vector from point `b` to point `a` in plan.
+fn plan(prob: Problem, p: [f64], a: u64, b: u64) -> [f64; 2] {
+    let xo = prob.xo
+    [p[xo + 3 * a] - p[xo + 3 * b], p[xo + 3 * a + 1] - p[xo + 3 * b + 1]]
+}
+
+priv fn angle_rows(prob: Problem, c: Compiled, p: [f64], mut rows: Rows) {
+    let xo = prob.xo
+    for t in c.angles {
+        let (a, b, cc) = (t[0], t[1], t[2])
+        let u = plan(prob, p, a, b)
+        let w = plan(prob, p, cc, b)
+        rows.out.push((u[0] * w[0] + u[1] * w[1]) / std.f64.max(u[0].hypot(u[1]) * w[0].hypot(w[1]), 1e-9) / c.angle_sigma)
+        rows.label(1, .Angle, || "${c.refs[a]}-${c.refs[b]}-${c.refs[cc]}")
+    }
+    for t in c.angles_3d {
+        let (a, b, cc) = (t[0], t[1], t[2])
+        let u = sight.geom.sub(prob.at(p, a), prob.at(p, b))
+        let w = sight.geom.sub(prob.at(p, cc), prob.at(p, b))
+        rows.out.push(sight.geom.dot(u, w) / std.f64.max(sight.geom.norm(u) * sight.geom.norm(w), 1e-9) / c.angle_sigma)
+        rows.label(1, .Angle, || "3d ${c.refs[a]}-${c.refs[b]}-${c.refs[cc]}")
+    }
+    for i in 0..c.planes.len() {
+        let pl: view Plane = c.planes[i]
+        let nn = plane_normal(prob.at(p, pl.u0), prob.at(p, pl.u1)) ?? [0.0, 0.0]
+        let a = prob.at(p, pl.through)
+        for r in pl.refs {
+            rows.out.push((nn[0] * (p[xo + 3 * r] - a[0]) + nn[1] * (p[xo + 3 * r + 1] - a[1])) / pl.sigma)
+        }
+        rows.label(pl.refs.len(), .Plane, || c.planes[i].name.clone())
+    }
+    for i in 0..c.parallel.len() {
+        let pr: view Pair = c.parallel[i]
+        let u = plan(prob, p, pr.a[1], pr.a[0])
+        let w = plan(prob, p, pr.b[1], pr.b[0])
+        let cr = (u[0] * w[1] - u[1] * w[0]) / std.f64.max(u[0].hypot(u[1]) * w[0].hypot(w[1]), 1e-9)
+        rows.out.push(cr / (pr.sigma / sight.geom.RAD))
+        rows.label(1, .Parallel, || c.parallel[i].name.clone())
+    }
+    for i in 0..c.equal.len() {
+        let pr: view Pair = c.equal[i]
+        let la = span(prob, p, pr.a[0], pr.a[1])
+        let lb = span(prob, p, pr.b[0], pr.b[1])
+        rows.out.push((la - lb) / pr.sigma)
+        rows.label(1, .Equal, || c.equal[i].name.clone())
+    }
+}
+
+priv fn shadow_rows(prob: Problem, c: Compiled, p: [f64], mut rows: Rows) {
+    for i in 0..c.shadows.len() {
+        let sh: view Shadow = c.shadows[i]
+        let d = sight.geom.sub(prob.at(p, sh.top), prob.at(p, sh.tip))
+        let l = sight.geom.norm(d)
+        let (_, e1, e2) = sun_basis(p[prob.suno + 2 * sh.group], p[prob.suno + 2 * sh.group + 1])
+        if l > 1e-12 {
+            let dh: [f64; 3] = [d[0] / l, d[1] / l, d[2] / l]
+            rows.out.push(sight.geom.dot(dh, e1) / sh.sigma)
+            rows.out.push(sight.geom.dot(dh, e2) / sh.sigma)
+        } else {
+            rows.out.push(0.0)
+            rows.out.push(0.0)
+        }
+        let (top, tip, group) = (sh.top, sh.tip, sh.group)
+        rows.label(2, .Shadow, || "${c.refs[top]}-${c.refs[tip]}@${c.sun_groups[group]}")
+    }
+}
+
+priv fn curve_rows(prob: Problem, c: Compiled, p: [f64], mut rows: Rows) {
+    for ci in 0..c.curves.len() {
+        let cv: view Curve = c.curves[ci]
+        let (orig, tang, normal, d_pl) = prob.curve_plane_basis(c, p, ci)
+        let poff = prob.curve_profile_off(c, ci)
+        let (p0, p1, p2) = (p[poff], p[poff + 1], p[poff + 2])
+        let inv_s = 1.0 / cv.sigma
+        for r in cv.refs {
+            let pt = prob.at(p, r)
+            let ex = pt[0] - orig[0]
+            let ey = pt[1] - orig[1]
+            let u = tang[0] * ex + tang[1] * ey
+            let v = normal[0] * ex + normal[1] * ey
+            rows.out.push((v - d_pl) * inv_s)
+            let rp = match cv.kind {
+                .Parabola => (pt[2] - (p0 + p1 * u + p2 * u * u)) * inv_s,
+                .Circle => ((u - p0).hypot(pt[2] - p1) - p2) * inv_s,
+                .Catenary => {
+                    let (rise, _, _) = catenary_term(p2, u - p0)
+                    (pt[2] - (p1 + rise)) * inv_s
+                }
+            }
+            rows.out.push(rp)
+        }
+        rows.label(2 * cv.refs.len(), .Curve, || c.curves[ci].name.clone())
+    }
+}
+
+priv fn bay_rows(prob: Problem, c: Compiled, p: [f64], mut rows: Rows) {
+    for bi in 0..c.bays.len() {
+        let bay: view Bay = c.bays[bi]
+        let bo = prob.bayo + 6 * bi
+        let orig: [f64; 3] = [p[bo], p[bo + 1], p[bo + 2]]
+        let dir = sun_vec(p[bo + 3], p[bo + 4])
+        let pitch = p[bo + 5]
+        let inv_s = 1.0 / bay.sigma
+        let count = std.num.min(bay.refs.len(), bay.indices.len())
+        for k in 0..count {
+            let pt = prob.at(p, bay.refs[k])
+            let q = sight.geom.add(orig, dir, bay.indices[k] * pitch)
+            rows.out.push((pt[0] - q[0]) * inv_s)
+            rows.out.push((pt[1] - q[1]) * inv_s)
+            rows.out.push((pt[2] - q[2]) * inv_s)
+        }
+        rows.label(3 * bay.refs.len(), .Bay, || c.bays[bi].name.clone())
+        if bay.pitch is .Some(pk) {
+            rows.out.push((pitch - pk) / bay.pitch_sigma)
+            rows.label(1, .Scale, || "bay pitch ${c.bays[bi].name}")
+        }
+    }
+}
+
+priv fn cylinder_rows(prob: Problem, c: Compiled, p: [f64], cams: [sight.geom.Camera], mut rows: Rows) {
+    for cyi in 0..c.cylinders.len() {
+        let cy: view Cyl = c.cylinders[cyi]
+        let center = prob.cyl_center_xy(p, cyi)
+        let rad = p[prob.cyl_rad_idx[cyi]]
+        for li in 0..cy.limbs.len() {
+            let limb = cy.limbs[li]
+            let es = eval_cylinder_limb(cams[limb.v], center[0], center[1], rad, limb, prob.cyl_limb_flip[cyi][li], c.click)
+            for e in es { rows.out.push(e) }
+            rows.label(4, .Cylinder, || "${c.cylinders[cyi].name}@${c.views[limb.v]}")
+        }
+        if cy.diameter is .Some(diam) {
+            rows.out.push((2.0 * rad - diam) / cy.sigma)
+            rows.label(1, .Scale, || "diameter ${c.cylinders[cyi].name}")
+        }
+    }
+}
+
+/// The dip of the sea horizon seen from `height` metres, with a standard refraction.
+fn horizon_dip(height: f64) -> f64 {
+    ((2.0 * std.f64.max(height, 1.0)) / 6.371e6).sqrt() * 0.93
+}
+
+priv fn horizon_rows(c: Compiled, cams: [sight.geom.Camera], dz: f64, mut rows: Rows) {
+    for i in 0..c.horizons.len() {
+        let v = c.horizons[i].0
+        let sigma = c.horizons[i].2
+        let cam = cams[v]
+        let dip = horizon_dip(cam.center()[2] - dz)
+        let rt = sight.geom.tr3(cam.r)
+        for q in c.horizons[i].1 {
+            let d = sight.geom.mv3(rt, [(q[0] - cam.cx) / cam.f, (q[1] - cam.cy) / cam.f, 1.0])
+            rows.out.push((std.num.clamp(d[2] / sight.geom.norm(d), -1.0, 1.0).asin() + dip) / sigma)
+        }
+        rows.label(c.horizons[i].1.len(), .Horizon, || c.views[v].clone())
+    }
+}
+
+priv fn camera_rows(prob: Problem, c: Compiled, p: [f64], cams: [sight.geom.Camera], mut rows: Rows) {
+    for v in 0..prob.prior.len() {
+        let pr = prob.prior[v]
+        if pr.lf is .Some(lf) {
+            rows.out.push((p[7 * v + 5] + p[7 * v + 6] - lf) / pr.f_sigma)
+            rows.label(1, .Lens, || "fov ${c.views[v]}")
+            if pr.has_explicit_range {
+                rows.out.push((p[7 * v + 6] - pr.lr) / pr.sigma)
+                rows.label(1, .Lens, || "range ${c.views[v]}")
+            }
+        } else {
+            rows.out.push((p[7 * v + 6] - pr.lr) / pr.sigma)
+            rows.label(1, .Lens, || "range guess ${c.views[v]}")
+        }
+    }
+    for (v, u, s) in c.same_lens {
+        rows.out.push((p[7 * v + 5] + p[7 * v + 6] - p[7 * u + 5] - p[7 * u + 6]) / s)
+        rows.label(1, .Lens, || "same lens ${c.views[v]}=${c.views[u]}")
+    }
+    for (v, tilt, s) in c.held {
+        let fwd = sight.geom.row(cams[v].r, 2)
+        if tilt < s {
+            rows.out.push(fwd[0] / s.sin())
+            rows.out.push(fwd[1] / s.sin())
+            rows.label(2, .Tilt, || c.views[v].clone())
+        } else {
+            rows.out.push((fwd[0].hypot(fwd[1]).atan2(-fwd[2]) - tilt) / s)
+            rows.label(1, .Tilt, || c.views[v].clone())
+        }
+    }
+}
+
+priv fn depth_rows(prob: Problem, c: Compiled, p: [f64], dz: f64, mut rows: Rows) {
+    let xo = prob.xo
+    for r in prob.orphans {
+        rows.out.push((p[xo + 3 * r + 2] - dz) / 50.0)
+        rows.label(1, .Depth, || c.refs[r].clone())
+    }
+    for r in prob.loose {
+        rows.out.push((p[xo + 3 * r + 2] - dz) / LOOSE_M)
+        rows.label(1, .Depth, || c.refs[r].clone())
+    }
+}
+
+/// Map controls, imagery shifts, lens distortion and the gauges that fix what nothing else does.
+priv fn control_rows(prob: Problem, c: Compiled, p: [f64], dz: f64, mut rows: Rows) {
+    let xo = prob.xo
+    let held_xy: Vec<u64> = []
+    let held_z = false
+    for k in c.controls {
+        let x = prob.at(p, k.r)
+        let r = k.r
+        if k.xy is .Some(xy) {
+            let s: [f64; 2] = [0.0, 0.0]
+            if k.datum is .Some(d) { s = [p[prob.dto + 2 * d], p[prob.dto + 2 * d + 1]] }
+            rows.out.push((x[0] - xy[0] - s[0]) / k.sigma)
+            rows.out.push((x[1] - xy[1] - s[1]) / k.sigma)
+            rows.label(2, .Control, || c.refs[r].clone())
+            if !member(held_xy, r) { held_xy.push(r) }
+        }
+        if k.z is .Some(z) {
+            rows.out.push((x[2] - z) / k.z_sigma)
+            rows.label(1, .Control, || c.refs[r].clone())
+            held_z = true
+        }
+    }
+    for d in 0..c.datums.len() {
+        let s = c.datums[d].1
+        rows.out.push(p[prob.dto + 2 * d] / s)
+        rows.out.push(p[prob.dto + 2 * d + 1] / s)
+        rows.label(2, .Datum, || c.datums[d].0.clone())
+    }
+    for v in 0..c.k1.len() {
+        if c.k1[v] is .Some(s) {
+            if prob.kidx[v] is .Some(i) {
+                rows.out.push((p[i] - c.k1_fixed[v]) / s)
+                rows.label(1, .Lens, || "distortion ${c.views[v]}")
+            }
+        }
+    }
+    if held_xy.len() == 0 {
+        rows.out.push(p[xo + 3 * c.origin_ref] / 1e-3)
+        rows.out.push(p[xo + 3 * c.origin_ref + 1] / 1e-3)
+        rows.label(2, .Gauge, || "origin".clone())
+    }
+    if !held_z {
+        rows.out.push(dz / 1e-3)
+        rows.label(1, .Gauge, || "datum".clone())
+    }
+    if prob.yaw_ref is .Some(y) {
+        if y != c.origin_ref && held_xy.len() < 2 {
+            rows.out.push((-prob.yaw0.sin() * p[xo + 3 * y] + prob.yaw0.cos() * p[xo + 3 * y + 1]) / 1e-3)
+            rows.label(1, .Gauge, || "yaw".clone())
+        }
+    }
+}

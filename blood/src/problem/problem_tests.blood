@@ -1,0 +1,717 @@
+/// Digests of what the Rust build prints for the same scenes, from `oracle/problem.rs`.
+namespace sight.problem
+
+/// FNV-1a over the lines joined by newlines, as the oracle computes it.
+priv fn digest(lines: [str]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..lines.len() {
+        if i > 0 { h = (h ^ 10).wrapping_mul(1099511628211) }
+        let bytes: [u8] = lines[i]
+        for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    }
+    h
+}
+
+/// What survives the last-place differences between the two math libraries: the digest of the
+/// text with every float replaced by `#`, the number of floats, and weighted sums of them. See
+/// the oracle's `print_of` for what is dropped and why.
+priv struct Print {
+    shape: u64,
+    count: u64,
+    sum: f64,
+    rim: f64,
+}
+
+priv fn squashed(x: f64) -> f64 {
+    if x.is_finite() { return x / (1.0 + x.abs()) }
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.5 }
+}
+
+priv fn number(text: str) -> Option<f64> { (try std.num.parse_f64(text)).ok() }
+
+priv fn marked(text: str) -> bool { text.contains(".") || text.contains("e") || text.contains("n") || text.contains("N") }
+
+priv fn print_of(lines: [str]) -> Print {
+    let p = Print { shape: 0, count: 0, sum: 0.0, rim: 0.0 }
+    let shape: Vec<str> = []
+    for i in 0..lines.len() {
+        let is_rim = lines[i].starts_with("rim ")
+        let words: Vec<str> = []
+        for word in lines[i].split(" ") {
+            let parts = word.split(":")
+            let entry = parts.len() == 2 && number(parts[0]).is_some()
+            if entry && number(parts[1]) is .Some(x) && x.abs() < 1e-11 { continue }
+            let out: Vec<str> = []
+            for part in parts {
+                if marked(part) && number(part) is .Some(x) {
+                    p.count += 1
+                    let v = squashed(x) * (1.0 + ((p.count * 7919) % 997).to_f64() / 997.0)
+                    if !is_rim { p.sum += v } else if !entry { p.rim += v }
+                    out.push("#")
+                } else {
+                    out.push(part.clone())
+                }
+            }
+            words.push(std.text.join(out, ":"))
+        }
+        shape.push(std.text.join(words, " "))
+    }
+    p.shape = digest(shape)
+    p
+}
+
+/// The skeleton and the count must be equal. The sum may differ by 1e-5: curve fits and the sun's
+/// direction carry the libraries' last-place differences up to 1e-7 in single values. The rim
+/// residuals' sum may differ by 1e-4.
+priv fn same(got: Print, shape: u64, count: u64, sum: f64, rim: f64) {
+    assert got.shape == shape
+    assert got.count == count
+    assert (got.sum - sum).abs() < 1e-5
+    assert (got.rim - rim).abs() < 1e-4
+}
+
+priv fn f(x: f64) -> str { sight.fmt.debug(x) }
+
+priv fn n(v: [f64]) -> str {
+    let out: str = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push(" ") }
+        out.push(f(v[i]))
+    }
+    out
+}
+
+priv fn u(v: [u64]) -> str {
+    let out: str = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push(" ") }
+        out.push("${v[i]}")
+    }
+    out
+}
+
+priv fn of(x: Option<f64>) -> str {
+    match x {
+        .Some(v) => f(v),
+        .None => "-".clone(),
+    }
+}
+
+priv fn ou(x: Option<u64>) -> str {
+    match x {
+        .Some(v) => "$v",
+        .None => "-".clone(),
+    }
+}
+
+priv fn os(x: Option<str>) -> str {
+    match x {
+        .Some(v) => v.clone(),
+        .None => "-".clone(),
+    }
+}
+
+priv fn words(items: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(sep) }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn pairs_text(e: [(u64, f64)]) -> str {
+    let out: str = ""
+    for i in 0..e.len() {
+        let (k, v) = e[i]
+        if i > 0 { out.push(" ") }
+        out.push("$k:${f(v)}")
+    }
+    out
+}
+
+priv fn append(mut out: Vec<str>, more: [str]) {
+    for line in more { out.push(line.clone()) }
+}
+
+priv fn compiled_factors(c: Compiled, mut o: Vec<str>) {
+    for i in 0..c.circles.len() {
+        o.push("circle ${c.circles[i].name} ${c.circles[i].r} ${of(c.circles[i].diameter)} ${os(c.circles[i].source.clone())} ${f(c.circles[i].sigma)} ${c.circles[i].vertical}")
+        for j in 0..c.circles[i].rims.len() {
+            let e: str = match c.circles[i].rims[j].ellipse {
+                .Some(x) => "${n(x.center)} ${f(x.a)} ${f(x.b)} ${n(x.major)} ${f(x.rms_px)}",
+                .None => "-".clone(),
+            }
+            o.push("rim ${c.circles[i].rims[j].v} ${c.circles[i].rims[j].pts.len()} ${f(c.circles[i].rims[j].arc)} $e")
+        }
+    }
+    for i in 0..c.levels.len() {
+        o.push("level ${c.levels[i].name} ${u(c.levels[i].refs)} ${f(c.levels[i].sigma)} ${of(c.levels[i].z)} ${f(c.levels[i].z_sigma)}")
+    }
+    for (a, b, s) in c.verticals { o.push("vertical $a $b ${f(s)}") }
+    for i in 0..c.bars.len() {
+        o.push("bar ${c.bars[i].name} ${c.bars[i].a} ${c.bars[i].b} ${f(c.bars[i].l)} ${f(c.bars[i].sigma)} ${c.bars[i].source}")
+    }
+    for i in 0..c.rects.len() {
+        let k: u64 = match c.rects[i].orient {
+            .Any => 0,
+            .Horizontal => 1,
+            .Vertical => 2,
+        }
+        o.push("rect ${c.rects[i].name} ${u(c.rects[i].pts)} ${f(c.rects[i].w)} ${f(c.rects[i].h)} ${f(c.rects[i].w_sigma)} ${f(c.rects[i].h_sigma)} $k ${c.rects[i].source}")
+    }
+    for i in 0..c.coplanar.len() {
+        o.push("coplanar ${c.coplanar[i].name} ${u(c.coplanar[i].refs)} ${f(c.coplanar[i].sigma)}")
+    }
+    for x in c.angles { o.push("angle ${u(x)}") }
+    for x in c.angles_3d { o.push("angle3d ${u(x)}") }
+    o.push("angleSigma ${f(c.angle_sigma)}")
+    for i in 0..c.planes.len() {
+        o.push("plane ${c.planes[i].name} ${c.planes[i].through} ${c.planes[i].u0} ${c.planes[i].u1} ${u(c.planes[i].refs)} ${f(c.planes[i].sigma)}")
+    }
+    for i in 0..c.parallel.len() {
+        o.push("pair ${c.parallel[i].name} ${u(c.parallel[i].a)} ${u(c.parallel[i].b)} ${f(c.parallel[i].sigma)}")
+    }
+    for i in 0..c.equal.len() {
+        o.push("pair ${c.equal[i].name} ${u(c.equal[i].a)} ${u(c.equal[i].b)} ${f(c.equal[i].sigma)}")
+    }
+    for i in 0..c.shadows.len() {
+        o.push("shadow ${c.shadows[i].top} ${c.shadows[i].tip} ${c.shadows[i].view} ${c.shadows[i].group} ${f(c.shadows[i].sigma)}")
+    }
+    let suns: Vec<str> = []
+    for g in c.sun_groups { suns.push(g.clone()) }
+    o.push("suns ${words(suns, "|")}")
+    for i in 0..c.curves.len() {
+        let p: str = match c.curves[i].plane {
+            .Some(x) => u(x),
+            .None => "-".clone(),
+        }
+        o.push("curve ${c.curves[i].name} ${c.curves[i].kind.as_str()} ${u(c.curves[i].refs)} $p ${f(c.curves[i].sigma)}")
+    }
+    for i in 0..c.bays.len() {
+        o.push("bay ${c.bays[i].name} ${u(c.bays[i].refs)} ${n(c.bays[i].indices)} ${of(c.bays[i].pitch)} ${f(c.bays[i].pitch_sigma)} ${os(c.bays[i].source.clone())} ${f(c.bays[i].sigma)}")
+    }
+    for i in 0..c.cylinders.len() {
+        o.push("cylinder ${c.cylinders[i].name} ${of(c.cylinders[i].diameter)} ${os(c.cylinders[i].source.clone())} ${f(c.cylinders[i].sigma)} ${ou(c.cylinders[i].axis_point)}")
+        for l in c.cylinders[i].limbs {
+            o.push("limb ${l.v} ${n(l.left[0])} ${n(l.left[1])} ${n(l.right[0])} ${n(l.right[1])}")
+        }
+    }
+}
+
+priv fn compiled(c: Compiled) -> Vec<str> {
+    let views: Vec<str> = []
+    for v in c.views { views.push(v.clone()) }
+    let refs: Vec<str> = []
+    for r in c.refs { refs.push(r.clone()) }
+    let o: Vec<str> = [words(views, ","), words(refs, ",")]
+    for s in c.sizes { o.push(n(s)) }
+    for b in c.obs {
+        o.push("obs ${b.v} ${b.r} ${n(b.q)} ${n(b.whitening[0])} ${n(b.whitening[1])}")
+    }
+    compiled_factors(c, mut o)
+    o.push("unpicked ${u(c.unpicked)}")
+    for i in 0..c.horizons.len() {
+        let (v, pts, s) = c.horizons[i]
+        let p: Vec<str> = []
+        for q in pts { p.push(n(q)) }
+        o.push("horizon $v ${words(p, " ")} ${f(s)}")
+    }
+    for (v, t, s) in c.held { o.push("held $v ${f(t)} ${f(s)}") }
+    for (a, b, s) in c.same_lens { o.push("lens $a $b ${f(s)}") }
+    for i in 0..c.seen.len() {
+        let p: Vec<str> = []
+        for j in 0..c.seen[i].len() {
+            let .Some(r) = c.seen[i].key_view_at(j) else { break }
+            let .Some(q) = c.seen[i].value_view_at(j) else { break }
+            p.push("$r:${f(q[0])} ${f(q[1])}")
+        }
+        o.push("seen ${words(p, " ")}")
+    }
+    let mode: u64 = match c.robust_mode {
+        .None => 0,
+        .Huber => 1,
+        .Tukey => 2,
+        .Auto => 3,
+    }
+    o.push("datum ${os(c.datum_name.clone())} ${c.origin_ref} ${c.datum_ref}")
+    o.push("flags ${c.abs_z} ${ou(c.x_axis)} ${f(c.click)} ${c.robust} $mode ${c.has_up()}")
+    for x in c.controls {
+        let xy: str = match x.xy {
+            .Some(q) => n(q),
+            .None => "-".clone(),
+        }
+        o.push("control ${x.r} $xy ${of(x.z)} ${f(x.sigma)} ${f(x.z_sigma)} ${ou(x.datum)}")
+    }
+    for i in 0..c.datums.len() {
+        let (name, s) = c.datums[i]
+        o.push("datums $name ${f(s)}")
+    }
+    let geo: str = match c.geo_origin {
+        .Some(q) => n(q),
+        .None => "-".clone(),
+    }
+    o.push("geo $geo")
+    for k in c.k1 { o.push("k1 ${of(k)}") }
+    o.push("k1fixed ${n(c.k1_fixed)}")
+    move o
+}
+
+priv fn hinted(c: Compiled, hints: [Hint]) -> Vec<str> {
+    let o: Vec<str> = []
+    for i in 0..hints.len() {
+        o.push("hint ${of(hints[i].tilt)} ${n(hints[i].rolls)} ${hints[i].sure} ${hints[i].has_ellipse} ${hints[i].roll_free}")
+    }
+    o.push("seed ${c.seed_view(hints)}")
+    move o
+}
+
+priv fn started(st: Start) -> Vec<str> {
+    let o: Vec<str> = []
+    for w in st.wps { o.push("wp ${n(w.r)} ${f(w.s)} ${n(w.o)}") }
+    for x in st.x { o.push("x ${n(x)}") }
+    o.push("radii ${n(st.radii)}")
+    o.push("orphans ${u(st.orphans)}")
+    o.push("loose ${u(st.loose)}")
+    for note in st.notes { o.push("note $note") }
+    move o
+}
+
+priv fn built(c: Compiled, b: Problem) -> Vec<str> {
+    let o: Vec<str> = []
+    for r in b.r0 { o.push("r0 ${n(r)}") }
+    for t in b.t0 { o.push("t0 ${n(t)}") }
+    o.push("start ${n(b.start)}")
+    for v in b.prior {
+        o.push("prior ${f(v.lr)} ${f(v.sigma)} ${of(v.lf)} ${f(v.f_sigma)} ${v.has_explicit_range}")
+    }
+    o.push("orphans ${u(b.orphans)}")
+    o.push("loose ${u(b.loose)}")
+    o.push("yaw ${ou(b.yaw_ref)} ${f(b.yaw0)}")
+    o.push("blocks ${b.xo} ${b.ro} ${b.dto} ${b.suno} ${b.bayo} ${b.p}")
+    let k: Vec<str> = []
+    for x in b.kidx { k.push(ou(x)) }
+    for x in b.azidx { k.push(ou(x)) }
+    o.push("idx ${words(k, " ")}")
+    o.push("curves ${u(b.curve_off)}")
+    for q in b.curve_ref_xy { o.push("ref ${n(q)}") }
+    o.push("cyl ${u(b.cyl_xy_idx)} ${u(b.cyl_rad_idx)}")
+    for i in 0..b.cyl_limb_flip.len() {
+        let s: Vec<str> = []
+        for x in b.cyl_limb_flip[i] { s.push("$x") }
+        o.push("flip ${words(s, " ")}")
+    }
+    o.push("partition ${b.partition.p} ${b.partition.n_a} ${b.partition.n_b}")
+    o.push("global ${u(b.partition.global_of)}")
+    for t in b.partition.block_of { o.push("block ${u(t)}") }
+    for i in 0..b.p { o.push(b.param_label(c, i)) }
+    move o
+}
+
+priv fn moved(p: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in 0..p.len() { out.push(p[k] + 1e-3 * (((k * 37) % 11).to_f64() - 5.0) / 5.0) }
+    move out
+}
+
+priv fn residual_lines(c: Compiled, b: Problem, p: [f64]) -> Vec<str> {
+    let (r, labels) = b.residual_labels(c, p)
+    assert r.len() == labels.len()
+    assert b.residuals(c, p).len() == r.len()
+    let o: Vec<str> = []
+    for i in 0..r.len() { o.push("${labels[i].class.name()} ${labels[i].item} ${f(r[i])}") }
+    move o
+}
+
+priv fn jacobian(c: Compiled, b: Problem, p: [f64]) -> Vec<str> {
+    let (rows, labels, data) = b.linearize_sparse(c, p, true)
+    let o: Vec<str> = ["data $data of ${rows.len()}"]
+    for i in 0..rows.len() {
+        o.push("${labels[i].class.name()} ${labels[i].item} ${f(rows[i].res)} ${f(rows[i].weight)} ${pairs_text(rows[i].entries)}")
+    }
+    move o
+}
+
+priv fn projection_line(r: Reprojection) -> str {
+    match r {
+        .Seen { pixel, ex, ey } => "seen ${n(pixel)} ${pairs_text(ex)} | ${pairs_text(ey)}",
+        .Behind(e) => "behind ${f(e)}",
+    }
+}
+
+priv fn projected(c: Compiled, b: Problem, p: [f64]) -> Vec<str> {
+    let o: Vec<str> = []
+    for ob in c.obs {
+        let v = ob.v
+        let cam = b.cam(c, p, v)
+        let jl = sight.geom.so3_left_jac([p[7 * v], p[7 * v + 1], p[7 * v + 2]])
+        let range = p[7 * v + 6].exp()
+        for range_at in [range, -1e3] {
+            o.push(projection_line(b.reproject(p, v, cam, jl, range_at, ob.r, .Some(ob))))
+        }
+        for range_at in [range, -1e3] {
+            o.push(projection_line(b.reproject(p, v, cam, jl, range_at, ob.r, .None)))
+        }
+    }
+    move o
+}
+
+priv fn camera_line(k: sight.geom.Camera) -> str {
+    "cam ${f(k.f)} ${f(k.cx)} ${f(k.cy)} ${n(k.r)} ${n(k.t)} ${f(k.k1)}"
+}
+
+/// Damped Gauss-Newton steps from the start, then the layout rebuilt from the solved cameras. The
+/// scenes without rims take one step: their second lands hundreds of pixels out, where a
+/// difference of 1e-8 in the start grows to a tenth.
+priv fn solved(c: Compiled, b: Problem, steps: u64) -> Vec<str> needs { sight.Par } {
+    let o: Vec<str> = []
+    let p: Vec<f64> = b.start.clone()
+    for _ in 0..steps {
+        let (rows, _, _) = b.linearize_sparse(c, p, false)
+        let system = sight.linalg.SchurSystem.assemble(b.partition.clone(), rows)
+        match system.solve_damped(1e-2) {
+            .Some(dx) => {
+                o.push("dx ${n(dx)}")
+                for k in 0..p.len() { p[k] -= dx[k] }
+            }
+            .None => o.push("singular".clone()),
+        }
+    }
+    let notes: Vec<str> = ["kept".clone()]
+    let st = b.as_start(c, p, notes)
+    match st.cams {
+        .Some(cams) => for k in cams { o.push(camera_line(k)) },
+        .None => assert false,
+    }
+    append(mut o, started(st))
+    let again = Problem.build(c, st, .None)
+    append(mut o, built(c, again))
+    append(mut o, residual_lines(c, again, again.start))
+    move o
+}
+
+priv fn weighted(c: Compiled, mut b: Problem) -> Vec<str> {
+    let p = moved(b.start)
+    let count = b.residuals(c, p).len()
+    let weights: Vec<f64> = []
+    for i in 0..count { weights.push(1.0 / (1.0 + (i % 7).to_f64())) }
+    b.weights = move weights
+    let o = residual_lines(c, b, p)
+    append(mut o, jacobian(c, b, p))
+    b.weights = []
+    move o
+}
+
+priv fn compile(text: str) -> Compiled fails { sight.Error } {
+    let sc: sight.scene.Scene = sight.json.from_str(text)?
+    let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    for i in 0..sc.views.len() {
+        let .Some(name) = sc.views.key_view_at(i) else { break }
+        let .Some(spec) = sc.views.value_view_at(i) else { break }
+        if spec.size is .Some(s) { sizes.insert(name.to_owned(), s) }
+    }
+    Compiled.new(sc, sizes, sight.priors.Priors.builtin()?)?
+}
+
+/// One digest for each stage of a scene, in the oracle's order.
+priv fn sections(text: str, steps: u64) -> Vec<Print> needs { sight.Par } fails { sight.Error } {
+    let c = compile(text)?
+    let hints = c.hints()
+    let seed = c.seed_view(hints)
+    let tilts: Vec<f64> = match hints[seed].tilt {
+        .Some(t) => [t],
+        .None => if c.horizons.len() > 0 { [45.0, 60.0, 70.0, 78.0, 85.0] } else { [15.0, 30.0, 45.0, 60.0, 75.0] },
+    }
+    let starts: Vec<str> = []
+    let first: Option<Problem> = .None
+    let last: Option<(f64, f64)> = .None
+    for t in tilts {
+        for r in hints[seed].rolls {
+            try {
+                let st = c.initialize(hints, seed, t, r)?
+                append(mut starts, started(st))
+                if first.is_none() { first = .Some(Problem.build(c, st, .None)) }
+                last = .Some((t, r))
+            } catch { e => starts.push(e.message()) }
+        }
+    }
+    let .Some(found) = move first else { fail sight.invalid("no start") }
+    let a = move found
+    let .Some((t, r)) = last else { fail sight.invalid("no start") }
+    let z = Problem.build(c, c.initialize(hints, seed, t, r)?, .Some(45.0))
+    let layout = built(c, a)
+    append(mut layout, built(c, z))
+    let res = residual_lines(c, a, a.start)
+    append(mut res, residual_lines(c, a, moved(a.start)))
+    append(mut res, residual_lines(c, z, z.start))
+    let jac = jacobian(c, a, a.start)
+    append(mut jac, jacobian(c, z, moved(z.start)))
+    let out: Vec<Print> = []
+    out.push(print_of(compiled(c)))
+    out.push(print_of(hinted(c, hints)))
+    out.push(print_of(starts))
+    out.push(print_of(layout))
+    out.push(print_of(res))
+    out.push(print_of(jac))
+    out.push(print_of(projected(c, a, a.start)))
+    out.push(print_of(solved(c, a, steps)))
+    out.push(print_of(weighted(c, mut a)))
+    move out
+}
+
+priv fn refusal(text: str) -> str {
+    try {
+        let c = compile(text)?
+        let refs: Vec<str> = []
+        for r in c.refs { refs.push(r.clone()) }
+        "ok ${words(refs, ",")}"
+    } catch { e => e.message() }
+}
+
+/// A jacobian line's derivatives by column, 0 where the line has none.
+priv fn dense(line: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in 0..200 { out.push(0.0) }
+    for word in line.split(" ") {
+        let parts = word.split(":")
+        let column: Option<u64> = try std.num.parse_u64(parts[0])
+        if parts.len() == 2 && column is .Some(k) {
+            if number(parts[1]) is .Some(x) { out[k] = x }
+        }
+    }
+    move out
+}
+
+/// The derivatives of the rim rows at the start, which the fingerprints leave out. A search step
+/// falling the other way spoils single entries, so up to four may be off.
+test "rim derivatives agree with Rust but for the search's last step" {
+    let c = compile(scene_rings())?
+    let hints = c.hints()
+    let seed = c.seed_view(hints)
+    let tilt = hints[seed].tilt ?? 15.0
+    let st = c.initialize(hints, seed, tilt, hints[seed].rolls[0])?
+    let a = Problem.build(c, st, .None)
+    let got: Vec<str> = []
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        for line in jacobian(c, a, a.start) {
+            if line.starts_with("rim ") { got.push(line.clone()) }
+        }
+    }
+    let want = rust_rims().split("\n")
+    assert got.len() == want.len()
+    let off: u64 = 0
+    let total: u64 = 0
+    for i in 0..want.len() {
+        let g = dense(got[i])
+        let w = dense(want[i])
+        for k in 0..w.len() {
+            if w[k] != 0.0 { total += 1 }
+            if (w[k] - g[k]).abs() > 1e-3 * (1.0 + w[k].abs()) { off += 1 }
+        }
+    }
+    assert total > 500
+    assert off <= 4
+}
+
+fn scene_prove() -> str { r#"{"views":{"a":{"size":[1280,960],"fovDeg":73.955193,"tiltDeg":67.010232,"k1":0},"b":{"size":[1280,960],"fovDeg":73.955193,"tiltDeg":62.290389,"k1":0},"c":{"size":[1280,960],"fovDeg":73.955193,"tiltDeg":74.206831,"k1":0}},"points":{"p0":{"a":[397.016752,617.079472],"b":[499.759279,497.556703],"c":[532.274889,714.552493]},"p1":{"a":[742.592927,644.729691],"b":[583.522968,640.85038],"c":[797.740341,587.328708]},"p2":{"a":[748.627805,536.568542],"b":[769.744534,591.610468],"c":[640,534.640069]},"p3":{"a":[470.938416,518.940669],"b":[650.106416,468.25153],"c":[380.192379,621.421356]},"p4":{"a":[368.430488,397.504209],"b":[485.908344,339.453485],"c":[520.628931,415.02262]},"p5":{"a":[755.417043,414.887251],"b":[575.992697,446.51686],"c":[809.874214,364.415238]},"p6":{"a":[678.019732,411.410642],"b":[771.383412,446.51686],"c":[553.959814,429.262793]},"p7":{"a":[518.020784,320.99557],"c":[483.247594,334.445243]}},"clickPx":0.5,"rects":[{"points":["p0","p1","p2","p3"],"width":3,"height":2,"orientation":"horizontal","sigma":0.002}],"vertical":[["p0","p4"],["p1","p5"]],"measures":[{"name":"diagonal","kind":"distance","a":"p4","b":"p6"}]}"# }
+
+test "the prove scene compiles, lays out and solves as in Rust" {
+    let got: Vec<Print> = []
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { got = sections(scene_prove(), 3)? }
+    same(got[0], 17108153114388388383, 201, 196.75901122969043, 0.0) // compiled
+    same(got[1], 12713173779374544999, 6, 2.8552522362337363, 0.0) // hints
+    same(got[2], 15519934169739201852, 60, 26.070526020459837, 0.0) // starts
+    same(got[3], 9370120159557695461, 188, 68.58831704499639, 0.0) // layout
+    same(got[4], 10529452179257381933, 198, 15.651508801855472, 0.0) // residuals
+    same(got[5], 4123030115530261053, 1214, 144.06541284984195, 0.0) // jacobian
+    same(got[6], 6459885954822069513, 966, 220.22664274755616, 0.0) // projected
+    same(got[7], 9635654714448495449, 367, 44.25605711806744, 0.0) // solved
+    same(got[8], 16413574548835651025, 673, 53.824671726873895, 0.0) // weighted
+}
+
+fn scene_sink() -> str { r#"{"views":{"a":{"size":[1600,1200],"fovDeg":63.215004,"k1":"auto","horizon":[[378.632,88.168],[1150.686,88.495]],"utc":" 2026-01-01T10:00:00Z "},"b":{"size":[1600,1200],"tiltDeg":73.5674,"tiltSigmaDeg":2,"fovDeg":65.238486,"fovSigmaDeg":1,"k1":{"value":-0.008,"sigma":0.02},"lens":"a","lensSigma":0.03,"rangeM":14.0,"rangeSigma":0.4},"c":{"size":[1600,1200],"k1":0.0}},"points":{"G0":{"a":[726.898,673.179],"b":[779.956,706.924],"c":[777.016,682.801]},"G1":{"a":[1030.179,767.611],"b":[966.238,620.43],"c":[1134.657,694.583],"sigmaPx":1.5},"G2":{"a":[1142.461,669.637],"b":[789.965,583.908],"c":[1100.86,562.223]},"G3":{"a":[864.12,599.217],"b":[590.87,653.282],"c":[793.829,553.473]},"T0":{"a":[722.516,470.932],"b":[778.94,481.862],"c":[774.902,484.331]},"T1":{"a":[1047.131,537.247],"b":[973.655,434.646],"c":[1164.925,494.635]},"T2":{"a":[1163.869,469.006],"b":[789.54,414.9],"c":[1123.806,381.731],"snap":true},"T3":{"a":{"xy":[867.428,420.537],"normal":[0.6,0.8],"sigmaNormalPx":0.4},"b":[580.71,452.38],"c":[793.3,374.215]},"P0":{"a":[492.264,641.911],"b":[655.1,832.979],"c":[493.669,727.134]},"Q0":{"a":[477.891,489.505],"b":[646.534,612.027],"c":[470.383,566.143]},"P1":{"a":[1184.881,876.721],"b":[1100.524,600.414],"c":[1342.033,755.824]},"Q1":{"a":[1203.453,725.053],"b":[1107.256,496.297],"c":[1371.838,635.432]},"B0":{"a":[646.054,531.466],"b":[291.765,736.844],"c":[490.482,531.217]},"B1":{"a":[722.832,539.271],"b":[372.934,694.005],"c":[586.602,519.474]},"B2":{"a":[803.6,547.354],"b":[442.29,657.837],"c":[679.778,508.111]},"B3":{"a":[1032.097,570.961],"b":[582.152,584.423],"c":[914.824,479.135]},"B4":{"a":[1124.772,580.237],"b":[623.063,562.882],"c":[997.924,468.879]},"S0":{"a":[378.092,642.73],"b":[631.321,919.352],"c":[363.86,772.286]},"S1":{"a":[1314.066,956.092],"b":[1168.268,586.729],"c":[1480.56,790.475]},"A0":{"a":[887.336,410.161],"b":[598.237,434.513],"c":[817.339,361.31]},"A1":{"a":[950.6,374.925],"b":[650.12,380.125],"c":[893.966,318.109]},"A2":{"a":[1010.277,369.424],"b":[693.503,361.628],"c":[961.9,306.217]},"A3":{"a":[1078.567,395.431],"b":[738.76,371.307],"c":[1037.018,324.219]},"A4":{"a":[1139.965,449.168],"b":[776.47,404.164],"c":[1100.706,367.489]},"C0":{"a":[524.891,458.269],"b":[340.343,643.747],"c":[393.777,494.116]},"C1":{"a":[466.082,390.927],"b":[291.958,555.309],"c":[315.239,433.04]},"C2":{"a":[378.669,365.194],"b":[216.092,546.048],"c":[198.977,426.757]},"C3":{"a":[297.095,391.796],"b":[133.885,652.898],"c":[89.921,484.719]},"C4":{"a":[253.441,459.206],"b":[90.416,860.033],"c":[37.817,586.701]},"K0":{"a":[1265.852,452.036],"b":[1040.75,336.148],"c":[1374.952,392.541]},"K1":{"a":[1325.578,485.009],"b":[989.305,364.417],"c":[1367.809,399.236]},"K2":{"a":[1383.689,482.591],"b":[943.252,369.136],"c":[1367.478,378.941]},"K3":{"a":[1441.863,450.837],"b":[901.665,354.121],"c":[1373.033,336.549]},"K4":{"a":[1502.628,390.67],"b":[863.98,320.216],"c":[1383.99,272.427]},"U0":{},"U1":{}},"circles":{"ring":{"rim":{"a":[[1373.193,760.84],[1357.814,733.99],[1314.937,711.289],[1259.1,698.834],[1205.614,698.915],[1168.417,711.206],[1158.926,734.266],[1182.976,761.512],[1235.631,783.365],[1299.839,791.741],[1352.065,783.072]],"b":[[998.284,530.964],[961.902,529.574],[930.23,532.942],[912.319,540.362],[914.448,549.44],[937.549,557.059],[975.157,561.667],[1014.245,560.961],[1040.246,554.586],[1044.844,545.473],[1028.788,536.839]]},"diameter":2.0,"sigma":0.01},"wheel":{"rim":{"a":[[698.643,531.407],[687.68,511.206],[667.474,498.979],[643.518,498.0],[622.529,508.132],[610.298,526.75],[609.983,549.257],[621.382,569.433],[641.329,581.67],[664.791,582.868],[685.801,572.841],[698.473,554.145]],"c":[[654.599,534.755],[643.094,516.897],[622.43,509.799],[598.008,515.617],[576.762,532.61],[564.863,556.264],[565.579,580.359],[578.316,598.048],[599.254,604.46],[622.917,598.311],[643.385,581.567],[655.193,558.53]]},"orientation":"vertical"},"part":{"rim":{"c":[[1039.809,795.605],[1022.417,774.959],[994.214,760.454],[960.559,754.48],[927.36,757.793],[900.446,769.518],[884.938,788.004],[884.376,810.876]]}}},"clickPx":0.6,"level":{"ground":["G0","G1","G2","G3","U0"],"top":{"points":["T0","T1","T2","T3"],"z":2.5,"sigma":0.02,"zSigma":0.1}},"vertical":[["G0","T0"],{"points":["G1","T1"],"sigma":0.01},["U0","U1"],["P0","Q0"]],"bars":[{"a":"G0","b":"T0","length":2.5,"sigma":0.01},{"name":"post","a":"P1","b":"Q1","length":"1.5m"},{"a":"U0","b":"U1","length":1.0}],"rects":[{"name":"floor","points":["G0","G1","G2","G3"],"width":4,"height":3,"orientation":"horizontal","sigma":0.01},{"points":["T0","T1","G1","G0"],"width":4,"height":2.5,"orientation":"vertical"},{"points":["G1","G2","T2","T1"],"width":3,"height":2.5}],"coplanar":[{"points":["G0","G1","G2","G3"]}],"rightAngles":[["T0","T1","T2"]],"rightAngles3d":[["G0","G1","G2"]],"angleSigmaDeg":0.7,"planes":[{"name":"front","through":"G0","along":["G0","G1"],"points":["T0","T1"]},{"through":"G1","along":["G1","G2"],"points":["T2"],"sigma":0.02}],"parallel":[{"a":["G0","G1"],"b":["T0","T1"]}],"equal":[{"name":"sides","a":["G0","G1"],"b":["G3","G2"]},{"a":["G1","G2"],"b":["T1","T2"],"sigma":0.1}],"control":[{"point":"G0","xy":[0,0],"sigma":0.5,"datum":"gps"},{"point":"G1","xy":[4,0],"sigma":0.5,"datum":"gps"},{"point":"nothere","xy":[1,1],"sigma":1}],"datums":{"gps":3},"shadows":[{"top":"Q0","tip":"S0","view":"a"},{"top":"Q1","tip":"S1","view":"b","group":" pm ","sigmaDeg":1.0}],"curves":[{"name":"arch","kind":"Parabola","points":["A0","A1","A2","A3","A4"],"plane":["G3","G3","G2"]},{"kind":"circle","points":["C0","C1","C2","C3","C4"],"sigma":0.05},{"name":"wire","kind":"catenary","points":["K0","K1","K2","K3","K4"]}],"bays":[{"name":"posts","points":["B0","B1","B2","B3","B4"],"indices":[0,1,2,4,5],"pitch":1.2649,"sigma":0.02},{"points":["B0","B1","B2"]}],"cylinders":{"tank":{"limbs":{"a":[[[1040.106,551.057],[1048.327,430.917]],[[1145.101,558.952],[1158.387,437.11]]],"c":[[[890.056,444.346],[893.816,328.573]],[[991.211,449.061],[1000.907,332.651]]]},"diameter":1.5},"leg":{"limbs":{"a":[[[1131.413,653.049],[1148.004,493.332]],[[1157.385,655.924],[1175.098,495.467]]]},"axisPoint":"G2"},"mast":{"limbs":{"b":[[[110.588,769.702],[58.525,463.463]],[[178.712,757.383],[132.58,457.802]]]}}},"origin":"G0","xAxis":"G1","datum":"ground"}"# }
+
+test "the sink scene compiles, lays out and solves as in Rust" {
+    let got: Vec<Print> = []
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { got = sections(scene_sink(), 3)? }
+    same(got[0], 3258037981354184622, 987, 907.4876928154415, 41.45897676492505) // compiled
+    same(got[1], 10956172393709272457, 5, 5.104043758454813, 0.0) // hints
+    same(got[2], 450326911753398363, 156, 72.15297467261239, 0.0) // starts
+    same(got[3], 6779406211728786829, 472, 191.49662405546195, 0.0) // layout
+    same(got[4], 15497406937790617701, 1407, 215.44774480950284, 114.35604722038507) // residuals
+    same(got[5], 8693006795763507737, 10277, 785.7322731107613, 255.60590394385653) // jacobian
+    same(got[6], 15328509378845133210, 4694, 1137.767287360475, 0.0) // projected
+}
+
+fn scene_geo() -> str { r#"{"views":{"a":{"size":[1600,1200],"fovDeg":63.215004,"k1":"auto","utc":" 2026-01-01T10:00:00Z "},"b":{"size":[1600,1200],"fovDeg":65.238486,"fovSigmaDeg":1,"k1":{"value":-0.008,"sigma":0.02}},"c":{"size":[1600,1200],"k1":0.0}},"points":{"G0":{"a":[726.898,673.179],"b":[779.956,706.924],"c":[777.016,682.801]},"G1":{"a":[1030.179,767.611],"b":[966.238,620.43],"c":[1134.657,694.583],"sigmaPx":1.5},"G2":{"a":[1142.461,669.637],"b":[789.965,583.908],"c":[1100.86,562.223]},"G3":{"a":[864.12,599.217],"b":[590.87,653.282],"c":[793.829,553.473]},"T0":{"a":[722.516,470.932],"b":[778.94,481.862],"c":[774.902,484.331]},"T1":{"a":[1047.131,537.247],"b":[973.655,434.646],"c":[1164.925,494.635]},"T2":{"a":[1163.869,469.006],"b":[789.54,414.9],"c":[1123.806,381.731],"snap":true},"T3":{"a":{"xy":[867.428,420.537],"normal":[0.6,0.8],"sigmaNormalPx":0.4},"b":[580.71,452.38],"c":[793.3,374.215]},"P0":{"a":[492.264,641.911],"b":[655.1,832.979],"c":[493.669,727.134]},"Q0":{"a":[477.891,489.505],"b":[646.534,612.027],"c":[470.383,566.143]},"P1":{"a":[1184.881,876.721],"b":[1100.524,600.414],"c":[1342.033,755.824]},"Q1":{"a":[1203.453,725.053],"b":[1107.256,496.297],"c":[1371.838,635.432]},"B0":{"a":[646.054,531.466],"b":[291.765,736.844],"c":[490.482,531.217]},"B1":{"a":[722.832,539.271],"b":[372.934,694.005],"c":[586.602,519.474]},"B2":{"a":[803.6,547.354],"b":[442.29,657.837],"c":[679.778,508.111]},"B3":{"a":[1032.097,570.961],"b":[582.152,584.423],"c":[914.824,479.135]},"B4":{"a":[1124.772,580.237],"b":[623.063,562.882],"c":[997.924,468.879]},"S0":{"a":[378.092,642.73],"b":[631.321,919.352],"c":[363.86,772.286]},"S1":{"a":[1314.066,956.092],"b":[1168.268,586.729],"c":[1480.56,790.475]},"A0":{"a":[887.336,410.161],"b":[598.237,434.513],"c":[817.339,361.31]},"A1":{"a":[950.6,374.925],"b":[650.12,380.125],"c":[893.966,318.109]},"A2":{"a":[1010.277,369.424],"b":[693.503,361.628],"c":[961.9,306.217]},"A3":{"a":[1078.567,395.431],"b":[738.76,371.307],"c":[1037.018,324.219]},"A4":{"a":[1139.965,449.168],"b":[776.47,404.164],"c":[1100.706,367.489]},"C0":{"a":[524.891,458.269],"b":[340.343,643.747],"c":[393.777,494.116]},"C1":{"a":[466.082,390.927],"b":[291.958,555.309],"c":[315.239,433.04]},"C2":{"a":[378.669,365.194],"b":[216.092,546.048],"c":[198.977,426.757]},"C3":{"a":[297.095,391.796],"b":[133.885,652.898],"c":[89.921,484.719]},"C4":{"a":[253.441,459.206],"b":[90.416,860.033],"c":[37.817,586.701]},"K0":{"a":[1265.852,452.036],"b":[1040.75,336.148],"c":[1374.952,392.541]},"K1":{"a":[1325.578,485.009],"b":[989.305,364.417],"c":[1367.809,399.236]},"K2":{"a":[1383.689,482.591],"b":[943.252,369.136],"c":[1367.478,378.941]},"K3":{"a":[1441.863,450.837],"b":[901.665,354.121],"c":[1373.033,336.549]},"K4":{"a":[1502.628,390.67],"b":[863.98,320.216],"c":[1383.99,272.427]},"U0":{},"U1":{}},"circles":{"ring":{"rim":{"a":[[1373.193,760.84],[1357.814,733.99],[1314.937,711.289],[1259.1,698.834],[1205.614,698.915],[1168.417,711.206],[1158.926,734.266],[1182.976,761.512],[1235.631,783.365],[1299.839,791.741],[1352.065,783.072]],"b":[[998.284,530.964],[961.902,529.574],[930.23,532.942],[912.319,540.362],[914.448,549.44],[937.549,557.059],[975.157,561.667],[1014.245,560.961],[1040.246,554.586],[1044.844,545.473],[1028.788,536.839]]},"diameter":2.0,"sigma":0.01},"wheel":{"rim":{"a":[[698.643,531.407],[687.68,511.206],[667.474,498.979],[643.518,498.0],[622.529,508.132],[610.298,526.75],[609.983,549.257],[621.382,569.433],[641.329,581.67],[664.791,582.868],[685.801,572.841],[698.473,554.145]],"c":[[654.599,534.755],[643.094,516.897],[622.43,509.799],[598.008,515.617],[576.762,532.61],[564.863,556.264],[565.579,580.359],[578.316,598.048],[599.254,604.46],[622.917,598.311],[643.385,581.567],[655.193,558.53]]},"orientation":"vertical"},"part":{"rim":{"c":[[1039.809,795.605],[1022.417,774.959],[994.214,760.454],[960.559,754.48],[927.36,757.793],[900.446,769.518],[884.938,788.004],[884.376,810.876]]}}},"clickPx":0.6,"level":{"ground":["G0","G1","G2","G3","U0"],"top":{"points":["T0","T1","T2","T3"],"z":2.5,"sigma":0.02,"zSigma":0.1}},"vertical":[["G0","T0"],{"points":["G1","T1"],"sigma":0.01},["U0","U1"],["P0","Q0"]],"bars":[{"a":"G0","b":"T0","length":2.5,"sigma":0.01},{"name":"post","a":"P1","b":"Q1","length":"1.5m"},{"a":"U0","b":"U1","length":1.0}],"rects":[{"name":"floor","points":["G0","G1","G2","G3"],"width":4,"height":3,"orientation":"horizontal","sigma":0.01},{"points":["T0","T1","G1","G0"],"width":4,"height":2.5,"orientation":"vertical"},{"points":["G1","G2","T2","T1"],"width":3,"height":2.5}],"coplanar":[{"points":["G0","G1","G2","G3"]}],"rightAngles":[["T0","T1","T2"]],"rightAngles3d":[["G0","G1","G2"]],"angleSigmaDeg":0.7,"planes":[{"name":"front","through":"G0","along":["G0","G1"],"points":["T0","T1"]},{"through":"G1","along":["G1","G2"],"points":["T2"],"sigma":0.02}],"parallel":[{"a":["G0","G1"],"b":["T0","T1"]}],"equal":[{"name":"sides","a":["G0","G1"],"b":["G3","G2"]},{"a":["G1","G2"],"b":["T1","T2"],"sigma":0.1}],"control":[{"point":"G0","lngLat":[-97.62,30.22],"z":10.0,"sigma":0.05,"zSigma":0.02},{"point":"G1","lngLat":[-97.619958,30.22],"z":10.0,"sigma":0.05},{"point":"G2","lngLat":[-97.619958,30.220027],"sigma":0.05},{"point":"T3","z":12.5,"sigma":0.1}],"shadows":[{"top":"Q0","tip":"S0","view":"a"},{"top":"Q1","tip":"S1","view":"b","group":" pm ","sigmaDeg":1.0}],"curves":[{"name":"arch","kind":"Parabola","points":["A0","A1","A2","A3","A4"],"plane":["G3","G3","G2"]},{"kind":"circle","points":["C0","C1","C2","C3","C4"],"sigma":0.05},{"name":"wire","kind":"catenary","points":["K0","K1","K2","K3","K4"]}],"bays":[{"name":"posts","points":["B0","B1","B2","B3","B4"],"indices":[0,1,2,4,5],"pitch":1.2649,"sigma":0.02},{"points":["B0","B1","B2"]}],"cylinders":{"tank":{"limbs":{"a":[[[1040.106,551.057],[1048.327,430.917]],[[1145.101,558.952],[1158.387,437.11]]],"c":[[[890.056,444.346],[893.816,328.573]],[[991.211,449.061],[1000.907,332.651]]]},"diameter":1.5},"leg":{"limbs":{"a":[[[1131.413,653.049],[1148.004,493.332]],[[1157.385,655.924],[1175.098,495.467]]]},"axisPoint":"G2"},"mast":{"limbs":{"b":[[[110.588,769.702],[58.525,463.463]],[[178.712,757.383],[132.58,457.802]]]}}},"robust":"auto"}"# }
+
+test "the geo scene compiles, lays out and solves as in Rust" {
+    let got: Vec<Print> = []
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { got = sections(scene_geo(), 3)? }
+    same(got[0], 8106762128116858164, 989, 900.7816726092419, 41.45897676492505) // compiled
+    same(got[1], 10956172393709272457, 5, 5.104043758454813, 0.0) // hints
+    same(got[2], 450326911753398363, 156, 16.528327480529708, 0.0) // starts
+    same(got[3], 592631495182207801, 468, 57.312242529141606, 0.0) // layout
+    same(got[4], 13750482751756612231, 1398, 204.86520189645321, 116.09812827141916) // residuals
+    same(got[5], 4313163101039390492, 10224, 623.5007233720809, 256.8986065040766) // jacobian
+    same(got[6], 16144812735922310982, 4694, 871.9275243530973, 0.0) // projected
+}
+
+fn scene_loose() -> str { r#"{"views":{"a":{"size":[1600,1200],"fovDeg":63.215004,"horizon":[[378.632,88.168],[1150.686,88.495]]},"b":{"size":[1600,1200]},"c":{"size":[1600,1200]}},"points":{"G0":{"a":[726.898,673.179],"b":[779.956,706.924],"c":[777.62,683.015]},"G1":{"a":[1030.179,767.611],"b":[966.238,620.43],"c":[1135.253,694.547]},"G2":{"a":[1142.461,669.637],"b":[789.965,583.908],"c":[1100.734,562.118]},"G3":{"a":[864.12,599.217],"b":[590.87,653.282]},"T0":{"a":[722.594,471.29]},"T1":{"a":[1047.023,537.893]},"P0":{"c":[493.68,726.812]}},"bars":[{"a":"G0","b":"G1","length":4},{"a":"G1","b":"Z0","length":2}],"level":{"g":["Z1","Z2"]},"vertical":[["G3","T3"],["G2","Z5"]],"rects":[{"points":["G0","G1","Z3","Z4"],"width":4,"height":2,"orientation":"wall"}],"rightAngles":[["G0","G1","Z5"]],"parallel":[{"a":["G0","G1"],"b":["G3","Z6"]}],"robust":"tukey"}"# }
+
+test "the loose scene compiles, lays out and solves as in Rust" {
+    let got: Vec<Print> = []
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { got = sections(scene_loose(), 3)? }
+    same(got[0], 11746680272931646976, 141, 124.39415450247947, 0.0) // compiled
+    same(got[1], 14695915183327451843, 8, 1.8579180093723369, 0.0) // hints
+    same(got[2], 15659894582470011981, 81, 26.529833909789748, 0.0) // starts
+    same(got[3], 11299258607146840461, 226, 62.82094518487185, 0.0) // layout
+    same(got[4], 1631761325730111050, 183, 50.834479114277336, 0.0) // residuals
+    same(got[5], 18443973258670739147, 962, 115.01701955196101, 0.0) // jacobian
+    same(got[6], 8985568265420987157, 588, 126.75533332835286, 0.0) // projected
+    same(got[7], 3338857049628507235, 465, 56.623842922787325, 0.0) // solved
+    same(got[8], 2116655931921278886, 546, 54.13632556272975, 0.0) // weighted
+}
+
+fn scene_rings() -> str { r#"{"views":{"a":{"size":[1600,1200]},"b":{"size":[1600,1200],"fovDeg":65.238486}},"circles":{"ring":{"rim":{"a":[[803.591,688.048],[810.869,672.519],[801.639,657.885],[778.773,646.648],[746.947,640.533],[711.695,640.858],[678.865,647.761],[654.28,659.256],[643.18,673.598],[648.847,689.158],[670.852,702.36],[704.944,709.631],[744.121,709.183],[779.593,701.27]],"b":[[819.763,679.316],[782.705,676.319],[745.223,679.066],[713.519,687.09],[693.396,699.256],[689.526,714.047],[704.15,728.795],[735.606,739.187],[777.684,742.616],[820.608,739.075],[853.832,729.253],[870.192,715.276],[868.091,700.418],[849.79,687.699]]},"diameter":2.0}},"points":{"G0":{"a":[726.898,673.179],"b":[779.956,706.924]},"G1":{"a":[1030.179,767.611],"b":[966.238,620.43]},"T0":{"a":[722.925,471.515],"b":[779.443,482.185]},"T1":{"a":[1047.445,537.57],"b":[974.163,434.422]},"G2":{"a":[1142.7,670.136],"b":[790.457,583.935]}},"robust":"none"}"# }
+
+test "the rings scene compiles, lays out and solves as in Rust" {
+    let got: Vec<Print> = []
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { got = sections(scene_rings(), 3)? }
+    same(got[0], 10974924489067298521, 110, 88.92153475884652, 17.282921222536928) // compiled
+    same(got[1], 17642491601395755100, 6, 5.53753505758666, 0.0) // hints
+    same(got[2], 8205136399880747217, 86, 21.221060338403092, 0.0) // starts
+    same(got[3], 3538298162081960693, 130, 27.0594226864642, 0.0) // layout
+    same(got[4], 14152349526786191594, 255, 0.48937331798921535, 21.68622381437987) // residuals
+    same(got[5], 3824178977669568147, 1944, 127.2990254934884, 92.89780519992452) // jacobian
+    same(got[6], 316375837109473145, 420, 77.43952588292565, 0.0) // projected
+}
+
+fn scene_sinkdry() -> str { r#"{"views":{"a":{"size":[1600,1200],"fovDeg":63.215004,"k1":"auto","horizon":[[378.632,88.168],[1150.686,88.495]],"utc":" 2026-01-01T10:00:00Z "},"b":{"size":[1600,1200],"tiltDeg":73.5674,"tiltSigmaDeg":2,"fovDeg":65.238486,"fovSigmaDeg":1,"k1":{"value":-0.008,"sigma":0.02},"lens":"a","lensSigma":0.03,"rangeM":14.0,"rangeSigma":0.4},"c":{"size":[1600,1200],"k1":0.0}},"points":{"G0":{"a":[726.898,673.179],"b":[779.956,706.924],"c":[777.016,682.801]},"G1":{"a":[1030.179,767.611],"b":[966.238,620.43],"c":[1134.657,694.583],"sigmaPx":1.5},"G2":{"a":[1142.461,669.637],"b":[789.965,583.908],"c":[1100.86,562.223]},"G3":{"a":[864.12,599.217],"b":[590.87,653.282],"c":[793.829,553.473]},"T0":{"a":[722.516,470.932],"b":[778.94,481.862],"c":[774.902,484.331]},"T1":{"a":[1047.131,537.247],"b":[973.655,434.646],"c":[1164.925,494.635]},"T2":{"a":[1163.869,469.006],"b":[789.54,414.9],"c":[1123.806,381.731],"snap":true},"T3":{"a":{"xy":[867.428,420.537],"normal":[0.6,0.8],"sigmaNormalPx":0.4},"b":[580.71,452.38],"c":[793.3,374.215]},"P0":{"a":[492.264,641.911],"b":[655.1,832.979],"c":[493.669,727.134]},"Q0":{"a":[477.891,489.505],"b":[646.534,612.027],"c":[470.383,566.143]},"P1":{"a":[1184.881,876.721],"b":[1100.524,600.414],"c":[1342.033,755.824]},"Q1":{"a":[1203.453,725.053],"b":[1107.256,496.297],"c":[1371.838,635.432]},"B0":{"a":[646.054,531.466],"b":[291.765,736.844],"c":[490.482,531.217]},"B1":{"a":[722.832,539.271],"b":[372.934,694.005],"c":[586.602,519.474]},"B2":{"a":[803.6,547.354],"b":[442.29,657.837],"c":[679.778,508.111]},"B3":{"a":[1032.097,570.961],"b":[582.152,584.423],"c":[914.824,479.135]},"B4":{"a":[1124.772,580.237],"b":[623.063,562.882],"c":[997.924,468.879]},"S0":{"a":[378.092,642.73],"b":[631.321,919.352],"c":[363.86,772.286]},"S1":{"a":[1314.066,956.092],"b":[1168.268,586.729],"c":[1480.56,790.475]},"A0":{"a":[887.336,410.161],"b":[598.237,434.513],"c":[817.339,361.31]},"A1":{"a":[950.6,374.925],"b":[650.12,380.125],"c":[893.966,318.109]},"A2":{"a":[1010.277,369.424],"b":[693.503,361.628],"c":[961.9,306.217]},"A3":{"a":[1078.567,395.431],"b":[738.76,371.307],"c":[1037.018,324.219]},"A4":{"a":[1139.965,449.168],"b":[776.47,404.164],"c":[1100.706,367.489]},"C0":{"a":[524.891,458.269],"b":[340.343,643.747],"c":[393.777,494.116]},"C1":{"a":[466.082,390.927],"b":[291.958,555.309],"c":[315.239,433.04]},"C2":{"a":[378.669,365.194],"b":[216.092,546.048],"c":[198.977,426.757]},"C3":{"a":[297.095,391.796],"b":[133.885,652.898],"c":[89.921,484.719]},"C4":{"a":[253.441,459.206],"b":[90.416,860.033],"c":[37.817,586.701]},"K0":{"a":[1265.852,452.036],"b":[1040.75,336.148],"c":[1374.952,392.541]},"K1":{"a":[1325.578,485.009],"b":[989.305,364.417],"c":[1367.809,399.236]},"K2":{"a":[1383.689,482.591],"b":[943.252,369.136],"c":[1367.478,378.941]},"K3":{"a":[1441.863,450.837],"b":[901.665,354.121],"c":[1373.033,336.549]},"K4":{"a":[1502.628,390.67],"b":[863.98,320.216],"c":[1383.99,272.427]},"U0":{},"U1":{}},"clickPx":0.6,"level":{"ground":["G0","G1","G2","G3","U0"],"top":{"points":["T0","T1","T2","T3"],"z":2.5,"sigma":0.02,"zSigma":0.1}},"vertical":[["G0","T0"],{"points":["G1","T1"],"sigma":0.01},["U0","U1"],["P0","Q0"]],"bars":[{"a":"G0","b":"T0","length":2.5,"sigma":0.01},{"name":"post","a":"P1","b":"Q1","length":"1.5m"},{"a":"U0","b":"U1","length":1.0}],"rects":[{"name":"floor","points":["G0","G1","G2","G3"],"width":4,"height":3,"orientation":"horizontal","sigma":0.01},{"points":["T0","T1","G1","G0"],"width":4,"height":2.5,"orientation":"vertical"},{"points":["G1","G2","T2","T1"],"width":3,"height":2.5}],"coplanar":[{"points":["G0","G1","G2","G3"]}],"rightAngles":[["T0","T1","T2"]],"rightAngles3d":[["G0","G1","G2"]],"angleSigmaDeg":0.7,"planes":[{"name":"front","through":"G0","along":["G0","G1"],"points":["T0","T1"]},{"through":"G1","along":["G1","G2"],"points":["T2"],"sigma":0.02}],"parallel":[{"a":["G0","G1"],"b":["T0","T1"]}],"equal":[{"name":"sides","a":["G0","G1"],"b":["G3","G2"]},{"a":["G1","G2"],"b":["T1","T2"],"sigma":0.1}],"control":[{"point":"G0","xy":[0,0],"sigma":0.5,"datum":"gps"},{"point":"G1","xy":[4,0],"sigma":0.5,"datum":"gps"},{"point":"nothere","xy":[1,1],"sigma":1}],"datums":{"gps":3},"shadows":[{"top":"Q0","tip":"S0","view":"a"},{"top":"Q1","tip":"S1","view":"b","group":" pm ","sigmaDeg":1.0}],"curves":[{"name":"arch","kind":"Parabola","points":["A0","A1","A2","A3","A4"],"plane":["G3","G3","G2"]},{"kind":"circle","points":["C0","C1","C2","C3","C4"],"sigma":0.05},{"name":"wire","kind":"catenary","points":["K0","K1","K2","K3","K4"]}],"bays":[{"name":"posts","points":["B0","B1","B2","B3","B4"],"indices":[0,1,2,4,5],"pitch":1.2649,"sigma":0.02},{"points":["B0","B1","B2"]}],"cylinders":{"tank":{"limbs":{"a":[[[1040.106,551.057],[1048.327,430.917]],[[1145.101,558.952],[1158.387,437.11]]],"c":[[[890.056,444.346],[893.816,328.573]],[[991.211,449.061],[1000.907,332.651]]]},"diameter":1.5},"leg":{"limbs":{"a":[[[1131.413,653.049],[1148.004,493.332]],[[1157.385,655.924],[1175.098,495.467]]]},"axisPoint":"G2"},"mast":{"limbs":{"b":[[[110.588,769.702],[58.525,463.463]],[[178.712,757.383],[132.58,457.802]]]}}},"origin":"G0","xAxis":"G1","datum":"ground"}"# }
+
+test "the sinkdry scene compiles, lays out and solves as in Rust" {
+    let got: Vec<Print> = []
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { got = sections(scene_sinkdry(), 1)? }
+    same(got[0], 13330943941402044842, 933, 891.364821003588, 0.0) // compiled
+    same(got[1], 13489794740483506085, 5, -0.621279141640702, 0.0) // hints
+    same(got[2], 1253793895775616452, 144, 69.48922209918543, 0.0) // starts
+    same(got[3], 8489936523057319665, 446, 189.58109078766566, 0.0) // layout
+    same(got[4], 13731355961789280293, 1065, 150.91313815881384, 0.0) // residuals
+    same(got[5], 12079314097295488830, 7187, 540.4649621235769, 0.0) // jacobian
+    same(got[6], 9140124072669018878, 4694, 882.4121637173034, 0.0) // projected
+    same(got[7], 1112956962928779202, 903, 214.73030730396542, 0.0) // solved
+    same(got[8], 8127552022584751230, 3994, 149.59782003707832, 0.0) // weighted
+}
+
+fn refused() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(r#"{"views":{},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"z":[1,2]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{},"bars":[]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"c.center":{"a":[1,1]}},"bars":[{"a":"p","b":"q","length":2}],"circles":{"c":{"rim":{}}}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"circles":{"c":{"rim":{"z":[[1,2]]}}}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"circles":{"c":{"rim":{"a":[[1,2],[3,4]]}}}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"circles":{"c":{"rim":{"a":[[803.591,688.048],[809.935,668.311],[790.672,651.312],[753.318,641.469],[708.792,641.128],[669.036,651.212],[645.51,668.59],[647.171,687.848],[676.136,703.627],[723.189,709.823],[771.096,703.6]]},"diameter":"nope.x"}}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"level":{"g":[]}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":"bad"}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"p","length":1}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":-1}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":1,"sigma":0}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":1,"sigma":0.01},{"name":"again","a":"q","b":"p","length":9,"sigma":0.01}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"rects":[{"points":["p","q","r","s"],"width":1,"height":1},{"points":["p","q","r","s"],"width":5,"height":1}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"coplanar":[{"points":["p","q","r"]}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"shadows":[{"top":"p","tip":"q","view":"zz"}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"curves":[{"kind":"spline","points":["p","q","r","s"]}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"curves":[{"kind":"circle","points":["p","q","r"]}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"curves":[{"name":"n","kind":"circle","points":["p","q"],"plane":["p","q","r"]}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"bays":[{"points":["p"]}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"bays":[{"points":["p","q"],"indices":[1]}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"cylinders":{"c":{"limbs":{}}}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"cylinders":{"c":{"limbs":{"zz":[[[1,2],[3,4]],[[5,6],[7,8]]]}}}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}}}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"control":[{"point":"p","xy":[0,0],"sigma":1}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10]},"q":{"a":[90,90]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"origin":"zz"}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"datum":"zz"}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"xAxis":"zz"}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100],"horizon":[[1,2]]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100],"tiltSigmaDeg":1},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100],"tiltSigmaDeg":0,"tiltDeg":45},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100],"lens":"a"},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100],"lens":"zz"},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}]}"#)
+    v.push(r#"{"views":{"a":{"size":[100,100]},"b":{"size":[100,100]}},"points":{"p":{"a":[10,10],"b":[11,11]},"q":{"a":[90,90]},"r":{"a":[50,20]},"s":{"b":[20,70]}},"bars":[{"a":"p","b":"q","length":2}],"control":[{"point":"p","xy":[0,0],"sigma":1,"datum":"gps"}]}"#)
+    v
+}
+
+test "refusals carry Rust's messages" {
+    let out: Vec<str> = []
+    for s in refused() { out.push(refusal(s)) }
+    assert digest(out) == 698948408622294638
+}
+
+test "overlapping levels retain the stated elevation" {
+    let levels: Vec<Level> = []
+    levels.push(Level { name: "".clone(), refs: [2], sigma: 0.01, z: .None, z_sigma: 0.02 })
+    levels.push(Level { name: "".clone(), refs: [2], sigma: 0.01, z: .Some(1.2), z_sigma: 0.02 })
+    let found = stated_level([0, 2], levels)
+    assert found is .Some((r, z)) && r == 2 && z == 1.2
+}
+fn rust_rims() -> str { r#"rim ring@a 3.2206083953669045 1.0 0:-8.761172731741595 1:1.4599673172632777 2:-56.09311036391951 3:23.753475635298237 4:37.532574803211816 5:39.738584505657194 6:0.0033235949184869493 29:22.604793457503547 30:-16.406972122240404 31:-33.48370948219603 32:24.97829204162194
+rim ring@a 3.3118256330967597 1.0 0:-12.934166685685256 1:19.25672616698293 2:-45.37024130968348 3:35.40062981468392 4:23.657906088825342 5:28.826368023341086 6:0.036707384221092855 29:34.97205636904255 30:-9.964002704920816 31:-23.344659818347324 32:38.28430673524785
+rim ring@a 2.5605524578782024 1.0 0:24.093573946171176 1:44.72362024898757 2:7.371947769341247 3:48.91765343647908 4:-28.10121956509093 5:-14.058841808261818 6:-0.12691937069897088 29:48.88409212822076 30:11.676625376821903 31:22.7222453379472 32:50.884332305711766
+rim ring@a -1.1007052530709036 1.0 0:3.029385993613687 1:-19.29526380683999 2:20.229192841725308 3:-26.02265876487446 4:-5.267283957777202 5:-8.272270755586458 6:-0.25939358725924305 29:-27.58115476808598 30:3.439962066864588 31:1.540238448116682 32:-24.905654337770144
+rim ring@a 0.19980753979878804 1.0 0:33.07691630045906 1:19.043377998670397 2:25.4139033586398 3:18.798682340608398 4:-24.800046844575263 5:-16.402649881763267 6:0.0026059162775518745 29:18.00691128057974 30:9.706127912068041 31:23.416594482725262 32:17.529785547296118
+rim ring@a -0.3138361284701811 1.0 0:-51.77505003456373 1:-34.30326334333267 2:-38.15403893742131 3:-26.27683124853911 4:44.28158240443736 5:27.01021953790271 6:0.07717340055867207 29:-28.293222309599965 30:-18.629391661306727 31:-38.71115870879294 32:-35.702503472123674
+rim ring@a -0.16420752153355048 1.0 0:14.395711218639917 1:7.20228899808717 2:18.909959446020142 3:8.760854331666263 4:-14.046262663214293 5:-9.271045446187115 6:-0.03483876698754415 29:1.4151083102403872 30:7.186610976830932 31:12.6525169434899 32:3.957970534429478
+rim ring@a 0.5858586372103218 1.0 0:-83.86677211547067 1:-22.695228532598755 2:-72.38655340796596 3:-14.374192947519425 4:56.108999122783665 5:33.09839826832292 6:0.07710849094298838 29:-17.9516126005419 30:-23.00923851328296 31:-50.54549671967834 32:-29.920220413259813
+rim ring@a -0.0834094307306259 1.0 0:7.479699812996954 1:0.7552364422735991 2:5.632752997065949 3:0.1947756918941975 4:2.491121866420032 5:-1.20044147671127 6:-0.09503838969907953 29:-5.944664053458837 30:-3.0759350693188026 31:-3.8992415814717574 32:-3.5549758952910238
+rim ring@a 1.0619818698914212 1.0 0:-96.23474647924013 1:-7.631342062608404 2:-100.67391004520144 3:-4.69942406855481 4:60.226664269635855 5:30.774039122307002 6:0.07528632403077663 29:-6.70367808197625 30:-25.380373396388656 31:-54.6670474553812 32:-26.180101334261074
+rim ring@a 0.08585961067691035 1.0 0:-5.046854615400886 1:2.1656012071033515 2:-11.639021181508724 3:2.0306903097072744 4:5.057567060859358 5:0.21207133266989647 6:-0.1592173087520992 29:2.401158629553035 30:-0.5495831298177323 31:-6.481895411525329 32:-4.357176976554911
+rim ring@a 0.9730883355705373 1.0 0:-97.37779559298998 1:8.360503935989083 2:-124.50706958588853 3:5.117632671983045 4:59.58308111075894 5:23.006102449302702 6:0.07641175968093868 29:3.559684273568564 30:-25.184217520290986 31:-54.02353004529959 32:-25.1285586045924
+rim ring@a 0.06534805217347639 1.0 0:-22.10332615959487 1:4.349194493137587 2:-36.93819170772633 3:2.9804033731988393 4:9.834067896008492 5:2.2100152968837814 6:-0.2026112717080495 29:5.866231504114694 30:-4.887319316061734 31:-11.273936934230733 32:-9.168769641597352
+rim ring@a 0.23476030109706394 1.0 0:-84.53377499031967 1:23.993336829633563 2:-139.4977137276071 3:15.883674048088976 4:57.30378783634638 5:8.998681000862714 6:0.0805395537184995 29:13.551133103348324 30:-23.978394665391534 31:-51.74044429168134 32:-26.9877765504134
+rim ring@a -0.3646934211894859 1.0 0:-31.258540010015157 1:19.236330103922228 2:-75.36840234934061 3:12.194384440123764 4:26.03567054393352 5:-7.296174418026663 6:-0.20769807165752793 29:13.410560200100008 30:-10.838619724978793 31:-25.595610698786466 32:-16.806968687888002
+rim ring@a -0.623899582733884 1.0 0:-58.64527440735401 1:33.80310757472582 2:-129.73958382644923 3:27.981280908676187 4:44.84556101641557 5:-13.853310596236293 6:0.08281416260785245 29:25.73465633304295 30:-19.166695058914218 31:-40.38139510009753 32:-32.336744387406746
+rim ring@a -2.6319085188215467 1.0 0:-35.75578777303967 1:39.86363212016286 2:-112.40146970226128 3:36.86153107973277 4:34.43385029799906 5:-39.89766198547508 6:0.09734784375815764 29:37.26217456301306 30:-14.0922059774784 31:-31.611731894143347 32:-40.68834520398745
+rim ring@a -1.748990170175072 1.0 0:-5.368845449993387 1:29.728573357146182 2:-42.89320258976659 3:34.95996841873739 4:8.277110206678095 5:-53.92888693804777 6:-0.33347995131242414 29:32.80274105077474 30:-4.751773379552127 31:-9.141450959759823 32:-31.36022216188028
+rim ring@a -4.28575900839481 1.0 0:8.059188682629781 1:3.4357191984746294 2:98.57537357538249 3:20.487860934923017 4:-41.07094976779635 5:-77.2115262196687 6:-0.06948343898349503 29:22.91783387908808 30:13.962619618723693 31:35.75581596759747 32:-26.64762424320344
+rim ring@a 4.218845988313585 1.0 0:-15.897939874776057 1:-21.58396830509446 2:-28.571826950152257 3:-40.29383477684116 4:18.43019867919793 5:91.94202954544717 6:0.04210334748900941 29:-39.33231687369698 30:-10.6170750768797 31:-16.75122988809008 32:40.2763232236758
+rim ring@a -1.6375565291574883 1.0 0:-4.813799743375036 1:-2.2983846671431607 2:40.80575824139121 3:-2.540050359245197 4:-16.296892492051462 5:-26.98597508070655 6:-0.0055056882134715745 29:3.8661205887802197 30:8.383036856685067 31:14.848570610070944 32:-10.027748847507567
+rim ring@a 4.999994849648298 1.0 0:-3.988471651616976 1:-1.9300544713551915 2:-123.83271136240381 3:-20.544300387087517 4:54.851193832750056 5:93.13634598493779 6:0.004596017660565184 29:-19.967456258207505 30:-22.40751139925834 31:-49.24545404128011 32:29.633028854281207
+rim ring@a -0.38933075385928834 1.0 0:0.09907599479719309 1:-3.6975712873754674 2:8.042195607516067 3:1.9992146774360933 5:-5.617697492189444 6:0.015736780835652626 29:-3.973745947405405 30:-0.543679713388423 31:3.55442565100339 32:0.533543281250326
+rim ring@a 4.726455301087374 1.0 0:8.792835842541535 1:0.13038137058885013 2:-124.84011392643879 3:-4.794757409290006 4:60.20723371147341 5:82.60313048915388 6:-0.019205443459860243 29:-6.813234563196602 30:-25.333930580018205 31:-54.18581649019316 32:26.15157078844632
+rim ring@a 0.5160906496074252 1.0 0:0.05667137276121892 1:-1.880682589217031 2:-18.089009434618664 3:-2.2562070176111115 4:7.532675908805686 5:8.644906043667099 6:0.00968194083205355 29:1.379046504212944 30:-0.5845953031102802 31:-8.945849837516118 32:5.104791701626699
+rim ring@a 4.619252731071204 1.0 0:9.398824355688618 1:-1.0625928248408911 2:-107.30661150182286 3:6.978999158238028 4:59.36663387728913 5:72.3375589679758 6:-0.020400895261079244 29:5.0425790427688355 30:-25.333740079069855 31:-53.75615372349429 32:25.35487942623149
+rim ring@a 1.582524614806592 1.0 0:4.040840925312317 1:-3.1490456345872886 2:-35.195849856450856 3:2.121946922091316 4:19.114483469251375 5:23.059491962383664 6:-0.0002826059269496398 29:3.0796344769878914 30:-4.64592964510846 31:-16.48589231229014 32:10.215128819823782
+rim ring@a 4.461431680820094 1.0 0:-2.376580065632794 1:1.2712126817859826 2:-83.72222600883106 3:20.597760910189812 4:53.41083218945997 5:59.53090075055032 6:0.0016919211592564974 29:18.72352902410057 30:-23.890851783558986 31:-49.23315119276239 32:28.701511875173225
+rim ring picked all round@a 0.0 1.0 
+rim ring@b -0.24706152131314715 1.0 7:-0.38619691622443497 8:-5.505710911776762 9:2.3025679259519594 10:9.453534024331246 11:-17.4891655054521 12:-10.303488061832818 13:-0.778459716458707 29:9.68508341733787 30:-8.757226320696422 31:17.458099515949012 32:14.237916805853734
+rim ring@b 1.131306201411462 1.0 7:32.776650641608285 8:5.6638722677471165 9:-4.545893185992078 10:-10.923893455583311 11:55.655471593696326 12:48.93517636262063 13:-2.419514617416331 29:-24.759504526628007 30:7.0307778514688835 31:-50.19737735290075 32:-25.21421921153344
+rim ring@b -0.006903374923998247 1.0 7:-9.238216004329395 8:-1.2246224893410798 9:5.411470245538126 10:-4.839213829654909 11:-10.04733102642286 12:-0.7015250016951784 13:-3.3307969890740035 29:3.733971008538454 30:5.804552794567812 31:9.387512553379104 32:-5.8970529911070955
+rim ring@b 0.37049873012415446 1.0 7:26.13497728512493 8:-2.1001324436442648 9:-41.462056591001776 10:-1.1880783858941868 11:58.829346661071206 12:51.45143227508034 13:-1.9095186696829145 29:-24.63998259827349 30:-2.6440784116343874 31:-53.48426282125729 32:-24.97196211001529
+rim ring@b 0.05505672506258937 1.0 7:2.6369472531477536 8:3.1305696287127485 9:-10.511354200083701 10:-0.059291513331005685 11:10.773821410719338 12:7.891816719317966 13:-0.7586006578918612 29:-3.2467508693442837 30:-3.4787794144612585 31:-7.2917416294657205 32:-3.6544653312375885
+rim ring@b 0.32948132379685074 1.0 7:29.814195045219094 8:-9.96096199895602 9:-76.0251686718616 10:9.914776190583785 11:57.47113118559355 12:45.62802368042412 13:-1.768941984194392 29:-22.133808556645818 30:-12.983489265622206 31:-52.856884887375614 32:-25.81320165973011
+rim ring@b 0.2660881651014127 1.0 7:13.177122392932228 8:-10.715890842533105 9:-42.35584613829224 10:5.819989534444625 11:15.919869952085719 12:11.596440989105474 13:-0.02192328851725301 29:-2.0369136943254595 30:-8.200992131890406 31:-18.279677798715976 32:-9.88758961284475
+rim ring@b 0.6619397194703348 1.0 7:38.25910645599562 8:-18.149403066103353 9:-98.62092239620868 10:21.837210132047424 11:53.74226645926683 12:30.990525816639376 13:-1.9755419221594126 29:-19.074448952494105 30:-24.264580019917048 31:-47.904047316194024 32:-30.01596292051545
+rim ring@b 0.11012518871962129 1.0 7:29.272396811094726 8:-23.99040374712058 9:-79.65334073863767 10:20.394351925766276 11:30.81589951155206 12:4.601274356337843 13:-0.47926120918427756 29:-9.222374615092122 30:-29.133873908904206 31:-25.262551313673388 32:-22.546050748438464
+rim ring@b 0.13805701201780116 1.0 7:39.39132886898733 8:-32.800524877529824 9:-98.60425128258022 10:32.6458930809681 11:36.73720417889104 12:6.03384373355827 13:-0.3583375138146508 29:-7.1059545613677555 30:-28.47902320961271 31:-37.02432176547199 32:-35.71825830780973
+rim ring@b -3.9643775401615735 1.0 7:42.800805469367376 8:-51.749007714763096 9:-116.90195462210617 10:42.947948751814735 11:35.36346730470541 12:-13.277333633788672 13:1.5234085119852347 29:-3.1097950643488304 30:-44.552400026987016 31:-34.096834383490204 32:-44.832275458928095
+rim ring@b -2.112590115513285 1.0 7:7.679018722228648 8:-45.33398718353787 9:-44.20604238930537 10:36.70385441023605 11:-3.854126741087427 12:-46.81168946359224 13:4.111297431612917 29:8.003731446937223 30:-34.62950542143517 31:3.067862356598283 32:-34.12418129755679
+rim ring@b -6.888511258920137 1.0 7:-95.22244351956033 8:-10.731056098389757 9:59.19239515606023 10:3.6830136118659595 11:-45.96705124004785 12:-72.2180408166532 13:13.354468467529674 29:22.52196535801332 30:-1.8654455211652987 31:46.137771732901456 32:-19.825220230806906
+rim ring@b 9.053882633154823 1.0 7:38.483855860249605 8:71.38719202703925 9:17.871746004871625 10:-47.269481683542836 11:30.8380241449413 12:93.82957935861985 13:-12.925329791739962 29:-25.662434154583025 30:42.449929158472344 31:-21.643412082994473 32:46.20388972398359
+rim ring@b -2.857070622391651 1.0 7:-40.23774469419372 8:13.559521183426071 9:9.213666127605435 10:-1.8785449356073514 11:-16.52698961152055 12:-23.117708624744044 13:4.186834100321192 29:8.359244058508963 30:3.421720862206712 31:14.765532076355115 32:-6.095720777921088
+rim ring@b 12.633048699790683 1.0 7:128.93178188733145 8:26.55016309471847 9:-53.57857033594371 10:-15.687612251902294 11:63.74942525688709 12:110.55109212462368 13:-20.424410284519546 29:-33.495782456149925 30:10.610577230174556 31:-56.04441200013355 32:35.34947351635509
+rim ring@b 0.3212310033482784 1.0 7:13.636102835334896 8:12.793399340182976 9:-1.3602648323285393 10:-14.843596621461064 12:3.2486039865931438 13:-1.2412278496723 29:4.5089801687936415 30:4.395464657136472 31:-0.8494049173746188 32:1.5318649199402845
+rim ring@b 13.257671117734239 1.0 7:145.5386924362756 8:-10.740532919051304 9:-53.18600907777693 10:2.0067757677821874 11:67.97654767343175 12:107.90358675328241 13:-20.829613054192375 29:-32.3154683883331 30:-6.877185683151765 31:-60.12946588906942 32:32.87309690769291
+rim ring@b 3.1800976135940195 1.0 7:52.95613702105406 8:-1.9740023162739817 9:-17.029097800103088 10:-0.19916213522819248 11:25.74219460393934 12:29.886483037411825 13:-7.175928140825933 29:-15.718948854326342 30:0.9359117334462042 31:-20.75709126825309 32:9.842527181946892
+rim ring@b 11.024676316096702 1.0 7:121.04097220344556 8:-45.37898792023043 9:-45.93370332894864 10:19.466850479155084 11:59.862490691564574 12:100.00076629530754 13:-17.600295494662074 29:-24.41336160519114 30:-24.507374443594188 31:-53.643922683477285 32:34.915518085654185
+rim ring@b 5.030643716848469 1.0 7:80.66002616624601 8:-44.1884706106066 9:-31.78143905779862 10:21.47755337045254 11:43.91526924019118 12:72.64689022714647 13:-12.016124659029487 29:-15.317481029342161 30:-19.839896594930906 31:-39.49231347633031 32:28.930883596789414
+rim ring@b 5.3449503090718435 1.0 7:31.74821631546365 8:-73.34836838390757 9:-57.27866266624915 10:41.33283512874897 11:24.059987519198245 12:61.65114885124493 13:-7.911632303235938 29:-8.103738802223148 30:-47.227615671552314 31:-20.43491311543022 32:42.412986923867635
+rim ring@b 0.3195257786884819 1.0 7:-18.7122129015338 8:-86.65180132538808 9:-84.487787982368 10:61.04173375356959 11:-10.751673774705983 12:33.05431048086049 13:-3.731032038690597 29:12.074469016937206 30:-60.30870592135807 31:10.54644644682412 32:61.36238395507144
+rim ring@b -0.053485504995251176 1.0 7:-1.5587621267805496 8:13.504686762644269 9:13.854082453690353 10:-12.227941359320427 11:-1.1447486561663722 12:-7.200169520874712 13:-0.31248477438194294 29:0.5531481974685448 30:10.240446310184893 31:0.9184494350264472 32:-10.79652933337269
+rim ring@b -2.232744944293169 1.0 7:-34.36184435190448 8:-45.60405648135202 9:-51.37121994880367 10:36.82069404931099 11:-26.656061777430295 12:-2.637429510916512 13:-0.279491348126542 29:17.499726065350885 30:-36.45203321411827 31:25.797818390627114 32:39.89985676389196
+rim ring@b 1.9036143694886505 1.0 7:29.19310111337836 8:30.21351396148564 9:39.902210081321776 10:-29.34095660600544 11:30.571434005310927 12:15.131586373096852 13:-1.884235331039829 29:-15.063027490214154 30:25.118856494033004 31:-26.42084344495199 32:-29.839193378622397
+rim ring@b -1.0911029982305536 1.0 7:-26.32055835261049 8:-13.792378733112898 9:-22.188340835782583 10:14.748978742318286 11:-20.608397069965534 12:-15.22643821292582 13:2.06124121662961 29:12.198732103230192 30:-14.260904284357778 31:21.082364052515956 32:15.388735732813075
+rim ring@b 2.1228283302657474 1.0 7:34.90321194021817 8:19.662581015156277 9:23.721871419413176 10:-23.52982721731678 11:49.93546834475282 12:36.26246742709642 13:-1.693138509904509 29:-23.605924904357423 30:19.49208463747354 31:-44.20722238274166 32:-32.23999006740641
+rim ring picked all round@b 0.0 1.0 "# }

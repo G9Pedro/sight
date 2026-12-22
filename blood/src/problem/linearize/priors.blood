@@ -1,0 +1,163 @@
+/// Camera priors, weak depth priors, survey controls and gauge fixing.
+namespace sight.problem
+
+fn camera_factors(prob: Problem, c: Compiled, p: [f64], at: Iterate, mut out: Assembly) {
+    for v in 0..prob.prior.len() {
+        let pr = prob.prior[v]
+        if pr.lf is .Some(lf) {
+            let inv_s = 1.0 / pr.f_sigma
+            let entries: Vec<(u64, f64)> = [(7 * v + 5, inv_s), (7 * v + 6, inv_s)]
+            out.push((p[7 * v + 5] + p[7 * v + 6] - lf) * inv_s, move entries, .Lens, || "fov ${c.views[v]}")
+            if pr.has_explicit_range {
+                let inv_r = 1.0 / pr.sigma
+                let range_entries: Vec<(u64, f64)> = [(7 * v + 6, inv_r)]
+                out.push((p[7 * v + 6] - pr.lr) * inv_r, move range_entries, .Lens, || "range ${c.views[v]}")
+            }
+        } else {
+            let inv_s = 1.0 / pr.sigma
+            let entries: Vec<(u64, f64)> = [(7 * v + 6, inv_s)]
+            out.push((p[7 * v + 6] - pr.lr) * inv_s, move entries, .Lens, || "range guess ${c.views[v]}")
+        }
+    }
+    for (v, u, s) in c.same_lens {
+        let inv_s = 1.0 / s
+        let entries: Vec<(u64, f64)> = [(7 * v + 5, inv_s), (7 * v + 6, inv_s), (7 * u + 5, -inv_s), (7 * u + 6, -inv_s)]
+        out.push(
+            (p[7 * v + 5] + p[7 * v + 6] - p[7 * u + 5] - p[7 * u + 6]) * inv_s,
+            move entries,
+            .Lens,
+            || "same lens ${c.views[v]}=${c.views[u]}",
+        )
+    }
+    for (v, tilt, s) in c.held { tilt_factor(c, at, v, tilt, s, mut out) }
+}
+
+/// A held tilt: two rows on the optical axis when it is near zero, one on the angle otherwise.
+fn tilt_factor(c: Compiled, at: Iterate, v: u64, tilt: f64, s: f64, mut out: Assembly) {
+    let r = at.cams[v].r
+    let fwd = sight.geom.row(r, 2)
+    let r0 = sight.geom.row(r, 0)
+    let r1 = sight.geom.row(r, 1)
+    let jl = at.rotation_jacobians[v]
+    let dfwd: [[f64; 3]; 3] = [[0.0; 3], [0.0; 3], [0.0; 3]]
+    for k in 0..3 {
+        let jk: [f64; 3] = [jl[k], jl[3 + k], jl[6 + k]]
+        dfwd[k] = [-jk[1] * r0[0] + jk[0] * r1[0], -jk[1] * r0[1] + jk[0] * r1[1], -jk[1] * r0[2] + jk[0] * r1[2]]
+    }
+    if tilt < s {
+        let inv_s = 1.0 / s.sin()
+        for a in 0..2 {
+            let entries: Vec<(u64, f64)> = [
+                (7 * v, dfwd[0][a] * inv_s),
+                (7 * v + 1, dfwd[1][a] * inv_s),
+                (7 * v + 2, dfwd[2][a] * inv_s),
+            ]
+            out.push(fwd[a] * inv_s, move entries, .Tilt, || c.views[v].clone())
+        }
+    } else {
+        let fh = std.f64.max(fwd[0].hypot(fwd[1]), 1e-12)
+        let den = fh * fh + fwd[2] * fwd[2]
+        let inv_s = 1.0 / s
+        let entries: Vec<(u64, f64)> = Vec.with_capacity(3)
+        for k in 0..3 {
+            let dfh = (fwd[0] * dfwd[k][0] + fwd[1] * dfwd[k][1]) / fh
+            let dt = (-fwd[2] * dfh + fh * dfwd[k][2]) / den
+            entries.push((7 * v + k, dt * inv_s))
+        }
+        out.push((fwd[0].hypot(fwd[1]).atan2(-fwd[2]) - tilt) * inv_s, move entries, .Tilt, || c.views[v].clone())
+    }
+}
+
+/// A height held to the datum with weight `inv_s`.
+fn depth_entries(c: Compiled, at: Iterate, ir: u64, inv_s: f64) -> Vec<(u64, f64)> {
+    let entries: Vec<(u64, f64)> = []
+    if c.abs_z {
+        entries.push((ir, inv_s))
+    } else if ir != at.dz_idx {
+        entries.push((ir, inv_s))
+        entries.push((at.dz_idx, -inv_s))
+    }
+    move entries
+}
+
+fn depth_factors(prob: Problem, c: Compiled, p: [f64], at: Iterate, mut out: Assembly) {
+    for r in prob.orphans {
+        let ir = prob.xo + 3 * r + 2
+        out.push((p[ir] - at.dz) / 50.0, depth_entries(c, at, ir, 1.0 / 50.0), .Depth, || c.refs[r].clone())
+    }
+    for r in prob.loose {
+        let ir = prob.xo + 3 * r + 2
+        let inv_l = 1.0 / LOOSE_M
+        out.push((p[ir] - at.dz) * inv_l, depth_entries(c, at, ir, inv_l), .Depth, || c.refs[r].clone())
+    }
+}
+
+/// Map controls, imagery shifts, lens distortion and gauges. Returns the row count before the gauges.
+fn control_factors(prob: Problem, c: Compiled, p: [f64], at: Iterate, mut out: Assembly) -> u64 {
+    let xo = prob.xo
+    let held_xy: Vec<u64> = []
+    let held_z = false
+    for k in c.controls {
+        let x = prob.at(p, k.r)
+        let r = k.r
+        if k.xy is .Some(xy) {
+            let inv_s = 1.0 / k.sigma
+            let s: [f64; 2] = [0.0, 0.0]
+            let ex: Vec<(u64, f64)> = [(xo + 3 * r, inv_s)]
+            let ey: Vec<(u64, f64)> = [(xo + 3 * r + 1, inv_s)]
+            if k.datum is .Some(d) {
+                s = [p[prob.dto + 2 * d], p[prob.dto + 2 * d + 1]]
+                ex.push((prob.dto + 2 * d, -inv_s))
+                ey.push((prob.dto + 2 * d + 1, -inv_s))
+            }
+            out.push((x[0] - xy[0] - s[0]) * inv_s, move ex, .Control, || c.refs[r].clone())
+            out.push((x[1] - xy[1] - s[1]) * inv_s, move ey, .Control, || c.refs[r].clone())
+            if !member(held_xy, r) { held_xy.push(r) }
+        }
+        if k.z is .Some(z) {
+            let inv_zs = 1.0 / k.z_sigma
+            let entries: Vec<(u64, f64)> = [(xo + 3 * r + 2, inv_zs)]
+            out.push((x[2] - z) * inv_zs, move entries, .Control, || c.refs[r].clone())
+            held_z = true
+        }
+    }
+    for d in 0..c.datums.len() {
+        let inv_s = 1.0 / c.datums[d].1
+        for a in 0..2 {
+            let i = prob.dto + 2 * d + a
+            let entries: Vec<(u64, f64)> = [(i, inv_s)]
+            out.push(p[i] * inv_s, move entries, .Datum, || c.datums[d].0.clone())
+        }
+    }
+    for v in 0..c.k1.len() {
+        if c.k1[v] is .Some(s) {
+            if prob.kidx[v] is .Some(i) {
+                let inv_s = 1.0 / s
+                let entries: Vec<(u64, f64)> = [(i, inv_s)]
+                out.push((p[i] - c.k1_fixed[v]) * inv_s, move entries, .Lens, || "distortion ${c.views[v]}")
+            }
+        }
+    }
+    let data_rows = out.rows.len()
+    if held_xy.len() == 0 {
+        for a in 0..2 {
+            let i = xo + 3 * c.origin_ref + a
+            let entries: Vec<(u64, f64)> = [(i, 1e3)]
+            out.push(p[i] / 1e-3, move entries, .Gauge, || "origin".clone())
+        }
+    }
+    if !held_z {
+        let entries: Vec<(u64, f64)> = []
+        if !c.abs_z { entries.push((at.dz_idx, 1e3)) }
+        out.push(at.dz / 1e-3, move entries, .Gauge, || "datum".clone())
+    }
+    if prob.yaw_ref is .Some(y) {
+        if y != c.origin_ref && held_xy.len() < 2 {
+            let sin = prob.yaw0.sin()
+            let cos = prob.yaw0.cos()
+            let entries: Vec<(u64, f64)> = [(xo + 3 * y, -sin * 1e3), (xo + 3 * y + 1, cos * 1e3)]
+            out.push((-sin * p[xo + 3 * y] + cos * p[xo + 3 * y + 1]) / 1e-3, move entries, .Gauge, || "yaw".clone())
+        }
+    }
+    data_rows
+}

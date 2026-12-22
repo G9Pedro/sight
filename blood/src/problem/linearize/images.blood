@@ -1,0 +1,194 @@
+/// Image observations, projected silhouettes and the horizon.
+namespace sight.problem
+
+fn observation_factors(prob: Problem, c: Compiled, p: [f64], at: Iterate, mut out: Assembly) {
+    for o in c.obs {
+        let v = o.v
+        let r = o.r
+        match move prob.reproject(p, v, at.cams[v], at.rotation_jacobians[v], at.ranges[v], r, .Some(o)) {
+            .Seen { pixel, ex, ey } => {
+                let res = o.residual(pixel)
+                out.push(res[0], move ex, .Click, || "${c.refs[r]}@${c.views[v]}")
+                out.push(res[1], move ey, .Click, || "${c.refs[r]}@${c.views[v]}")
+            }
+            .Behind(penalty) => {
+                out.push(penalty, [], .Click, || "${c.refs[r]}@${c.views[v]}")
+                out.push(penalty, [], .Click, || "${c.refs[r]}@${c.views[v]}")
+            }
+        }
+    }
+}
+
+/// The parameters a view's camera depends on.
+fn camera_columns(prob: Problem, v: u64) -> Vec<u64> {
+    let columns: Vec<u64> = []
+    for k in 7 * v..7 * v + 7 { columns.push(k) }
+    move columns
+}
+
+/// The step of a central difference about `x`.
+fn difference_step(x: f64) -> f64 { 1e-6 * std.f64.max(x.abs(), 1.0) }
+
+fn rim_factors(prob: Problem, c: Compiled, p: [f64], mut out: Assembly) {
+    for ci in 0..c.circles.len() {
+        for ri in 0..c.circles[ci].rims.len() { rim_factor(prob, c, p, ci, ri, mut out) }
+    }
+}
+
+/// One view's rim, differentiated numerically since each pick finds its own point on the circle.
+fn rim_factor(prob: Problem, c: Compiled, p: [f64], ci: u64, ri: u64, mut out: Assembly) {
+    let v = c.circles[ci].rims[ri].v
+    let full = c.circles[ci].rims[ri].arc >= 200.0
+    let count = c.circles[ci].rims[ri].pts.len()
+    let columns = camera_columns(prob, v)
+    let center = prob.xo + 3 * c.circles[ci].r
+    for k in 0..3 { columns.push(center + k) }
+    columns.push(prob.ro + ci)
+    if prob.kidx[v] is .Some(ki) { columns.push(ki) }
+    if prob.azidx[ci] is .Some(ai) { columns.push(ai) }
+    let (base, base_spread) = rim_residuals(prob, prob.cam(c, p, v), c, p, ci, ri)
+    let rows_x: Vec<Vec<(u64, f64)>> = []
+    let rows_y: Vec<Vec<(u64, f64)>> = []
+    for _ in 0..count {
+        rows_x.push(Vec.with_capacity(columns.len()))
+        rows_y.push(Vec.with_capacity(columns.len()))
+    }
+    let spread_row: Vec<(u64, f64)> = Vec.with_capacity(columns.len())
+    let moved = p.to_vec()
+    for idx in columns {
+        let h = difference_step(p[idx])
+        moved[idx] = p[idx] + h
+        let (above, above_spread) = rim_residuals(prob, prob.cam(c, moved, v), c, moved, ci, ri)
+        moved[idx] = p[idx] - h
+        let (below, below_spread) = rim_residuals(prob, prob.cam(c, moved, v), c, moved, ci, ri)
+        moved[idx] = p[idx]
+        for m in 0..count {
+            let dx = (above[m][0] - below[m][0]) / (2.0 * h)
+            let dy = (above[m][1] - below[m][1]) / (2.0 * h)
+            if dx != 0.0 { rows_x[m].push((idx, dx)) }
+            if dy != 0.0 { rows_y[m].push((idx, dy)) }
+        }
+        if full {
+            let ds = ((above_spread ?? 0.0) - (below_spread ?? 0.0)) / (2.0 * h)
+            if ds != 0.0 { spread_row.push((idx, ds)) }
+        }
+    }
+    for m in 0..count {
+        let ex = std.mem.take(mut rows_x[m])
+        let ey = std.mem.take(mut rows_y[m])
+        out.push(base[m][0], move ex, .Rim, || "${c.circles[ci].name}@${c.views[v]}")
+        out.push(base[m][1], move ey, .Rim, || "${c.circles[ci].name}@${c.views[v]}")
+    }
+    if full {
+        out.push(base_spread ?? 0.0, move spread_row, .Rim, || "${c.circles[ci].name} picked all round@${c.views[v]}")
+    }
+}
+
+fn limb_at(prob: Problem, c: Compiled, p: [f64], cyi: u64, li: u64) -> [f64; 4] {
+    let limb = c.cylinders[cyi].limbs[li]
+    let center = prob.cyl_center_xy(p, cyi)
+    eval_cylinder_limb(
+        prob.cam(c, p, limb.v),
+        center[0],
+        center[1],
+        p[prob.cyl_rad_idx[cyi]],
+        limb,
+        prob.cyl_limb_flip[cyi][li],
+        c.click,
+    )
+}
+
+fn limb_factors(prob: Problem, c: Compiled, p: [f64], cyi: u64, li: u64, mut out: Assembly) {
+    let v = c.cylinders[cyi].limbs[li].v
+    let columns = camera_columns(prob, v)
+    if prob.kidx[v] is .Some(ki) { columns.push(ki) }
+    let cxi = prob.cyl_xy_idx[cyi]
+    columns.push(cxi)
+    columns.push(cxi + 1)
+    columns.push(prob.cyl_rad_idx[cyi])
+    let base = limb_at(prob, c, p, cyi, li)
+    let rows: Vec<Vec<(u64, f64)>> = [[], [], [], []]
+    let moved = p.to_vec()
+    for idx in columns {
+        let h = difference_step(p[idx])
+        moved[idx] = p[idx] + h
+        let above = limb_at(prob, c, moved, cyi, li)
+        moved[idx] = p[idx] - h
+        let below = limb_at(prob, c, moved, cyi, li)
+        moved[idx] = p[idx]
+        for m in 0..4 {
+            let d = (above[m] - below[m]) / (2.0 * h)
+            if d != 0.0 && d.is_finite() { rows[m].push((idx, d)) }
+        }
+    }
+    for m in 0..4 {
+        let entries = std.mem.take(mut rows[m])
+        out.push(base[m], move entries, .Cylinder, || "${c.cylinders[cyi].name}@${c.views[v]}")
+    }
+}
+
+fn cylinder_factors(prob: Problem, c: Compiled, p: [f64], at: Iterate, mut out: Assembly) {
+    for cyi in 0..c.cylinders.len() {
+        for li in 0..c.cylinders[cyi].limbs.len() { limb_factors(prob, c, p, cyi, li, mut out) }
+        if c.cylinders[cyi].diameter is .Some(diam) {
+            let inv_s = 1.0 / c.cylinders[cyi].sigma
+            let rad_idx = prob.cyl_rad_idx[cyi]
+            let entries: Vec<(u64, f64)> = [(rad_idx, 2.0 * inv_s)]
+            out.push((2.0 * p[rad_idx] - diam) * inv_s, move entries, .Scale, || "diameter ${c.cylinders[cyi].name}")
+        }
+    }
+}
+
+fn horizon_factors(c: Compiled, p: [f64], at: Iterate, mut out: Assembly) {
+    for i in 0..c.horizons.len() { horizon_factor(c, p, at, i, mut out) }
+}
+
+/// Each horizon pick should sit the dip below level.
+fn horizon_factor(c: Compiled, p: [f64], at: Iterate, i: u64, mut out: Assembly) {
+    let v = c.horizons[i].0
+    let sigma = c.horizons[i].2
+    let cam = at.cams[v]
+    let rt = sight.geom.tr3(cam.r)
+    let height = at.centers[v][2] - at.dz
+    let dip = horizon_dip(height)
+    let ddip_dh = if height > 1.0 { 0.93 / (2.0 * height * 6.371e6).sqrt() } else { 0.0 }
+    let jl = at.rotation_jacobians[v]
+    let range = at.ranges[v]
+    let inv_s = 1.0 / sigma
+    let ct: [f64; 3] = [p[7 * v + 3], p[7 * v + 4], range]
+    let dc_z_dp: [f64; 7] = [0.0; 7]
+    for k in 0..3 {
+        let jk: [f64; 3] = [jl[k], jl[3 + k], jl[6 + k]]
+        dc_z_dp[k] = sight.geom.mv3(rt, sight.geom.cross(jk, ct))[2]
+    }
+    dc_z_dp[3] = -rt[6]
+    dc_z_dp[4] = -rt[7]
+    dc_z_dp[6] = -rt[8] * range
+    for q in c.horizons[i].1 {
+        let dc: [f64; 3] = [(q[0] - cam.cx) / cam.f, (q[1] - cam.cy) / cam.f, 1.0]
+        let nd = sight.geom.norm(dc)
+        let dw = sight.geom.mv3(rt, dc)
+        let s_el = std.num.clamp(dw[2] / nd, -1.0 + 1e-12, 1.0 - 1e-12)
+        let el = s_el.asin()
+        let d_asin = 1.0 / (1.0 - s_el * s_el).sqrt()
+        let entries: Vec<(u64, f64)> = Vec.with_capacity(8)
+        for k in 0..3 {
+            let jk: [f64; 3] = [jl[k], jl[3 + k], jl[6 + k]]
+            let ddw = sight.geom.mv3(rt, sight.geom.cross(jk, dc))
+            let d_el = d_asin * (-ddw[2]) / nd
+            entries.push((7 * v + k, (d_el + ddip_dh * dc_z_dp[k]) * inv_s))
+        }
+        if ddip_dh != 0.0 {
+            entries.push((7 * v + 3, ddip_dh * dc_z_dp[3] * inv_s))
+            entries.push((7 * v + 4, ddip_dh * dc_z_dp[4] * inv_s))
+        }
+        let ddc_dlf: [f64; 3] = [-dc[0], -dc[1], 0.0]
+        let ddw_dlf = sight.geom.mv3(rt, ddc_dlf)
+        let dnd_dlf = (dc[0] * ddc_dlf[0] + dc[1] * ddc_dlf[1]) / nd
+        let d_el_dlf = d_asin * (ddw_dlf[2] * nd - dw[2] * dnd_dlf) / (nd * nd)
+        entries.push((7 * v + 5, d_el_dlf * inv_s))
+        entries.push((7 * v + 6, (d_el_dlf + ddip_dh * dc_z_dp[6]) * inv_s))
+        if !c.abs_z && ddip_dh != 0.0 { entries.push((at.dz_idx, -ddip_dh * inv_s)) }
+        out.push((el + dip) * inv_s, move entries, .Horizon, || c.views[v].clone())
+    }
+}

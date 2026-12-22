@@ -1,0 +1,783 @@
+/// The parameter blocks, their starting values and the Schur coupling.
+namespace sight.problem
+
+/// Offsets of the parameter blocks, which follow the cameras in this order.
+priv struct Blocks {
+    xo: u64,
+    ro: u64,
+    dto: u64,
+    kidx: Vec<Option<u64>>,
+    azidx: Vec<Option<u64>>,
+    suno: u64,
+    curve_off: Vec<u64>,
+    curve_ref_xy: Vec<[f64; 2]>,
+    bayo: u64,
+    cyl_xy_idx: Vec<u64>,
+    cyl_rad_idx: Vec<u64>,
+    p: u64,
+}
+
+priv fn allocate(c: Compiled, st: Start) -> Blocks {
+    let xo = 7 * c.nv()
+    let ro = xo + 3 * c.n()
+    let dto = ro + c.circles.len()
+    let cur = dto + 2 * c.datums.len()
+    let kidx: Vec<Option<u64>> = []
+    for k in c.k1 {
+        let at: Option<u64> = .None
+        if k.is_some() {
+            at = .Some(cur)
+            cur += 1
+        }
+        kidx.push(at)
+    }
+    let azidx: Vec<Option<u64>> = []
+    for i in 0..c.circles.len() {
+        let at: Option<u64> = .None
+        if c.circles[i].vertical {
+            at = .Some(cur)
+            cur += 1
+        }
+        azidx.push(at)
+    }
+    let suno = cur
+    cur += 2 * c.sun_groups.len()
+    let curve_off: Vec<u64> = []
+    let curve_ref_xy: Vec<[f64; 2]> = []
+    for i in 0..c.curves.len() {
+        curve_off.push(cur)
+        cur += if c.curves[i].plane.is_some() { 3u64 } else { 5 }
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        for r in c.curves[i].refs {
+            xs.push(st.x[r][0])
+            ys.push(st.x[r][1])
+        }
+        let m = std.num.max(c.curves[i].refs.len(), 1).to_f64()
+        curve_ref_xy.push([total(xs) / m, total(ys) / m])
+    }
+    let bayo = cur
+    cur += 6 * c.bays.len()
+    let cyl_xy_idx: Vec<u64> = []
+    let cyl_rad_idx: Vec<u64> = []
+    for i in 0..c.cylinders.len() {
+        if c.cylinders[i].axis_point is .Some(point) {
+            cyl_xy_idx.push(xo + 3 * point)
+            cyl_rad_idx.push(cur)
+            cur += 1
+        } else {
+            cyl_xy_idx.push(cur)
+            cyl_rad_idx.push(cur + 2)
+            cur += 3
+        }
+    }
+    Blocks {
+        xo,
+        ro,
+        dto,
+        kidx: move kidx,
+        azidx: move azidx,
+        suno,
+        curve_off: move curve_off,
+        curve_ref_xy: move curve_ref_xy,
+        bayo,
+        cyl_xy_idx: move cyl_xy_idx,
+        cyl_rad_idx: move cyl_rad_idx,
+        p: cur,
+    }
+}
+
+/// The mean of the chosen points of `x`.
+priv fn pivot(x: [[f64; 3]], refs: [u64]) -> [f64; 3] {
+    let mu: [f64; 3] = [0.0, 0.0, 0.0]
+    let w = 1.0 / refs.len().to_f64()
+    for r in refs { mu = sight.geom.add(mu, x[r], w) }
+    mu
+}
+
+/// Where each view rotates about: the middle of what it sees.
+priv fn pivots(c: Compiled, x: [[f64; 3]]) -> Vec<[f64; 3]> {
+    let middle: [f64; 3] = [0.0, 0.0, 0.0]
+    if x.len() > 0 { middle = centroid3(x) }
+    let out: Vec<[f64; 3]> = []
+    for v in 0..c.nv() {
+        let seen: Vec<u64> = []
+        for (r, _) in seen_list(c, v) { seen.push(r) }
+        out.push(if seen.len() == 0 { middle } else { pivot(x, seen) })
+    }
+    move out
+}
+
+/// The cameras' starting rotations and priors.
+priv struct Views {
+    r0: Vec<[f64; 9]>,
+    prior: Vec<ViewPrior>,
+}
+
+/// The lens and range priors of one view around the starting range.
+priv fn view_prior(c: Compiled, v: u64, range: f64) -> ViewPrior {
+    let w = c.sizes[v][0]
+    let lf: Option<f64> = .None
+    let f_sigma: f64 = 1.0
+    if c.specs[v].fov_deg is .Some(fov) {
+        let f0 = w / 2.0 / (fov / 2.0 / sight.geom.RAD).tan()
+        lf = .Some(f0.ln())
+        let spread: f64 = match c.specs[v].fov_sigma_deg {
+            .Some(s) => s,
+            .None => fov * 0.05,
+        }
+        f_sigma = spread / fov
+    }
+    let lr: f64 = match c.specs[v].range_m {
+        .Some(m) => m,
+        .None => range,
+    }
+    let sigma: f64 = match c.specs[v].range_sigma {
+        .Some(s) => s,
+        .None => 0.5,
+    }
+    ViewPrior { lr: lr.ln(), sigma, lf, f_sigma, has_explicit_range: c.specs[v].range_m.is_some() }
+}
+
+/// Starting parameters from a full camera.
+priv fn place_full(c: Compiled, v: u64, cam: sight.geom.Camera, t0: [f64; 3], mut start: Vec<f64>, mut views: Views) {
+    let w = c.sizes[v][0]
+    let h = c.sizes[v][1]
+    let rt = sight.geom.mv3(cam.r, t0)
+    let range = cam.t[2] + rt[2]
+    views.r0.push(cam.r)
+    start[7 * v + 3] = cam.t[0] + rt[0] - (cam.cx - w / 2.0) * range / cam.f
+    start[7 * v + 4] = cam.t[1] + rt[1] - (cam.cy - h / 2.0) * range / cam.f
+    start[7 * v + 5] = (cam.f / std.f64.max(range, 1e-6)).ln()
+    start[7 * v + 6] = std.f64.max(range, 1e-6).ln()
+    views.prior.push(view_prior(c, v, range))
+}
+
+/// The range to start a weak-perspective camera at: from a firm field of view, else the stated
+/// range, else a guessed field of view, else far.
+priv fn weak_range(c: Compiled, v: u64, wp: Wp, fov_guess: Option<f64>) -> f64 {
+    let w = c.sizes[v][0]
+    if c.specs[v].firm_fov() is .Some(fov) { return w / 2.0 / (fov / 2.0 / sight.geom.RAD).tan() / wp.s }
+    if c.specs[v].range_m is .Some(range) { return range }
+    let guess: Option<f64> = match fov_guess {
+        .Some(g) => .Some(g),
+        .None => c.specs[v].fov_deg,
+    }
+    if guess is .Some(g) { return w / 2.0 / (g / 2.0 / sight.geom.RAD).tan() / wp.s }
+    600.0
+}
+
+priv fn place_weak(
+    c: Compiled,
+    v: u64,
+    wp: Wp,
+    range: f64,
+    t0: [f64; 3],
+    mut start: Vec<f64>,
+    mut views: Views,
+) {
+    let w = c.sizes[v][0]
+    let h = c.sizes[v][1]
+    let pt = wp_project(wp, t0)
+    views.r0.push(wp.r)
+    start[7 * v + 3] = (pt[0] - w / 2.0) / wp.s
+    start[7 * v + 4] = (pt[1] - h / 2.0) / wp.s
+    start[7 * v + 5] = wp.s.ln()
+    start[7 * v + 6] = range.ln()
+    views.prior.push(view_prior(c, v, range))
+}
+
+/// The yaw reference: the x axis point, else the one farthest from the origin in plan.
+priv fn yaw_reference(c: Compiled, x: [[f64; 3]]) -> Option<u64> {
+    if c.x_axis is .Some(r) { return .Some(r) }
+    let o = x[c.origin_ref]
+    let far: f64 = 0.0
+    let best: Option<u64> = .None
+    for r in 0..x.len() {
+        let d = (x[r][0] - o[0]).hypot(x[r][1] - o[1])
+        if d > far {
+            far = d
+            best = .Some(r)
+        }
+    }
+    best
+}
+
+priv fn seed_distortion(c: Compiled, st: Start, kidx: [Option<u64>], mut start: Vec<f64>) {
+    for v in 0..kidx.len() {
+        let .Some(i) = kidx[v] else { continue }
+        let k1 = c.k1_fixed[v]
+        if st.cams is .Some(cams) {
+            if cams[v].k1 != 0.0 { k1 = cams[v].k1 }
+        }
+        start[i] = k1
+    }
+}
+
+priv fn seed_azimuths(c: Compiled, azidx: [Option<u64>], r0: [[f64; 9]], mut start: Vec<f64>) {
+    for ci in 0..azidx.len() {
+        let .Some(i) = azidx[ci] else { continue }
+        let v0: u64 = 0
+        if c.circles[ci].rims.len() > 0 { v0 = c.circles[ci].rims[0].v }
+        let fwd = sight.geom.row(r0[v0], 2)
+        start[i] = (-fwd[0]).atan2(fwd[1])
+    }
+}
+
+/// The sun of each group from the mean direction of its shadows, else 45 degrees up.
+priv fn seed_suns(c: Compiled, x: [[f64; 3]], suno: u64, mut start: Vec<f64>) {
+    for g in 0..c.sun_groups.len() {
+        let acc: [f64; 3] = [0.0, 0.0, 0.0]
+        let count: u64 = 0
+        for i in 0..c.shadows.len() {
+            if c.shadows[i].group != g { continue }
+            let d = sight.geom.sub(x[c.shadows[i].top], x[c.shadows[i].tip])
+            let l = sight.geom.norm(d)
+            if l > 1e-6 {
+                acc = sight.geom.add(acc, d, 1.0 / l)
+                count += 1
+            }
+        }
+        if count > 0 && sight.geom.norm(acc) > 1e-6 {
+            let sv = sight.geom.unit(acc)
+            start[suno + 2 * g] = sv[1].atan2(sv[0])
+            let el = std.num.clamp(sv[2], -1.0, 1.0).asin()
+            start[suno + 2 * g + 1] = if el > 1e-3 { el } else { 45.0 / sight.geom.RAD }
+        } else {
+            start[suno + 2 * g] = 0.0
+            start[suno + 2 * g + 1] = 45.0 / sight.geom.RAD
+        }
+    }
+}
+
+/// The 3 by 3 normal equations of `rows` with right-hand side `rhs`, solved.
+priv fn normal_equations(rows: [[f64; 3]], rhs: [f64]) -> Option<Vec<f64>> {
+    let a: Vec<Vec<f64>> = [Vec.filled(3, 0.0), Vec.filled(3, 0.0), Vec.filled(3, 0.0)]
+    let b: Vec<f64> = Vec.filled(3, 0.0)
+    for k in 0..rows.len() {
+        let r = rows[k]
+        for i in 0..3 {
+            b[i] += r[i] * rhs[k]
+            for j in 0..3 { a[i][j] += r[i] * r[j] }
+        }
+    }
+    sight.linalg.solve_small(a, b)
+}
+
+priv fn coordinate(uz: [[f64; 2]], k: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for q in uz { out.push(q[k]) }
+    move out
+}
+
+/// The mean of each coordinate, zero when there are no points.
+priv fn centre_uz(uz: [[f64; 2]]) -> [f64; 2] {
+    let m = std.num.max(uz.len(), 1).to_f64()
+    let us = coordinate(uz, 0)
+    let zs = coordinate(uz, 1)
+    [total(us) / m, total(zs) / m]
+}
+
+priv fn fit_parabola(uz: [[f64; 2]]) -> [f64; 3] {
+    let rows: Vec<[f64; 3]> = []
+    for q in uz { rows.push([1.0, q[0], q[0] * q[0]]) }
+    let rhs = coordinate(uz, 1)
+    if normal_equations(rows, rhs) is .Some(s) { return [s[0], s[1], s[2]] }
+    [centre_uz(uz)[1], 0.0, 0.0]
+}
+
+/// A circle ten metres below the points' middle, for when nothing better fits.
+priv fn default_circle(uz: [[f64; 2]]) -> [f64; 3] {
+    let mid = centre_uz(uz)
+    [mid[0], mid[1] - 10.0, 10.0]
+}
+
+/// The algebraic circle fit, falling back to the parabola's vertex circle, then refined.
+priv fn fit_circle(uz: [[f64; 2]], par: [f64; 3]) -> [f64; 3] {
+    let rows: Vec<[f64; 3]> = []
+    let rhs: Vec<f64> = []
+    for q in uz {
+        let (u, z) = (q[0], q[1])
+        rows.push([2.0 * u, 2.0 * z, 1.0])
+        rhs.push(u * u + z * z)
+    }
+    let init: [f64; 3] = [0.0, 0.0, 0.0]
+    if normal_equations(rows, rhs) is .Some(s) {
+        let r2 = s[0] * s[0] + s[1] * s[1] + s[2]
+        init = if r2 > 1e-6 && r2.is_finite() { [s[0], s[1], r2.sqrt()] } else { default_circle(uz) }
+    } else if par[2].abs() > 1e-6 {
+        let u0 = -par[1] / (2.0 * par[2])
+        let z_v = par[0] - par[1] * par[1] / (4.0 * par[2])
+        let rad = 1.0 / (2.0 * par[2].abs())
+        init = [u0, z_v + if par[2] < 0.0 { -rad } else { rad }, rad]
+    } else {
+        init = default_circle(uz)
+    }
+    let (q, _) = sight.geom.lm_small(init, 30, |q| {
+        let res: Vec<f64> = []
+        for pt in uz { res.push((pt[0] - q[0]).hypot(pt[1] - q[1]) - q[2].abs()) }
+        move res
+    })
+    [q[0], q[1], std.f64.max(q[2].abs(), 0.05)]
+}
+
+priv fn fit_catenary(uz: [[f64; 2]], par: [f64; 3]) -> [f64; 3] {
+    let mid = centre_uz(uz)
+    let init: [f64; 3] = [mid[0], mid[1], 0.0]
+    if par[2].abs() > 1e-6 {
+        let u0 = -par[1] / (2.0 * par[2])
+        let z_v = par[0] - par[1] * par[1] / (4.0 * par[2])
+        init = [u0, z_v, 2.0 * par[2]]
+    }
+    let (q, _) = sight.geom.lm_small(init, 30, |q| {
+        let res: Vec<f64> = []
+        for pt in uz {
+            let (rise, _, _) = catenary_term(q[2], pt[0] - q[0])
+            res.push(pt[1] - (q[1] + rise))
+        }
+        move res
+    })
+    [q[0], q[1], q[2]]
+}
+
+/// The direction in plan along which the points spread most, pointing to +x.
+priv fn principal_direction(pts: [[f64; 3]], mid: [f64; 2]) -> [f64; 2] {
+    let cov: Vec<Vec<f64>> = [Vec.filled(2, 0.0), Vec.filled(2, 0.0)]
+    for pt in pts {
+        let dx = pt[0] - mid[0]
+        let dy = pt[1] - mid[1]
+        cov[0][0] += dx * dx
+        cov[0][1] += dx * dy
+        cov[1][0] += dx * dy
+        cov[1][1] += dy * dy
+    }
+    let (_, vecs) = sight.linalg.sym_eig(cov)
+    let t: [f64; 2] = [vecs[1][0], vecs[1][1]]
+    let tn = t[0].hypot(t[1])
+    if tn > 1e-12 { t = [t[0] / tn, t[1] / tn] } else { t = [1.0, 0.0] }
+    if t[0] < 0.0 || (t[0] == 0.0 && t[1] < 0.0) { t = [-t[0], -t[1]] }
+    t
+}
+
+priv fn seed_curve(c: Compiled, x: [[f64; 3]], ci: u64, off: u64, ref_xy: [f64; 2], mut start: Vec<f64>) {
+    let pts: Vec<[f64; 3]> = []
+    for r in c.curves[ci].refs { pts.push(x[r]) }
+    let orig: [f64; 2] = ref_xy
+    let tang: [f64; 2] = [1.0, 0.0]
+    let poff = off
+    if c.curves[ci].plane is .Some(pl) {
+        let pt = x[pl[0]]
+        let dx = x[pl[2]][0] - x[pl[1]][0]
+        let dy = x[pl[2]][1] - x[pl[1]][1]
+        let l = std.f64.max(dx.hypot(dy), 1e-9)
+        orig = [pt[0], pt[1]]
+        tang = [dx / l, dy / l]
+    } else {
+        tang = principal_direction(pts, ref_xy)
+        start[off] = tang[1].atan2(tang[0])
+        start[off + 1] = 0.0
+        poff = off + 2
+    }
+    let uz: Vec<[f64; 2]> = []
+    for pt in pts { uz.push([tang[0] * (pt[0] - orig[0]) + tang[1] * (pt[1] - orig[1]), pt[2]]) }
+    let par = fit_parabola(uz)
+    let shape: [f64; 3] = match c.curves[ci].kind {
+        .Parabola => par,
+        .Circle => fit_circle(uz, par),
+        .Catenary => fit_catenary(uz, par),
+    }
+    for k in 0..3 { start[poff + k] = shape[k] }
+}
+
+/// The origin, direction and pitch of a bay line fitted against the bay indices.
+priv fn seed_bay(c: Compiled, x: [[f64; 3]], bi: u64, bo: u64, mut start: Vec<f64>) {
+    let m = c.bays[bi].refs.len().to_f64()
+    let indices: Vec<f64> = []
+    for i in c.bays[bi].indices { indices.push(i) }
+    let im = total(indices) / m
+    let pm: [f64; 3] = [0.0, 0.0, 0.0]
+    for r in c.bays[bi].refs { pm = sight.geom.add(pm, x[r], 1.0 / m) }
+    let den: f64 = -0.0
+    for i in indices { den += (i - im) * (i - im) }
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    if den > 1e-9 {
+        for n in 0..std.num.min(c.bays[bi].refs.len(), indices.len()) {
+            let pt = x[c.bays[bi].refs[n]]
+            for k in 0..3 { v[k] += (indices[n] - im) * (pt[k] - pm[k]) / den }
+        }
+    }
+    let o = sight.geom.add(pm, v, -im)
+    let vn = sight.geom.norm(v)
+    let pitch: f64 = match c.bays[bi].pitch {
+        .Some(p) => p,
+        .None => 1.0,
+    }
+    let dir: [f64; 3] = [1.0, 0.0, 0.0]
+    if vn > 1e-6 {
+        pitch = vn
+        dir = [v[0] / vn, v[1] / vn, v[2] / vn]
+    }
+    start[bo] = o[0]
+    start[bo + 1] = o[1]
+    start[bo + 2] = o[2]
+    start[bo + 3] = dir[1].atan2(dir[0])
+    start[bo + 4] = std.num.clamp(dir[2], -1.0, 1.0).asin()
+    start[bo + 5] = pitch
+}
+
+/// The horizontal direction to the middle of a limb from one camera, and half its angle.
+@derive(Copy)
+priv struct LimbRay {
+    eye: [f64; 3],
+    u: [f64; 2],
+    sin_half: f64,
+    v: u64,
+}
+
+priv fn limb_ray(cam: sight.geom.Camera, left: [[f64; 2]; 2], right: [[f64; 2]; 2], v: u64) -> LimbRay {
+    let lm: [f64; 2] = [0.5 * (left[0][0] + left[1][0]), 0.5 * (left[0][1] + left[1][1])]
+    let rm: [f64; 2] = [0.5 * (right[0][0] + right[1][0]), 0.5 * (right[0][1] + right[1][1])]
+    let dl = cam.ray(lm)
+    let dr = cam.ray(rm)
+    let nl = std.f64.max(dl[0].hypot(dl[1]), 1e-9)
+    let nr = std.f64.max(dr[0].hypot(dr[1]), 1e-9)
+    let hl: [f64; 2] = [dl[0] / nl, dl[1] / nl]
+    let hr: [f64; 2] = [dr[0] / nr, dr[1] / nr]
+    let cos2 = std.num.clamp(hl[0] * hr[0] + hl[1] * hr[1], -1.0, 1.0)
+    let theta = 0.5 * cos2.acos()
+    let su: [f64; 2] = [hl[0] + hr[0], hl[1] + hr[1]]
+    let sn = std.f64.max(su[0].hypot(su[1]), 1e-9)
+    LimbRay { eye: cam.center(), u: [su[0] / sn, su[1] / sn], sin_half: std.f64.max(theta.sin(), 1e-4), v }
+}
+
+/// The stated radius, else what the limbs subtend at distance from `(cx, cy)`.
+priv fn radius_at(diameter: Option<f64>, rays: [LimbRay], cx: f64, cy: f64) -> f64 {
+    if diameter is .Some(d) { return 0.5 * d }
+    let rs: Vec<f64> = []
+    for ray in rays { rs.push((cx - ray.eye[0]).hypot(cy - ray.eye[1]) * ray.sin_half) }
+    let m = std.num.max(rs.len(), 1).to_f64()
+    std.f64.max(total(rs) / m, 0.05)
+}
+
+/// Where the limb directions cross in plan, when they do so in front of every camera.
+priv fn crossing(rays: [LimbRay]) -> Option<[f64; 2]> {
+    if rays.len() < 2 { return .None }
+    let a00: f64 = 0.0
+    let a01: f64 = 0.0
+    let a11: f64 = 0.0
+    let b0: f64 = 0.0
+    let b1: f64 = 0.0
+    for ray in rays {
+        let nx = -ray.u[1]
+        let ny = ray.u[0]
+        let rhs = nx * ray.eye[0] + ny * ray.eye[1]
+        a00 += nx * nx
+        a01 += nx * ny
+        a11 += ny * ny
+        b0 += nx * rhs
+        b1 += ny * rhs
+    }
+    let det = a00 * a11 - a01 * a01
+    if !(det > 1e-4) { return .None }
+    let q: [f64; 2] = [(a11 * b0 - a01 * b1) / det, (a00 * b1 - a01 * b0) / det]
+    for ray in rays {
+        if !((q[0] - ray.eye[0]) * ray.u[0] + (q[1] - ray.eye[1]) * ray.u[1] > 0.0) { return .None }
+    }
+    .Some(q)
+}
+
+/// A vertical cylinder's axis in plan and radius.
+priv fn cylinder_guess(c: Compiled, x: [[f64; 3]], cyi: u64, rays: [LimbRay], t0: [[f64; 3]]) -> (f64, f64, f64) {
+    let diameter: Option<f64> = c.cylinders[cyi].diameter
+    if c.cylinders[cyi].axis_point is .Some(ar) {
+        let cx = x[ar][0]
+        let cy = x[ar][1]
+        return (cx, cy, radius_at(diameter, rays, cx, cy))
+    }
+    if crossing(rays) is .Some(q) { return (q[0], q[1], radius_at(diameter, rays, q[0], q[1])) }
+    let ray = rays[0]
+    if diameter is .Some(d) {
+        let rad = 0.5 * d
+        let dist = rad / ray.sin_half
+        return (ray.eye[0] + dist * ray.u[0], ray.eye[1] + dist * ray.u[1], rad)
+    }
+    let dist = std.f64.max((t0[ray.v][0] - ray.eye[0]).hypot(t0[ray.v][1] - ray.eye[1]), 1.0)
+    (ray.eye[0] + dist * ray.u[0], ray.eye[1] + dist * ray.u[1], std.f64.max(dist * ray.sin_half, 0.05))
+}
+
+priv fn squares(e: [f64]) -> f64 {
+    let s: f64 = -0.0
+    for v in e { s += v * v }
+    s
+}
+
+/// Seeds cylinder `cyi` and says for each limb whether its edges are the other way round.
+priv fn seed_cylinder(
+    c: Compiled,
+    x: [[f64; 3]],
+    cyi: u64,
+    cams: [sight.geom.Camera],
+    t0: [[f64; 3]],
+    blocks: Blocks,
+    mut start: Vec<f64>,
+) -> Vec<bool> {
+    let rays: Vec<LimbRay> = []
+    for i in 0..c.cylinders[cyi].limbs.len() {
+        let v = c.cylinders[cyi].limbs[i].v
+        rays.push(limb_ray(cams[v], c.cylinders[cyi].limbs[i].left, c.cylinders[cyi].limbs[i].right, v))
+    }
+    let (cx, cy, rad) = cylinder_guess(c, x, cyi, rays, t0)
+    if c.cylinders[cyi].axis_point.is_none() {
+        let at = blocks.cyl_xy_idx[cyi]
+        start[at] = cx
+        start[at + 1] = cy
+    }
+    start[blocks.cyl_rad_idx[cyi]] = std.f64.max(rad, 0.01)
+    let flips: Vec<bool> = []
+    for i in 0..c.cylinders[cyi].limbs.len() {
+        let cam = cams[c.cylinders[cyi].limbs[i].v]
+        let kept = squares(eval_cylinder_limb(cam, cx, cy, rad, c.cylinders[cyi].limbs[i], false, c.click))
+        let flipped = squares(eval_cylinder_limb(cam, cx, cy, rad, c.cylinders[cyi].limbs[i], true, c.click))
+        flips.push(flipped < kept)
+    }
+    move flips
+}
+
+priv fn starting_camera(
+    c: Compiled,
+    v: u64,
+    r: [f64; 9],
+    t0: [f64; 3],
+    kidx: Option<u64>,
+    start: [f64],
+) -> sight.geom.Camera {
+    let k1: f64 = match kidx {
+        .Some(i) => start[i],
+        .None => c.k1_fixed[v],
+    }
+    camera(c.sizes[v], r, t0, [start[7 * v + 3], start[7 * v + 4]], start[7 * v + 5], start[7 * v + 6].exp(), k1)
+}
+
+/// The layout for `c` with starting values from the guess `st`. `fov_guess` stands in for views
+/// that state neither a firm field of view nor a range.
+pub fn Problem.build(c: Compiled, st: Start, fov_guess: Option<f64>) -> Problem {
+    let nv = c.nv()
+    let blocks = allocate(c, st)
+    let t0 = pivots(c, st.x)
+    let views = Views { r0: [], prior: [] }
+    let start: Vec<f64> = Vec.filled(blocks.p, 0.0)
+    for v in 0..nv {
+        if st.cams is .Some(cams) {
+            place_full(c, v, cams[v], t0[v], mut start, mut views)
+        } else {
+            let wp = st.wps[v]
+            let range: f64 = match st.ranges {
+                .Some(ranges) => ranges[v],
+                .None => weak_range(c, v, wp, fov_guess),
+            }
+            place_weak(c, v, wp, range, t0[v], mut start, mut views)
+        }
+    }
+    for r in 0..st.x.len() {
+        for k in 0..3 { start[blocks.xo + 3 * r + k] = st.x[r][k] }
+    }
+    for i in 0..st.radii.len() { start[blocks.ro + i] = st.radii[i] }
+    let yaw_ref = yaw_reference(c, st.x)
+    let yaw0: f64 = 0.0
+    if yaw_ref is .Some(r) { yaw0 = st.x[r][1].atan2(st.x[r][0]) }
+    let orphans: Vec<u64> = st.orphans.clone()
+    orphans.sort()
+    let loose: Vec<u64> = st.loose.clone()
+    loose.sort()
+    seed_distortion(c, st, blocks.kidx, mut start)
+    seed_azimuths(c, blocks.azidx, views.r0, mut start)
+    seed_suns(c, st.x, blocks.suno, mut start)
+    for ci in 0..c.curves.len() { seed_curve(c, st.x, ci, blocks.curve_off[ci], blocks.curve_ref_xy[ci], mut start) }
+    for bi in 0..c.bays.len() { seed_bay(c, st.x, bi, blocks.bayo + 6 * bi, mut start) }
+    let cams_init: Vec<sight.geom.Camera> = []
+    for v in 0..nv { cams_init.push(starting_camera(c, v, views.r0[v], t0[v], blocks.kidx[v], start)) }
+    let cyl_limb_flip: Vec<Vec<bool>> = []
+    for cyi in 0..c.cylinders.len() {
+        cyl_limb_flip.push(seed_cylinder(c, st.x, cyi, cams_init, t0, blocks, mut start))
+    }
+    let partition = make_partition(c, blocks.xo, blocks.p, yaw_ref, orphans, loose)
+    let Views { r0, prior } = move views
+    let Blocks { xo, ro, dto, kidx, azidx, suno, curve_off, curve_ref_xy, bayo, cyl_xy_idx, cyl_rad_idx, p } =
+        move blocks
+    Problem {
+        r0: move r0,
+        t0: move t0,
+        start: move start,
+        prior: move prior,
+        orphans: move orphans,
+        loose: move loose,
+        yaw_ref,
+        yaw0,
+        xo,
+        ro,
+        dto,
+        kidx: move kidx,
+        azidx: move azidx,
+        suno,
+        curve_off: move curve_off,
+        curve_ref_xy: move curve_ref_xy,
+        bayo,
+        cyl_xy_idx: move cyl_xy_idx,
+        cyl_rad_idx: move cyl_rad_idx,
+        cyl_limb_flip: move cyl_limb_flip,
+        p,
+        weights: [],
+        partition: move partition,
+    }
+}
+
+priv fn mark(mut coupled: Vec<bool>, refs: [u64]) {
+    for r in refs { if r < coupled.len() { coupled[r] = true } }
+}
+
+/// Marks every point a factor ties to another, which the Schur complement may not eliminate.
+priv fn coupled_points(c: Compiled, yaw_ref: Option<u64>, orphans: [u64], loose: [u64]) -> Vec<bool> {
+    let coupled: Vec<bool> = Vec.filled(c.n(), false)
+    mark(mut coupled, [c.origin_ref, c.datum_ref])
+    if yaw_ref is .Some(y) { mark(mut coupled, [y]) }
+    for i in 0..c.circles.len() { mark(mut coupled, [c.circles[i].r]) }
+    for i in 0..c.levels.len() { mark(mut coupled, c.levels[i].refs) }
+    for (a, b, _) in c.verticals { mark(mut coupled, [a, b]) }
+    for i in 0..c.bars.len() { mark(mut coupled, [c.bars[i].a, c.bars[i].b]) }
+    for i in 0..c.rects.len() { mark(mut coupled, c.rects[i].pts) }
+    for i in 0..c.coplanar.len() { mark(mut coupled, c.coplanar[i].refs) }
+    for t in c.angles { mark(mut coupled, t) }
+    for t in c.angles_3d { mark(mut coupled, t) }
+    for i in 0..c.planes.len() {
+        mark(mut coupled, [c.planes[i].through, c.planes[i].u0, c.planes[i].u1])
+        mark(mut coupled, c.planes[i].refs)
+    }
+    for i in 0..c.parallel.len() {
+        mark(mut coupled, c.parallel[i].a)
+        mark(mut coupled, c.parallel[i].b)
+    }
+    for i in 0..c.equal.len() {
+        mark(mut coupled, c.equal[i].a)
+        mark(mut coupled, c.equal[i].b)
+    }
+    mark(mut coupled, c.unpicked)
+    for i in 0..c.shadows.len() { mark(mut coupled, [c.shadows[i].top, c.shadows[i].tip]) }
+    for i in 0..c.curves.len() {
+        mark(mut coupled, c.curves[i].refs)
+        if c.curves[i].plane is .Some(plane) { mark(mut coupled, plane) }
+    }
+    for i in 0..c.bays.len() { mark(mut coupled, c.bays[i].refs) }
+    for i in 0..c.cylinders.len() {
+        if c.cylinders[i].axis_point is .Some(ar) { mark(mut coupled, [ar]) }
+    }
+    if !c.abs_z {
+        mark(mut coupled, orphans)
+        mark(mut coupled, loose)
+    }
+    move coupled
+}
+
+pub fn make_partition(
+    c: Compiled,
+    xo: u64,
+    p: u64,
+    yaw_ref: Option<u64>,
+    orphans: [u64],
+    loose: [u64],
+) -> sight.linalg.SchurPartition {
+    let coupled = coupled_points(c, yaw_ref, orphans, loose)
+    let triples: Vec<[u64; 3]> = []
+    for r in 0..c.n() {
+        if !coupled[r] { triples.push([xo + 3 * r, xo + 3 * r + 1, xo + 3 * r + 2]) }
+    }
+    sight.linalg.SchurPartition.new(p, triples)
+}
+
+priv fn component(names: [str], i: u64) -> str { names[i].clone() }
+
+/// The name of the parameter `d` places into curve `ci`'s block.
+priv fn curve_component(c: Compiled, ci: u64, d: u64) -> str {
+    let free = c.curves[ci].plane.is_none()
+    if free && d < 2 { return component(["phi", "d"], d) }
+    let pd = if free { d - 2 } else { d }
+    match c.curves[ci].kind {
+        .Parabola => component(["a", "b", "c"], pd),
+        .Circle => component(["u0", "z0", "r"], pd),
+        .Catenary => component(["u0", "zApex", "k"], pd),
+    }
+}
+
+/// What parameter `k` is, for reports of unobservable directions.
+pub fn Problem.param_label(prob: Problem, c: Compiled, k: u64) -> str {
+    if k < prob.xo {
+        let comp = component(["rx", "ry", "rz", "tx", "ty", "logScale", "logRange"], k % 7)
+        return "cam ${c.views[k / 7]}:$comp"
+    }
+    if k < prob.ro {
+        let d = k - prob.xo
+        let comp = component(["x", "y", "z"], d % 3)
+        return "pt ${c.refs[d / 3]}.$comp"
+    }
+    if k < prob.dto { return "circle ${c.circles[k - prob.ro].name}.r" }
+    if k < prob.dto + 2 * c.datums.len() {
+        let comp = component(["dx", "dy"], (k - prob.dto) % 2)
+        return "datum ${c.datums[(k - prob.dto) / 2].0}.$comp"
+    }
+    for v in 0..c.nv() {
+        if prob.kidx[v] is .Some(i) {
+            if i == k { return "cam ${c.views[v]}:k1" }
+        }
+    }
+    for ci in 0..prob.azidx.len() {
+        if prob.azidx[ci] is .Some(i) {
+            if i == k { return "circle ${c.circles[ci].name}.az" }
+        }
+    }
+    if k >= prob.suno && k < prob.suno + 2 * c.sun_groups.len() {
+        let comp = component(["az", "el"], (k - prob.suno) % 2)
+        return "sun ${c.sun_groups[(k - prob.suno) / 2]}.$comp"
+    }
+    for ci in 0..c.curves.len() {
+        let off = prob.curve_off[ci]
+        let size = if c.curves[ci].plane.is_some() { 3u64 } else { 5 }
+        if k >= off && k < off + size {
+            let comp = curve_component(c, ci, k - off)
+            return "curve ${c.curves[ci].name}.$comp"
+        }
+    }
+    if k >= prob.bayo && k < prob.bayo + 6 * c.bays.len() {
+        let comp = component(["ox", "oy", "oz", "az", "el", "pitch"], (k - prob.bayo) % 6)
+        return "bay ${c.bays[(k - prob.bayo) / 6].name}.$comp"
+    }
+    for cyi in 0..c.cylinders.len() {
+        if c.cylinders[cyi].axis_point.is_none() {
+            let at = prob.cyl_xy_idx[cyi]
+            if k == at { return "cylinder ${c.cylinders[cyi].name}.cx" }
+            if k == at + 1 { return "cylinder ${c.cylinders[cyi].name}.cy" }
+        }
+        if k == prob.cyl_rad_idx[cyi] { return "cylinder ${c.cylinders[cyi].name}.r" }
+    }
+    "p[$k]"
+}
+
+/// The solution `p` as a start for another solve, with full cameras.
+pub fn Problem.as_start(prob: Problem, c: Compiled, p: [f64], notes: [str]) -> Start {
+    let cams: Vec<sight.geom.Camera> = []
+    for v in 0..c.nv() { cams.push(prob.cam(c, p, v)) }
+    let x: Vec<[f64; 3]> = []
+    for r in 0..c.n() { x.push(prob.at(p, r)) }
+    let radii: Vec<f64> = []
+    for i in 0..c.circles.len() { radii.push(p[prob.ro + i]) }
+    let kept: Vec<str> = []
+    for note in notes { kept.push(note.clone()) }
+    Start {
+        wps: [],
+        x: move x,
+        radii: move radii,
+        orphans: prob.orphans.clone(),
+        loose: prob.loose.clone(),
+        notes: move kept,
+        ranges: .None,
+        cams: .Some(move cams),
+    }
+}
