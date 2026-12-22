@@ -7,4 +7,4 @@ set -euo pipefail
 cd "$(dirname "$0")"
 name="$1"; shift
 scp -q "oracle/$name.rs" "vps-dev:dev/sight-blood/oracle/examples/oracle_$name.rs"
-ssh vps-dev ". ~/dev/sight-blood/env.sh; cd ~/dev/sight-blood/oracle && cargo run -q --release --example oracle_$name -- $* 2>&1"
+ssh vps-dev "renice -n 15 \$\$ >/dev/null; . ~/dev/sight-blood/env.sh; cd ~/dev/sight-blood/oracle && cargo run -q --release --example oracle_$name -- $* 2>&1"

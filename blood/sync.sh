@@ -14,4 +14,4 @@ if [ $# -gt 0 ]; then
     tar -cf - "$@" | tar -xf - -C "$tree"
 fi
 tar -C "$tree" --exclude=.blood -cf - . |
-    ssh vps-dev ". ~/dev/sight-blood/env.sh; mkdir -p $dir && cd $dir && rm -rf src && tar xf - && $run"
+    ssh vps-dev "renice -n 15 \$\$ >/dev/null; . ~/dev/sight-blood/env.sh; mkdir -p $dir && cd $dir && rm -rf src && tar xf - && $run"
