@@ -1,0 +1,805 @@
+/// Motion syntax and prediction shared by reconstruction and the two-row P probe.
+namespace sight.video.avc
+
+/// The motion of one 4x4 block in one list. `tag` is 0 when unavailable, 1 for intra and the
+/// reference index plus 2 otherwise.
+@derive(Copy)
+pub struct Cell {
+    pub id: u32,
+    pub direct: bool,
+    pub tag: u8,
+    pub mv: [i16; 2],
+    pub diff: [u8; 2],
+}
+
+pub fn Cell.default() -> Cell { tagged(0) }
+
+priv fn tagged(tag: u8) -> Cell { Cell { id: 0, direct: false, tag, mv: [0, 0], diff: [0, 0] } }
+
+/// What one macroblock of the probe's two rows remembers.
+@derive(Copy)
+struct Block {
+    mb: Mb,
+    skip: bool,
+    cells: [Cell; 16],
+    nz: [u8; 24],
+}
+
+priv fn Block.default() -> Block {
+    Block { mb: Mb.default(), skip: false, cells: [Cell.default(); 16], nz: [0; 24] }
+}
+
+struct Field {
+    stride: u64,
+    total: u64,
+    next: u64,
+    row: Vec<Block>,
+    stats: sight.video.PictureMotion,
+    crop: [u64; 4],
+}
+
+priv fn Field.new(s: Sps) -> Field {
+    Field {
+        stride: s.w / 16,
+        total: s.w * s.h / 256,
+        next: 0,
+        row: Vec.filled(s.w / 8, Block.default()),
+        stats: sight.video.PictureMotion.default(),
+        crop: [s.crop[0], s.w - s.crop[1], s.crop[2], s.h - s.crop[3]],
+    }
+}
+
+/// The motion statistics of a P access unit, without reconstructing it. `.None` for a B picture.
+pub fn probe(cfg: [u8], data: [u8]) -> Option<sight.video.PictureMotion> fails { sight.Error } {
+    let c = config(cfg)?
+    let width = c.width
+    let frames: Vec<Field> = []
+    let key: Vec<(u64, u64, i64)> = []
+    let is_b = false
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < width { fail sight.invalid("short NAL length") }
+        let len: u64 = 0
+        for i in at..at + width { len = len * 256 + data[i].to_u64() }
+        at += width
+        sight.video.check(len > 0 && len <= data.len() - at, "invalid AVC NAL length")?
+        let nal = data[at..at + len]
+        at += len
+        sight.video.check(nal[0] < 128, "invalid NAL header")?
+        match nal[0] & 31 {
+            6 | 9 | 10 | 11 | 12 => { continue }
+            1 => {}
+            _ => fail sight.invalid("expected non-IDR AVC slice with fixed parameter sets"),
+        }
+        let b = Bits.new(rbsp(nal)?)
+        let first = b.ue()?
+        let ty = b.ue()?
+        if (ty == 1 || ty == 6) && frames.len() == 0 {
+            is_b = true
+            continue
+        }
+        sight.video.check(!is_b && (ty == 0 || ty == 5), "expected P picture")?
+        let id = b.ue()?
+        let pi = find_pps(c.pics, id)?
+        let si = find_sps(c.sets, c.pics[pi].sps)?
+        let p = c.pics[pi]
+        let h = Slice.read(mut b, .P, nal[0], c.sets[si], p)?
+        if key.len() == 0 {
+            key.push((id, h.num, h.lsb))
+        } else {
+            let (old_id, old_num, old_lsb) = key[0]
+            sight.video.check(old_id == id && old_num == h.num && old_lsb == h.lsb, "mixed P pictures")?
+        }
+        if frames.len() == 0 { frames.push(Field.new(c.sets[si])) }
+        sight.video.check(frames[0].next == first, "missing or out-of-order P slice")?
+        let e = Entropy.new(move b, p.cabac, h.qp, h.init + 1)?
+        frames[0].slice(mut e, h, p.eight)?
+    }
+    if is_b { return .None }
+    if frames.len() == 0 { fail sight.invalid("no P slice") }
+    sight.video.check(frames[0].next == frames[0].total, "incomplete P picture")?
+    .Some(frames[0].stats)
+}
+
+priv fn Field.slice(mut f: Field, mut e: Entropy, header: Slice, eight: bool) fails { sight.Error } {
+    let count = header.refs[0]
+    let first = f.next
+    let w = f.stride
+    let last = false
+    let run: Option<u64> = .None
+    let none = Refs.absent()
+    let dpb: [Picture; 0] = []
+    loop {
+        let i = f.next
+        sight.video.check(i < f.total, "excess P macroblocks")?
+        let x = i % w
+        let a: Option<Block> = if x > 0 && i > first { .Some(f.row[(i - 1) % (2 * w)]) } else { .None }
+        let b: Option<Block> = if i >= first + w { .Some(f.row[(i - w) % (2 * w)]) } else { .None }
+        let skip = false
+        if e.cabac {
+            let ctx = 11 + (if a is .Some(m) && !m.skip { 1u64 } else { 0u64 }) +
+                (if b is .Some(m) && !m.skip { 1u64 } else { 0u64 })
+            skip = e.flag(ctx)? != 0
+        } else {
+            let n: u64 = 0
+            if run is .Some(left_over) { n = left_over } else { n = e.bits.ue()? }
+            sight.video.check(n <= f.total - i, "excess P skip run")?
+            run = if n == 0 { .None } else { .Some(n - 1) }
+            skip = n > 0
+        }
+        let block = Block.default()
+        block.skip = skip
+        let kind: u64 = 0
+        if !skip { kind = e.p_kind()? }
+        sight.video.check(kind < 30, "invalid or PCM P macroblock")?
+        let allow = eight
+        if kind < 5 {
+            // Local 4x4 lattice with one column on either side and one row above.
+            let grid: [[Cell; 30]; 2] = [[Cell.default(); 30]; 2]
+            if a is .Some(l) {
+                for j in 0..4u64 { grid[0][6 + j * 6] = l.cells[j * 4 + 3] }
+            }
+            if b is .Some(t) {
+                for j in 0..4u64 { grid[0][1 + j] = t.cells[12 + j] }
+            }
+            if x > 0 && i > first + w { grid[0][0] = f.row[(i - w - 1) % (2 * w)].cells[15] }
+            if x + 1 < w && i + 1 >= first + w { grid[0][5] = f.row[(i + 1 - w) % (2 * w)].cells[12] }
+            let ok = predict(mut e, mut grid, kind, [count, 0], skip, false, header, none, dpb, i)?
+            allow = allow && ok
+            for j in 0..4u64 {
+                for t in 0..4u64 { block.cells[4 * j + t] = grid[0][7 + 6 * j + t] }
+            }
+        } else {
+            for j in 0..16u64 { block.cells[j] = tagged(1) }
+        }
+        if skip {
+            last = false
+        } else {
+            last = block.residual(mut e, kind, allow, a, b, last)?
+        }
+        f.row[i % (2 * w)] = block
+        f.record(block, x * 16, i / w * 16)
+        f.next += 1
+        let pending = if run is .Some(n) { n > 0 } else { false }
+        if !pending && e.done()? { break }
+    }
+}
+
+priv fn Field.record(mut f: Field, b: Block, x: u64, y: u64) {
+    let l = f.crop[0]
+    let r = f.crop[1]
+    let t = f.crop[2]
+    let d = f.crop[3]
+    for i in 0..16u64 {
+        let c = b.cells[i]
+        let u = x + i % 4 * 4
+        let v = y + i / 4 * 4
+        let right = std.num.min(r, u + 4)
+        let from = std.num.max(l, u)
+        let bottom = std.num.min(d, v + 4)
+        let above = std.num.max(t, v)
+        let wide: u64 = if right > from { right - from } else { 0 }
+        let high: u64 = if bottom > above { bottom - above } else { 0 }
+        let area: u32 = (wide * high).to_u32()
+        if c.tag == 1 {
+            f.stats.intra_pixels += area
+            continue
+        }
+        f.stats.inter_pixels += area
+        if b.skip { f.stats.skip_pixels += area }
+        let dx = c.mv[0].to_f64()
+        let dy = c.mv[1].to_f64()
+        f.stats.displacement_sum += std.f64.sqrt(dx * dx + dy * dy) * 0.25 * area.to_f64()
+    }
+}
+
+/// The P macroblock type.
+pub fn Entropy.p_kind(mut e: Entropy) -> u64 fails { sight.Error } {
+    if !e.cabac { return e.bits.ue()? }
+    if e.flag(14)? == 0 {
+        if e.flag(15)? == 0 { return 3 * e.flag(16)?.to_u64() }
+        return 2 - e.flag(17)?.to_u64()
+    }
+    if e.flag(17)? == 0 { return 5 }
+    sight.video.check(!e.done()?, "unsupported P PCM")?
+    let k: u64 = 6 + 12 * e.flag(18)?.to_u64()
+    if e.flag(19)? != 0 { k += 4 + 4 * e.flag(19)?.to_u64() }
+    let high = e.flag(20)?.to_u64()
+    k + 2 * high + e.flag(20)?.to_u64()
+}
+
+priv fn Entropy.reference(mut e: Entropy, n: u64, a: Cell, b: Cell) -> u8 fails { sight.Error } {
+    let r: u64 = 0
+    if n == 1 {
+        r = 0
+    } else if !e.cabac {
+        r = if n == 2 { 1 - e.bits.bit()?.to_u64() } else { e.bits.ue()? }
+    } else {
+        let ctx: u64 = (if a.tag > 2 && !a.direct { 1u64 } else { 0u64 }) +
+            (if b.tag > 2 && !b.direct { 2u64 } else { 0u64 })
+        while e.flag(54 + ctx)? != 0 {
+            r += 1
+            sight.video.check(r < n, "invalid reference")?
+            ctx = 4 + (if r > 1 { 1u64 } else { 0u64 })
+        }
+    }
+    sight.video.check(r < n, "invalid reference")?
+    r.to_u8() + 2
+}
+
+priv fn Entropy.difference(mut e: Entropy, j: u64, a: Cell, b: Cell) -> i32 fails { sight.Error } {
+    if !e.cabac { return e.bits.se()? }
+    let ctx = 40 + j * 7
+    let sum = a.diff[j].to_u64() + b.diff[j].to_u64()
+    let pick = ctx + (if sum >= 3 { 1u64 } else { 0u64 }) + (if sum > 32 { 1u64 } else { 0u64 })
+    if e.flag(pick)? == 0 { return 0 }
+    let v: u32 = 1
+    while v < 9 && e.flag(ctx + 2 + std.num.min(v, 4).to_u64())? != 0 { v += 1 }
+    if v == 9 {
+        let k: u32 = 3
+        while e.bypass()? != 0 {
+            v += 1u32 << k
+            k += 1
+            sight.video.check(k <= 16, "invalid MVD")?
+        }
+        let bit = k
+        while bit > 0 {
+            bit -= 1
+            v += e.bypass()? << bit
+        }
+    }
+    let value = v.to_i32()
+    if e.bypass()? != 0 { -value } else { value }
+}
+
+priv fn Block.residual(
+    mut block: Block,
+    mut e: Entropy,
+    kind: u64,
+    allow: bool,
+    a: Option<Block>,
+    b: Option<Block>,
+    last: bool,
+) -> bool fails { sight.Error } {
+    let intra = kind >= 5
+    let l: Option<Mb> = if a is .Some(m) { .Some(m.mb) } else { .None }
+    let t: Option<Mb> = if b is .Some(m) { .Some(m.mb) } else { .None }
+    let ctx: u64 = 399 + (if l is .Some(m) && m.eight { 1u64 } else { 0u64 }) +
+        (if t is .Some(m) && m.eight { 1u64 } else { 0u64 })
+    block.mb.large = kind > 5
+    if kind == 5 {
+        block.mb.eight = allow && e.flag(ctx)? != 0
+        let count: u64 = if block.mb.eight { 4 } else { 16 }
+        for _ in 0..count {
+            if e.flag(68)? == 0 { let _ = e.rem()? }
+        }
+    }
+    if intra { block.mb.chroma = e.chroma(l, t)? }
+    let cbp: u64 = 0
+    if kind > 5 {
+        cbp = (kind - 6) / 12 * 15 + ((kind - 6) / 4 % 3) * 16
+    } else if !intra && !e.cabac {
+        let n = e.bits.ue()?
+        if n >= 48 { fail sight.invalid("invalid inter CBP") }
+        cbp = CBP_INTER[n]
+    } else {
+        cbp = e.pattern(l, t)?
+    }
+    block.mb.cbp = cbp
+    if !intra && allow && (cbp & 15) != 0 { block.mb.eight = e.flag(ctx)? != 0 }
+    if cbp == 0 && !block.mb.large { return false }
+    let delta = e.delta(last)?
+    sight.video.check(delta >= -32 && delta <= 31, "invalid P delta QP")?
+    if block.mb.large { block.read(mut e, 0, 0, 0, 0, intra, a, b)? }
+    for i in 0..16u64 {
+        if (cbp & (1u64 << (i / 4))) == 0 { continue }
+        let cat: u64 = 2
+        if block.mb.large {
+            cat = 1
+        } else if block.mb.eight && e.cabac {
+            if i % 4 != 0 { continue }
+            cat = 5
+        }
+        let (x, y) = xy(i)
+        block.read(mut e, cat, 0, x / 4, y / 4, intra, a, b)?
+    }
+    if cbp >= 16 {
+        for c in 1..3u64 { block.read(mut e, 3, c, 0, 0, intra, a, b)? }
+    }
+    if cbp >= 32 {
+        for c in 1..3u64 {
+            for i in 0..4u64 { block.read(mut e, 4, c, i % 2, i / 2, intra, a, b)? }
+        }
+    }
+    delta != 0
+}
+
+/// Parses one residual block of the probe for its coefficient count and DC flag.
+priv fn Block.read(
+    mut block: Block,
+    mut e: Entropy,
+    cat: u64,
+    c: u64,
+    x: u64,
+    y: u64,
+    intra: bool,
+    a: Option<Block>,
+    b: Option<Block>,
+) fails { sight.Error } {
+    let w: u64 = if c == 0 { 4 } else { 2 }
+    let start: u64 = if c == 0 { 0 } else if c == 1 { 16 } else { 20 }
+    let pos = start + y * w + x
+    let u: Option<u8> = if x == 0 {
+        if a is .Some(m) { .Some(m.nz[pos + w - 1]) } else { .None }
+    } else {
+        .Some(block.nz[pos - 1])
+    }
+    let v: Option<u8> = if y == 0 {
+        if b is .Some(m) { .Some(m.nz[pos + w * (w - 1)]) } else { .None }
+    } else {
+        .Some(block.nz[pos - w])
+    }
+    let nc: u64 = if u is .Some(p) && v is .Some(q) {
+        (p.to_u64() + q.to_u64() + 1) / 2
+    } else {
+        (u ?? (v ?? 0u8)).to_u64()
+    }
+    let dc = cat == 0 || cat == 3
+    let left = false
+    let top = false
+    if dc {
+        left = if a is .Some(m) { m.mb.dc[c] } else { intra }
+        top = if b is .Some(m) { m.mb.dc[c] } else { intra }
+    } else {
+        left = if u is .Some(n) { n != 0 } else { intra }
+        top = if v is .Some(n) { n != 0 } else { intra }
+    }
+    let coeff: [i32; 64] = [0; 64]
+    e.residual(cat, (if left { 1u64 } else { 0u64 }) + (if top { 2u64 } else { 0u64 }), nc, mut coeff)?
+    let n: u8 = 0
+    for i in 0..16u64 { if coeff[i] != 0 { n += 1 } }
+    if dc {
+        block.mb.dc[c] = n != 0
+    } else if cat == 5 {
+        block.nz[pos] = 1
+        block.nz[pos + 1] = 1
+        block.nz[pos + 4] = 1
+        block.nz[pos + 5] = 1
+    } else {
+        block.nz[pos] = n
+    }
+}
+
+/// The B macroblock type.
+pub fn Entropy.b_kind(mut e: Entropy, a: Option<Mb>, b: Option<Mb>) -> u64 fails { sight.Error } {
+    if !e.cabac { return e.bits.ue()? }
+    let ctx: u64 = 27 + (if a is .Some(m) && !m.direct { 1u64 } else { 0u64 }) +
+        (if b is .Some(m) && !m.direct { 1u64 } else { 0u64 })
+    if e.flag(ctx)? == 0 { return 0 }
+    if e.flag(30)? == 0 { return 1 + e.flag(32)?.to_u64() }
+    let code = e.flag(31)?.to_u64() * 8
+    code += e.flag(32)?.to_u64() * 4
+    code += e.flag(32)?.to_u64() * 2
+    code += e.flag(32)?.to_u64()
+    if code < 8 { return 3 + code }
+    if code == 13 {
+        if e.flag(32)? == 0 { return 23 }
+        sight.video.check(!e.done()?, "unsupported B PCM")?
+        let k: u64 = 24 + 12 * e.flag(33)?.to_u64()
+        if e.flag(34)? != 0 { k += 4 + 4 * e.flag(34)?.to_u64() }
+        let high = e.flag(35)?.to_u64()
+        return k + 2 * high + e.flag(35)?.to_u64()
+    }
+    if code == 14 { return 11 }
+    if code == 15 { return 22 }
+    2 * code + e.flag(32)?.to_u64() - 4
+}
+
+priv fn Entropy.sub(mut e: Entropy, b: bool) -> u64 fails { sight.Error } {
+    if !e.cabac { return e.bits.ue()? }
+    if b {
+        if e.flag(36)? == 0 { return 0 }
+        if e.flag(37)? == 0 { return 1 + e.flag(39)?.to_u64() }
+        let group: u64 = 7
+        if e.flag(38)? == 0 {
+            group = 3
+        } else if e.flag(39)? != 0 {
+            return 11 + e.flag(39)?.to_u64()
+        }
+        let high = e.flag(39)?.to_u64()
+        group + 2 * high + e.flag(39)?.to_u64()
+    } else if e.flag(21)? != 0 {
+        0
+    } else if e.flag(22)? == 0 {
+        1
+    } else {
+        3 - e.flag(23)?.to_u64()
+    }
+}
+
+/// The blocks left of, above and diagonal to a partition `pw` blocks wide at grid position `k`.
+priv fn neighbours(g: [Cell; 30], k: u64, pw: u64) -> [Cell; 3] {
+    let c = g[k - 6 + pw]
+    [g[k - 1], g[k - 6], if c.tag == 0 { g[k - 7] } else { c }]
+}
+
+priv fn median(a: i16, b: i16, c: i16) -> i16 { std.num.clamp(c, std.num.min(a, b), std.num.max(a, b)) }
+
+priv fn predictor(n: [Cell; 3], tag: u8, preferred: Cell) -> [i16; 2] {
+    if preferred.tag == tag { return preferred.mv }
+    let a = n[0]
+    let b = n[1]
+    let c = n[2]
+    if b.tag == 0 && c.tag == 0 { return a.mv }
+    let first = a.tag == tag
+    let second = b.tag == tag
+    let third = c.tag == tag
+    if first && !second && !third { return a.mv }
+    if !first && second && !third { return b.mv }
+    if !first && !second && third { return c.mv }
+    [median(a.mv[0], b.mv[0], c.mv[0]), median(a.mv[1], b.mv[1], c.mv[1])]
+}
+
+priv fn distance_scale(poc: i64, past: i64, future: i64) -> Option<i32> {
+    let td = std.num.clamp(future - past, -128, 127).to_i32()
+    if td == 0 { return .None }
+    let tb = std.num.clamp(poc - past, -128, 127).to_i32()
+    let tx = (16384 + (td / 2).abs()) / td
+    .Some(std.num.clamp((tb * tx + 32) >> 6, -1024, 1023))
+}
+
+/// The direct mode motion of the macroblock at `index`.
+priv fn direct(g: [[Cell; 30]; 2], header: Slice, refs: Refs, dpb: [Picture], index: u64) -> [[Cell; 16]; 2] fails { sight.Error } {
+    if refs.lists[1].len() == 0 { fail sight.invalid("missing direct AVC reference") }
+    let future = refs.lists[1][0]
+    let out: [[Cell; 16]; 2] = [[Cell.default(); 16]; 2]
+    let spatial: [Cell; 2] = [Cell.default(); 2]
+    if header.spatial {
+        for j in 0..2u64 {
+            let n = neighbours(g[j], 7, 4)
+            let tag: u8 = 255
+            for x in n { if x.tag >= 2 && x.tag < tag { tag = x.tag } }
+            if tag == 255 { tag = 1 }
+            spatial[j].tag = tag
+            if tag >= 2 { spatial[j].mv = predictor(n, tag, Cell.default()) }
+        }
+        if spatial[0].tag == 1 && spatial[1].tag == 1 {
+            spatial[0].tag = 2
+            spatial[1].tag = 2
+        }
+    }
+    let long = dpb[future].long is .Some(_)
+    for k in 0..16u64 {
+        // direct_8x8_inference_flag selects the corner 4x4 of each 8x8.
+        let u = if refs.direct8 { (k / 8) * 12 + (k % 4 / 2) * 3 } else { k }
+        let col = Cell.default()
+        if index < dpb[future].motion.len() {
+            col = dpb[future].motion[index][0][u]
+            if col.tag < 2 { col = dpb[future].motion[index][1][u] }
+        }
+        let pair = spatial
+        if header.spatial {
+            if !long && col.tag == 2 && col.mv[0] >= -1 && col.mv[0] <= 1 && col.mv[1] >= -1 && col.mv[1] <= 1 {
+                for j in 0..2u64 {
+                    if pair[j].tag == 2 { pair[j].mv = [0, 0] }
+                }
+            }
+        } else {
+            let idx: u64 = 0
+            if col.tag >= 2 {
+                let found = false
+                for r in 0..refs.lists[0].len() {
+                    if dpb[refs.lists[0][r]].id == col.id {
+                        idx = r
+                        found = true
+                        break
+                    }
+                }
+                if !found { fail sight.invalid("missing temporal AVC reference") }
+            }
+            if idx >= refs.lists[0].len() { fail sight.invalid("missing past AVC picture") }
+            let past = refs.lists[0][idx]
+            pair[0].tag = idx.to_u8() + 2
+            pair[1].tag = 2
+            let scale: i32 = 256
+            if !(dpb[past].long is .Some(_)) {
+                scale = distance_scale(refs.poc, dpb[past].poc, dpb[future].poc) ?? 256
+            }
+            pair[0].mv = [
+                ((scale * col.mv[0].to_i32() + 128) >> 8).to_i16(),
+                ((scale * col.mv[1].to_i32() + 128) >> 8).to_i16(),
+            ]
+            pair[1].mv = [
+                (pair[0].mv[0].to_i32() - col.mv[0].to_i32()).to_i16(),
+                (pair[0].mv[1].to_i32() - col.mv[1].to_i32()).to_i16(),
+            ]
+        }
+        for j in 0..2u64 {
+            pair[j].direct = true
+            if pair[j].tag >= 2 { pair[j].id = dpb[refs.picture(j, pair[j].tag)?].id }
+        }
+        out[0][k] = pair[0]
+        out[1][k] = pair[1]
+    }
+    out
+}
+
+/// Weighted bi- or uni-directional prediction of one 4x4 luma block and its chroma.
+priv fn compensate(
+    mut planes: [sight.video.Plane; 3],
+    header: Slice,
+    refs: Refs,
+    dpb: [Picture],
+    pair: [Cell; 2],
+    x: u64,
+    y: u64,
+) fails { sight.Error } {
+    let used0 = pair[0].tag >= 2
+    let used1 = pair[1].tag >= 2
+    let ref0: u64 = 0
+    let ref1: u64 = 0
+    if used0 { ref0 = refs.picture(0, pair[0].tag)? }
+    if used1 { ref1 = refs.picture(1, pair[1].tag)? }
+    let both = used0 && used1
+    let implicit: Option<i32> = .None
+    if both && refs.implicit && !(dpb[ref0].long is .Some(_)) && !(dpb[ref1].long is .Some(_)) {
+        if distance_scale(refs.poc, dpb[ref0].poc, dpb[ref1].poc) is .Some(s) {
+            let w = s >> 2
+            if w >= -64 && w <= 128 { implicit = .Some(w) }
+        }
+    }
+    for c in 0..3u64 {
+        let w0 = Weight { factor: 1, offset: 0 }
+        let w1 = Weight { factor: 1, offset: 0 }
+        let shift = header.denom[c].to_i32()
+        if implicit is .Some(w) {
+            shift = 5
+            w0.factor = 64 - w
+            w1.factor = w
+        } else {
+            if used0 && header.weights[0].len() > 0 { w0 = header.weights[0][(pair[0].tag - 2).to_u64()][c] }
+            if used1 && header.weights[1].len() > 0 { w1 = header.weights[1][(pair[1].tag - 2).to_u64()][c] }
+        }
+        let carry: i32 = if both { 1 } else { 0 }
+        shift += carry
+        let round: i32 = (1i32 << shift) >> 1
+        let offset: i32 = (w0.offset + w1.offset + carry) >> carry
+        let div: u64 = if c == 0 { 1 } else { 2 }
+        let size = 4 / div
+        let u = x / div
+        let v = y / div
+        let max: i32 = (1i32 << planes[c].depth.to_i32()) - 1
+        let stride = planes[c].w
+        for r in 0..size {
+            for t in 0..size {
+                let sum = round
+                let qx = ((u + t) * 4 * div).to_i32()
+                let qy = ((v + r) * 4 * div).to_i32()
+                if used0 {
+                    let a = qx + pair[0].mv[0].to_i32()
+                    let b = qy + pair[0].mv[1].to_i32()
+                    let sample = if c == 0 { dpb[ref0].planes[c].qpel(a, b) } else { dpb[ref0].planes[c].chroma(a, b) }
+                    sum += sample * w0.factor
+                }
+                if used1 {
+                    let a = qx + pair[1].mv[0].to_i32()
+                    let b = qy + pair[1].mv[1].to_i32()
+                    let sample = if c == 0 { dpb[ref1].planes[c].qpel(a, b) } else { dpb[ref1].planes[c].chroma(a, b) }
+                    sum += sample * w1.factor
+                }
+                planes[c].p[(v + r) * stride + u + t] = std.num.clamp((sum >> shift) + offset, 0, max).to_u16()
+            }
+        }
+    }
+}
+
+/// Reads and predicts the motion of one inter macroblock, then writes its prediction.
+pub fn Frame.inter(
+    mut f: Frame,
+    mut e: Entropy,
+    header: Slice,
+    refs: Refs,
+    dpb: [Picture],
+    kind: u64,
+    skip: bool,
+    first: u64,
+) -> bool fails { sight.Error } {
+    let w = f.w / 16
+    let i = f.next
+    let x = i % w
+    if f.motion.len() == 0 { f.motion = Vec.filled(f.mb.len(), [[Cell.default(); 16]; 2]) }
+    let grid: [[Cell; 30]; 2] = [[Cell.default(); 30]; 2]
+    for j in 0..2u64 {
+        if x > 0 && i > first {
+            for y in 0..4u64 { grid[j][6 + 6 * y] = around(f, i - 1, j, y * 4 + 3) }
+        }
+        if i >= first + w {
+            for u in 0..4u64 { grid[j][1 + u] = around(f, i - w, j, 12 + u) }
+        }
+        if x > 0 && i > first + w { grid[j][0] = around(f, i - w - 1, j, 15) }
+        if x + 1 < w && i + 1 >= first + w { grid[j][5] = around(f, i + 1 - w, j, 12) }
+    }
+    let allow = predict(mut e, mut grid, kind, header.refs, skip, true, header, refs, dpb, i)?
+    for j in 0..2u64 {
+        for y in 0..4u64 {
+            for u in 0..4u64 { f.motion[i][j][4 * y + u] = grid[j][7 + 6 * y + u] }
+        }
+    }
+    for k in 0..16u64 {
+        let pair: [Cell; 2] = [f.motion[i][0][k], f.motion[i][1][k]]
+        compensate(mut f.planes, header, refs, dpb, pair, x * 16 + k % 4 * 4, i / w * 16 + k / 4 * 4)?
+    }
+    allow
+}
+
+priv fn around(f: Frame, index: u64, j: u64, k: u64) -> Cell {
+    if f.mb[index].intra { tagged(1) } else { f.motion[index][j][k] }
+}
+
+// Partition dimensions are in units of 4x4. Mask bit j selects list j, zero means direct.
+priv fn predict(
+    mut e: Entropy,
+    mut g: [[Cell; 30]; 2],
+    kind: u64,
+    count_of: [u64; 2],
+    skip: bool,
+    context: bool,
+    header: Slice,
+    refs: Refs,
+    dpb: [Picture],
+    index: u64,
+) -> bool fails { sight.Error } {
+    let b = count_of[1] > 0
+    let sub = if b { kind == 22 } else { kind >= 3 }
+    let w: u64 = 2
+    let h: u64 = 2
+    if !sub {
+        if (b && kind <= 3) || (!b && kind == 0) {
+            w = 4
+            h = 4
+        } else if (kind % 2 == 1 && !b) || (kind % 2 == 0 && b) {
+            w = 4
+            h = 2
+        } else {
+            w = 2
+            h = 4
+        }
+    }
+    let count = 16 / (w * h)
+    let pws: [u64; 4] = [w; 4]
+    let phs: [u64; 4] = [h; 4]
+    let masks: [u64; 4] = [1; 4]
+    if sub {
+        for part in 0..4u64 {
+            let code = e.sub(b)?
+            let pw: u64 = 1
+            let ph: u64 = 1
+            let mask: u64 = 1
+            if b {
+                if code <= 3 {
+                    pw = 2
+                    ph = 2
+                    mask = code
+                } else if code == 4 || code == 6 || code == 8 {
+                    pw = 2
+                    mask = (code - 2) / 2
+                } else if code == 5 || code == 7 || code == 9 {
+                    ph = 2
+                    mask = (code - 3) / 2
+                } else if code <= 12 {
+                    mask = code - 9
+                } else {
+                    fail sight.invalid("invalid B subpartition")
+                }
+            } else {
+                if code > 3 { fail sight.invalid("invalid P subpartition") }
+                pw = if code == 0 || code == 1 { 2 } else { 1 }
+                ph = if code == 0 || code == 2 { 2 } else { 1 }
+            }
+            pws[part] = pw
+            phs[part] = ph
+            masks[part] = mask
+        }
+    } else if b {
+        if kind <= 3 {
+            masks[0] = kind
+        } else {
+            let pairs: [[u64; 2]; 9] = [[1, 1], [2, 2], [1, 2], [2, 1], [1, 3], [2, 3], [3, 1], [3, 2], [3, 3]]
+            let pick = pairs[(kind - 4) / 2]
+            masks[0] = pick[0]
+            masks[1] = pick[1]
+        }
+    }
+    let any_direct = false
+    for p in 0..count { if masks[p] == 0 { any_direct = true } }
+    let motion: [[Cell; 16]; 2] = [[Cell.default(); 16]; 2]
+    if any_direct {
+        if !context { fail sight.invalid("missing AVC prediction context") }
+        motion = direct(g, header, refs, dpb, index)?
+    }
+    let across = 4 / w
+    let tags: [[u8; 4]; 2] = [[1; 4]; 2]
+    for j in 0..2u64 {
+        for i in 0..count {
+            if (masks[i] & (1u64 << j)) == 0 { continue }
+            let k = 7 + i % across * w + i / across * h * 6
+            let a = g[j][k - 1]
+            let t = g[j][k - 6]
+            if i % across > 0 { a = tagged(tags[j][i - 1]) }
+            if i >= across { t = tagged(tags[j][i - across]) }
+            tags[j][i] = if skip || (!b && kind == 4) { 2u8 } else { e.reference(count_of[j], a, t)? }
+        }
+    }
+    for j in 0..2u64 {
+        for i in 0..count {
+            let pw = pws[i]
+            let ph = phs[i]
+            let mask = masks[i]
+            let tag = tags[j][i]
+            let base = 7 + i % across * w + i / across * h * 6
+            if mask == 0 {
+                if !any_direct { fail sight.invalid("missing AVC direct motion") }
+                for r in 0..h {
+                    for t in 0..w {
+                        let k = base + 6 * r + t
+                        g[j][k] = motion[j][(k / 6 - 1) * 4 + k % 6 - 1]
+                    }
+                }
+                continue
+            }
+            let y: u64 = 0
+            while y < h {
+                let x: u64 = 0
+                while x < w {
+                    let k = base + x + 6 * y
+                    let n = neighbours(g[j], k, pw)
+                    let a = n[0]
+                    let t = n[1]
+                    let c = n[2]
+                    let cell = tagged(tag)
+                    if tag >= 2 {
+                        if context { cell.id = dpb[refs.picture(j, tag)?].id }
+                        if !(skip && (zero(a) || zero(t))) {
+                            let preferred = Cell.default()
+                            if w == 4 && h == 2 {
+                                preferred = if i == 0 { t } else { a }
+                            } else if w == 2 && h == 4 {
+                                preferred = if i == 0 { a } else { c }
+                            }
+                            cell.mv = predictor(n, tag, preferred)
+                            if !skip {
+                                for d in 0..2u64 {
+                                    let delta = e.difference(d, a, t)?
+                                    sight.video.check(delta >= -65535 && delta <= 65535, "invalid motion difference")?
+                                    cell.mv[d] = (cell.mv[d].to_i32() + delta).to_i16()
+                                    cell.diff[d] = std.num.min(delta.abs(), 33).to_u8()
+                                }
+                            }
+                        }
+                    }
+                    for r in 0..ph {
+                        for u in 0..pw { g[j][k + 6 * r + u] = cell }
+                    }
+                    x += pw
+                }
+                y += ph
+            }
+        }
+    }
+    let allow = true
+    for p in 0..count {
+        if !(pws[p] >= 2 && phs[p] >= 2 && (masks[p] != 0 || (context && refs.direct8))) { allow = false }
+    }
+    allow
+}
+
+priv fn zero(n: Cell) -> bool { n.tag == 0 || (n.tag == 2 && n.mv[0] == 0 && n.mv[1] == 0) }
+
+priv fn close(x: Cell, y: Cell) -> bool {
+    x.id == y.id && (x.mv[0].to_i32() - y.mv[0].to_i32()).abs() < 4 && (x.mv[1].to_i32() - y.mv[1].to_i32()).abs() < 4
+}
+
+/// Whether two blocks predict differently enough for the loop filter to smooth between them.
+pub fn different(a: [[Cell; 16]; 2], i: u64, b: [[Cell; 16]; 2], j: u64) -> bool {
+    !((close(a[0][i], b[0][j]) && close(a[1][i], b[1][j])) || (close(a[0][i], b[1][j]) && close(a[1][i], b[0][j])))
+}

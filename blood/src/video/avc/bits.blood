@@ -1,0 +1,420 @@
+/// The H.264 bit reader, parameter sets and slice headers.
+namespace sight.video.avc
+
+pub struct Bits {
+    pub s: Vec<u8>,
+    pub pos: u64,
+}
+
+pub fn Bits.new(move s: Vec<u8>) -> Bits { Bits { s: move s, pos: 0 } }
+
+/// The next 32 bits, zero filled past the end.
+@inline
+pub fn Bits.window(b: Bits) -> u32 {
+    let i = b.pos >> 3
+    let n = b.s.len()
+    let v: u64 = 0
+    if i + 8 <= n {
+        v = std.bytes.load_u64_le(b.s, i).swap_bytes()
+    } else {
+        for k in 0..8u64 {
+            v = v << 8
+            if i + k < n { v = v | b.s[i + k].to_u64() }
+        }
+    }
+    ((v << (b.pos & 7)) >> 32).to_u32()
+}
+
+/// Steps over `n` bits, or refuses the way reading past the end does.
+@inline
+pub fn Bits.skip(mut b: Bits, n: u64) fails { sight.Error } {
+    if b.pos + n > b.s.len() * 8 { fail sight.invalid("truncated AVC syntax") }
+    b.pos += n
+}
+
+@inline
+pub fn Bits.bit(mut b: Bits) -> u32 fails { sight.Error } {
+    let i = b.pos >> 3
+    if i >= b.s.len() { fail sight.invalid("truncated AVC syntax") }
+    let x = (b.s[i] >> (7 - (b.pos & 7)).to_u8()) & 1
+    b.pos += 1
+    x.to_u32()
+}
+
+/// Up to 32 bits.
+pub fn Bits.read(mut b: Bits, n: u64) -> u64 fails { sight.Error } {
+    if n == 0 { return 0 }
+    let w = b.window()
+    b.skip(n)?
+    (w >> (32 - n).to_u32()).to_u64()
+}
+
+/// The zeros of an Exp-Golomb code, and its stop bit.
+pub fn Bits.prefix(mut b: Bits) -> u64 fails { sight.Error } {
+    let zeros = b.window().leading_zeros().to_u64()
+    let left = b.s.len() * 8 - b.pos
+    if zeros <= 23 && zeros < left {
+        b.pos += zeros + 1
+        return zeros
+    }
+    if left <= 23 { fail sight.invalid("truncated AVC syntax") }
+    fail sight.invalid("excessive Golomb prefix")
+}
+
+pub fn Bits.ue(mut b: Bits) -> u64 fails { sight.Error } {
+    let n = b.prefix()?
+    (1u64 << n) - 1 + b.read(n)?
+}
+
+pub fn Bits.se(mut b: Bits) -> i32 fails { sight.Error } {
+    let n = b.ue()?.to_i32()
+    if n % 2 == 0 { -n / 2 } else { (n + 1) / 2 }
+}
+
+/// Whether data is left before the trailing stop bit.
+pub fn Bits.more(b: Bits) -> bool {
+    let i = b.pos >> 3
+    let n = b.s.len()
+    i < n && (i + 1 < n || ((b.s[i].to_u32() << (b.pos & 7).to_u32()) & 255) != 128)
+}
+
+/// The payload of a NAL unit with the emulation prevention bytes removed.
+pub fn rbsp(nal: [u8]) -> Vec<u8> fails { sight.Error } {
+    sight.video.check(nal.len() > 0 && nal[0] < 128, "invalid AVC NAL header")?
+    let data: Vec<u8> = Vec.with_capacity(nal.len())
+    let z: u64 = 0
+    for i in 1..nal.len() {
+        let x = nal[i]
+        if z == 2 && x == 3 {
+            z = 0
+            continue
+        }
+        z = if x == 0 { z + 1 } else { 0 }
+        data.push(x)
+    }
+    data
+}
+
+pub struct Sps {
+    pub id: u64,
+    pub w: u64,
+    pub h: u64,
+    pub crop: [u64; 4],
+    pub frame: u64,
+    pub poc: u64,
+    pub depth: u64,
+    pub max_refs: u64,
+    pub direct8: bool,
+    pub order: u64,
+    pub cycle: Vec<i64>,
+    pub non_ref: i64,
+    pub top_bottom: i64,
+    pub delta: bool,
+    pub full: bool,
+    pub matrix: u64,
+}
+
+pub fn Sps.qp_offset(s: Sps) -> i32 { 6 * (s.depth.to_i32() - 8) }
+
+pub fn sps(mut b: Bits) -> Sps fails { sight.Error } {
+    let profile = b.read(8)?
+    let _ = b.read(16)?
+    let id = b.ue()?
+    let depth: u64 = 8
+    match profile {
+        66 | 77 | 88 => {}
+        100 | 110 | 122 | 244 => {
+            sight.video.check(b.ue()? == 1, "expected AVC 4:2:0")?
+            depth += b.ue()?
+            sight.video.check(depth <= 10 && b.ue()? == depth - 8, "unsupported AVC bit depth")?
+            sight.video.check(b.read(2)? == 0, "unsupported AVC transform bypass or scaling lists")?
+        }
+        _ => fail sight.format("unsupported AVC profile $profile"),
+    }
+    let frame = b.ue()? + 4
+    let delta = false
+    let order = b.ue()?
+    let cycle: Vec<i64> = []
+    let non_ref: i64 = 0
+    let top_bottom: i64 = 0
+    let poc: u64 = 0
+    match order {
+        0 => { poc = b.ue()? + 4 }
+        1 => {
+            delta = b.bit()? == 0
+            non_ref = b.se()?.to_i64()
+            top_bottom = b.se()?.to_i64()
+            let n = b.ue()?
+            sight.video.check(n <= 255, "invalid POC cycle")?
+            for _ in 0..n { cycle.push(b.se()?.to_i64()) }
+        }
+        2 => {}
+        _ => fail sight.invalid("invalid POC"),
+    }
+    sight.video.check(frame <= 16 && poc <= 16, "invalid AVC frame syntax")?
+    let max_refs = b.ue()?
+    sight.video.check(max_refs <= 16, "invalid AVC DPB size")?
+    let _ = b.bit()?
+    let w = (b.ue()? + 1) * 16
+    let h = (b.ue()? + 1) * 16
+    sight.video.check(w <= 16384 && h <= 16384 && w * h <= 36_000_000, "excessive AVC dimensions")?
+    sight.video.check(b.bit()? == 1, "interlaced AVC unsupported")?
+    let direct8 = b.bit()? != 0
+    let crop: [u64; 4] = [0; 4]
+    if b.bit()? != 0 {
+        for i in 0..4u64 { crop[i] = b.ue()? * 2 }
+    }
+    sight.video.check(crop[0] + crop[1] < w && crop[2] + crop[3] < h, "invalid AVC crop")?
+    let full = false
+    let matrix: u64 = 2
+    if b.bit()? != 0 {
+        if b.bit()? != 0 && b.read(8)? == 255 { let _ = b.read(32)? }
+        if b.bit()? != 0 { let _ = b.bit()? }
+        if b.bit()? != 0 {
+            let _ = b.read(3)?
+            full = b.bit()? != 0
+            if b.bit()? != 0 {
+                let _ = b.read(16)?
+                matrix = b.read(8)?
+            }
+        }
+    }
+    Sps {
+        id, w, h, crop, frame, poc, delta, full, matrix, depth, max_refs, direct8, order,
+        cycle: move cycle, non_ref, top_bottom,
+    }
+}
+
+@derive(Copy)
+pub struct Pps {
+    pub id: u64,
+    pub sps: u64,
+    pub cabac: bool,
+    pub refs: [u64; 2],
+    pub bipred: u64,
+    pub constrained: bool,
+    pub weighted: bool,
+    pub bottom: bool,
+    pub qp: i32,
+    pub chroma: [i32; 2],
+    pub deblock: bool,
+    pub redundant: bool,
+    pub eight: bool,
+}
+
+pub fn pps(mut b: Bits) -> Pps fails { sight.Error } {
+    let id = b.ue()?
+    let sps = b.ue()?
+    let cabac = b.bit()? != 0
+    let bottom = b.bit()? != 0
+    sight.video.check(b.ue()? == 0, "AVC slice groups unsupported")?
+    let first = b.ue()? + 1
+    let second = b.ue()? + 1
+    let weighted = b.bit()? != 0
+    let bipred = b.read(2)?
+    sight.video.check(bipred <= 2 && first <= 32 && second <= 32, "invalid AVC predictor configuration")?
+    let qp = 26 + b.se()?
+    let _ = b.se()?
+    let offset = b.se()?
+    let chroma: [i32; 2] = [offset, offset]
+    let deblock = b.bit()? != 0
+    let constrained = b.bit()? != 0
+    let redundant = b.bit()? != 0
+    let eight = false
+    if b.more() {
+        eight = b.bit()? != 0
+        sight.video.check(b.bit()? == 0, "custom AVC scaling lists unsupported")?
+        chroma[1] = b.se()?
+    }
+    Pps {
+        id, sps, cabac, refs: [first, second], bipred, constrained, weighted, bottom, qp, chroma,
+        deblock, redundant, eight,
+    }
+}
+
+pub struct Config {
+    /// Bytes in each NAL length.
+    pub width: u64,
+    pub sets: Vec<Sps>,
+    pub pics: Vec<Pps>,
+}
+
+pub fn config(cfg: [u8]) -> Config fails { sight.Error } {
+    sight.video.check(cfg.len() >= 7 && cfg[0] == 1, "invalid avcC")?
+    let width = (cfg[4] & 3).to_u64() + 1
+    let at: u64 = 6
+    let sets: Vec<Sps> = []
+    let pics: Vec<Pps> = []
+    for kind in 0..2u64 {
+        let count: u8 = 0
+        if kind == 0 {
+            count = cfg[5] & 31
+        } else {
+            if at >= cfg.len() { fail sight.invalid("short avcC") }
+            count = cfg[at]
+            at += 1
+        }
+        for _ in 0..count {
+            let len = sight.video.u16at(cfg, at)?.to_u64()
+            at += 2
+            if at + len > cfg.len() { fail sight.invalid("short AVC parameter set") }
+            let nal = cfg[at..at + len]
+            at += len
+            sight.video.check(
+                nal.len() > 0 && (nal[0] & 31).to_u64() == 7 + kind,
+                "unexpected AVC parameter set type",
+            )?
+            let b = Bits.new(rbsp(nal)?)
+            if kind == 0 {
+                sets.push(sps(mut b)?)
+            } else {
+                pics.push(pps(mut b)?)
+            }
+        }
+    }
+    Config { width, sets: move sets, pics: move pics }
+}
+
+@derive(Copy)
+pub enum Kind { I, P, B }
+
+@derive(Copy, Default)
+pub struct Weight {
+    pub factor: i32,
+    pub offset: i32,
+}
+
+/// One reference list modification.
+@derive(Copy)
+pub struct Change {
+    pub op: u64,
+    pub n: u64,
+}
+
+/// One memory management operation.
+@derive(Copy)
+pub struct Mark {
+    pub op: u64,
+    pub x: u64,
+    pub y: u64,
+}
+
+pub struct Slice {
+    pub kind: Kind,
+    pub num: u64,
+    pub lsb: i64,
+    pub delta: [i64; 2],
+    pub spatial: bool,
+    pub refs: [u64; 2],
+    pub modifications: [Vec<Change>; 2],
+    pub weights: [Vec<[Weight; 3]>; 2],
+    pub denom: [u64; 3],
+    pub adaptive: bool,
+    pub marking: Vec<Mark>,
+    pub init: u64,
+    pub qp: i32,
+    pub filter: u64,
+    pub offsets: [i32; 2],
+}
+
+pub fn Slice.read(mut b: Bits, kind: Kind, nal: u8, s: Sps, p: Pps) -> Slice fails { sight.Error } {
+    let idr = (nal & 31) == 5
+    let num = b.read(s.frame)?
+    if idr { let _ = b.ue()? }
+    let lsb = b.read(s.poc)?.to_i64()
+    let delta: [i64; 2] = [0; 2]
+    if s.delta { delta[0] = b.se()?.to_i64() }
+    if (s.poc > 0 || s.delta) && p.bottom { delta[1] = b.se()?.to_i64() }
+    if p.redundant { sight.video.check(b.ue()? == 0, "redundant AVC slice")? }
+    let is_b = kind is .B
+    let spatial = is_b && b.bit()? != 0
+    let lists: u64 = match kind {
+        .I => 0,
+        .P => 1,
+        .B => 2,
+    }
+    let refs: [u64; 2] = [0; 2]
+    if lists != 0 {
+        let explicit = b.bit()? != 0
+        for j in 0..lists {
+            refs[j] = if explicit { b.ue()? + 1 } else { p.refs[j] }
+            sight.video.check(refs[j] <= 32, "invalid AVC reference count")?
+        }
+    }
+    let modifications: [Vec<Change>; 2] = [[], []]
+    for j in 0..lists {
+        if b.bit()? != 0 {
+            loop {
+                let op = b.ue()?
+                if op == 3 { break }
+                sight.video.check(op < 3 && modifications[j].len() < refs[j], "invalid reference list modification")?
+                let n = b.ue()?
+                modifications[j].push(Change { op, n })
+            }
+        }
+    }
+    let weights: [Vec<[Weight; 3]>; 2] = [[], []]
+    let denom: [u64; 3] = [0; 3]
+    if (kind is .P && p.weighted) || (is_b && p.bipred == 1) {
+        denom[0] = b.ue()?
+        let chroma = b.ue()?
+        denom[1] = chroma
+        denom[2] = chroma
+        sight.video.check(denom[0] <= 7 && chroma <= 7, "invalid weight denominator")?
+        for j in 0..lists {
+            for _ in 0..refs[j] {
+                let w: [Weight; 3] = [Weight { factor: 1i32 << denom[0].to_i32(), offset: 0 }; 3]
+                w[1] = Weight { factor: 1i32 << chroma.to_i32(), offset: 0 }
+                w[2] = w[1]
+                for range in 0..2u64 {
+                    if b.bit()? != 0 {
+                        let from: u64 = if range == 0 { 0 } else { 1 }
+                        let to: u64 = if range == 0 { 1 } else { 3 }
+                        for c in from..to {
+                            let factor = b.se()?
+                            let offset = b.se()?
+                            sight.video.check(
+                                factor >= -128 && factor <= 127 && offset >= -128 && offset <= 127,
+                                "invalid AVC prediction weight",
+                            )?
+                            w[c] = Weight { factor, offset: offset << (s.depth.to_i32() - 8) }
+                        }
+                    }
+                }
+                weights[j].push(w)
+            }
+        }
+    }
+    let adaptive = false
+    let marking: Vec<Mark> = []
+    if idr {
+        let _ = b.bit()?
+        if b.bit()? != 0 { marking.push(Mark { op: 6, x: 0, y: 0 }) }
+    } else if (nal & 96) != 0 && b.bit()? != 0 {
+        adaptive = true
+        loop {
+            let op = b.ue()?
+            if op == 0 { break }
+            sight.video.check(op <= 6 && marking.len() < 66, "invalid memory management operation")?
+            let x: u64 = if op == 5 { 0 } else { b.ue()? }
+            let y: u64 = if op == 3 { b.ue()? } else { 0 }
+            marking.push(Mark { op, x, y })
+        }
+    }
+    let init: u64 = if p.cabac && lists > 0 { b.ue()? } else { 0 }
+    let qp = p.qp + b.se()?
+    sight.video.check(init < 3 && qp >= -s.qp_offset() && qp <= 51, "invalid AVC slice initialization")?
+    let filter: u64 = if p.deblock { b.ue()? } else { 0 }
+    sight.video.check(filter <= 2, "invalid AVC deblock mode")?
+    let offsets: [i32; 2] = [0; 2]
+    if p.deblock && filter != 1 {
+        for i in 0..2u64 {
+            offsets[i] = 2 * b.se()?
+            sight.video.check(offsets[i] >= -12 && offsets[i] <= 12, "invalid deblocking offset")?
+        }
+    }
+    Slice {
+        kind, num, lsb, delta, spatial, refs, modifications: move modifications, weights: move weights,
+        denom, adaptive, marking: move marking, init, qp, filter, offsets,
+    }
+}

@@ -1,0 +1,453 @@
+/// Macroblock reconstruction of one picture, its deblocking and its cropped export.
+namespace sight.video.avc
+
+/// What later macroblocks and the loop filter need to know about one.
+@derive(Copy)
+pub struct Mb {
+    pub intra: bool,
+    pub skip: bool,
+    pub direct: bool,
+    pub qp: [i32; 3],
+    pub first: u64,
+    pub filter: u64,
+    pub offsets: [i32; 2],
+    pub large: bool,
+    pub eight: bool,
+    pub chroma: u64,
+    pub cbp: u64,
+    pub dc: [bool; 3],
+}
+
+pub fn Mb.default() -> Mb {
+    Mb {
+        intra: false, skip: false, direct: false, qp: [0; 3], first: 0, filter: 0, offsets: [0; 2],
+        large: false, eight: false, chroma: 0, cbp: 0, dc: [false; 3],
+    }
+}
+
+pub struct Frame {
+    pub w: u64,
+    pub h: u64,
+    pub crop: [u64; 4],
+    pub full: bool,
+    pub matrix: u64,
+    pub planes: [sight.video.Plane; 3],
+    pub next: u64,
+    pub mb: Vec<Mb>,
+    pub modes: Vec<u8>,
+    pub motion: Vec<[[Cell; 16]; 2]>,
+}
+
+/// Luma offset of the 4x4 block `k` inside its macroblock.
+@inline
+pub fn xy(k: u64) -> (u64, u64) { ((k & 1) * 4 + (k & 4) * 2, (k & 2) * 2 + (k & 8)) }
+
+pub fn Frame.new(s: Sps) -> Frame {
+    let w = s.w
+    let h = s.h
+    Frame {
+        w,
+        h,
+        crop: s.crop,
+        full: s.full,
+        matrix: s.matrix,
+        planes: [
+            sight.video.Plane.new(w, h, s.depth),
+            sight.video.Plane.new(w / 2, h / 2, s.depth),
+            sight.video.Plane.new(w / 2, h / 2, s.depth),
+        ],
+        next: 0,
+        mb: Vec.filled(w * h / 256, Mb.default()),
+        motion: [],
+        modes: Vec.filled(w * h / 16, 2u8),
+    }
+}
+
+/// Where one residual block sits and what its neighbours are.
+@derive(Copy)
+struct Spot {
+    x: u64,
+    y: u64,
+    left: bool,
+    top: bool,
+    intra: bool,
+    cat: u64,
+    c: u64,
+    left_mb: Option<Mb>,
+    top_mb: Option<Mb>,
+}
+
+priv fn read_block(mut plane: sight.video.Plane, mut e: Entropy, at: Spot) -> [i32; 16] fails { sight.Error } {
+    let left_dc: Option<bool> = if at.left_mb is .Some(m) { .Some(m.dc[at.c]) } else { .None }
+    let top_dc: Option<bool> = if at.top_mb is .Some(m) { .Some(m.dc[at.c]) } else { .None }
+    let rc = plane.block_context(at.x, at.y, at.left, at.top, at.cat, at.intra, left_dc, top_dc)
+    let v: [i32; 64] = [0; 64]
+    e.residual(at.cat, rc.ctx, rc.nc, mut v)?
+    plane.note_coefficients(at.x, at.y, at.cat, v)
+    [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]
+}
+
+priv fn any(v: [i32; 16]) -> bool {
+    for x in v { if x != 0 { return true } }
+    false
+}
+
+pub fn Frame.slice(mut f: Frame, mut e: Entropy, p: Pps, header: Slice, refs: Refs, dpb: [Picture]) fails { sight.Error } {
+    let qp = header.qp
+    let depth = f.planes[0].depth
+    let offset: i32 = 6 * (depth.to_i32() - 8)
+    let run: Option<u64> = .None
+    let first = f.next
+    let stride = f.w / 16
+    let last_delta = false
+    let count = f.mb.len()
+    loop {
+        let i = f.next
+        sight.video.check(i < count, "excess AVC macroblocks")?
+        let x = i % stride * 16
+        let y = i / stride * 16
+        let left = x > 0 && i > first
+        let top = i >= first + stride
+        let a: Option<Mb> = if left { .Some(f.mb[i - 1]) } else { .None }
+        let b: Option<Mb> = if top { .Some(f.mb[i - stride]) } else { .None }
+        let skip = false
+        if !(header.kind is .I) {
+            if e.cabac {
+                let base: u64 = if header.kind is .B { 24 } else { 11 }
+                let ctx = base + (if a is .Some(m) && !m.skip { 1u64 } else { 0u64 }) +
+                    (if b is .Some(m) && !m.skip { 1u64 } else { 0u64 })
+                skip = e.flag(ctx)? != 0
+            } else {
+                let n: u64 = 0
+                if run is .Some(left_over) { n = left_over } else { n = e.bits.ue()? }
+                sight.video.check(n <= count - i, "invalid AVC skip run")?
+                run = if n == 0 { .None } else { .Some(n - 1) }
+                skip = n != 0
+            }
+        }
+        let code: u64 = 0
+        let intra_base: u64 = 1
+        if !skip {
+            match header.kind {
+                .I => {
+                    code = e.kind(a, b)?
+                    intra_base = 0
+                }
+                .P => {
+                    code = e.p_kind()?
+                    intra_base = 5
+                }
+                .B => {
+                    code = e.b_kind(a, b)?
+                    intra_base = 23
+                }
+            }
+        }
+        let intra = code >= intra_base
+        let kind = if intra { code - intra_base } else { 0 }
+        sight.video.check(kind <= 25, "invalid AVC macroblock")?
+        let mb = Mb.default()
+        mb.skip = skip
+        mb.intra = intra
+        mb.direct = header.kind is .B && code == 0
+        mb.large = kind != 0
+        let allow = false
+        if !intra { allow = f.inter(mut e, header, refs, dpb, code, skip, first)? }
+        let ctx: u64 = 399 + (if a is .Some(m) && m.eight { 1u64 } else { 0u64 }) +
+            (if b is .Some(m) && m.eight { 1u64 } else { 0u64 })
+        let l_pred = left && (!p.constrained || f.mb[i - 1].intra)
+        let t_pred = top && (!p.constrained || f.mb[i - stride].intra)
+        let tl_pred = x > 0 && i > first + stride && (!p.constrained || f.mb[i - stride - 1].intra)
+        let tr_pred = x + 16 < f.w && i + 1 >= first + stride && (!p.constrained || f.mb[i + 1 - stride].intra)
+        if skip {
+            last_delta = false
+        } else if kind == 25 {
+            sight.video.check(!p.cabac, "CABAC I_PCM unsupported")?
+            while e.bits.pos % 8 != 0 { sight.video.check(e.bits.bit()? == 0, "PCM alignment")? }
+            for c in 0..3u64 {
+                let n: u64 = if c == 0 { 16 } else { 8 }
+                let w = f.planes[c].w
+                let base = y * n / 16 * w + x * n / 16
+                for j in 0..n {
+                    for k in 0..n {
+                        let at = base + j * w + k
+                        f.planes[c].p[at] = e.bits.read(depth)?.to_u16()
+                        f.planes[c].nz[at / w / 4 * (w / 4) + (x * n / 16 + k) / 4] = 16
+                    }
+                }
+            }
+            mb.cbp = 47
+            mb.dc = [true, true, true]
+            last_delta = false
+        } else {
+            let row = f.w / 4
+            if intra && kind == 0 {
+                mb.eight = p.eight && e.flag(ctx)? != 0
+                let step: u64 = if mb.eight { 4 } else { 1 }
+                let k: u64 = 0
+                while k < 16 {
+                    let (dx, dy) = xy(k)
+                    let pos = (y + dy) / 4 * row + (x + dx) / 4
+                    let guess: u64 = if (dx == 0 && !l_pred) || (dy == 0 && !t_pred) {
+                        2
+                    } else {
+                        std.num.min(f.modes[pos - 1], f.modes[pos - row]).to_u64()
+                    }
+                    let mode = guess
+                    if e.flag(68)? == 0 {
+                        let r = e.rem()?
+                        mode = r + (if r >= guess { 1u64 } else { 0u64 })
+                    }
+                    for j in k..k + step {
+                        let (u, v) = xy(j)
+                        f.modes[(y + v) / 4 * row + (x + u) / 4] = mode.to_u8()
+                    }
+                    k += step
+                }
+            }
+            if intra { mb.chroma = e.chroma(a, b)? }
+            if kind > 0 {
+                mb.cbp = (kind - 1) / 12 * 15 + ((kind - 1) / 4 % 3) * 16
+            } else if !intra && !e.cabac {
+                let n = e.bits.ue()?
+                if n >= 48 { fail sight.invalid("invalid inter CBP") }
+                mb.cbp = CBP_INTER[n]
+            } else {
+                mb.cbp = e.pattern(a, b)?
+            }
+            if allow && p.eight && (mb.cbp & 15) != 0 { mb.eight = e.flag(ctx)? != 0 }
+            if mb.cbp != 0 || mb.large {
+                let delta = e.delta(last_delta)?
+                sight.video.check(
+                    delta >= -26 - offset / 2 && delta <= 25 + offset / 2,
+                    "invalid AVC delta QP",
+                )?
+                last_delta = delta != 0
+                let modulus = 52 + offset
+                let r = (qp + delta + offset) % modulus
+                if r < 0 { r += modulus }
+                qp = r - offset
+            } else {
+                last_delta = false
+            }
+            let luma_dc: [i32; 16] = [0; 16]
+            if mb.large {
+                let spot = Spot { x, y, left, top, intra, cat: 0, c: 0, left_mb: a, top_mb: b }
+                luma_dc = read_block(mut f.planes[0], mut e, spot)?
+                mb.dc[0] = any(luma_dc)
+                sight.video.hadamard(mut luma_dc, qp + offset, false)
+                let near = sight.video.PredictionNeighbors { left: l_pred, top: t_pred, top_left: tl_pred, top_right: false }
+                f.planes[0].predict(x, y, 16, (kind - 1) % 4, near, false)?
+            }
+            for k in 0..16u64 {
+                let (dx, dy) = xy(k)
+                let u = x + dx
+                let v = y + dy
+                let l = left || dx > 0
+                let t = top || dy > 0
+                let mode = f.modes[v / 4 * row + u / 4].to_u64()
+                let coded = (mb.cbp & (1u64 << (k / 4))) != 0
+                if intra && !mb.large && (!mb.eight || k % 4 == 0) {
+                    let n: u64 = if mb.eight { 8 } else { 4 }
+                    let near_l = l_pred || dx > 0
+                    let near_t = t_pred || dy > 0
+                    let tl = if dx == 0 && dy == 0 { tl_pred } else { near_l && near_t }
+                    let tr = if dy == 0 {
+                        if dx + n == 16 { tr_pred } else { near_t }
+                    } else {
+                        dx + n < 16 && k != 3 && k != 11
+                    }
+                    let near = sight.video.PredictionNeighbors { left: near_l, top: near_t, top_left: tl, top_right: tr }
+                    f.planes[0].predict(u, v, n, mode, near, mb.eight)?
+                }
+                if mb.eight && e.cabac {
+                    if k % 4 == 0 && coded {
+                        let coeff: [i32; 64] = [0; 64]
+                        e.residual(5, 0, 0, mut coeff)?
+                        f.planes[0].add8(u, v, coeff, qp + offset)
+                        let w = f.planes[0].w / 4
+                        let q = v / 4 * w + u / 4
+                        f.planes[0].nz[q] = 1
+                        f.planes[0].nz[q + 1] = 1
+                        f.planes[0].nz[q + w] = 1
+                        f.planes[0].nz[q + w + 1] = 1
+                    }
+                    continue
+                }
+                let coeff: [i32; 16] = [0; 16]
+                if coded {
+                    let spot = Spot {
+                        x: u, y: v, left: l, top: t, intra, cat: if mb.large { 1u64 } else { 2u64 }, c: 0,
+                        left_mb: a, top_mb: b,
+                    }
+                    coeff = read_block(mut f.planes[0], mut e, spot)?
+                }
+                if mb.eight {
+                    f.planes[0].cache[k % 4] = coeff
+                    if k % 4 == 3 && coded {
+                        let all: [i32; 64] = [0; 64]
+                        for j in 0..64u64 { all[j] = f.planes[0].cache[j % 4][j / 4] }
+                        f.planes[0].add8(u - 4, v - 4, all, qp + offset)
+                    }
+                } else {
+                    if mb.large { coeff[0] = luma_dc[dy + dx / 4] }
+                    f.planes[0].add(u, v, coeff, qp + offset, mb.large)
+                }
+            }
+            let chroma_q: [i32; 2] = [
+                sight.video.chroma_qp(std.num.clamp(qp + p.chroma[0], -offset, 51)) + offset,
+                sight.video.chroma_qp(std.num.clamp(qp + p.chroma[1], -offset, 51)) + offset,
+            ]
+            let dc: [[i32; 16]; 2] = [[0; 16]; 2]
+            if mb.cbp >= 16 {
+                for c in 1..3u64 {
+                    let spot = Spot {
+                        x: x / 2, y: y / 2, left, top, intra, cat: 3, c, left_mb: a, top_mb: b,
+                    }
+                    let values = read_block(mut f.planes[c], mut e, spot)?
+                    mb.dc[c] = any(values)
+                    sight.video.hadamard(mut values, chroma_q[c - 1], true)
+                    dc[c - 1] = values
+                }
+            }
+            for c in 1..3u64 {
+                if intra {
+                    let mode: u64 = match mb.chroma {
+                        0 => 2,
+                        1 => 1,
+                        2 => 0,
+                        _ => 3,
+                    }
+                    let near = sight.video.PredictionNeighbors { left: l_pred, top: t_pred, top_left: tl_pred, top_right: false }
+                    f.planes[c].predict(x / 2, y / 2, 8, mode, near, false)?
+                }
+                // 4:2:0 chroma uses a 2x2 DC block in the shared 16-slot buffer.
+                for j in 0..4u64 {
+                    let u = x / 2 + j % 2 * 4
+                    let v = y / 2 + j / 2 * 4
+                    let coeff: [i32; 16] = [0; 16]
+                    if mb.cbp >= 32 {
+                        let spot = Spot {
+                            x: u, y: v, left: left || j % 2 > 0, top: top || j >= 2, intra, cat: 4, c,
+                            left_mb: a, top_mb: b,
+                        }
+                        coeff = read_block(mut f.planes[c], mut e, spot)?
+                    }
+                    coeff[0] = dc[c - 1][j]
+                    f.planes[c].add(u, v, coeff, chroma_q[c - 1], true)
+                }
+            }
+        }
+        mb.first = first
+        mb.filter = header.filter
+        mb.offsets = header.offsets
+        let q: i32 = if kind == 25 { 0 } else { qp }
+        mb.qp = [
+            q,
+            sight.video.chroma_qp(std.num.clamp(q + p.chroma[0], -offset, 51)),
+            sight.video.chroma_qp(std.num.clamp(q + p.chroma[1], -offset, 51)),
+        ]
+        f.mb[i] = mb
+        f.next += 1
+        let pending = if run is .Some(n) { n > 0 } else { false }
+        if !pending && e.done()? { break }
+    }
+}
+
+/// Whether the 4x4 block at raster position `t` of macroblock `idx` has coefficients.
+priv fn coded(f: Frame, idx: u64, t: u64) -> bool {
+    // CAVLC splits an 8x8 into four coefficient lists. Boundary strength uses the whole
+    // transformed block.
+    if f.mb[idx].eight { return (f.mb[idx].cbp & (1u64 << (t / 8 * 2 + t % 4 / 2))) != 0 }
+    let stride = f.w / 16
+    f.planes[0].nz[(idx / stride * 4 + t / 4) * (stride * 4) + idx % stride * 4 + t % 4] != 0
+}
+
+pub fn Frame.filter(mut f: Frame) {
+    let stride = f.w / 16
+    for i in 0..f.mb.len() {
+        let m = f.mb[i]
+        if m.filter == 1 { continue }
+        let x = i % stride * 16
+        let y = i / stride * 16
+        for side in 0..2u64 {
+            let vertical = side == 0
+            let prev: u64 = if vertical { 1 } else { stride }
+            let step_edge: u64 = if m.eight { 8 } else { 4 }
+            let edge: u64 = 0
+            while edge < 16 {
+                if edge == 0 && (if vertical { x } else { y }) == 0 {
+                    edge += step_edge
+                    continue
+                }
+                let other = if edge == 0 { i - prev } else { i }
+                let a = f.mb[other]
+                if m.filter == 2 && m.first != a.first {
+                    edge += step_edge
+                    continue
+                }
+                let strengths: [u64; 4] = [0; 4]
+                if m.intra || a.intra {
+                    let strength: u64 = if edge == 0 { 4 } else { 3 }
+                    strengths = [strength, strength, strength, strength]
+                } else {
+                    for j in 0..4u64 {
+                        let u = if vertical { edge / 4 } else { j }
+                        let v = if vertical { j } else { edge / 4 }
+                        let k = v * 4 + u
+                        let l = if vertical { v * 4 + (u + 3) % 4 } else { ((v + 3) % 4) * 4 + u }
+                        strengths[j] = if coded(f, i, k) || coded(f, other, l) {
+                            2
+                        } else if different(f.motion[i], k, f.motion[other], l) {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                }
+                if strengths[0] != 0 || strengths[1] != 0 || strengths[2] != 0 || strengths[3] != 0 {
+                    for c in 0..3u64 {
+                        let scale: u64 = if c == 0 { 1 } else { 2 }
+                        if edge % (scale * 4) != 0 { continue }
+                        let w = f.planes[c].w
+                        let step: u64 = if vertical { 1 } else { w }
+                        let along: u64 = if vertical { w } else { 1 }
+                        let base = y / scale * w + x / scale + edge / scale * step
+                        let span = sight.video.EdgeSpan { base, stride: step, along, length: 16 / scale }
+                        f.planes[c].edge(span, strengths, (m.qp[c] + a.qp[c] + 1) >> 1, m.offsets)
+                    }
+                }
+                edge += step_edge
+            }
+        }
+    }
+}
+
+priv fn cropped(f: Frame, c: u64, width: u64, height: u64) -> Vec<u8> {
+    let l = f.crop[0]
+    let t = f.crop[2]
+    let w = f.planes[c].w
+    let scale = f.w / w
+    let shift = (f.planes[c].depth - 8).to_u16()
+    let round: u16 = (1u16 << shift) >> 1
+    let out: Vec<u8> = Vec.with_capacity(width / scale * (height / scale))
+    for y in 0..height / scale {
+        let start = (y + t / scale) * w + l / scale
+        for v in f.planes[c].p[start..start + width / scale] {
+            out.push(std.num.min((v + round) >> shift, 255).to_u8())
+        }
+    }
+    out
+}
+
+pub fn Frame.yuv(f: Frame) -> sight.video.Yuv420 {
+    let width = f.w - f.crop[0] - f.crop[1]
+    let height = f.h - f.crop[2] - f.crop[3]
+    sight.video.Yuv420 {
+        width,
+        height,
+        planes: [cropped(f, 0, width, height), cropped(f, 1, width, height), cropped(f, 2, width, height)],
+        full_range: f.full,
+        matrix_coefficients: f.matrix,
+    }
+}

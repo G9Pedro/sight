@@ -1,0 +1,224 @@
+/// The Rust suite's H.264 streams, and digests from `oracle/avc.rs`.
+namespace sight.video.avc
+
+priv fn nibble(c: u8) -> u8 { if c >= 97 { c - 87 } else { c - 48 } }
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for i in 0..b.len() / 2 { out.push((nibble(b[2 * i]) << 4) | nibble(b[2 * i + 1])) }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv(seed: u64, bytes: [u8]) -> u64 {
+    let h = seed
+    for b in bytes { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
+}
+
+const BASIS: u64 = 14695981039346656037
+
+priv fn hash(y: sight.video.Yuv420) -> u64 {
+    let h = BASIS
+    for c in 0..3u64 { h = fnv(h, y.planes[c]) }
+    h
+}
+
+priv fn outcome(config: [u8], data: [u8]) -> str {
+    try { "${hash(decode(config, data)?)}" } catch { e => "${e.code()} ${e.message()}" }
+}
+
+priv fn refuses(config: [u8], data: [u8]) -> bool {
+    try { let _ = probe(config, data)? } catch { _ => return true }
+    false
+}
+
+const HIGH_CONFIG: str = "0164000affe100176764000aacd9496c0440000003004000000c83c489658001000668ebe24b22c0fdf8f800"
+const HIGH_UNIT: str = "000000e4658884002dffd427d41c6e32c2fb4377b94ce4735d01fb5c7a70d88b52339511abe9629e0e890ad089d9a6d3f2a0cdbaf5595d5e1796476d2c8c47a5b7c7e10eaae5bb67beda05e004e4f1d72ff92bbfff62722d16e7fdf904699ce0149952510c87b5f07ac7fbb308831f1fc313e0a09da3ba935ae0666e480656c6f1a8cbd8d1d3215a2d6289ed4414b606fb2733f9a8016f19a152b6b1227b7186f111fd6f835aa2df023cffeffffd84481e35fde8a77f29b19b78eba4e65bf8ffc90c9351e33168dc4ec7aa221e815c2d115c16d4093f26c8dcbadc2365801c938899a6be9e65f2f1"
+
+const BASELINE_CONFIG: str = "0142c00affe100156742c00ad9096c0440000003004000000c83c4899201000568cb824b20"
+const BASELINE_UNIT: str = "000000e26588840b70c600413a3e61838fe1ce8e4026dcf1f6124c8e84662f73ee237f7dc2cee83cb19ca1d964c761e9dd07a273c765919d43b2c0809845818143004d9c4438942ec17b71f9e2d115912413b3330fa228610c7e086dbf1b52e7110c9aec09ce001c4be98dbff1fe0d932509bfafb83bbcff641f768d6f3de931732ac2732b925aacceb9bc429a0600380c7473c8573e815b061f44dffce23b1a37ce1b65dbcf0df31525d4aba6375cc5b5ce3df9000f843ec3454f6fff38880a2045bcc1903983205aa0f0bc7540e17fc07ff41a29e0fafef12000527f9ae5b8f8585b70f0b1"
+
+
+test "IDR planes match the reference checksums" {
+    assert outcome(unhex(HIGH_CONFIG), unhex(HIGH_UNIT)) == "1287696270983562830"
+    assert outcome(unhex(BASELINE_CONFIG), unhex(BASELINE_UNIT)) == "14796044813371484142"
+}
+
+/// Every cut and every inverted byte of one stream, folded in order.
+priv fn damaged(config: [u8], unit: [u8]) -> u64 {
+    let h = BASIS
+    for i in 0..unit.len() { h = fnv(h, std.bytes.of_str(outcome(config, unit[..i]))) }
+    for i in 4..unit.len() {
+        let bad: Vec<u8> = []
+        for b in unit { bad.push(b) }
+        bad[i] = bad[i] ^ 255
+        h = fnv(h, std.bytes.of_str(outcome(config, bad)))
+    }
+    h
+}
+
+test "damaged access units end as they do in Rust" {
+    assert damaged(unhex(HIGH_CONFIG), unhex(HIGH_UNIT)) == 11756415616893561496
+    assert damaged(unhex(BASELINE_CONFIG), unhex(BASELINE_UNIT)) == 8031069760320645290
+}
+
+const CABAC_CONFIG: str = "0164000affe100186764000aacd9447b011000000300100000030180f122596001000568ebe52c8bfdf8f800"
+const CABAC_PACKETS: [str; 7] = [
+    "0000032865888400dfd2acfd78d9d39d8e00530ae2a3997d6aa3072aaa16ec4193b9c0d260df503c79ba788408748603e9627d70bf4615fcdab2c5dd0cfe9e354a11c9842e45635d1c066a75d4ee1ba1ae139699190a52ecf59296072a10cc8aa2fc487a1eef470635418d5291512c5d269d3ca2d0ed7c60b5c52c8195c21e79b82c45cb88fd5ebc9b8e2febf099f632edd0ac486802c3d82c76596f8dcf9aee2ea0bd769ae8c094f47b2876301e5b8263acc59725fa7d70973db3031c9e173c85ee55212baa52d976984d490f39fcc666c2151bc673805d9e93ede8c63411363c92007498dfa9450194ad52cf07f27fdf38bc6d4cf3512b38b80d6b316f6dba815f7cbd82d763df07ee6847418247bd10acdedf6df59c99c10fdb40d9cc4836683e2553850b8fc1e91eceee4ba7f5df2b5120262284ef3ea19f589b56744e26616c923361dc66358bae10f049884f63592e37c40c0bb7d8239ffba1c0147b4c0751bd175ba96e5e0eee0d7391f29d3590b33642bcdf48715676aabf8125407a546d54499aa59da8f6b634cf90d68559163ee256c7728275a362ae98e1ce8120cb4debf9de5498349d51f024b3a710e828372071825ccfdc06021bd5f6a9284ca1df943ab587dc6926d378c11ab6cdd5c85891a88c3d5ca125e95e13c6881d9eaa88a58a985ab56d9d32afe746c2f0142078960c3b5347cdb4da949c6388db130a30540435cbf95b5f3b250525242b36ce6ea251aa38018560159d941cc502b8e6c08dec3a915344eeca88ad31ed4cd6d973c810207ede270df7bd54eea665ecc4dd07ab34573edf7be56b1f70b14f8cf555fd9993fa8210a5400db43bf6b2647a09a632bdb0fb848b638f834cc0c24df9c0f2d4fa3381c9120b7cb5e866d00b4453d41048f54bd4d7efad751d133f039eefb95ad79b5d1da9234458d4cd8b2d1ae0b8dcb2b5229c2ba68aadd9a6b9973944faa92405eb14fa2f0e359ea657f0990305ece8ab3e5f9c5525eb908a72fc29e363cadf1a683688822eef0342151e4109ec21e210d84e528053d9c550fab7eed29dfacb900b92b5b35919225bae2e0aba80f300fba5a700984b2ef3212521ac27141ba9b7e3b33842c07e41fb2703bdfc44f86255047c81d7899f",
+    "0000002c419a236c447fca90f28b8bf924ecf9302e3a3f3c7f1171c7f63887420b05fdfd13544fab93d2c3cc3575af40",
+    "00000009419e4178843ff94d99",
+    "0000000e019e626a421ff1a3755c4b943d80",
+    "00000015419a6649a84168994c0843ffe8b1906aa36c585515",
+    "00000009419e8445112c6779c1",
+    "00000008019ea56a421f8181",
+]
+
+const CABAC_HASHES: [u64; 7] = [
+    1005365193476480988,
+    1615366079616002075,
+    1005365193476480988,
+    10863304656159868033,
+    18038946194687877651,
+    5445065164321538773,
+    2675209220281485037,
+]
+
+
+test "CABAC reordered B pictures decode in order" {
+    let d = Decoder.new(unhex(CABAC_CONFIG))?
+    for k in 0..7u64 {
+        let out = d.decode(unhex(CABAC_PACKETS[k]), true, true)?
+        assert if out is .Some(y) { hash(y) == CABAC_HASHES[k] } else { false }
+    }
+}
+
+const HIGH10_CONFIG: str = "016e000affe10018676e000aa6cd9447b011000003000100000300180f12259601000568ebe52c8bfdfafa00"
+const HIGH10_PACKETS: [str; 7] = [
+    "0000032965888400dfd2acfd78d9d39d8e00530ae2a3997d6aa3072aaa16fb19f5a3f64c1be811c7372dd5230d7dd6778e2a3a7acf0cf5311eb86dd0dd93a06e4b59305d68d2f5c843e68f249fbf2286a925440dd5a88b2ade6f72ca643322a8bf121e87bbd1c18d506354a4544b1749a74f28b43b5f182d714b206570879e6e0b1172e23f57af26e38bfafc267d8cbb742b121a00b0f60b1d965bee0a94b870a25db0a33aaf253b9d32e6fe2097d02acf0e27e90e772a2de5f28a43ea9e0547afe17b94a1aaf7858f5f9e90d2101d308820623698e8538d170f3154561971f3ce24801d2637ea5140652b54b3c1fc9ff7ce2f1b533cd44ace2e035acc5bdb6ea057df2f60b5d8f7c1fb9a11d06091ef442b37bb9718926d1aef1adc1b36423af30cdce1dfe05684ba9f4952763b646fa6d03e977967e557b20a7fc46efc5f07115e3519ae58583b517814a3dce6216af9fa443b1113de4eddefa2f1e0079767b667665fe0fa250cd2cc0a6e61cebdf10b336465f70af0cc37555fc092a03d2a36aa24cd52ced47b5b1a67c86b42ac8b1f712b63b9413ad1b1574c70e7409065a6f5fcef2d1444cc94fee6b6707503dbe500a9236994e7c66679ea07cbaf024b13fbdfee8374f7f1d84a77e8d9638f591667db4c7f374b182d0125c5f5e5a2a52f12717c9023651662518f4adf7a363b0383746948af27ebea938c711b6261460a8086b97f2b6be764a0a4a48566d9cdd44a35470030ac02b3b28398a0571cd811bd87522a689dd952f3c00fed4d7fc763568cb89d2ce3a9aedd4ccbd989ba0f5668ae7dbef7cad513ff00f2e36220fb2a07f504214a801b6872b21b8f99aad2a7691cff8798396120e8932155bf6899be7589314684f912a49bc0d534b35f6203892e7e898e46a1cfbd8fdc2ecddfcd330fb0bc68d598e841de27b72b4321fea988f31d0b1a0798b31ed9925c2143a22a380a1407f3c6e56f0a3a991c9e0e3375bf4fcc659c56bf06bf69d32846a151ad8e12fd2eab658774a42b2c2acc49421b77d72c7138593e5203f1686dde2167ffabcb3d78298b1c184aebdddaf41fd9dd4f3ba654c8cd2f521a36722d9fabe8fa8f46dda62108b7b140e004163038c07586e93b51358c358e4046efc1",
+    "0000002a419a236c447fccd478bf924ecf9302e3a3f3c7f1171c7f63887420b05fdfd13544fab93d2c3cc3575af4",
+    "00000009419e4138843ff94d99",
+    "0000000e019e626a421ff1a3755c4b943d80",
+    "00000011419a6634b44c0421ffd7a641aa8bde5e8b",
+    "00000009419e8405112c6779c1",
+    "00000008019ea56a421f8181",
+]
+
+const HIGH10_HASHES: [u64; 7] = [
+    7854367634587930813,
+    9097279540896790355,
+    1676846092702924979,
+    3360649221488696309,
+    13804805500196715604,
+    14648084778918430952,
+    18106840366036653609,
+]
+
+
+test "High 10 temporal direct pictures decode in order" {
+    let d = Decoder.new(unhex(HIGH10_CONFIG))?
+    for k in 0..7u64 {
+        let out = d.decode(unhex(HIGH10_PACKETS[k]), true, true)?
+        assert if out is .Some(y) { hash(y) == HIGH10_HASHES[k] } else { false }
+    }
+}
+
+const CAVLC_CONFIG: str = "0164000affe100186764000aacd9447b011000000300100000030180f122596001000568cbe52c8bfdf8f800"
+const CAVLC_PACKETS: [str; 7] = [
+    "0000035e65888400de8844540181087e02ea4001d57f80072ccd10a2e2a9bbfca0744332ee5a4cb3f97ff6e44e45387dbbfcb8a9d21eca897fd078ae3417357f7aa5d1848aa2e6af566c79399757a41c8894601abfbff68734ed816bfdf02000831cf03800b0040027d9243c635e3f583b992f3f9071fffb0a1710a0d150262afd00fee156af04ab2a121310fcfcc4f959c3b13fba115011dfbb53e021b21b56a00a5a4cb7ee81307b800822e4a70fa77fa69092ecff46529a355cd20e92a607dfdffae94c9b483a835ca6e7a739a238a8e76b899241d503738559fceb03518430311a9d06efcf12360cf36187d0bbff9c475e3938f7e5dcce627e7f79347b1a8dcd3d839bffde56ccac57fffbf28a988a813656f078000805e7dc9a23155fe2fffb95e63c8d171d44fff40e88665fcb49967fc83a5d1824751e357b124e90f654d7fd41d444d142eeff7ca0e2a2eaa1337fbe52e8c123a8f9abc1994c8d1ad5ea1b91281d2ffee9c9968cd20ea0a0002005c0018210fe2885be041b530ac565a88303fec015c436a36a7825932902d2afef8e3d0e54c24fd41a429a605663b06d4e3c3367bff9f846c22aef142ff010da1b56a81444e45343fbbfc339ef05265bdcb7f80a227229c3eddfe0c6653e32d8a9d4726457fce26688c9a0ea815c682a47f3aeb562cbcfb57ab363c9ccbabd20e92a607dfdffb439a76c0b7fef805010e10010570d8654f409059a4af0436a7674dbd0395bffdc602b98928da9eae2c90d0a64867e6a01f3871b53ad578964f7f718014e53d836a70007c21f60b0fe7878802009100081e204f02c0e80e13c0703a0fe02009207e0380921787ff82b2fda53381c0f10280d0b8ae7aab99090ee78748773178f004c700010354c03023003840041d79fc5fcb83620f06c5187ffa057f6049071087100004000000fda1ee84809c4b9e1c2712e7061807c361a1580994d2ad5d5c1808cc82412070804520c20aac494cb73b12b8f9600027cdaf422d89985cf488ea440867b85802008c580601ff0d7c098b1b2097be420161048410549c2378c928410c496c2573019e936c9189c674804426e770c3fefc1d59e07831193befe070003780060834f838842cb01e3788f2d6f960da01af38937f6a59006c580601fec35f013531b56af7c8481a0304000548019e2dc87302b72d855cc07a6de4531e54208624b20021ceb9c",
+    "00000024419a236c08fe7840023b561059900060b48c68e3ae0c050fd69c8011fb8b4123818cb319",
+    "00000008419e4178087ae320",
+    "00000009019e626a043deb1464",
+    "00000013419a6649a84168994c0087f9e2fa9cb037f190",
+    "00000010419e84451128cf9e2d72334776bbf190",
+    "00000007019ea56a0438d8",
+]
+
+const CAVLC_HASHES: [u64; 7] = [
+    17747135891581086105,
+    16184791246379698479,
+    17747135891581086105,
+    106544825063100685,
+    12905181980888504515,
+    15064791111546108434,
+    8062890777793900619,
+]
+
+
+test "CAVLC inter pictures decode in order" {
+    let d = Decoder.new(unhex(CAVLC_CONFIG))?
+    for k in 0..7u64 {
+        let out = d.decode(unhex(CAVLC_PACKETS[k]), true, true)?
+        assert if out is .Some(y) { hash(y) == CAVLC_HASHES[k] } else { false }
+    }
+}
+
+const P_CONFIG: str = "0164000affe100186764000aacb20a4d8088000003000800000301907891324001000668ebc192c8b0fdf8f800"
+const P_MOVING: str = "00000050419a3b10976b5ab85ca17e17a0f66658a6cd1bd982faae514894f6af17cc229c1b0def42fd4cc800e7f568e9c48f1e185bd76da1c342e472129603db424c72036a43d0061032904381e12bb3e44d4b18"
+const P_STATIC: str = "00000008419a3b10bf870c78"
+const P_VLC: str = "00000006419a3b012e2e00000044411668ec043d679e2a57859b9fe79d819ef0794381e457173e3fc091e9b6b4a47f5c59c8bff0127f8fffcf143aef36dab24e7017195bb9ffcf016133583ca1c3c8573920"
+
+priv fn measured(config: [u8], data: [u8], mean: f64, still: bool) -> bool fails { sight.Error } {
+    let found = probe(config, data)?
+    if found is .Some(m) {
+        let average = m.mean_pixels() ?? -1.0
+        m.inter_pixels == 5120 && std.f64.abs(average - mean) < 1e-12 && m.skip_pixels > 0
+            && (!still || m.skip_pixels == 5120)
+    } else {
+        false
+    }
+}
+
+test "P statistics match the FFmpeg vectors and refuse every cut" {
+    let config = unhex(P_CONFIG)
+    // The CAVLC stream's parameter sets differ in the entropy flag alone.
+    let vlc = unhex("0164000affe100186764000aacb20a4d8088000003000800000301907891324001000668cbc192c8b0fdf8f800")
+    assert measured(config, unhex(P_MOVING), 0.1939581023648307, false)?
+    assert measured(config, unhex(P_STATIC), 0.0, true)?
+    assert measured(vlc, unhex(P_VLC), 0.075, false)?
+    for text in [P_MOVING, P_STATIC] {
+        let data = unhex(text)
+        for n in 0..data.len() { assert refuses(config, data[..n]) }
+    }
+    let data = unhex(P_VLC)
+    for n in 0..data.len() { assert refuses(vlc, data[..n]) }
+}
+
+priv fn flat(plane: [u8], value: u8, count: u64) -> bool {
+    if plane.len() != count { return false }
+    for v in plane { if v != value { return false } }
+    true
+}
+
+priv fn grey(y: sight.video.Yuv420, luma: u8) -> bool {
+    flat(y.planes[0], luma, 256) && flat(y.planes[1], 128, 64) && flat(y.planes[2], 128, 64)
+}
+
+test "weighted skips follow reference marking under both picture order types" {
+    let units: [str; 9] = [
+        "0000000565b85a2780",
+        "0000000641e2740a0a50",
+        "0000000741e4b93a14ae94",
+        "0000000741e67435727a50",
+        "0000000941e8b93a0c2547e940",
+        "0000000741eab93aa6d280",
+        "0000000541e2744294",
+        "0000000541e4744294",
+        "0000000541e6744294",
+    ]
+    let luma: [u8; 9] = [128, 148, 133, 127, 145, 145, 147, 149, 151]
+    for config in ["014d000affe10009674d000ad5d908de4001000468cf3c80", "014d000affe10006674d000adb7901000468cf3c80"] {
+        let d = Decoder.new(unhex(config))?
+        for k in 0..9u64 {
+            let out = d.decode(unhex(units[k]), true, true)?
+            assert if out is .Some(y) { grey(y, luma[k]) } else { false }
+        }
+    }
+}
+
+test "High 10 DC levels beyond the 8-bit bound decode" {
+    let config = unhex("016e000affe10017676e000aa6cd95ec0440000003004000000603c489658001000768ebe025cb22c0fdfafa00")
+    assert grey(decode(config, unhex("0000000f65888401affef7d4b7ccb2fb587cc9"))?, 235)
+    assert grey(decode(config, unhex("0000000f65888401affef7d4b7ccb2fb8547f9"))?, 16)
+}

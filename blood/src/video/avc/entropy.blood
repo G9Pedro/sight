@@ -1,0 +1,310 @@
+/// CABAC (9.3) and CAVLC (9.2) syntax elements.
+namespace sight.video.avc
+
+pub struct Entropy {
+    pub bits: Bits,
+    pub cabac: bool,
+    pub range: u32,
+    pub offset: u32,
+    /// Each context as `state * 2 + most probable symbol`.
+    pub state: [u8; 460],
+}
+
+/// Starts a slice's entropy decoder. `table` 0 is the I table, then `cabac_init_idc + 1`.
+pub fn Entropy.new(move bits: Bits, cabac: bool, qp: i32, table: u64) -> Entropy fails { sight.Error } {
+    let offset: u64 = 0
+    if cabac {
+        while bits.pos % 8 != 0 { sight.video.check(bits.bit()? == 1, "invalid CABAC alignment")? }
+        offset = bits.read(9)?
+        sight.video.check(offset < 510, "CABAC initial offset")?
+    }
+    let state: [u8; 460] = [0; 460]
+    let q = std.num.clamp(qp, 0, 51)
+    for i in 0..460u64 {
+        let v = std.num.clamp(((CABAC_M[table][i].to_i32() * q) >> 4) + CABAC_N[table][i].to_i32(), 1, 126)
+        state[i] = if v <= 63 { ((63 - v) * 2).to_u8() } else { ((v - 64) * 2 + 1).to_u8() }
+    }
+    Entropy { bits: move bits, cabac, range: 510, offset: offset.to_u32(), state }
+}
+
+@inline
+priv fn Entropy.norm(mut e: Entropy) fails { sight.Error } {
+    if e.range < 256 {
+        let shift = e.range.leading_zeros() - 23
+        let w = e.bits.window()
+        e.bits.skip(shift.to_u64())?
+        e.range = e.range << shift
+        e.offset = (e.offset << shift) | (w >> (32 - shift))
+    }
+}
+
+/// One context coded decision, or one plain bit for CAVLC.
+@inline
+pub fn Entropy.flag(mut e: Entropy, ctx: u64) -> u32 fails { sight.Error } {
+    if !e.cabac { return e.bits.bit()? }
+    let packed = e.state[ctx]
+    let s = (packed >> 1).to_u64()
+    let m = packed & 1
+    let l = LPS[s][((e.range >> 6) & 3).to_u64()]
+    e.range -= l
+    let value: u32 = 0
+    if e.offset >= e.range {
+        e.offset -= e.range
+        e.range = l
+        e.state[ctx] = NEXT[s] * 2 + (if s == 0 { m ^ 1 } else { m })
+        value = (1 - m).to_u32()
+    } else {
+        e.state[ctx] = (if s < 62 { (s + 1).to_u8() } else { 62u8 }) * 2 + m
+        value = m.to_u32()
+    }
+    e.norm()?
+    value
+}
+
+@inline
+pub fn Entropy.bypass(mut e: Entropy) -> u32 fails { sight.Error } {
+    e.offset = e.offset * 2 + e.bits.bit()?
+    if e.offset >= e.range {
+        e.offset -= e.range
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether the slice ends here.
+pub fn Entropy.done(mut e: Entropy) -> bool fails { sight.Error } {
+    if !e.cabac {
+        sight.video.check(e.bits.pos < e.bits.s.len() * 8, "missing CAVLC stop bit")?
+        return !e.bits.more()
+    }
+    e.range -= 2
+    if e.offset >= e.range { return true }
+    e.norm()?
+    false
+}
+
+/// The I macroblock type.
+pub fn Entropy.kind(mut e: Entropy, a: Option<Mb>, b: Option<Mb>) -> u64 fails { sight.Error } {
+    if !e.cabac { return e.bits.ue()? }
+    let ctx: u64 = 3 + (if a is .Some(m) && m.large { 1u64 } else { 0u64 }) +
+        (if b is .Some(m) && m.large { 1u64 } else { 0u64 })
+    if e.flag(ctx)? == 0 { return 0 }
+    if e.done()? { return 25 }
+    let k: u64 = 1 + 12 * e.flag(6)?.to_u64()
+    if e.flag(7)? != 0 { k += 4 + 4 * e.flag(8)?.to_u64() }
+    let high = e.flag(9)?.to_u64()
+    k + 2 * high + e.flag(10)?.to_u64()
+}
+
+/// The remaining intra prediction mode.
+pub fn Entropy.rem(mut e: Entropy) -> u64 fails { sight.Error } {
+    if !e.cabac { return e.bits.read(3)? }
+    let low = e.flag(69)?.to_u64()
+    let middle = e.flag(69)?.to_u64()
+    low + 2 * middle + 4 * e.flag(69)?.to_u64()
+}
+
+pub fn Entropy.chroma(mut e: Entropy, a: Option<Mb>, b: Option<Mb>) -> u64 fails { sight.Error } {
+    if !e.cabac {
+        let k = e.bits.ue()?
+        sight.video.check(k < 4, "chroma prediction mode")?
+        return k
+    }
+    let ctx: u64 = 64 + (if a is .Some(m) && m.chroma > 0 { 1u64 } else { 0u64 }) +
+        (if b is .Some(m) && m.chroma > 0 { 1u64 } else { 0u64 })
+    if e.flag(ctx)? == 0 { return 0 }
+    if e.flag(67)? == 0 { return 1 }
+    2 + e.flag(67)?.to_u64()
+}
+
+/// The coded block pattern of an intra macroblock, or any CABAC one.
+pub fn Entropy.pattern(mut e: Entropy, a: Option<Mb>, b: Option<Mb>) -> u64 fails { sight.Error } {
+    if !e.cabac {
+        let n = e.bits.ue()?
+        if n >= 48 { fail sight.invalid("invalid coded block pattern") }
+        return CBP_INTRA[n]
+    }
+    let l: u64 = if a is .Some(m) { m.cbp } else { 15 }
+    let t: u64 = if b is .Some(m) { m.cbp } else { 15 }
+    let p: u64 = 0
+    for i in 0..4u64 {
+        let x = if i % 2 == 0 { l >> (i + 1) } else { p >> (i - 1) }
+        let y = if i < 2 { t >> (i + 2) } else { p >> (i - 2) }
+        p |= e.flag(76 - (x & 1) - 2 * (y & 1))?.to_u64() << i
+    }
+    let ctx: u64 = 77 + (if l >= 16 { 1u64 } else { 0u64 }) + (if t >= 16 { 2u64 } else { 0u64 })
+    if e.flag(ctx)? != 0 {
+        let next: u64 = 81 + (if l >= 32 { 1u64 } else { 0u64 }) + (if t >= 32 { 2u64 } else { 0u64 })
+        p += 16 + 16 * e.flag(next)?.to_u64()
+    }
+    p
+}
+
+/// The QP delta.
+pub fn Entropy.delta(mut e: Entropy, last: bool) -> i32 fails { sight.Error } {
+    if !e.cabac { return e.bits.se()? }
+    if e.flag(if last { 61u64 } else { 60u64 })? == 0 { return 0 }
+    let k: i32 = 1
+    while e.flag(if k == 1 { 62u64 } else { 63u64 })? != 0 {
+        k += 1
+        sight.video.check(k <= 64, "invalid QP code")?
+    }
+    if k % 2 == 0 { -k / 2 } else { (k + 1) / 2 }
+}
+
+const BLOCK_SIZE: [u64; 6] = [16, 15, 16, 4, 15, 64]
+const CODED_BASE: [u64; 5] = [85, 89, 93, 97, 101]
+const SIG_BASE: [u64; 6] = [105, 120, 134, 149, 152, 402]
+const LAST_BASE: [u64; 6] = [166, 181, 195, 210, 213, 417]
+const LEVEL_BASE: [u64; 6] = [227, 237, 247, 257, 266, 426]
+
+/// The context of last_significant_coeff_flag at scan position `i` of an 8x8 block.
+@inline
+priv fn last8(i: u64) -> u64 {
+    if i == 0 { 0 }
+    else if i < 16 { 1 }
+    else if i < 32 { 2 }
+    else if i < 40 { 3 }
+    else if i < 48 { 4 }
+    else if i < 52 { 5 }
+    else if i < 56 { 6 }
+    else if i < 60 { 7 }
+    else { 8 }
+}
+
+/// Reads one residual block of category `cat` into `v`, which must be zero.
+pub fn Entropy.residual(mut e: Entropy, cat: u64, ctx: u64, nc: u64, mut v: [i32; 64]) fails { sight.Error } {
+    let n = BLOCK_SIZE[cat]
+    let start: u64 = if n == 15 { 1 } else { 0 }
+    if !e.cabac { return e.cavlc(n, nc, start, mut v)? }
+    if cat != 5 && e.flag(CODED_BASE[cat] + ctx)? == 0 { return }
+    let sig: [u8; 64] = [0; 64]
+    let count: u64 = 0
+    let sig_base = SIG_BASE[cat]
+    let last_base = LAST_BASE[cat]
+    for i in 0..n {
+        let found = i == n - 1
+        if !found {
+            let step = i
+            if cat == 5 {
+                if i >= 63 { fail sight.invalid("invalid significance index") }
+                step = SIG8[i]
+            }
+            found = e.flag(sig_base + step)? != 0
+        }
+        if found {
+            sig[count] = (i + start).to_u8()
+            count += 1
+            let last = if cat != 5 { i } else { last8(i) }
+            if i == n - 1 || e.flag(last_base + last)? != 0 { break }
+        }
+    }
+    let base = LEVEL_BASE[cat]
+    let ones: u64 = 0
+    let big: u64 = 0
+    let cap: u64 = if cat == 3 { 3 } else { 4 }
+    let k = count
+    while k > 0 {
+        k -= 1
+        let i = sig[k].to_u64()
+        let level: i32 = 1
+        if e.flag(base + (if big > 0 { 0u64 } else { std.num.min(1 + ones, 4) }))? != 0 {
+            level = 2
+            let next = base + 5 + std.num.min(big, cap)
+            while level < 15 && e.flag(next)? != 0 { level += 1 }
+            if level == 15 {
+                let bits: i32 = 0
+                while e.bypass()? != 0 {
+                    bits += 1
+                    sight.video.check(bits <= 14, "excessive coefficient")?
+                }
+                let z: i32 = 1
+                for _ in 0..bits { z = 2 * z + e.bypass()?.to_i32() }
+                level += z - 1
+            }
+            big += 1
+        } else {
+            ones += 1
+        }
+        sight.video.check(level <= 32768, "excessive AVC level")?
+        v[i] = if e.bypass()? == 0 { level } else { -level }
+    }
+}
+
+/// The index of the codeword `table` (`length * 256 + code`) that the stream starts with.
+priv fn Entropy.vlc(mut e: Entropy, table: [u16]) -> u64 fails { sight.Error } {
+    let window = e.bits.window()
+    let left = e.bits.s.len() * 8 - e.bits.pos
+    for i in 0..table.len() {
+        let t = table[i].to_u32()
+        let n = t >> 8
+        if n != 0 && window >> (32 - n) == (t & 255) && n.to_u64() <= left {
+            e.bits.pos += n.to_u64()
+            return i
+        }
+    }
+    // Nothing matches: walk the bits to find which refusal the stream earns.
+    let code: u32 = 0
+    for n in 1..17u32 {
+        code = code * 2 + e.bits.bit()?
+        if code > 255 { break }
+    }
+    fail sight.invalid("invalid CAVLC code")
+}
+
+priv fn Entropy.cavlc(mut e: Entropy, n: u64, nc: u64, start: u64, mut v: [i32; 64]) fails { sight.Error } {
+    let table: u64 = if n == 4 {
+        4
+    } else if nc < 2 {
+        0
+    } else if nc < 4 {
+        1
+    } else if nc < 8 {
+        2
+    } else {
+        3
+    }
+    let code = e.vlc(TOKEN[table])?
+    let total = code / 4
+    let trailing = code % 4
+    sight.video.check(total <= n && trailing <= total, "invalid coefficient token")?
+    if total == 0 { return }
+    let levels: [i32; 16] = [0; 16]
+    let suffix: u64 = if total > 10 && trailing < 3 { 1 } else { 0 }
+    for i in 0..total {
+        if i < trailing {
+            levels[i] = 1 - 2 * e.bits.bit()?.to_i32()
+            continue
+        }
+        let prefix = e.bits.prefix()?
+        let size: u64 = if prefix == 14 && suffix == 0 {
+            4
+        } else if prefix >= 15 {
+            prefix - 3
+        } else {
+            suffix
+        }
+        let level = (std.num.min(prefix, 15) << suffix) + e.bits.read(size)?
+        if prefix >= 15 && suffix == 0 { level += 15 }
+        if prefix >= 16 { level += (1u64 << (prefix - 3)) - 4096 }
+        if i == trailing && trailing < 3 { level += 2 }
+        sight.video.check(level < 65536, "excessive coefficient")?
+        let x: i32 = (level / 2 + 1).to_i32()
+        if level % 2 != 0 { x = -x }
+        levels[i] = x
+        suffix = std.num.max(suffix, 1)
+        if suffix < 6 && x.abs() > 3i32 << (suffix.to_i32() - 1) { suffix += 1 }
+    }
+    let zeros: u64 = 0
+    if total != n { zeros = e.vlc(ZERO[(if n == 4 { 15u64 } else { 0u64 }) + total - 1])? }
+    sight.video.check(total + zeros <= n, "CAVLC zero run")?
+    for i in 0..total {
+        v[start + total - 1 - i + zeros] = levels[i]
+        if zeros > 0 && i + 1 < total {
+            let run = e.vlc(RUN[std.num.min(zeros, 7) - 1])?
+            sight.video.check(run <= zeros, "invalid CAVLC run")?
+            zeros -= run
+        }
+    }
+}

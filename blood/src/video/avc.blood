@@ -1,0 +1,415 @@
+/// Progressive 4:2:0 AVC access units. Reconstructed references stay at coded precision.
+namespace sight.video.avc
+
+/// The picture order count state.
+@derive(Copy, Default)
+pub struct Order {
+    pub frame: i64,
+    pub msb: i64,
+    pub top: i64,
+    pub poc: i64,
+}
+
+// 8.2.1. Reference POC and previous frame_num have different update rules.
+@overflow(wrap)
+priv fn Order.next(o: Order, s: Sps, h: Slice, idr: bool, reference: bool) -> Order {
+    let max: i64 = 1i64 << s.frame.to_i64()
+    let num = h.num.to_i64()
+    let frame: i64 = if idr { 0 } else { o.frame + ((num - o.frame) & (max - 1)) }
+    let msb: i64 = 0
+    let top: i64 = 0
+    let bottom: i64 = 0
+    let back: i64 = if reference { 0 } else { 1 }
+    if s.order == 0 {
+        let wrap: i64 = 1i64 << s.poc.to_i64()
+        let prev = o.top - o.msb
+        if !idr {
+            msb = if prev - h.lsb >= wrap / 2 {
+                o.msb + wrap
+            } else if h.lsb - prev > wrap / 2 {
+                o.msb - wrap
+            } else {
+                o.msb
+            }
+        }
+        top = msb + h.lsb
+        bottom = top + h.delta[1]
+    } else if s.order == 1 {
+        let n = s.cycle.len().to_i64()
+        let abs = std.num.max(frame - back, 0)
+        if n > 0 {
+            let whole: i64 = 0
+            for v in s.cycle { whole += v }
+            let part: i64 = 0
+            for i in 0..(abs % n).to_u64() { part += s.cycle[i] }
+            top = abs / n * whole + part
+        }
+        if !reference { top += s.non_ref }
+        top += h.delta[0]
+        bottom = top + s.top_bottom + h.delta[1]
+    } else {
+        top = 2 * frame - back
+        bottom = top
+    }
+    Order { frame, msb, top, poc: std.num.min(top, bottom) }
+}
+
+/// A decoded reference picture.
+pub struct Picture {
+    pub id: u32,
+    pub num: u64,
+    pub long: Option<u64>,
+    pub poc: i64,
+    pub planes: [sight.video.Plane; 3],
+    pub motion: Vec<[[Cell; 16]; 2]>,
+}
+
+/// The reference lists of one slice, as positions in the DPB.
+pub struct Refs {
+    pub lists: [Vec<u64>; 2],
+    pub implicit: bool,
+    pub direct8: bool,
+    pub poc: i64,
+}
+
+pub fn Refs.absent() -> Refs { Refs { lists: [[], []], implicit: false, direct8: false, poc: 0 } }
+
+/// The DPB position of reference `tag - 2` in list `j`.
+pub fn Refs.picture(r: Refs, j: u64, tag: u8) -> u64 fails { sight.Error } {
+    let at = (tag - 2).to_u64()
+    if at >= r.lists[j].len() { fail sight.invalid("unavailable AVC reference") }
+    r.lists[j][at]
+}
+
+/// The initial order of a picture in list `j`.
+priv fn rank(pic: Picture, kind: Kind, j: u64, poc: i64, age: u64) -> (u64, i64) {
+    if pic.long is .Some(idx) {
+        (2, idx.to_i64())
+    } else if kind is .P {
+        (0, age.to_i64())
+    } else if pic.poc < poc {
+        (j, -pic.poc)
+    } else {
+        (1 - j, pic.poc)
+    }
+}
+
+@overflow(wrap)
+priv fn Refs.new(dpb: [Picture], s: Sps, p: Pps, h: Slice, poc: i64) -> Refs fails { sight.Error } {
+    let lists: [Vec<u64>; 2] = [[], []]
+    let mask: u64 = (1u64 << s.frame) - 1
+    for j in 0..2u64 {
+        if h.refs[j] == 0 { continue }
+        let groups: Vec<u64> = []
+        let keys: Vec<i64> = []
+        for i in 0..dpb.len() {
+            let age = (h.num - (dpb[i].num + 1)) & mask
+            let (group, key) = rank(dpb[i], h.kind, j, poc, age)
+            // A stable insertion sort, the DPB holds at most sixteen pictures.
+            let at = groups.len()
+            lists[j].push(i)
+            groups.push(group)
+            keys.push(key)
+            while at > 0 && (groups[at - 1] > group || (groups[at - 1] == group && keys[at - 1] > key)) {
+                lists[j][at] = lists[j][at - 1]
+                groups[at] = groups[at - 1]
+                keys[at] = keys[at - 1]
+                at -= 1
+            }
+            lists[j][at] = i
+            groups[at] = group
+            keys[at] = key
+        }
+    }
+    if lists[1].len() > 1 && lists[0].len() == lists[1].len() {
+        let same = true
+        for i in 0..lists[0].len() {
+            if dpb[lists[0][i]].id != dpb[lists[1][i]].id { same = false }
+        }
+        if same {
+            let first = lists[1][0]
+            lists[1][0] = lists[1][1]
+            lists[1][1] = first
+        }
+    }
+    for j in 0..2u64 {
+        let pred = h.num
+        for at in 0..h.modifications[j].len() {
+            let change = h.modifications[j][at]
+            let op = change.op
+            let n = change.n
+            if op != 2 { pred = (if op == 0 { pred - (n + 1) } else { pred + n + 1 }) & mask }
+            let found: Option<u64> = .None
+            for i in 0..dpb.len() {
+                let hit = if op == 2 {
+                    if dpb[i].long is .Some(long) { long == n } else { false }
+                } else {
+                    !(dpb[i].long is .Some(_)) && dpb[i].num == pred
+                }
+                if hit {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(pic) = found else { fail sight.invalid("missing modified AVC reference") }
+            // Insert at `at`, then drop the next copy of the picture behind it.
+            lists[j].push(pic)
+            let k = lists[j].len() - 1
+            while k > at {
+                lists[j][k] = lists[j][k - 1]
+                k -= 1
+            }
+            lists[j][at] = pic
+            let length = lists[j].len()
+            let out = at + 1
+            let dropped = false
+            for r in at + 1..length {
+                if !dropped && dpb[lists[j][r]].id == dpb[pic].id {
+                    dropped = true
+                    continue
+                }
+                lists[j][out] = lists[j][r]
+                out += 1
+            }
+            lists[j].truncate(out)
+        }
+        lists[j].truncate(h.refs[j])
+        for i in lists[j] {
+            sight.video.check(
+                dpb[i].planes[0].w == s.w && dpb[i].planes[0].p.len() == s.w * s.h &&
+                    dpb[i].planes[0].depth == s.depth,
+                "AVC reference dimensions changed",
+            )?
+        }
+    }
+    Refs { lists: move lists, implicit: h.kind is .B && p.bipred == 2, direct8: s.direct8, poc }
+}
+
+pub struct Decoder {
+    pub width: u64,
+    pub sets: Vec<Sps>,
+    pub pics: Vec<Pps>,
+    pub dpb: Vec<Picture>,
+    pub prev: Order,
+    pub serial: u32,
+}
+
+/// The position of the newest parameter set with this id.
+pub fn find_pps(pics: [Pps], id: u64) -> u64 fails { sight.Error } {
+    let i = pics.len()
+    while i > 0 {
+        i -= 1
+        if pics[i].id == id { return i }
+    }
+    fail sight.invalid("missing AVC PPS")
+}
+
+pub fn find_sps(sets: [Sps], id: u64) -> u64 fails { sight.Error } {
+    let i = sets.len()
+    while i > 0 {
+        i -= 1
+        if sets[i].id == id { return i }
+    }
+    fail sight.invalid("missing AVC SPS")
+}
+
+/// Decodes one standalone access unit.
+pub fn decode(cfg: [u8], data: [u8]) -> sight.video.Yuv420 fails { sight.Error } {
+    let d = Decoder.new(cfg)?
+    let out = d.decode(data, true, false)?
+    let .Some(picture) = move out else { fail sight.invalid("no AVC image") }
+    picture
+}
+
+pub fn Decoder.new(cfg: [u8]) -> Decoder fails { sight.Error } {
+    let c = config(cfg)?
+    let Config { width, sets, pics } = move c
+    Decoder { width, sets: move sets, pics: move pics, dpb: [], prev: Order.default(), serial: 0 }
+}
+
+/// What the slices of one picture must agree on, and what marking needs afterwards.
+@derive(Copy)
+struct Active {
+    id: u64,
+    idr: bool,
+    reference: bool,
+    num: u64,
+    order: Order,
+}
+
+priv fn Active.same(a: Active, b: Active) -> bool {
+    a.id == b.id && a.idr == b.idr && a.reference == b.reference && a.num == b.num &&
+        a.order.frame == b.order.frame && a.order.msb == b.order.msb && a.order.top == b.order.top &&
+        a.order.poc == b.order.poc
+}
+
+struct Marking {
+    header: Slice,
+    limit: u64,
+    bits: u64,
+}
+
+/// Decodes one length-prefixed access unit. `export` returns the cropped picture and `retain`
+/// keeps it as a reference.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], export: bool, retain: bool) -> Option<sight.video.Yuv420> fails { sight.Error } {
+    let width = d.width
+    let frames: Vec<Frame> = []
+    let count: u64 = 0
+    let active: Option<Active> = .None
+    let markings: Vec<Marking> = []
+    let at: u64 = 0
+    while at < data.len() {
+        count += 1
+        sight.video.check(count < 65536, "too many NAL units")?
+        if data.len() - at < width { fail sight.invalid("short NAL length") }
+        let n: u64 = 0
+        for i in at..at + width { n = n * 256 + data[i].to_u64() }
+        at += width
+        sight.video.check(n > 0 && n <= data.len() - at, "invalid AVC NAL length")?
+        let nal = data[at..at + n]
+        at += n
+        sight.video.check(nal[0] < 128, "invalid AVC NAL header")?
+        let ty = nal[0] & 31
+        if ty == 6 || (ty >= 9 && ty <= 12) { continue }
+        let b = Bits.new(rbsp(nal)?)
+        if ty == 7 || ty == 8 {
+            sight.video.check(!(active is .Some(_)), "AVC parameter change within picture")?
+            if ty == 7 {
+                let set = sps(mut b)?
+                let id = set.id
+                d.sets.retain({ x => x.id != id })
+                d.sets.push(move set)
+            } else {
+                let pic = pps(mut b)?
+                let id = pic.id
+                d.pics.retain({ x => x.id != id })
+                d.pics.push(pic)
+            }
+            sight.video.check(d.sets.len() + d.pics.len() <= 512, "too many AVC parameter sets")?
+        } else if ty == 1 || ty == 5 {
+            let first = b.ue()?
+            let kind: Kind = match b.ue()? {
+                0 | 5 => .P,
+                1 | 6 => .B,
+                2 | 7 => .I,
+                _ => fail sight.invalid("unsupported AVC slice type"),
+            }
+            let id = b.ue()?
+            let p = d.pics[find_pps(d.pics, id)?]
+            let si = find_sps(d.sets, p.sps)?
+            let reference = (nal[0] & 96) != 0
+            let idr = ty == 5
+            sight.video.check(!idr || (reference && kind is .I), "invalid IDR slice")?
+            let h = Slice.read(mut b, kind, nal[0], d.sets[si], p)?
+            let order = d.prev.next(d.sets[si], h, idr, reference)
+            let key = Active { id, idr, reference, num: h.num, order }
+            if active is .Some(k) { sight.video.check(k.same(key), "mixed AVC pictures")? }
+            active = .Some(key)
+            if idr { d.dpb.clear() }
+            let refs = Refs.new(d.dpb, d.sets[si], p, h, order.poc)?
+            if frames.len() == 0 { frames.push(Frame.new(d.sets[si])) }
+            sight.video.check(frames[0].next == first, "missing or out-of-order AVC slice")?
+            let table: u64 = if kind is .I { 0 } else { h.init + 1 }
+            let e = Entropy.new(move b, p.cabac, h.qp, table)?
+            frames[0].slice(mut e, p, h, refs, d.dpb)?
+            if markings.len() == 0 {
+                markings.push(Marking { header: move h, limit: d.sets[si].max_refs, bits: d.sets[si].frame })
+            }
+        } else {
+            fail sight.format("unsupported AVC NAL type $ty")
+        }
+    }
+    if frames.len() == 0 { fail sight.invalid("no AVC picture") }
+    sight.video.check(frames[0].next == frames[0].mb.len(), "incomplete AVC picture")?
+    frames[0].filter()
+    let out: Option<sight.video.Yuv420> = .None
+    if export { out = .Some(frames[0].yuv()) }
+    let .Some(last) = active else { fail sight.invalid("no AVC slice") }
+    d.prev.frame = last.order.frame
+    if last.reference && retain {
+        if markings.len() == 0 { fail sight.invalid("missing AVC reference marking") }
+        d.mark(mut frames, markings[0], last)?
+    }
+    out
+}
+
+priv fn drop_long(mut dpb: Vec<Picture>, idx: u64) {
+    dpb.retain({ pic => if pic.long is .Some(v) { v != idx } else { true } })
+}
+
+priv fn keep_long_below(mut dpb: Vec<Picture>, idx: u64) {
+    dpb.retain({ pic => if pic.long is .Some(v) { v < idx } else { true } })
+}
+
+/// Removes the DPB picture at `i`, keeping the order of the others.
+priv fn drop_at(mut dpb: Vec<Picture>, i: u64) {
+    for k in i..dpb.len() - 1 { dpb.swap(k, k + 1) }
+    dpb.truncate(dpb.len() - 1)
+}
+
+/// Reference marking and the sliding window, then stores the new picture.
+@overflow(wrap)
+priv fn Decoder.mark(mut d: Decoder, mut frames: Vec<Frame>, m: Marking, last: Active) fails { sight.Error } {
+    let order = last.order
+    d.prev = order
+    let limit = std.num.max(m.limit, 1)
+    let mask: u64 = (1u64 << m.bits) - 1
+    let long: Option<u64> = .None
+    let num = last.num
+    for at in 0..m.header.marking.len() {
+        let mark = m.header.marking[at]
+        let op = mark.op
+        let x = mark.x
+        let y = mark.y
+        if op == 1 || op == 3 {
+            let target = (num - (x + 1)) & mask
+            if op == 3 { drop_long(mut d.dpb, y) }
+            let found: Option<u64> = .None
+            for i in 0..d.dpb.len() {
+                if !(d.dpb[i].long is .Some(_)) && d.dpb[i].num == target {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(pos) = found else { fail sight.invalid("missing AVC short-term reference") }
+            if op == 1 {
+                drop_at(mut d.dpb, pos)
+            } else {
+                d.dpb[pos].long = .Some(y)
+            }
+        } else if op == 2 {
+            drop_long(mut d.dpb, x)
+        } else if op == 4 {
+            keep_long_below(mut d.dpb, x)
+        } else if op == 5 {
+            d.dpb.clear()
+            num = 0
+            d.prev = Order { frame: 0, msb: 0, top: order.top - order.poc, poc: 0 }
+        } else {
+            drop_long(mut d.dpb, x)
+            long = .Some(x)
+        }
+    }
+    if !m.header.adaptive && d.dpb.len() >= limit {
+        let oldest: Option<u64> = .None
+        let best: u64 = 0
+        for i in 0..d.dpb.len() {
+            if d.dpb[i].long is .Some(_) { continue }
+            let age = (num - (d.dpb[i].num + 1)) & mask
+            if !(oldest is .Some(_)) || age >= best {
+                oldest = .Some(i)
+                best = age
+            }
+        }
+        let .Some(i) = oldest else { fail sight.invalid("AVC sliding window exhausted") }
+        drop_at(mut d.dpb, i)
+    }
+    sight.video.check(d.dpb.len() < limit, "excess AVC references")?
+    d.serial += 1
+    let planes = std.mem.replace(mut frames[0].planes, [
+        sight.video.Plane.new(0, 0, 8), sight.video.Plane.new(0, 0, 8), sight.video.Plane.new(0, 0, 8),
+    ])
+    for c in 0..3u64 { planes[c].nz = [] }
+    let motion = std.mem.replace(mut frames[0].motion, [])
+    d.dpb.push(Picture { id: d.serial, num, long, poc: d.prev.poc, planes: move planes, motion: move motion })
+}
