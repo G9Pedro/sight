@@ -1,0 +1,359 @@
+/// Check existing correspondences for inconsistent geometry and handedness.
+namespace sight.connect
+
+priv struct SeqMember { prefix: str, num: i64, idx: u64 }
+
+/// `name` split into a prefix and the number it ends in.
+priv fn split_seq_name(name: str) -> Option<(str, i64)> {
+    let bytes: [u8] = name
+    let split = bytes.len()
+    while split > 0 && bytes[split - 1] >= '0' && bytes[split - 1] <= '9' { split -= 1 }
+    if split == 0 || split == bytes.len() { return .None }
+    let digits: str = name[split..bytes.len()].clone()
+    let .Some(num) = (try std.num.parse_i64(digits)).ok() else { return .None }
+    .Some((name[0..split].clone(), num))
+}
+
+priv fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+priv struct Handedness { agree: u64, flip: u64, point_agree: Vec<u64>, point_flip: Vec<u64> }
+
+priv fn triple_handedness_stats(pa: [[f64; 2]], pb: [[f64; 2]], subset: [u64]) -> Handedness {
+    let n = pa.len()
+    let point_agree: Vec<u64> = Vec.filled(n, 0u64)
+    let point_flip: Vec<u64> = Vec.filled(n, 0u64)
+    let agree: u64 = 0
+    let flip: u64 = 0
+    let m = subset.len()
+    if m < 3 { return Handedness { agree: 0, flip: 0, point_agree: move point_agree, point_flip: move point_flip } }
+    let step: u64 = if m > 22 { std.num.max(m / 18, 1) } else { 1 }
+    let sample: Vec<u64> = []
+    let at: u64 = 0
+    while at < m {
+        sample.push(subset[at])
+        at += step
+    }
+    let k = sample.len()
+    for ii in 0..k {
+        let i = sample[ii]
+        for jj in ii + 1..k {
+            let j = sample[jj]
+            let dab = sight.geom.dist2(pa[i], pa[j])
+            let dbb = sight.geom.dist2(pb[i], pb[j])
+            if dab < 6.0 || dbb < 6.0 { continue }
+            for ll in jj + 1..k {
+                let l = sample[ll]
+                let ca = cross2(pa[i], pa[j], pa[l])
+                let cb = cross2(pb[i], pb[j], pb[l])
+                let base_a = std.f64.max(std.f64.max(std.f64.max(dab, sight.geom.dist2(pa[j], pa[l])), sight.geom.dist2(pa[l], pa[i])), 1.0)
+                let base_b = std.f64.max(std.f64.max(std.f64.max(dbb, sight.geom.dist2(pb[j], pb[l])), sight.geom.dist2(pb[l], pb[i])), 1.0)
+                if ca.abs() / base_a < 4.0 || cb.abs() / base_b < 4.0 { continue }
+                if ca * cb > 0.0 {
+                    agree += 1
+                    point_agree[i] += 1
+                    point_agree[j] += 1
+                    point_agree[l] += 1
+                } else {
+                    flip += 1
+                    point_flip[i] += 1
+                    point_flip[j] += 1
+                    point_flip[l] += 1
+                }
+            }
+        }
+    }
+    Handedness { agree, flip, point_agree: move point_agree, point_flip: move point_flip }
+}
+
+priv fn middle(mut errs: Vec<f64>) -> f64 {
+    errs.sort_by(|a, b| sight.linalg.total_order(a, b))
+    errs[errs.len() / 2]
+}
+
+priv fn homography_median_err(pa: [[f64; 2]], pb: [[f64; 2]]) -> f64 {
+    if pa.len() < 4 { return std.f64.INFINITY }
+    let .Some(h) = homography_dlt(pa, pb) else { return std.f64.INFINITY }
+    if !homography_cheirality_ok(h, pa) { return std.f64.INFINITY }
+    let .Some(hi) = inv3_m3(h) else { return std.f64.INFINITY }
+    let errs: Vec<f64> = []
+    for k in 0..pa.len() { errs.push((0.5 * homography_sym_err2(h, hi, pa[k], pb[k])).sqrt()) }
+    middle(mut errs)
+}
+
+priv fn epipolar_median_err(pa: [[f64; 2]], pb: [[f64; 2]]) -> f64 {
+    if pa.len() < 8 { return std.f64.INFINITY }
+    let .Some(f) = sight.sfm.eight_point(pa, pb, false) else { return std.f64.INFINITY }
+    let errs: Vec<f64> = []
+    for k in 0..pa.len() { errs.push(sight.sfm.sampson2(f, pa[k], pb[k]).sqrt()) }
+    middle(mut errs)
+}
+
+@derive(sight.json.Encode)
+pub struct ValidationIssue {
+    pub severity: str,
+    pub kind: str,
+    pub views: [str; 2],
+    pub points: Vec<str>,
+    pub message: str,
+    @sight.json.Encode(key: "suggestedRemap") pub suggested_remap: Vec<(str, str)>,
+}
+
+pub struct ValidationReport {
+    pub ok: bool
+    pub issues: Vec<ValidationIssue>
+}
+
+pub fn ValidationReport.to_json(r: ValidationReport) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("ok", r.ok)
+    m.put("issueCount", r.issues.len())
+    let list: Vec<sight.json.Value> = []
+    for i in 0..r.issues.len() { list.push(sight.json.Encode.encode(r.issues[i])) }
+    m.set("issues", .Array(move list))
+    .Object(move m)
+}
+
+priv struct PlanarGroup { name: str, points: Vec<str> }
+
+priv fn planar_groups_of(sc: sight.scene.Scene) -> Vec<PlanarGroup> {
+    let out: Vec<PlanarGroup> = []
+    for i in 0..sc.level.len() {
+        let .Some(name) = sc.level.key_view_at(i) else { continue }
+        let .Some(lv) = sc.level.value_view_at(i) else { continue }
+        let points: Vec<str> = []
+        for p in lv.points() { points.push(p.clone()) }
+        out.push(PlanarGroup { name: "level \"$name\"", points: move points })
+    }
+    for i in 0..sc.rects.len() {
+        let nm: str = match sc.rects[i].name { .Some(n) => n.clone(), .None => "rect ${i + 1}" }
+        let points: Vec<str> = []
+        for k in 0..4u64 { points.push(sc.rects[i].points[k].clone()) }
+        out.push(PlanarGroup { name: "rect \"$nm\"", points: move points })
+    }
+    for i in 0..sc.planes.len() {
+        let nm: str = match sc.planes[i].name { .Some(n) => n.clone(), .None => "plane ${i + 1}" }
+        let points: Vec<str> = sc.planes[i].points.clone()
+        points.push(sc.planes[i].through.clone())
+        out.push(PlanarGroup { name: "plane \"$nm\"", points: move points })
+    }
+    for i in 0..sc.coplanar.len() {
+        let nm: str = match sc.coplanar[i].name { .Some(n) => n.clone(), .None => "coplanar ${i + 1}" }
+        out.push(PlanarGroup { name: "coplanar \"$nm\"", points: sc.coplanar[i].points.clone() })
+    }
+    out
+}
+
+priv fn agreement(agree: u64, flip: u64) -> f64 {
+    if agree + flip > 0 { agree.to_f64() / (agree + flip).to_f64() } else { 1.0 }
+}
+
+/// The picks two views share, in the scene's order.
+priv struct Shared { va: str, vb: str, names: Vec<str>, pa: Vec<[f64; 2]>, pb: Vec<[f64; 2]> }
+
+priv fn shared_picks(sc: sight.scene.Scene, va: str, vb: str) -> Shared {
+    let names: Vec<str> = []
+    let pa: Vec<[f64; 2]> = []
+    let pb: Vec<[f64; 2]> = []
+    for i in 0..sc.points.len() {
+        let .Some(name) = sc.points.key_view_at(i) else { continue }
+        if sc.point_pixel(name, va) is .Some(qa) && sc.point_pixel(name, vb) is .Some(qb) {
+            names.push(name.to_owned())
+            pa.push(qa)
+            pb.push(qb)
+        }
+    }
+    Shared { va: va.clone(), vb: vb.clone(), names: move names, pa: move pa, pb: move pb }
+}
+
+/// Numbered runs of names, by prefix in byte order, each in the order of its numbers.
+priv fn numbered_runs(names: Vec<str>) -> Vec<Vec<SeqMember>> {
+    let members: Vec<SeqMember> = []
+    for idx in 0..names.len() {
+        if split_seq_name(names[idx]) is .Some(parts) {
+            members.push(SeqMember { prefix: parts.0.clone(), num: parts.1, idx })
+        }
+    }
+    members.sort_by(|a, b| if a.prefix < b.prefix {
+        .Less
+    } else if a.prefix > b.prefix {
+        .Greater
+    } else if a.num < b.num {
+        .Less
+    } else if a.num > b.num {
+        .Greater
+    } else {
+        .Equal
+    })
+    let runs: Vec<Vec<SeqMember>> = []
+    let run: Vec<SeqMember> = []
+    for i in 0..members.len() {
+        if run.len() > 0 && run[0].prefix != members[i].prefix { runs.push(std.mem.take(mut run)) }
+        run.push(SeqMember { prefix: members[i].prefix.clone(), num: members[i].num, idx: members[i].idx })
+    }
+    if run.len() > 0 { runs.push(move run) }
+    runs
+}
+
+priv fn issue(
+    severity: str, kind: str, s: Shared, move points: Vec<str>, move message: str, move remap: Vec<(str, str)>,
+) -> ValidationIssue {
+    ValidationIssue {
+        severity: severity.clone(),
+        kind: kind.clone(),
+        views: [s.va.clone(), s.vb.clone()],
+        points: move points,
+        message: move message,
+        suggested_remap: move remap,
+    }
+}
+
+/// A numbered run picked backwards in one view.
+priv fn check_order(s: Shared, all_idx: [u64], all: Handedness, mut issues: Vec<ValidationIssue>) -> bool {
+    let caught = false
+    let va: view str = s.va
+    let vb: view str = s.vb
+    for run in numbered_runs(s.names) {
+        let m = run.len()
+        if m < 3 { continue }
+        let pb_rev: Vec<[f64; 2]> = s.pb.clone()
+        for t in 0..m { pb_rev[run[t].idx] = s.pb[run[m - 1 - t].idx] }
+        let rev = triple_handedness_stats(s.pa, pb_rev, all_idx)
+        let orig_ratio = agreement(all.agree, all.flip)
+        let rev_ratio = agreement(rev.agree, rev.flip)
+        let h_orig = homography_median_err(s.pa, s.pb)
+        let h_rev = homography_median_err(s.pa, pb_rev)
+        let f_orig = epipolar_median_err(s.pa, s.pb)
+        let f_rev = epipolar_median_err(s.pa, pb_rev)
+        let orient_fixed = all.agree + all.flip >= 3
+            && orig_ratio < 0.72
+            && rev_ratio > 0.90
+            && rev_ratio >= orig_ratio + 0.18
+        let h_much_better = h_orig.is_finite() && h_rev.is_finite() && h_orig > 8.0 && h_rev < 0.35 * h_orig && h_rev < 8.0
+        let f_much_better = f_orig.is_finite() && f_rev.is_finite() && f_orig > 6.0 && f_rev < 0.35 * f_orig && f_rev < 5.0
+        if (orient_fixed && (!h_orig.is_finite() || !h_rev.is_finite() || h_rev < 0.7 * h_orig))
+            || (h_much_better && rev_ratio >= orig_ratio + 0.05)
+            || (f_much_better && rev_ratio >= orig_ratio)
+        {
+            caught = true
+            let seq_names: Vec<str> = []
+            for t in 0..m { seq_names.push(s.names[run[t].idx].clone()) }
+            let remap: Vec<(str, str)> = []
+            for t in 0..m { remap.push((s.names[run[t].idx].clone(), s.names[run[m - 1 - t].idx].clone())) }
+            let first = seq_names[0].clone()
+            let last = seq_names[m - 1].clone()
+            let before = sight.fmt.fixed(orig_ratio * 100.0, 0)
+            let after = sight.fmt.fixed(rev_ratio * 100.0, 0)
+            let h_before = sight.fmt.fixed(std.f64.min(h_orig, 999.9), 1)
+            let h_after = sight.fmt.fixed(std.f64.min(h_rev, 999.9), 1)
+            let message = "MIRROR/ORDER INVERSION between views \"$va\" and \"$vb\": sequence $first..$last ($m points) is reversed (triple orientation agreement $before% -> $after%, homography error $h_before px -> $h_after px if reversed in \"$vb\")"
+            issues.push(issue("error", "mirror_order_inversion", s, move seq_names, move message, move remap))
+        }
+    }
+    caught
+}
+
+priv fn check_handedness(s: Shared, groups: Vec<PlanarGroup>, mut issues: Vec<ValidationIssue>) {
+    let va: view str = s.va
+    let vb: view str = s.vb
+    for g in 0..groups.len() {
+        let sub: Vec<u64> = []
+        for i in 0..s.names.len() { if groups[g].points.contains(s.names[i]) { sub.push(i) } }
+        if sub.len() < 4 { continue }
+        let found = triple_handedness_stats(s.pa, s.pb, sub)
+        let total = found.agree + found.flip
+        if total >= 2 && found.flip > found.agree && found.flip.to_f64() / total.to_f64() > 0.7 {
+            let points: Vec<str> = []
+            for k in 0..sub.len() { points.push(s.names[sub[k]].clone()) }
+            let gname: view str = groups[g].name
+            let flips = found.flip
+            let message = "HANDEDNESS FLIP between views \"$va\" and \"$vb\" on $gname: $flips/$total point triples invert cyclic orientation (mirrored/reversed picks or flipped image)"
+            let remap: Vec<(str, str)> = []
+            issues.push(issue("error", "handedness_flip", s, move points, move message, move remap))
+        }
+    }
+}
+
+priv fn check_swapped(s: Shared, all_idx: [u64], all: Handedness, mut issues: Vec<ValidationIssue>) {
+    let suspects: Vec<(f64, u64)> = []
+    for i in 0..s.names.len() {
+        let tot = all.point_agree[i] + all.point_flip[i]
+        if tot >= 3 {
+            let fr = all.point_flip[i].to_f64() / tot.to_f64()
+            if fr > 0.35 { suspects.push((fr, i)) }
+        }
+    }
+    suspects.sort_by(|a, b| sight.linalg.total_order(b.0, a.0))
+    if suspects.len() < 2 { return }
+    let i = suspects[0].1
+    let j = suspects[1].1
+    let pb_swap: Vec<[f64; 2]> = s.pb.clone()
+    pb_swap[i] = s.pb[j]
+    pb_swap[j] = s.pb[i]
+    let swapped = triple_handedness_stats(s.pa, pb_swap, all_idx)
+    let orig_r = agreement(all.agree, all.flip)
+    let sw_r = agreement(swapped.agree, swapped.flip)
+    let h_o = homography_median_err(s.pa, s.pb)
+    let h_s = homography_median_err(s.pa, pb_swap)
+    if (sw_r > orig_r + 0.15 && sw_r > 0.85) || (h_o.is_finite() && h_s.is_finite() && h_o > 8.0 && h_s < 0.35 * h_o) {
+        let va: view str = s.va
+        let vb: view str = s.vb
+        let a: view str = s.names[i]
+        let b: view str = s.names[j]
+        let before = sight.fmt.fixed(orig_r * 100.0, 0)
+        let after = sight.fmt.fixed(sw_r * 100.0, 0)
+        let message = "SWAPPED TIES between views \"$va\" and \"$vb\": \"$a\" and \"$b\" appear swapped (swapping lifts orientation agreement $before% -> $after%)"
+        let points: Vec<str> = []
+        points.push(s.names[i].clone())
+        points.push(s.names[j].clone())
+        let remap: Vec<(str, str)> = []
+        remap.push((s.names[i].clone(), s.names[j].clone()))
+        remap.push((s.names[j].clone(), s.names[i].clone()))
+        issues.push(issue("error", "swapped_tie_pair", s, move points, move message, move remap))
+    }
+}
+
+priv fn check_epipolar(s: Shared, mut issues: Vec<ValidationIssue>) {
+    let n = s.names.len()
+    let .Some(ff) = sight.sfm.ransac_epipolar(s.pa, s.pb, 6.0, 0x1234, false, 1000) else { return }
+    if ff.count < (n * 7) / 10 { return }
+    let va: view str = s.va
+    let vb: view str = s.vb
+    for i in 0..n {
+        if ff.inliers[i] { continue }
+        let e = sight.sfm.sampson2(ff.model, s.pa[i], s.pb[i]).sqrt()
+        if e > 15.0 {
+            let name: view str = s.names[i]
+            let off = sight.fmt.fixed(e, 1)
+            let message = "EPIPOLAR OUTLIER: \"$name\" between \"$va\" and \"$vb\" lies $off px off the epipolar line"
+            let points: Vec<str> = []
+            points.push(s.names[i].clone())
+            let remap: Vec<(str, str)> = []
+            issues.push(issue("warning", "epipolar_outlier", s, move points, move message, move remap))
+        }
+    }
+}
+
+pub fn validate_scene_correspondences(sc: sight.scene.Scene) -> ValidationReport {
+    let views: Vec<str> = sc.views.keys()
+    let issues: Vec<ValidationIssue> = []
+    let groups = planar_groups_of(sc)
+    for vi in 0..views.len() {
+        for vj in vi + 1..views.len() {
+            let s = shared_picks(sc, views[vi], views[vj])
+            let n = s.names.len()
+            if n < 4 { continue }
+            let all_idx: Vec<u64> = []
+            for i in 0..n { all_idx.push(i) }
+            let all = triple_handedness_stats(s.pa, s.pb, all_idx)
+            let caught = check_order(s, all_idx, all, mut issues)
+            if !caught { check_handedness(s, groups, mut issues) }
+            if !caught && n >= 5 { check_swapped(s, all_idx, all, mut issues) }
+            if !caught && n >= 10 { check_epipolar(s, mut issues) }
+        }
+    }
+    let ok = true
+    for i in 0..issues.len() { if issues[i].severity == "error" { ok = false } }
+    ValidationReport { ok, issues: move issues }
+}

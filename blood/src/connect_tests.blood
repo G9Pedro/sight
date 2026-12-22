@@ -1,0 +1,280 @@
+/// Parity with what `oracle/connect.rs` prints.
+namespace sight.connect
+
+const DIR: str = "/tmp/sight_connect_tests"
+
+const SCENE_LINE: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"P1":{"a":[446.667,365.000],"b":[583.077,315.641]},"P2":{"a":[575.000,365.000],"b":[730.858,330.419]},"P3":{"a":[703.333,365.000],"b":[860.375,343.371]},"P4":{"a":[831.667,365.000],"b":[974.815,354.815]},"P5":{"a":[960.000,365.000],"b":[1076.667,365.000]},"P6":{"a":[1088.333,365.000],"b":[1167.899,374.123]},"P7":{"a":[1216.667,365.000],"b":[1250.090,382.342]},"P8":{"a":[1345.000,365.000],"b":[1324.521,389.785]},"P9":{"a":[1473.333,365.000],"b":[1392.240,396.557]},"D1":{"a":[446.667,715.000],"b":[583.077,764.359]},"D2":{"a":[575.000,715.000],"b":[730.858,749.581]},"D3":{"a":[703.333,715.000],"b":[860.375,736.629]},"D4":{"a":[831.667,715.000],"b":[974.815,725.185]},"D5":{"a":[960.000,715.000],"b":[1076.667,715.000]},"D6":{"a":[1088.333,715.000],"b":[1167.899,705.877]},"D7":{"a":[1216.667,715.000],"b":[1250.090,697.658]},"D8":{"a":[1345.000,715.000],"b":[1324.521,690.215]},"D9":{"a":[1473.333,715.000],"b":[1392.240,683.443]}}}"#
+const SCENE_MIRROR: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"P1":{"a":[446.667,365.000],"b":[583.077,315.641]},"P2":{"a":[575.000,365.000],"b":[730.858,330.419]},"P3":{"a":[703.333,365.000],"b":[860.375,343.371]},"P4":{"a":[831.667,365.000],"b":[974.815,354.815]},"P5":{"a":[960.000,365.000],"b":[1076.667,365.000]},"P6":{"a":[1088.333,365.000],"b":[1167.899,374.123]},"P7":{"a":[1216.667,365.000],"b":[1250.090,382.342]},"P8":{"a":[1345.000,365.000],"b":[1324.521,389.785]},"P9":{"a":[1473.333,365.000],"b":[1392.240,396.557]},"D1":{"a":[446.667,715.000],"b":[1392.240,683.443]},"D2":{"a":[575.000,715.000],"b":[1324.521,690.215]},"D3":{"a":[703.333,715.000],"b":[1250.090,697.658]},"D4":{"a":[831.667,715.000],"b":[1167.899,705.877]},"D5":{"a":[960.000,715.000],"b":[1076.667,715.000]},"D6":{"a":[1088.333,715.000],"b":[974.815,725.185]},"D7":{"a":[1216.667,715.000],"b":[860.375,736.629]},"D8":{"a":[1345.000,715.000],"b":[730.858,749.581]},"D9":{"a":[1473.333,715.000],"b":[583.077,764.359]}}}"#
+const SCENE_SWAPLINE: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"P1":{"a":[446.667,365.000],"b":[583.077,315.641]},"P2":{"a":[575.000,365.000],"b":[1250.090,382.342]},"P3":{"a":[703.333,365.000],"b":[860.375,343.371]},"P4":{"a":[831.667,365.000],"b":[974.815,354.815]},"P5":{"a":[960.000,365.000],"b":[1076.667,365.000]},"P6":{"a":[1088.333,365.000],"b":[1167.899,374.123]},"P7":{"a":[1216.667,365.000],"b":[730.858,330.419]},"P8":{"a":[1345.000,365.000],"b":[1324.521,389.785]},"P9":{"a":[1473.333,365.000],"b":[1392.240,396.557]},"D1":{"a":[446.667,715.000],"b":[583.077,764.359]},"D2":{"a":[575.000,715.000],"b":[730.858,749.581]},"D3":{"a":[703.333,715.000],"b":[860.375,736.629]},"D4":{"a":[831.667,715.000],"b":[974.815,725.185]},"D5":{"a":[960.000,715.000],"b":[1076.667,715.000]},"D6":{"a":[1088.333,715.000],"b":[1167.899,705.877]},"D7":{"a":[1216.667,715.000],"b":[1250.090,697.658]},"D8":{"a":[1345.000,715.000],"b":[1324.521,690.215]},"D9":{"a":[1473.333,715.000],"b":[1392.240,683.443]}}}"#
+const SCENE_FACE: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"sw":{"a":[726.667,715.000],"b":[786.224,723.566]},"se":{"a":[1193.333,715.000],"b":[1229.745,707.197]},"ne":{"a":[1193.333,365.000],"b":[1229.745,372.803]},"nw":{"a":[726.667,365.000],"b":[786.224,356.434]},"mid":{"a":[960.000,575.000],"b":[1018.333,575.000]},"knob":{"a":[1076.667,470.000],"b":[1126.450,471.596]},"tie_a":{"a":[954.856,381.509],"b":[928.463,380.143]},"tie_b":{"a":[735.392,665.463],"b":[823.448,671.041]},"tie_c":{"a":[866.317,306.718],"b":[943.222,302.588]},"tie_d":{"a":[1153.980,487.135],"b":[1191.817,489.093]},"tie_e":{"a":[699.874,615.011],"b":[714.734,619.427]},"tie_f":{"a":[621.749,632.086],"b":[589.348,639.494]},"tie_g":{"a":[642.942,364.019],"b":[603.459,350.574]},"tie_h":{"a":[842.793,619.585],"b":[864.295,621.785]},"tie_i":{"a":[1201.809,665.831],"b":[1177.080,660.682]},"tie_j":{"a":[1229.248,465.013],"b":[1278.863,468.963]},"tie_k":{"a":[682.413,604.848],"b":[792.757,608.342]},"tie_l":{"a":[1170.298,558.289],"b":[1158.035,557.633]},"tie_m":{"a":[894.557,710.474],"b":[1042.289,711.403]},"tie_n":{"a":[831.788,648.213],"b":[961.524,650.394]}},"rects":[{"points":["sw","se","ne","nw"],"width":4.0,"height":3.0}],"level":{"ground":["sw","se","mid"]},"planes":[{"name":"front","through":"sw","along":["se","ne"],"points":["ne","nw","mid","knob"]}],"coplanar":[{"points":["sw","se","ne","nw","mid"]}]}"#
+const SCENE_FLIPPED: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"sw":{"a":[726.667,715.000],"b":[1133.776,723.566]},"se":{"a":[1193.333,715.000],"b":[690.255,707.197]},"ne":{"a":[1193.333,365.000],"b":[690.255,372.803]},"nw":{"a":[726.667,365.000],"b":[1133.776,356.434]},"mid":{"a":[960.000,575.000],"b":[901.667,575.000]},"knob":{"a":[1076.667,470.000],"b":[793.550,471.596]},"tie_a":{"a":[954.856,381.509],"b":[928.463,380.143]},"tie_b":{"a":[735.392,665.463],"b":[823.448,671.041]},"tie_c":{"a":[866.317,306.718],"b":[943.222,302.588]},"tie_d":{"a":[1153.980,487.135],"b":[1191.817,489.093]},"tie_e":{"a":[699.874,615.011],"b":[714.734,619.427]},"tie_f":{"a":[621.749,632.086],"b":[589.348,639.494]},"tie_g":{"a":[642.942,364.019],"b":[603.459,350.574]},"tie_h":{"a":[842.793,619.585],"b":[864.295,621.785]},"tie_i":{"a":[1201.809,665.831],"b":[1177.080,660.682]},"tie_j":{"a":[1229.248,465.013],"b":[1278.863,468.963]},"tie_k":{"a":[682.413,604.848],"b":[792.757,608.342]},"tie_l":{"a":[1170.298,558.289],"b":[1158.035,557.633]},"tie_m":{"a":[894.557,710.474],"b":[1042.289,711.403]},"tie_n":{"a":[831.788,648.213],"b":[961.524,650.394]}},"rects":[{"points":["sw","se","ne","nw"],"width":4.0,"height":3.0}],"level":{"ground":["sw","se","mid"]},"planes":[{"name":"front","through":"sw","along":["se","ne"],"points":["ne","nw","mid","knob"]}],"coplanar":[{"points":["sw","se","ne","nw","mid"]}]}"#
+const SCENE_SWAPPED: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"sw":{"a":[726.667,715.000],"b":[1229.745,372.803]},"se":{"a":[1193.333,715.000],"b":[1229.745,707.197]},"ne":{"a":[1193.333,365.000],"b":[786.224,723.566]},"nw":{"a":[726.667,365.000],"b":[786.224,356.434]},"mid":{"a":[960.000,575.000],"b":[1018.333,575.000]},"knob":{"a":[1076.667,470.000],"b":[1126.450,471.596]},"tie_a":{"a":[954.856,381.509],"b":[928.463,380.143]},"tie_b":{"a":[735.392,665.463],"b":[823.448,671.041]},"tie_c":{"a":[866.317,306.718],"b":[943.222,302.588]},"tie_d":{"a":[1153.980,487.135],"b":[1191.817,489.093]},"tie_e":{"a":[699.874,615.011],"b":[714.734,619.427]},"tie_f":{"a":[621.749,632.086],"b":[589.348,639.494]},"tie_g":{"a":[642.942,364.019],"b":[603.459,350.574]},"tie_h":{"a":[842.793,619.585],"b":[864.295,621.785]},"tie_i":{"a":[1201.809,665.831],"b":[1177.080,660.682]},"tie_j":{"a":[1229.248,465.013],"b":[1278.863,468.963]},"tie_k":{"a":[682.413,604.848],"b":[792.757,608.342]},"tie_l":{"a":[1170.298,558.289],"b":[1158.035,557.633]},"tie_m":{"a":[894.557,710.474],"b":[1042.289,711.403]},"tie_n":{"a":[831.788,648.213],"b":[961.524,650.394]}},"rects":[{"points":["sw","se","ne","nw"],"width":4.0,"height":3.0}],"level":{"ground":["sw","se","mid"]},"planes":[{"name":"front","through":"sw","along":["se","ne"],"points":["ne","nw","mid","knob"]}],"coplanar":[{"points":["sw","se","ne","nw","mid"]}]}"#
+const SCENE_OUTLIER: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"sw":{"a":[726.667,715.000],"b":[786.224,723.566]},"se":{"a":[1193.333,715.000],"b":[1229.745,707.197]},"ne":{"a":[1193.333,365.000],"b":[1229.745,372.803]},"nw":{"a":[726.667,365.000],"b":[786.224,356.434]},"mid":{"a":[960.000,575.000],"b":[1018.333,575.000]},"knob":{"a":[1076.667,470.000],"b":[1126.450,471.596]},"tie_a":{"a":[954.856,381.509],"b":[928.463,380.143]},"tie_b":{"a":[735.392,665.463],"b":[823.448,671.041]},"tie_c":{"a":[866.317,306.718],"b":[943.222,302.588]},"tie_d":{"a":[1153.980,487.135],"b":[1281.817,559.093]},"tie_e":{"a":[699.874,615.011],"b":[714.734,619.427]},"tie_f":{"a":[621.749,632.086],"b":[589.348,639.494]},"tie_g":{"a":[642.942,364.019],"b":[603.459,350.574]},"tie_h":{"a":[842.793,619.585],"b":[864.295,621.785]},"tie_i":{"a":[1201.809,665.831],"b":[1177.080,660.682]},"tie_j":{"a":[1229.248,465.013],"b":[1278.863,468.963]},"tie_k":{"a":[682.413,604.848],"b":[792.757,608.342]},"tie_l":{"a":[1170.298,558.289],"b":[1158.035,557.633]},"tie_m":{"a":[894.557,710.474],"b":[1042.289,711.403]},"tie_n":{"a":[831.788,648.213],"b":[961.524,650.394]}},"rects":[{"points":["sw","se","ne","nw"],"width":4.0,"height":3.0}],"level":{"ground":["sw","se","mid"]},"planes":[{"name":"front","through":"sw","along":["se","ne"],"points":["ne","nw","mid","knob"]}],"coplanar":[{"points":["sw","se","ne","nw","mid"]}]}"#
+const SCENE_PREDICT: str = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{"p0":{"a":[60.000,60.000],"b":[80.783,70.779]},"p1":{"a":[400.000,70.000],"b":[403.150,107.865]},"p2":{"a":[390.000,300.000],"b":[375.516,338.853]},"p3":{"a":[80.000,290.000],"b":[77.173,290.056]},"p4":{"a":[240.000,180.000],"b":[236.577,200.964]},"p5":{"a":[200.000,120.000],"b":[203.698,138.956]},"p6":{"a":[300.000,240.000],"b":[289.895,266.828]},"p7":{"a":[150.000,250.000]},"p8":{"a":[330.000,130.000]},"p9":{"a":[110.000,160.000]}}}"#
+
+struct Lcg { state: u64 }
+
+fn Lcg.u(mut r: Lcg) -> f64 {
+    r.state = r.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (r.state >> 11).to_f64() / (1u64 << 53).to_f64()
+}
+
+fn Lcg.range(mut r: Lcg, a: f64, b: f64) -> f64 { a + (b - a) * r.u() }
+
+priv fn facade(w: u64, h: u64) -> sight.image.Img {
+    let img = sight.image.Img.new(w, h, [118, 122, 128])
+    let r = Lcg { state: 31415 }
+    for _ in 0..260u64 {
+        let x0 = r.range(16.0, (w - 36).to_f64()).to_i64()
+        let y0 = r.range(16.0, (h - 36).to_f64()).to_i64()
+        let bw = r.range(6.0, 40.0).to_i64()
+        let bh = r.range(6.0, 40.0).to_i64()
+        let red = r.range(20.0, 240.0).to_u8()
+        let green = r.range(20.0, 240.0).to_u8()
+        let blue = r.range(20.0, 240.0).to_u8()
+        for y in y0..y0 + bh {
+            for x in x0..x0 + bw { img.set(x, y, [red, green, blue]) }
+        }
+    }
+    img
+}
+
+const HINV: [f64; 9] = [1.15, 0.12, -40.0, -0.08, 1.1, -10.0, 0.0002, 0.0001, 1.0]
+
+priv fn warped(a: sight.image.Img) -> sight.image.Img {
+    let b = sight.image.Img.new(a.w, a.h, [30, 30, 30])
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let .Some(q) = apply_homography(HINV, [x.to_f64(), y.to_f64()]) else { continue }
+            let sx = q[0].round()
+            let sy = q[1].round()
+            if sx >= 0.0 && sy >= 0.0 && sx < a.w.to_f64() && sy < a.h.to_f64() {
+                let i = 3 * (sy.to_u64() * a.w + sx.to_u64())
+                b.set(x.to_i64(), y.to_i64(), [a.px[i], a.px[i + 1], a.px[i + 2]])
+            }
+        }
+    }
+    b
+}
+
+priv fn nums(v: [f64]) -> str {
+    let out: str = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push(",") }
+        out.push(sight.fmt.fixed(v[i], 6))
+    }
+    out
+}
+
+priv fn homography_lines() -> Vec<str> {
+    let out: Vec<str> = []
+    let h: [f64; 9] = [0.9, -0.2, 40.0, 0.25, 1.05, -12.0, 0.00012, -0.00008, 1.0]
+    let cases: [(u64, u64, f64); 6] = [(4, 0, 0.0), (12, 2, 0.3), (60, 20, 0.8), (200, 120, 0.5), (30, 25, 0.5), (3, 0, 0.0)]
+    for k in 0..6u64 {
+        let (n, outliers, noise) = cases[k]
+        let r = Lcg { state: 1000 + k }
+        let p1: Vec<[f64; 2]> = []
+        let p2: Vec<[f64; 2]> = []
+        for i in 0..n {
+            let ax = r.range(0.0, 1280.0)
+            let ay = r.range(0.0, 720.0)
+            let b: [f64; 2] = match apply_homography(h, [ax, ay]) { .Some(q) => q, .None => [0.0, 0.0] }
+            b[0] += r.range(-noise - 1e-9, noise + 1e-9)
+            b[1] += r.range(-noise - 1e-9, noise + 1e-9)
+            if i < outliers {
+                let bx = r.range(0.0, 1280.0)
+                let by = r.range(0.0, 720.0)
+                b = [bx, by]
+            }
+            p1.push([ax, ay])
+            p2.push(b)
+        }
+        if ransac_homography(p1, p2, 2.5, 0x51a4, 2500) is .Some(f) {
+            out.push("H $k ${f.count} ${sight.fmt.fixed(f.median_px, 6)} ${nums(f.h)}")
+        } else {
+            out.push("H $k none")
+        }
+    }
+    let line: Vec<[f64; 2]> = []
+    for i in 0..8u64 { line.push([i.to_f64() * 10.0, i.to_f64() * 5.0]) }
+    out.push("H line ${ransac_homography(line, line, 2.0, 1, 200).is_some()}")
+    out
+}
+
+priv fn load_scene(tag: str, text: str) -> sight.scene.Scene needs { std.sys.Fs } fails { sight.Error } {
+    let path = "$DIR/$tag.json"
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => fail sight.invalid("cannot write $path") }
+    sight.cli.load(path)?
+}
+
+priv fn validation_line(tag: str, text: str) -> str needs { std.sys.Fs } fails { sight.Error } {
+    let sc = load_scene(tag, text)?
+    "V $tag ${validate_scene_correspondences(sc).to_json().compact()?}"
+}
+
+priv fn validation_lines() -> Vec<str> needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(DIR)? } catch { _ => () }
+    let out: Vec<str> = []
+        out.push(validation_line("line", SCENE_LINE)?)
+        out.push(validation_line("mirror", SCENE_MIRROR)?)
+        out.push(validation_line("swapline", SCENE_SWAPLINE)?)
+        out.push(validation_line("face", SCENE_FACE)?)
+        out.push(validation_line("flipped", SCENE_FLIPPED)?)
+        out.push(validation_line("swapped", SCENE_SWAPPED)?)
+        out.push(validation_line("outlier", SCENE_OUTLIER)?)
+    out
+}
+
+/// Positions to the bit, then sums of what may round its last digit differently.
+priv fn features(tag: str, k: Vec<sight.auto_types.Keypoint>) -> str {
+    let h: u64 = 14695981039346656037
+    let angles: f64 = 0.0
+    let scales: f64 = 0.0
+    let responses: f64 = 0.0
+    for i in 0..k.len() {
+        let words: [f32; 2] = [k[i].x, k[i].y]
+        for w in words { h = (h ^ w.to_bits().to_u64()).wrapping_mul(1099511628211) }
+        angles += k[i].angle.to_f64()
+        scales += k[i].scale.to_f64()
+        responses += k[i].response.to_f64()
+    }
+    "F $tag ${k.len()} $h ${sight.fmt.fixed(angles, 1)} ${sight.fmt.fixed(scales, 1)} ${sight.fmt.fixed(responses, 4)}"
+}
+
+priv fn feature_lines() -> Vec<str> needs { sight.Par } {
+    let out: Vec<str> = []
+    let a = facade(480, 360)
+    let b = warped(a)
+    let first = extract_affine_features(a, false, 800)
+    out.push(features("a", first))
+    let second = extract_affine_features(b, true, 800)
+    out.push(features("b", second))
+    let big = extract_affine_features(facade(1800, 700), false, 600)
+    out.push(features("big", big))
+    let modes: [bool; 2] = [false, true]
+    for wide in modes {
+        let m = match_images_wide(a, b, wide, 16)
+        let ties: str = ""
+        for i in 0..m.ties.len() {
+            let (qa, qb, err) = m.ties[i]
+            if i > 0 { ties.push(" ") }
+            let at = "${sight.fmt.fixed(qa[0], 3)},${sight.fmt.fixed(qa[1], 3)}"
+            let to = "${sight.fmt.fixed(qb[0], 3)},${sight.fmt.fixed(qb[1], 3)}"
+            ties.push("$at,$to,${sight.fmt.fixed(err, 4)}")
+        }
+        out.push("M $wide ${m.model} ${sight.fmt.fixed(m.median_err_px, 4)} ${m.ties.len()} $ties")
+    }
+    out
+}
+
+priv fn prediction_line(p: TransferPrediction) -> str {
+    let at = "${sight.fmt.fixed(p.at[0], 4)},${sight.fmt.fixed(p.at[1], 4)}"
+    let initial = "${sight.fmt.fixed(p.initial[0], 4)},${sight.fmt.fixed(p.initial[1], 4)}"
+    let zncc: str = match p.zncc { .Some(z) => sight.fmt.fixed(z, 6), .None => "-" }
+    let sigma: str = match p.sigma_px { .Some(s) => "Some(${sight.fmt.fixed(s, 1)})", .None => "None" }
+    "P ${p.point} ${p.view} $at $initial ${p.method} $zncc $sigma ${p.confident}"
+}
+
+/// `connect` over two saved frames, then `predict` for the second view.
+priv fn scene_lines() -> Vec<str> needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(DIR)? } catch { _ => () }
+    let a = facade(480, 360)
+    let b = warped(a)
+    sight.image.save_png(a, "$DIR/a.png")?
+    sight.image.save_png(b, "$DIR/b.png")?
+    let out: Vec<str> = []
+    let path = "$DIR/scene.json"
+    let empty = r#"{"version":1,"views":{"a":{"frame":"a.png","size":[1920.0,1080.0]},"b":{"frame":"b.png","size":[1920.0,1080.0]}},"points":{}}"#
+    let sc = load_scene("scene", empty)?
+    let first = connect_scene(mut sc, path, .None, false, 12, "tie", true)?
+    out.push("C ${first.compact()?}")
+    out.push("CP ${sight.json.Encode.encode(sc.points).compact()?}")
+    let again = connect_scene(mut sc, path, .Some(("b", "a")), true, 4, "tie", true)?
+    out.push("C2 ${again.compact()?}")
+    try {
+        let _ = connect_scene(mut sc, path, .Some(("a", "z")), false, 4, "tie", false)?
+    } catch {
+        e => out.push("E ${e.message()}"),
+    }
+    let picked = load_scene("predict", SCENE_PREDICT)?
+    for p in predict_correspondences(picked, path, .None)? { out.push(prediction_line(p)) }
+    try {
+        let _ = predict_correspondences(picked, path, .Some("z"))?
+    } catch {
+        e => out.push("E ${e.message()}"),
+    }
+    let none = load_scene("none", r#"{"version":1,"views":{},"points":{}}"#)?
+    try {
+        let _ = predict_correspondences(none, path, .None)?
+    } catch {
+        e => out.push("E ${e.message()}"),
+    }
+    out
+}
+
+priv fn differing(got: Vec<str>, want: Vec<str>) -> str {
+    let out: str = ""
+    if got.len() != want.len() { out.push("\n${got.len()} lines, not ${want.len()}: ${got[0]}") }
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] != want[i] { out.push("\n$i got  ${got[i]}\n$i want ${want[i]}") }
+    }
+    out
+}
+
+test "robust homographies fit what Rust fits" {
+    let want: Vec<str> = []
+    want.push(r#"H 0 4 0.000000 0.021532,-0.004785,0.956999,0.005981,0.025121,-0.287100,0.000003,-0.000002,0.023925"#)
+    want.push(r#"H 1 10 0.224474 0.021590,-0.004805,0.960880,0.005988,0.025180,-0.273813,0.000003,-0.000002,0.024005"#)
+    want.push(r#"H 2 40 0.570057 0.021594,-0.004780,0.955414,0.005998,0.025208,-0.292315,0.000003,-0.000002,0.024000"#)
+    want.push(r#"H 3 80 0.432659 0.021609,-0.004789,0.955076,0.006006,0.025217,-0.293414,0.000003,-0.000002,0.024000"#)
+    want.push(r#"H 4 5 0.103084 0.021919,-0.004795,0.942603,0.006103,0.025628,-0.331230,0.000003,-0.000002,0.024273"#)
+    want.push(r#"H 5 none"#)
+    want.push(r#"H line false"#)
+    std.test.assert_eq("lines", differing(homography_lines(), want), "")
+}
+
+test "correspondence validation says what Rust says" {
+    let want: Vec<str> = []
+    want.push(r#"V line {"ok":true,"issueCount":0,"issues":[]}"#)
+    want.push(r#"V mirror {"ok":false,"issueCount":1,"issues":[{"severity":"error","kind":"mirror_order_inversion","views":["a","b"],"points":["D1","D2","D3","D4","D5","D6","D7","D8","D9"],"message":"MIRROR/ORDER INVERSION between views \"a\" and \"b\": sequence D1..D9 (9 points) is reversed (triple orientation agreement 50% -> 100%, homography error 999.9 px -> 0.0 px if reversed in \"b\")","suggestedRemap":[["D1","D9"],["D2","D8"],["D3","D7"],["D4","D6"],["D5","D5"],["D6","D4"],["D7","D3"],["D8","D2"],["D9","D1"]]}]}"#)
+    want.push(r#"V swapline {"ok":false,"issueCount":1,"issues":[{"severity":"error","kind":"swapped_tie_pair","views":["a","b"],"points":["P2","P7"],"message":"SWAPPED TIES between views \"a\" and \"b\": \"P2\" and \"P7\" appear swapped (swapping lifts orientation agreement 88% -> 100%)","suggestedRemap":[["P2","P7"],["P7","P2"]]}]}"#)
+    want.push(r#"V face {"ok":true,"issueCount":0,"issues":[]}"#)
+    want.push(r#"V flipped {"ok":false,"issueCount":3,"issues":[{"severity":"error","kind":"handedness_flip","views":["a","b"],"points":["sw","se","ne","nw"],"message":"HANDEDNESS FLIP between views \"a\" and \"b\" on rect \"rect 1\": 4/4 point triples invert cyclic orientation (mirrored/reversed picks or flipped image)","suggestedRemap":[]},{"severity":"error","kind":"handedness_flip","views":["a","b"],"points":["sw","ne","nw","mid","knob"],"message":"HANDEDNESS FLIP between views \"a\" and \"b\" on plane \"front\": 9/9 point triples invert cyclic orientation (mirrored/reversed picks or flipped image)","suggestedRemap":[]},{"severity":"error","kind":"handedness_flip","views":["a","b"],"points":["sw","se","ne","nw","mid"],"message":"HANDEDNESS FLIP between views \"a\" and \"b\" on coplanar \"coplanar 1\": 10/10 point triples invert cyclic orientation (mirrored/reversed picks or flipped image)","suggestedRemap":[]}]}"#)
+    want.push(r#"V swapped {"ok":false,"issueCount":6,"issues":[{"severity":"error","kind":"handedness_flip","views":["a","b"],"points":["sw","se","ne","nw"],"message":"HANDEDNESS FLIP between views \"a\" and \"b\" on rect \"rect 1\": 4/4 point triples invert cyclic orientation (mirrored/reversed picks or flipped image)","suggestedRemap":[]},{"severity":"error","kind":"handedness_flip","views":["a","b"],"points":["sw","ne","nw","mid","knob"],"message":"HANDEDNESS FLIP between views \"a\" and \"b\" on plane \"front\": 7/8 point triples invert cyclic orientation (mirrored/reversed picks or flipped image)","suggestedRemap":[]},{"severity":"error","kind":"handedness_flip","views":["a","b"],"points":["sw","se","ne","nw","mid"],"message":"HANDEDNESS FLIP between views \"a\" and \"b\" on coplanar \"coplanar 1\": 9/10 point triples invert cyclic orientation (mirrored/reversed picks or flipped image)","suggestedRemap":[]},{"severity":"error","kind":"swapped_tie_pair","views":["a","b"],"points":["sw","ne"],"message":"SWAPPED TIES between views \"a\" and \"b\": \"sw\" and \"ne\" appear swapped (swapping lifts orientation agreement 73% -> 96%)","suggestedRemap":[["sw","ne"],["ne","sw"]]},{"severity":"warning","kind":"epipolar_outlier","views":["a","b"],"points":["sw"],"message":"EPIPOLAR OUTLIER: \"sw\" between \"a\" and \"b\" lies 242.0 px off the epipolar line","suggestedRemap":[]},{"severity":"warning","kind":"epipolar_outlier","views":["a","b"],"points":["ne"],"message":"EPIPOLAR OUTLIER: \"ne\" between \"a\" and \"b\" lies 253.5 px off the epipolar line","suggestedRemap":[]}]}"#)
+    want.push(r#"V outlier {"ok":true,"issueCount":1,"issues":[{"severity":"warning","kind":"epipolar_outlier","views":["a","b"],"points":["tie_d"],"message":"EPIPOLAR OUTLIER: \"tie_d\" between \"a\" and \"b\" lies 50.3 px off the epipolar line","suggestedRemap":[]}]}"#)
+    provide { std.sys.SystemFs } {
+        let got: Vec<str> = []
+        try { got = validation_lines()? } catch { e => got.push(e.message()) }
+        std.test.assert_eq("lines", differing(got, want), "")
+    }
+}
+
+test "affine features and wide matching agree with Rust" {
+    let want: Vec<str> = []
+    want.push(r#"F a 1600 12463840701839353328 183.1 4905.8 1072.2554"#)
+    want.push(r#"F b 1600 16156470085491968531 279.5 4001.3 1263.7422"#)
+    want.push(r#"F big 1200 4532715504038159815 -32.0 6244.3 727.0055"#)
+    want.push(r#"M false homography 0.4230 16 240.059,227.228,232.571,247.295,0.0075 252.142,25.039,261.155,52.056,0.0146 333.777,42.546,339.039,75.271,0.0232 438.140,291.616,425.929,336.738,0.0152 151.064,262.971,145.141,272.149,0.0282 409.831,201.877,403.356,241.176,0.0457 132.615,99.937,142.732,113.922,0.0528 453.343,48.054,459.546,90.465,0.0669 270.952,152.103,268.722,176.728,0.0640 103.862,219.794,105.550,225.380,0.1112 206.173,67.728,214.073,89.322,0.1156 236.996,294.236,223.864,313.092,0.1026 327.077,109.029,327.317,139.868,0.1235 181.703,164.165,182.679,179.826,0.1140 402.384,103.150,403.218,141.157,0.1231 71.296,58.438,91.079,70.029,0.1464"#)
+    want.push(r#"M true homography 0.4344 16 385.827,215.004,377.845,251.793,0.0289 281.111,36.348,288.098,65.235,0.0477 277.592,221.862,269.474,246.247,0.0531 151.064,262.971,145.141,272.149,0.0523 148.937,87.578,158.916,103.545,0.0622 327.077,109.029,327.317,139.868,0.1020 71.296,58.438,91.079,70.029,0.1043 270.952,152.103,268.722,176.728,0.0974 453.596,47.364,459.681,90.070,0.1129 223.889,69.414,230.650,92.555,0.1172 213.222,306.226,200.043,321.979,0.1203 103.862,219.794,105.550,225.380,0.1470 215.881,182.159,213.345,200.428,0.1534 401.180,278.691,388.517,318.473,0.1230 107.341,155.350,114.792,164.307,0.1810 31.048,142.063,47.174,144.711,0.2020"#)
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        std.test.assert_eq("lines", differing(feature_lines(), want), "")
+    }
+}
+
+test "connect and predict report what Rust reports" {
+    let want: Vec<str> = []
+    want.push(r#"C {"ok":true,"wide":false,"pairs":[{"views":["a","b"],"model":"homography","tiesFound":12,"medianErrPx":0.44}],"tracks":[{"name":"tie1","views":2,"picks":{"a":[281.11,36.35],"b":[288.1,65.24]}},{"name":"tie2","views":2,"picks":{"a":[409.83,201.88],"b":[403.36,241.18]}},{"name":"tie3","views":2,"picks":{"a":[274.15,232.06],"b":[265.24,255.92]}},{"name":"tie4","views":2,"picks":{"a":[152.01,214.19],"b":[150.47,224.98]}},{"name":"tie5","views":2,"picks":{"a":[438.14,291.62],"b":[425.93,336.74]}},{"name":"tie6","views":2,"picks":{"a":[73.26,52.18],"b":[93.43,64.57]}},{"name":"tie7","views":2,"picks":{"a":[398.51,98.39],"b":[399.62,136.02]}},{"name":"tie8","views":2,"picks":{"a":[269.79,156.1],"b":[267.31,180.7]}},{"name":"tie9","views":2,"picks":{"a":[420.48,26.93],"b":[427.09,67.01]}},{"name":"tie10","views":2,"picks":{"a":[327.08,109.03],"b":[327.32,139.87]}},{"name":"tie11","views":2,"picks":{"a":[132.62,99.94],"b":[142.73,113.92]}},{"name":"tie12","views":2,"picks":{"a":[189.82,297.52],"b":[178.55,310.5]}}],"applied":true,"addedPoints":["tie1","tie2","tie3","tie4","tie5","tie6","tie7","tie8","tie9","tie10","tie11","tie12"],"validation":{"ok":true,"issueCount":0,"issues":[]}}"#)
+    want.push(r#"CP {"tie1":{"a":[281.11,36.35],"b":[288.1,65.24]},"tie2":{"a":[409.83,201.88],"b":[403.36,241.18]},"tie3":{"a":[274.15,232.06],"b":[265.24,255.92]},"tie4":{"a":[152.01,214.19],"b":[150.47,224.98]},"tie5":{"a":[436.81,293.78],"b":[424.38,337.93]},"tie6":{"a":[73.26,52.18],"b":[93.43,64.57]},"tie7":{"a":[398.51,98.39],"b":[399.62,136.02]},"tie8":{"a":[269.79,156.1],"b":[267.31,180.7]},"tie9":{"a":[420.48,26.93],"b":[427.09,67.01]},"tie10":{"a":[327.08,109.03],"b":[327.32,139.87]},"tie11":{"a":[129.89,100.92],"b":[142.73,113.92]},"tie12":{"a":[189.82,297.52],"b":[178.55,310.5]}}"#)
+    want.push(r#"C2 {"ok":true,"wide":true,"pairs":[{"views":["a","b"],"model":"homography","tiesFound":4,"medianErrPx":0.44}],"tracks":[{"name":"tie1","views":2,"picks":{"a":[240.06,227.23],"b":[232.57,247.29]}},{"name":"tie2","views":2,"picks":{"a":[385.83,215.0],"b":[377.84,251.79]}},{"name":"tie3","views":2,"picks":{"a":[148.37,317.55],"b":[137.69,324.99]}},{"name":"tie4","views":2,"picks":{"a":[438.14,291.62],"b":[425.93,336.74]}}],"applied":true,"addedPoints":["tie13","tie14","tie15","tie16"],"validation":{"ok":true,"issueCount":0,"issues":[]}}"#)
+    want.push(r#"E no matching view pair found"#)
+    want.push(r#"P p7 b 145.3857,259.4802 145.3212,259.4343 homography_from_a 0.938589 Some(4.0) true"#)
+    want.push(r#"P p8 b 328.4212,160.8214 328.4212,160.8214 homography_from_a - Some(4.0) false"#)
+    want.push(r#"P p9 b 116.6688,168.5746 116.6598,168.8800 homography_from_a 0.897890 Some(4.0) true"#)
+    want.push(r#"E no view "z""#)
+    want.push(r#"E predict needs at least 2 views in the scene"#)
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let got: Vec<str> = []
+        try { got = scene_lines()? } catch { e => got.push(e.message()) }
+        std.test.assert_eq("lines", differing(got, want), "")
+    }
+}

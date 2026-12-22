@@ -1,0 +1,281 @@
+/// Fit and score projective maps between image planes.
+namespace sight.connect
+
+pub fn inv3_m3(m: [f64; 9]) -> Option<[f64; 9]> {
+    let d = sight.sfm.det3(m)
+    if !(d.abs() > 1e-18) || !d.is_finite() { return .None }
+    let id = 1.0 / d
+    .Some([
+        (m[4] * m[8] - m[5] * m[7]) * id,
+        (m[2] * m[7] - m[1] * m[8]) * id,
+        (m[1] * m[5] - m[2] * m[4]) * id,
+        (m[5] * m[6] - m[3] * m[8]) * id,
+        (m[0] * m[8] - m[2] * m[6]) * id,
+        (m[2] * m[3] - m[0] * m[5]) * id,
+        (m[3] * m[7] - m[4] * m[6]) * id,
+        (m[1] * m[6] - m[0] * m[7]) * id,
+        (m[0] * m[4] - m[1] * m[3]) * id,
+    ])
+}
+
+pub fn apply_homography(h: [f64; 9], p: [f64; 2]) -> Option<[f64; 2]> {
+    let w = h[6] * p[0] + h[7] * p[1] + h[8]
+    if w.abs() < 1e-12 || !w.is_finite() { return .None }
+    .Some([(h[0] * p[0] + h[1] * p[1] + h[2]) / w, (h[3] * p[0] + h[4] * p[1] + h[5]) / w])
+}
+
+pub fn homography_jacobian(h: [f64; 9], p: [f64; 2]) -> Option<[[f64; 2]; 2]> {
+    let w = h[6] * p[0] + h[7] * p[1] + h[8]
+    if w.abs() < 1e-12 { return .None }
+    let u = (h[0] * p[0] + h[1] * p[1] + h[2]) / w
+    let v = (h[3] * p[0] + h[4] * p[1] + h[5]) / w
+    .Some([[(h[0] - h[6] * u) / w, (h[1] - h[7] * u) / w], [(h[3] - h[6] * v) / w, (h[4] - h[7] * v) / w]])
+}
+
+priv fn normalizer_2d(pts: [[f64; 2]]) -> [f64; 9] {
+    let n = std.num.max(pts.len(), 1).to_f64()
+    let sx: f64 = -0.0
+    let sy: f64 = -0.0
+    for p in pts {
+        sx += p[0]
+        sy += p[1]
+    }
+    let mx = sx / n
+    let my = sy / n
+    let spread: f64 = -0.0
+    for p in pts { spread += (p[0] - mx).hypot(p[1] - my) }
+    let md = spread / n
+    let s: f64 = if md > 1e-12 { 1.4142135623730951 / md } else { 1.0 }
+    [s, 0.0, -s * mx, 0.0, s, -s * my, 0.0, 0.0, 1.0]
+}
+
+pub fn homography_dlt(p1: [[f64; 2]], p2: [[f64; 2]]) -> Option<[f64; 9]> {
+    let n = p1.len()
+    if n < 4 || p2.len() != n { return .None }
+    let t1 = normalizer_2d(p1)
+    let t2 = normalizer_2d(p2)
+    let .Some(t2_inv) = inv3_m3(t2) else { return .None }
+    let ata: Vec<Vec<f64>> = []
+    for _ in 0..9u64 { ata.push(Vec.filled(9, 0.0)) }
+    for k in 0..n {
+        let .Some(qa) = apply_homography(t1, p1[k]) else { return .None }
+        let .Some(qb) = apply_homography(t2, p2[k]) else { return .None }
+        let rows: [[f64; 9]; 2] = [
+            [-qa[0], -qa[1], -1.0, 0.0, 0.0, 0.0, qb[0] * qa[0], qb[0] * qa[1], qb[0]],
+            [0.0, 0.0, 0.0, -qa[0], -qa[1], -1.0, qb[1] * qa[0], qb[1] * qa[1], qb[1]],
+        ]
+        for r in 0..2u64 {
+            for i in 0..9u64 {
+                for j in i..9u64 { ata[i][j] += rows[r][i] * rows[r][j] }
+            }
+        }
+    }
+    sight.linalg.mirror_upper(mut ata)
+    let (_, vecs) = sight.linalg.sym_eig(ata)
+    let hn: [f64; 9] = [
+        vecs[0][0], vecs[0][1], vecs[0][2], vecs[0][3], vecs[0][4], vecs[0][5], vecs[0][6], vecs[0][7], vecs[0][8],
+    ]
+    let h = sight.geom.mul3(sight.geom.mul3(t2_inv, hn), t1)
+    let squares: f64 = -0.0
+    for i in 0..9u64 { squares += h[i] * h[i] }
+    let norm_h = squares.sqrt()
+    if norm_h <= 1e-18 || !norm_h.is_finite() { return .None }
+    let sign: f64 = if h[8] < 0.0 { -1.0 } else { 1.0 }
+    for i in 0..9u64 { h[i] = h[i] / norm_h * sign }
+    if inv3_m3(h).is_none() { return .None }
+    .Some(h)
+}
+
+/// Rust's `f64::signum`, which gives a zero its own sign.
+priv fn signum(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { -1.0 } else { 1.0 }
+}
+
+pub fn homography_cheirality_ok(h: [f64; 9], pts: [[f64; 2]]) -> bool {
+    let sign: f64 = 0.0
+    for p in pts {
+        let w = h[6] * p[0] + h[7] * p[1] + h[8]
+        if w.abs() < 1e-9 || !w.is_finite() { return false }
+        if sign == 0.0 {
+            sign = signum(w)
+        } else if w * sign <= 0.0 {
+            return false
+        }
+        let .Some(j) = homography_jacobian(h, p) else { return false }
+        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0]
+        if det.is_nan() || det <= 1e-6 { return false }
+    }
+    true
+}
+
+pub fn homography_sym_err2(h: [f64; 9], h_inv: [f64; 9], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let wa = h[6] * a[0] + h[7] * a[1] + h[8]
+    let wb = h_inv[6] * b[0] + h_inv[7] * b[1] + h_inv[8]
+    if wa.abs() < 1e-9 || wb.abs() < 1e-9 { return std.f64.INFINITY }
+    let pa: [f64; 2] = [(h[0] * a[0] + h[1] * a[1] + h[2]) / wa, (h[3] * a[0] + h[4] * a[1] + h[5]) / wa]
+    let pb: [f64; 2] = [
+        (h_inv[0] * b[0] + h_inv[1] * b[1] + h_inv[2]) / wb,
+        (h_inv[3] * b[0] + h_inv[4] * b[1] + h_inv[5]) / wb,
+    ]
+    let dx = pa[0] - b[0]
+    let dy = pa[1] - b[1]
+    let ex = pb[0] - a[0]
+    let ey = pb[1] - a[1]
+    dx * dx + dy * dy + ex * ex + ey * ey
+}
+
+priv fn refine_homography(h0: [f64; 9], p1: [[f64; 2]], p2: [[f64; 2]]) -> [f64; 9] {
+    let scale = std.f64.max(h0[8].abs(), 1e-9)
+    let s: f64 = if h0[8] < 0.0 { -scale } else { scale }
+    let base: Vec<f64> = []
+    for i in 0..8u64 { base.push(h0[i] / s) }
+    let (x, _) = sight.geom.lm_small(base, 30, |x| {
+        let out: Vec<f64> = Vec.with_capacity(p1.len() * 2)
+        for k in 0..p1.len() {
+            let a = p1[k]
+            let b = p2[k]
+            let w = x[6] * a[0] + x[7] * a[1] + 1.0
+            if w.abs() < 1e-6 {
+                out.push(1e5)
+                out.push(1e5)
+            } else {
+                out.push((x[0] * a[0] + x[1] * a[1] + x[2]) / w - b[0])
+                out.push((x[3] * a[0] + x[4] * a[1] + x[5]) / w - b[1])
+            }
+        }
+        out
+    })
+    let h: [f64; 9] = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 1.0]
+    let squares: f64 = -0.0
+    for i in 0..9u64 { squares += h[i] * h[i] }
+    let n = std.f64.max(squares.sqrt(), 1e-18)
+    for i in 0..9u64 { h[i] /= n }
+    if inv3_m3(h).is_some() { h } else { h0 }
+}
+
+pub struct HomographyFit {
+    pub h: [f64; 9]
+    pub h_inv: [f64; 9]
+    pub inliers: Vec<bool>
+    pub count: u64
+    pub median_px: f64
+}
+
+priv fn quad_non_degenerate(pts: [[f64; 2]]) -> bool {
+    for i in 0..4u64 {
+        let a = pts[i]
+        let b = pts[(i + 1) % 4]
+        let c = pts[(i + 2) % 4]
+        let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+        let l1 = sight.geom.dist2(a, b)
+        let l2 = sight.geom.dist2(b, c)
+        if l1 < 2.0 || l2 < 2.0 || area < 0.05 * l1 * l2 { return false }
+    }
+    true
+}
+
+/// The correspondences within the threshold of `h`, side by side.
+priv fn within(
+    p1: [[f64; 2]], p2: [[f64; 2]], h: [f64; 9], h_inv: [f64; 9], thr2: f64,
+) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    let a: Vec<[f64; 2]> = []
+    let b: Vec<[f64; 2]> = []
+    for k in 0..p1.len() {
+        if homography_sym_err2(h, h_inv, p1[k], p2[k]) < thr2 {
+            a.push(p1[k])
+            b.push(p2[k])
+        }
+    }
+    (a, b)
+}
+
+pub fn ransac_homography(
+    p1: [[f64; 2]], p2: [[f64; 2]], thr: f64, seed: u64, max_iters: u64,
+) -> Option<HomographyFit> {
+    let n = p1.len()
+    if n < 4 || p2.len() != n { return .None }
+    let thr2 = 2.0 * thr * thr
+    let rng = sight.geom.Rng.new(seed)
+    let found = false
+    let best_h: [f64; 9] = [0.0; 9]
+    let best_score: f64 = 0.0
+    let needed = max_iters
+    let sample: [u64; 4] = [0; 4]
+    let it: u64 = 0
+    while it < std.num.min(std.num.max(needed, 40), max_iters) {
+        it += 1
+        let k: u64 = 0
+        while k < 4 {
+            let idx = std.num.min((rng.next_f64() * n.to_f64()).to_u64(), n - 1)
+            let seen = false
+            for j in 0..k { if sample[j] == idx { seen = true } }
+            if !seen {
+                sample[k] = idx
+                k += 1
+            }
+        }
+        let s1: [[f64; 2]; 4] = [p1[sample[0]], p1[sample[1]], p1[sample[2]], p1[sample[3]]]
+        let s2: [[f64; 2]; 4] = [p2[sample[0]], p2[sample[1]], p2[sample[2]], p2[sample[3]]]
+        if !quad_non_degenerate(s1) || !quad_non_degenerate(s2) { continue }
+        let .Some(h) = homography_dlt(s1, s2) else { continue }
+        if !homography_cheirality_ok(h, s1) { continue }
+        let .Some(hi) = inv3_m3(h) else { continue }
+        let s0_sign = signum(h[6] * s1[0][0] + h[7] * s1[0][1] + h[8])
+        let score: f64 = 0.0
+        let count: u64 = 0
+        for m in 0..n {
+            let a = p1[m]
+            let wa = h[6] * a[0] + h[7] * a[1] + h[8]
+            let e2: f64 = if wa * s0_sign > 1e-9 { homography_sym_err2(h, hi, a, p2[m]) } else { std.f64.INFINITY }
+            if e2 < thr2 {
+                score += e2
+                count += 1
+            } else {
+                score += thr2
+            }
+        }
+        if !found || score < best_score {
+            found = true
+            best_h = h
+            best_score = score
+            let ratio = std.num.clamp(count.to_f64() / n.to_f64(), 1e-6, 1.0 - 1e-12)
+            let square = ratio * ratio
+            let w = square * square
+            if w < 1.0 - 1e-12 {
+                let tail: f64 = 1.0 - 0.9995
+                let est = (tail.ln() / (1.0 - w).ln()).ceil()
+                if est.is_finite() && est > 0.0 { needed = std.num.min(est.to_u64(), max_iters) }
+            } else {
+                needed = 1
+            }
+        }
+    }
+    if !found { return .None }
+    let h = best_h
+    for _ in 0..3u64 {
+        let .Some(hi) = inv3_m3(h) else { break }
+        let (i1, i2) = within(p1, p2, h, hi, thr2)
+        if i1.len() < 4 { break }
+        if homography_dlt(i1, i2) is .Some(h2) { h = h2 }
+    }
+    let .Some(hi0) = inv3_m3(h) else { return .None }
+    let (i1, i2) = within(p1, p2, h, hi0, thr2)
+    if i1.len() >= 4 { h = refine_homography(h, i1, i2) }
+    let .Some(h_inv) = inv3_m3(h) else { return .None }
+    let inliers: Vec<bool> = []
+    let count: u64 = 0
+    let errs: Vec<f64> = []
+    for k in 0..n {
+        let e2 = homography_sym_err2(h, h_inv, p1[k], p2[k])
+        let ok = e2 < thr2
+        inliers.push(ok)
+        if ok {
+            count += 1
+            errs.push((0.5 * e2).sqrt())
+        }
+    }
+    errs.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let median_px: f64 = if errs.len() > 0 { errs[errs.len() / 2] } else { std.f64.INFINITY }
+    .Some(HomographyFit { h, h_inv, inliers: move inliers, count, median_px })
+}

@@ -1,0 +1,856 @@
+/// Matching views to each other: wide-baseline features, verified pairs, ties and transfers.
+namespace sight.connect
+
+priv fn gray_from_img(img: sight.image.Img) -> sight.features.Gray {
+    let n = img.w * img.h
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = img.px[3 * i].to_f32()
+        let g = img.px[3 * i + 1].to_f32()
+        let b = img.px[3 * i + 2].to_f32()
+        v.push((0.299f32 * r + 0.587f32 * g + 0.114f32 * b) / 255.0f32)
+    }
+    sight.features.Gray { w: img.w, h: img.h, v: move v }
+}
+
+priv fn sample_gray(g: sight.features.Gray, x: f32, y: f32) -> f32 {
+    let x = std.num.clamp(x, 0.0f32, (g.w - 1).to_f32())
+    let y = std.num.clamp(y, 0.0f32, (g.h - 1).to_f32())
+    let x0 = x.floor().to_u64()
+    let y0 = y.floor().to_u64()
+    let x1 = std.num.min(x0 + 1, g.w - 1)
+    let y1 = std.num.min(y0 + 1, g.h - 1)
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let a = g.v[y0 * g.w + x0] * (1.0f32 - fx) + g.v[y0 * g.w + x1] * fx
+    let b = g.v[y1 * g.w + x0] * (1.0f32 - fx) + g.v[y1 * g.w + x1] * fx
+    a * (1.0f32 - fy) + b * fy
+}
+
+/// A view tilted by `tilt` along the direction `phi_deg`, and how to map back:
+/// centre, cosine, sine and the rotated corner.
+priv fn warp_tilt(g: sight.features.Gray, tilt: f32, phi_deg: f32) -> (sight.features.Gray, [f32; 6]) {
+    let w = g.w.to_f32()
+    let h = g.h.to_f32()
+    let cx = 0.5f32 * w
+    let cy = 0.5f32 * h
+    let radians: f32 = 3.14159265358979323846f32 / 180.0f32
+    let phi = phi_deg * radians
+    // Taken in `f64` and rounded once, which gives the bits of the reference's `sinf` and `cosf`.
+    let sp = phi.to_f64().sin().to_f32()
+    let cp = phi.to_f64().cos().to_f32()
+    let corners: [[f32; 2]; 4] = [[-cx, -cy], [cx, -cy], [cx, cy], [-cx, cy]]
+    let min_x: f32 = std.f32.INFINITY
+    let max_x: f32 = -std.f32.INFINITY
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = -std.f32.INFINITY
+    for k in 0..4u64 {
+        let rx = cp * corners[k][0] + sp * corners[k][1]
+        let ry = -sp * corners[k][0] + cp * corners[k][1]
+        min_x = std.num.min(min_x, rx)
+        max_x = std.num.max(max_x, rx)
+        min_y = std.num.min(min_y, ry)
+        max_y = std.num.max(max_y, ry)
+    }
+    let rw = std.num.max((max_x - min_x).ceil(), 16.0f32).to_u64()
+    let rh = std.num.max((max_y - min_y).ceil(), 16.0f32).to_u64()
+    let rot: Vec<f32> = Vec.filled(rw * rh, 0.0f32)
+    for y in 0..rh {
+        let ry = min_y + y.to_f32()
+        for x in 0..rw {
+            let rx = min_x + x.to_f32()
+            let sx = cx + cp * rx - sp * ry
+            let sy = cy + sp * rx + cp * ry
+            if sx >= 0.0f32 && sy >= 0.0f32 && sx <= w - 1.0f32 && sy <= h - 1.0f32 {
+                rot[y * rw + x] = sample_gray(g, sx, sy)
+            }
+        }
+    }
+    let rotated = sight.features.Gray { w: rw, h: rh, v: move rot }
+    let sigma_x = 0.8f32 * std.num.max(tilt * tilt - 1.0f32, 0.0f32).sqrt()
+    let blurred = if sigma_x > 0.1f32 { blur_x(rotated, sigma_x) } else { move rotated }
+    let tw = std.num.max((rw.to_f32() / tilt).ceil().to_u64(), 16)
+    let out: Vec<f32> = Vec.filled(tw * rh, 0.0f32)
+    for y in 0..rh {
+        for x in 0..tw {
+            let bx = std.num.min(x.to_f32() * tilt, (rw - 1).to_f32())
+            out[y * tw + x] = sample_gray(blurred, bx, y.to_f32())
+        }
+    }
+    let inverse: [f32; 6] = [cx, cy, cp, sp, min_x, min_y]
+    (sight.features.Gray { w: tw, h: rh, v: move out }, inverse)
+}
+
+priv fn blur_x(g: sight.features.Gray, sigma: f32) -> sight.features.Gray {
+    let r = std.num.max((3.0f32 * sigma).ceil(), 1.0f32).to_i64()
+    let width = (2 * r + 1).to_u64()
+    let kernel: Vec<f32> = Vec.with_capacity(width)
+    let total: f32 = -0.0f32
+    for i in 0..width {
+        let d = i.to_i64() - r
+        let arg = (-(d * d)).to_f32() / (2.0f32 * sigma * sigma)
+        let value = arg.to_f64().exp().to_f32()
+        kernel.push(value)
+        total += value
+    }
+    for i in 0..width { kernel[i] /= total }
+    let w = g.w
+    let h = g.h
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        for x in 0..w {
+            let acc: f32 = 0.0f32
+            for i in 0..width {
+                let xx = std.num.clamp(x.to_i64() + i.to_i64() - r, 0, w.to_i64() - 1).to_u64()
+                acc += kernel[i] * g.v[y * w + xx]
+            }
+            out[y * w + x] = acc
+        }
+    }
+    sight.features.Gray { w, h, v: move out }
+}
+
+/// The keypoints of one simulated view, back in the pixels of the frame.
+priv fn tilted_features(
+    g: sight.features.Gray, t: f32, phi: f32, max_kps: u64, per_cap: u64, scale_back: f32,
+) -> Vec<sight.auto_types.Keypoint> needs { sight.Par } {
+    let out: Vec<sight.auto_types.Keypoint> = []
+    if (t - 1.0f32).abs() < 1e-3f32 {
+        for kp in sight.features.detect(g, .None, max_kps) {
+            let k = kp
+            k.x *= scale_back
+            k.y *= scale_back
+            k.scale *= scale_back
+            out.push(k)
+        }
+        return out
+    }
+    let gw = g.w.to_f32()
+    let gh = g.h.to_f32()
+    let (warped, inv) = warp_tilt(g, t, phi)
+    let cx = inv[0]
+    let cy = inv[1]
+    let cp = inv[2]
+    let sp = inv[3]
+    for kp in sight.features.detect(warped, .None, per_cap) {
+        let rx = inv[4] + kp.x * t
+        let ry = inv[5] + kp.y
+        let ox = cx + cp * rx - sp * ry
+        let oy = cy + sp * rx + cp * ry
+        if ox < 3.0f32 || oy < 3.0f32 || ox > gw - 4.0f32 || oy > gh - 4.0f32 { continue }
+        let k = kp
+        k.x = ox * scale_back
+        k.y = oy * scale_back
+        k.scale = k.scale * t.sqrt() * scale_back
+        out.push(k)
+    }
+    out
+}
+
+priv fn grid_key(gx: i64, gy: i64) -> u64 { ((gy + 0x10000000) * 0x40000000 + gx + 0x10000000).to_u64() }
+
+/// The strongest keypoints, without the ones another simulated view already found.
+priv fn without_repeats(all: Vec<sight.auto_types.Keypoint>, max_kps: u64) -> Vec<sight.auto_types.Keypoint> {
+    // Each cell is a chain: its newest keypoint, then the one before each.
+    let newest: std.Map<u64, u64> = std.Map.new()
+    let before: Vec<Option<u64>> = []
+    let kept: Vec<sight.auto_types.Keypoint> = []
+    for kp in all {
+        let gx = (kp.x / 3.0f32).to_i64()
+        let gy = (kp.y / 3.0f32).to_i64()
+        let dup = false
+        for row in 0..3i64 {
+            for column in 0..3i64 {
+                if dup { break }
+                let at: Option<u64> = match newest.get_view(grid_key(gx + column - 1, gy + row - 1)) {
+                    .Some(j) => .Some(j.to_owned()),
+                    .None => .None,
+                }
+                while at is .Some(j) {
+                    if std.f32.hypot(kept[j].x - kp.x, kept[j].y - kp.y) < 2.2f32
+                        && sight.features.dot128(kept[j].descriptor, kp.descriptor) > 0.94f32
+                    {
+                        dup = true
+                        break
+                    }
+                    at = before[j]
+                }
+            }
+        }
+        if !dup {
+            let key = grid_key(gx, gy)
+            let idx = kept.len()
+            let previous: Option<u64> = match newest.get_view(key) { .Some(j) => .Some(j.to_owned()), .None => .None }
+            before.push(previous)
+            newest.insert(key, idx)
+            kept.push(kp.clone())
+            if kept.len() >= max_kps * 2 { break }
+        }
+    }
+    kept
+}
+
+pub fn extract_affine_features(
+    img: sight.image.Img, wide: bool, max_kps: u64,
+) -> Vec<sight.auto_types.Keypoint> needs { sight.Par } {
+    let g = gray_from_img(img)
+    let scale_back: f32 = 1.0f32
+    let max_dim: u64 = if wide { 1400 } else { 1600 }
+    if std.num.max(g.w, g.h) > max_dim {
+        let s = max_dim.to_f32() / std.num.max(g.w, g.h).to_f32()
+        let nw = (g.w.to_f32() * s).round().to_u64()
+        let nh = (g.h.to_f32() * s).round().to_u64()
+        let blurred = sight.features.blur(g, 0.6f32 / s)
+        let v: Vec<f32> = Vec.filled(nw * nh, 0.0f32)
+        for y in 0..nh {
+            for x in 0..nw { v[y * nw + x] = sample_gray(blurred, x.to_f32() / s, y.to_f32() / s) }
+        }
+        g = sight.features.Gray { w: nw, h: nh, v: move v }
+        scale_back = 1.0f32 / s
+    }
+    let tilts: Vec<(f32, f32)> = [
+        (1.0f32, 0.0f32),
+        (1.414f32, 0.0f32),
+        (1.414f32, 60.0f32),
+        (1.414f32, 120.0f32),
+        (2.0f32, 0.0f32),
+        (2.0f32, 45.0f32),
+        (2.0f32, 90.0f32),
+        (2.0f32, 135.0f32),
+    ]
+    if wide {
+        let extra: [(f32, f32); 5] = [
+            (2.828f32, 0.0f32), (2.828f32, 36.0f32), (2.828f32, 72.0f32), (2.828f32, 108.0f32), (2.828f32, 144.0f32),
+        ]
+        for pair in extra { tilts.push(pair) }
+    }
+    let per_cap = std.num.max(max_kps / 2, 600)
+    let parts: Vec<Vec<sight.auto_types.Keypoint>> = sight.scheduler.map(
+        tilts.len(), |i| tilted_features(g, tilts[i].0, tilts[i].1, max_kps, per_cap, scale_back),
+    )
+    let all = sight.scheduler.concat(move parts)
+    all.sort_by(|a, b| sight.linalg.total_order(b.response.to_f64(), a.response.to_f64()))
+    without_repeats(all, max_kps)
+}
+
+pub struct PairMatchResult {
+    pub va: str
+    pub vb: str
+    pub model: str
+    pub h: Option<[f64; 9]>
+    pub f: Option<[f64; 9]>
+    /// A pixel in each view and the error of the pair under the chosen model.
+    pub ties: Vec<([f64; 2], [f64; 2], f64)>
+    pub median_err_px: f64
+}
+
+/// The most similar keypoint of `kb` to `ka[i]`, and the best elsewhere in that image.
+priv fn best_two(
+    ka: [sight.auto_types.Keypoint], kb: [sight.auto_types.Keypoint], i: u64, sep2: f32,
+) -> (u64, f32, f32) {
+    let s1: f32 = -2.0f32
+    let j1: u64 = 0
+    for j in 0..kb.len() {
+        let s = sight.features.dot128(ka[i].descriptor, kb[j].descriptor)
+        if s > s1 {
+            s1 = s
+            j1 = j
+        }
+    }
+    let x1 = kb[j1].x
+    let y1 = kb[j1].y
+    let s2: f32 = -2.0f32
+    for j in 0..kb.len() {
+        let dx = kb[j].x - x1
+        let dy = kb[j].y - y1
+        if dx * dx + dy * dy <= sep2 { continue }
+        let s = sight.features.dot128(ka[i].descriptor, kb[j].descriptor)
+        if s > s2 { s2 = s }
+    }
+    (j1, s1, s2)
+}
+
+priv fn best_one(ka: [sight.auto_types.Keypoint], kb: [sight.auto_types.Keypoint], j: u64) -> u64 {
+    let s1: f32 = -2.0f32
+    let i1: u64 = 0
+    for i in 0..ka.len() {
+        let s = sight.features.dot128(ka[i].descriptor, kb[j].descriptor)
+        if s > s1 {
+            s1 = s
+            i1 = i
+        }
+    }
+    i1
+}
+
+priv fn affine_mutual_ratio_matches(
+    ka: [sight.auto_types.Keypoint], kb: [sight.auto_types.Keypoint], ratio: f32, sep_px: f32,
+) -> Vec<(u64, u64)> needs { sight.Par } {
+    let out: Vec<(u64, u64)> = []
+    if ka.len() == 0 || kb.len() == 0 { return out }
+    let sep2 = sep_px * sep_px
+    let best_a: Vec<(u64, f32, f32)> = sight.scheduler.map(ka.len(), |i| best_two(ka, kb, i, sep2))
+    let best_b: Vec<u64> = sight.scheduler.map(kb.len(), |j| best_one(ka, kb, j))
+    let r2 = ratio * ratio
+    for i in 0..best_a.len() {
+        let (j, s1, s2) = best_a[i]
+        let bi = best_b[j]
+        let dx = ka[bi].x - ka[i].x
+        let dy = ka[bi].y - ka[i].y
+        if dx * dx + dy * dy > sep2 { continue }
+        let d1 = std.num.max(2.0f32 - 2.0f32 * s1, 0.0f32)
+        let d2 = std.num.max(2.0f32 - 2.0f32 * s2, 0.0f32)
+        if s2 <= -1.5f32 || d1 < r2 * d2 { out.push((i, j)) }
+    }
+    out.sort_by(|a, b| sight.linalg.total_order(best_a[b.0].1.to_f64(), best_a[a.0].1.to_f64()))
+    let dedup: Vec<(u64, u64)> = []
+    for m in out {
+        let pax = ka[m.0].x
+        let pay = ka[m.0].y
+        let pbx = kb[m.1].x
+        let pby = kb[m.1].y
+        let near = false
+        for o in dedup {
+            if std.f32.hypot(pax - ka[o.0].x, pay - ka[o.0].y) < 3.0f32
+                && std.f32.hypot(pbx - kb[o.1].x, pby - kb[o.1].y) < 3.0f32
+            {
+                near = true
+                break
+            }
+        }
+        if !near { dedup.push(m) }
+    }
+    dedup
+}
+
+pub fn match_images_wide(
+    img_a: sight.image.Img, img_b: sight.image.Img, wide: bool, max_ties: u64,
+) -> PairMatchResult needs { sight.Par } {
+    let cap: u64 = if wide { 1200 } else { 1000 }
+    let ka = extract_affine_features(img_a, wide, cap)
+    let kb = extract_affine_features(img_b, wide, cap)
+    let size_a: [f64; 2] = [img_a.w.to_f64(), img_a.h.to_f64()]
+    let size_b: [f64; 2] = [img_b.w.to_f64(), img_b.h.to_f64()]
+    match_keypoint_sets(ka, kb, size_a, size_b, max_ties)
+}
+
+priv struct Ranked { a: [f64; 2], b: [f64; 2], err: f64, score: f64 }
+
+pub fn match_keypoint_sets(
+    ka: [sight.auto_types.Keypoint], kb: [sight.auto_types.Keypoint], size_a: [f64; 2], size_b: [f64; 2], max_ties: u64,
+) -> PairMatchResult needs { sight.Par } {
+    let pairs = affine_mutual_ratio_matches(ka, kb, 0.85f32, 8.0f32)
+    if pairs.len() < 12 { pairs = affine_mutual_ratio_matches(ka, kb, 0.91f32, 8.0f32) }
+    let pa: Vec<[f64; 2]> = []
+    let pb: Vec<[f64; 2]> = []
+    for p in pairs {
+        pa.push([ka[p.0].x.to_f64(), ka[p.0].y.to_f64()])
+        pb.push([kb[p.1].x.to_f64(), kb[p.1].y.to_f64()])
+    }
+    let diag = std.f64.max(std.f64.max(size_a[0].hypot(size_a[1]), size_b[0].hypot(size_b[1])), 100.0)
+    let thr_h = std.num.clamp(0.005 * diag, 2.5, 10.0)
+    let thr_f = std.num.clamp(0.004 * diag, 2.0, 8.0)
+    let h_fit = ransac_homography(pa, pb, thr_h, 0x51a4, 2500)
+    let f_fit = sight.sfm.ransac_epipolar(pa, pb, thr_f, 0x9e37, false, 2500)
+    let h_cnt: u64 = match h_fit { .Some(x) => x.count, .None => 0 }
+    let f_cnt: u64 = match f_fit { .Some(x) => x.count, .None => 0 }
+    let model: str = "none"
+    let h_mat: Option<[f64; 9]> = .None
+    let f_mat: Option<[f64; 9]> = .None
+    let med_err: f64 = std.f64.INFINITY
+    let chosen: Vec<(u64, f64)> = []
+    if h_cnt >= 8 && (h_cnt * 10 >= f_cnt * 7 || f_cnt < 12) {
+        if h_fit is .Some(hf) {
+            model = "homography"
+            for i in 0..pairs.len() {
+                if hf.inliers[i] { chosen.push((i, (0.5 * homography_sym_err2(hf.h, hf.h_inv, pa[i], pb[i])).sqrt())) }
+            }
+            h_mat = .Some(hf.h)
+            if f_fit is .Some(x) { f_mat = .Some(x.model) }
+            med_err = hf.median_px
+        }
+    } else if f_cnt >= 10 {
+        if f_fit is .Some(ff) {
+            model = "fundamental"
+            let errs: Vec<f64> = []
+            for i in 0..pairs.len() {
+                if !ff.inliers[i] { continue }
+                let e = sight.sfm.sampson2(ff.model, pa[i], pb[i]).sqrt()
+                errs.push(e)
+                chosen.push((i, e))
+            }
+            errs.sort_by(|a, b| sight.linalg.total_order(a, b))
+            if errs.len() > 0 { med_err = errs[errs.len() / 2] }
+            if h_fit is .Some(x) { h_mat = .Some(x.h) }
+            f_mat = .Some(ff.model)
+        }
+    }
+    let ranked: Vec<Ranked> = []
+    for k in 0..chosen.len() {
+        let (i, err) = chosen[k]
+        let ia = pairs[i].0
+        let ib = pairs[i].1
+        let sim = sight.features.dot128(ka[ia].descriptor, kb[ib].descriptor).to_f64()
+        ranked.push(Ranked { a: pa[i], b: pb[i], err, score: sim / (1.0 + err) })
+    }
+    ranked.sort_by(|a, b| sight.linalg.total_order(b.score, a.score))
+    let min_sep = std.num.clamp(diag / (std.f64.max(max_ties.to_f64().sqrt(), 2.0) * 2.5), 12.0, 80.0)
+    let selected: Vec<([f64; 2], [f64; 2], f64)> = []
+    spread(ranked, min_sep, max_ties, mut selected)
+    if selected.len() < max_ties { spread(ranked, 6.0, max_ties, mut selected) }
+    PairMatchResult { va: "", vb: "", model: move model, h: h_mat, f: f_mat, ties: move selected, median_err_px: med_err }
+}
+
+/// Takes ranked ties that lie at least `min_sep` from every one already taken, in both views.
+priv fn spread(ranked: Vec<Ranked>, min_sep: f64, max_ties: u64, mut selected: Vec<([f64; 2], [f64; 2], f64)>) {
+    for i in 0..ranked.len() {
+        let qa = ranked[i].a
+        let qb = ranked[i].b
+        let clear = true
+        for k in 0..selected.len() {
+            if !(sight.geom.dist2(selected[k].0, qa) >= min_sep && sight.geom.dist2(selected[k].1, qb) >= min_sep) {
+                clear = false
+                break
+            }
+        }
+        if clear {
+            selected.push((qa, qb, ranked[i].err))
+            if selected.len() >= max_ties { break }
+        }
+    }
+}
+
+/// A template around a pick, mean removed, and where it is looked for.
+priv struct Patch {
+    offsets: Vec<[f64; 2]>
+    values: Vec<f64>
+    variance: f64
+    jac: [[f64; 2]; 2]
+}
+
+priv fn score_at(patch: Patch, img_b: sight.image.Img, cx: f64, cy: f64) -> f64 {
+    let jac = patch.jac
+    let sum_b: f64 = 0.0
+    let found: Vec<f64> = Vec.with_capacity(patch.offsets.len())
+    for k in 0..patch.offsets.len() {
+        let dx = patch.offsets[k][0]
+        let dy = patch.offsets[k][1]
+        let bx = cx + jac[0][0] * dx + jac[0][1] * dy
+        let by = cy + jac[1][0] * dx + jac[1][1] * dy
+        if bx < 1.0 || by < 1.0 || bx > (img_b.w - 2).to_f64() || by > (img_b.h - 2).to_f64() { return -2.0 }
+        let v = img_b.gray(bx, by)
+        found.push(v)
+        sum_b += v
+    }
+    let mean_b = sum_b / patch.offsets.len().to_f64()
+    let num: f64 = 0.0
+    let var_b: f64 = 0.0
+    for k in 0..found.len() {
+        let db = found[k] - mean_b
+        num += patch.values[k] * db
+        var_b += db * db
+    }
+    if var_b < 10.0 { return -2.0 }
+    num / (patch.variance * var_b).sqrt()
+}
+
+priv fn zncc_patch(
+    img_a: sight.image.Img,
+    pa: [f64; 2],
+    img_b: sight.image.Img,
+    pb_init: [f64; 2],
+    h_jac: Option<[[f64; 2]; 2]>,
+    epi_line: Option<[f64; 3]>,
+    search_r: i64,
+) -> Option<([f64; 2], f64)> {
+    let half: i64 = 7
+    let offsets: Vec<[f64; 2]> = []
+    let values: Vec<f64> = []
+    let sum_a: f64 = 0.0
+    let side = (2 * half + 1).to_u64()
+    for row in 0..side {
+        let dy = row.to_i64() - half
+        for column in 0..side {
+            let dx = column.to_i64() - half
+            let v = img_a.gray(pa[0] + dx.to_f64(), pa[1] + dy.to_f64())
+            offsets.push([dx.to_f64(), dy.to_f64()])
+            values.push(v)
+            sum_a += v
+        }
+    }
+    let mean_a = sum_a / values.len().to_f64()
+    let var_a: f64 = 0.0
+    for k in 0..values.len() {
+        values[k] -= mean_a
+        var_a += values[k] * values[k]
+    }
+    if var_a < 10.0 { return .None }
+    let jac: [[f64; 2]; 2] = match h_jac { .Some(j) => j, .None => [[1.0, 0.0], [0.0, 1.0]] }
+    let patch = Patch { offsets: move offsets, values: move values, variance: var_a, jac }
+    let bx0 = pb_init[0].round().to_i64()
+    let by0 = pb_init[1].round().to_i64()
+    let best: f64 = -2.0
+    let best_x = pb_init[0]
+    let best_y = pb_init[1]
+    let reach = if search_r < 0 { 0 } else { (2 * search_r + 1).to_u64() }
+    for row in 0..reach {
+        let y = (by0 + row.to_i64() - search_r).to_f64()
+        for column in 0..reach {
+            let x = (bx0 + column.to_i64() - search_r).to_f64()
+            if epi_line is .Some(l) && (l[0] * x + l[1] * y + l[2]).abs() / std.f64.max(l[0].hypot(l[1]), 1e-12) > 4.5 {
+                continue
+            }
+            let sc = score_at(patch, img_b, x, y)
+            if sc > best {
+                best = sc
+                best_x = x
+                best_y = y
+            }
+        }
+    }
+    if best < 0.45 { return .None }
+    let rx = best_x
+    let ry = best_y
+    let s0 = best
+    let s_xm = score_at(patch, img_b, rx - 1.0, ry)
+    let s_xp = score_at(patch, img_b, rx + 1.0, ry)
+    let s_ym = score_at(patch, img_b, rx, ry - 1.0)
+    let s_yp = score_at(patch, img_b, rx, ry + 1.0)
+    let den_x = s_xm - 2.0 * s0 + s_xp
+    if den_x < -1e-6 { rx += std.num.clamp(0.5 * (s_xm - s_xp) / den_x, -0.5, 0.5) }
+    let den_y = s_ym - 2.0 * s0 + s_yp
+    if den_y < -1e-6 { ry += std.num.clamp(0.5 * (s_ym - s_yp) / den_y, -0.5, 0.5) }
+    .Some(([rx, ry], best))
+}
+
+pub struct TransferPrediction {
+    pub point: str
+    pub view: str
+    pub at: [f64; 2]
+    pub initial: [f64; 2]
+    pub method: str
+    pub zncc: Option<f64>
+    pub sigma_px: Option<f64>
+    pub confident: bool
+}
+
+/// The maps from one view to another that their shared picks support.
+@derive(Copy)
+priv struct PairMaps { h: Option<[f64; 9]>, f: Option<[f64; 9]> }
+
+priv struct Seed {
+    pixel: [f64; 2]
+    method: str
+    sigma_px: Option<f64>
+    source: Option<u64>
+    homography: Option<[f64; 9]>
+    fundamental: Option<[f64; 9]>
+}
+
+priv fn pair_maps(sc: sight.scene.Scene, a: str, b: str) -> PairMaps {
+    let s = shared_picks(sc, a, b)
+    let h: Option<[f64; 9]> = .None
+    if s.pa.len() >= 4 && ransac_homography(s.pa, s.pb, 6.0, 0x42, 600) is .Some(x) { h = .Some(x.h) }
+    let f: Option<[f64; 9]> = .None
+    if s.pa.len() >= 8 && sight.sfm.ransac_epipolar(s.pa, s.pb, 5.0, 0x43, false, 600) is .Some(x) { f = .Some(x.model) }
+    PairMaps { h, f }
+}
+
+priv fn inside(size: Option<[f64; 2]>, q: [f64; 2]) -> bool {
+    match size {
+        .Some(sz) => q[0] >= 0.0 && q[1] >= 0.0 && q[0] <= sz[0] && q[1] <= sz[1],
+        .None => true,
+    }
+}
+
+/// Where the solved geometry puts `name` in view `tv`.
+priv fn projected_seed(
+    sc: sight.scene.Scene, views: Vec<str>, maps: Vec<PairMaps>, tv: u64, name: str, size: Option<[f64; 2]>,
+) -> Option<Seed> {
+    let .Some(st) = sc.state else { return .None }
+    let .Some(cam) = st.cameras.get_view(views[tv]) else { return .None }
+    let .Some(x3) = st.positions.get_view(name) else { return .None }
+    let (q, z) = cam.project([x3[0], x3[1], x3[2]])
+    if !(z > 0.0 && inside(size, q)) { return .None }
+    let sigma: Option<f64> = .None
+    if st.reproj_sigma_px.get_view(views[tv]) is .Some(m) && m.get_view(name) is .Some(s) {
+        sigma = .Some(s[0].hypot(s[1]))
+    }
+    let source: Option<u64> = .None
+    for v in 0..views.len() {
+        if v != tv && sc.point_pixel(name, views[v]).is_some() {
+            source = .Some(v)
+            break
+        }
+    }
+    let found = PairMaps { h: .None, f: .None }
+    if source is .Some(sv) { found = maps[sv * views.len() + tv] }
+    .Some(Seed { pixel: q, method: "3d_projection", sigma_px: sigma, source, homography: found.h, fundamental: found.f })
+}
+
+/// Where a homography from another view puts `name` in view `tv`.
+priv fn transferred_seed(
+    sc: sight.scene.Scene, views: Vec<str>, maps: Vec<PairMaps>, tv: u64, name: str, size: Option<[f64; 2]>,
+) -> Option<Seed> {
+    for sv in 0..views.len() {
+        if sv == tv { continue }
+        let .Some(qs) = sc.point_pixel(name, views[sv]) else { continue }
+        let found = maps[sv * views.len() + tv]
+        let .Some(h) = found.h else { continue }
+        let .Some(q) = apply_homography(h, qs) else { continue }
+        if inside(size, q) {
+            let from: view str = views[sv]
+            return .Some(Seed {
+                pixel: q,
+                method: "homography_from_$from",
+                sigma_px: .Some(4.0),
+                source: .Some(sv),
+                homography: .Some(h),
+                fundamental: found.f,
+            })
+        }
+    }
+    .None
+}
+
+/// Where each point is likely to be in the views that have not picked it, refined by correlation.
+pub fn predict_correspondences(
+    sc: sight.scene.Scene, scene_path: str, target_view: Option<str>,
+) -> Vec<TransferPrediction> needs { std.sys.Fs } fails { sight.Error } {
+    let views: Vec<str> = sc.views.keys()
+    let nv = views.len()
+    if nv < 2 { fail sight.invalid("predict needs at least 2 views in the scene") }
+    let targets: Vec<u64> = []
+    if target_view is .Some(tv) {
+        for v in 0..nv { if views[v] == tv { targets.push(v) } }
+        if targets.len() == 0 { fail sight.invalid("no view \"$tv\"") }
+    } else {
+        for v in 0..nv { targets.push(v) }
+    }
+    let imgs: Vec<Option<sight.image.Img>> = []
+    for v in 0..nv {
+        let loaded: Option<sight.image.Img> = (try { sight.image.load(sight.look.frame_path(sc, scene_path, views[v])?)? }).ok()
+        imgs.push(move loaded)
+    }
+    let maps: Vec<PairMaps> = []
+    for a in 0..nv {
+        for b in 0..nv {
+            if a == b {
+                maps.push(PairMaps { h: .None, f: .None })
+            } else {
+                maps.push(pair_maps(sc, views[a], views[b]))
+            }
+        }
+    }
+    let preds: Vec<TransferPrediction> = []
+    for tv in targets {
+        let size: Option<[f64; 2]> = .None
+        if imgs[tv] is .Some(im) {
+            size = .Some([im.w.to_f64(), im.h.to_f64()])
+        } else if sc.views.get_view(views[tv]) is .Some(spec) {
+            size = spec.size
+        }
+        for p in 0..sc.points.len() {
+            let .Some(key) = sc.points.key_view_at(p) else { continue }
+            let name = key.to_owned()
+            if sc.point_pixel(name, views[tv]).is_some() { continue }
+            let found = projected_seed(sc, views, maps, tv, name, size)
+            if found.is_none() { found = transferred_seed(sc, views, maps, tv, name, size) }
+            let .Some(seed) = found else { continue }
+            preds.push(refine_seed(sc, views, imgs, tv, name, seed))
+        }
+    }
+    preds
+}
+
+priv fn refine_seed(
+    sc: sight.scene.Scene, views: Vec<str>, imgs: Vec<Option<sight.image.Img>>, tv: u64, name: str, seed: Seed,
+) -> TransferPrediction {
+    let q0 = seed.pixel
+    let final_pt = q0
+    let zncc: Option<f64> = .None
+    let confident: bool = match seed.sigma_px { .Some(s) => s < 3.0, .None => false }
+    if imgs[tv] is .Some(im_t) && seed.source is .Some(sv) && imgs[sv] is .Some(im_s)
+        && sc.point_pixel(name, views[sv]) is .Some(qs)
+    {
+        let h_jac: Option<[[f64; 2]; 2]> = match seed.homography { .Some(h) => homography_jacobian(h, qs), .None => .None }
+        let epi: Option<[f64; 3]> = match seed.fundamental {
+            .Some(f) => .Some([
+                f[0] * qs[0] + f[1] * qs[1] + f[2],
+                f[3] * qs[0] + f[4] * qs[1] + f[5],
+                f[6] * qs[0] + f[7] * qs[1] + f[8],
+            ]),
+            .None => .None,
+        }
+        let sr: i64 = match seed.sigma_px { .Some(s) => std.num.clamp(2.5 * s, 3.0, 22.0).to_i64(), .None => 14 }
+        if zncc_patch(im_s, qs, im_t, q0, h_jac, epi, sr) is .Some(hit) {
+            let (refined, value) = hit
+            zncc = .Some(value)
+            if value >= 0.78 || (seed.method != "3d_projection" && value >= 0.62) {
+                final_pt = refined
+                confident = value >= 0.72
+            }
+        }
+    }
+    TransferPrediction {
+        point: name.clone(),
+        view: views[tv].clone(),
+        at: final_pt,
+        initial: q0,
+        method: seed.method.clone(),
+        zncc,
+        sigma_px: seed.sigma_px,
+        confident,
+    }
+}
+
+/// The pixel of each view a tie was seen at, in the order the views were added.
+priv struct Track { seen: Vec<(u64, [f64; 2])> }
+
+priv fn Track.at(t: Track, view_index: u64) -> Option<[f64; 2]> {
+    for i in 0..t.seen.len() { if t.seen[i].0 == view_index { return .Some(t.seen[i].1) } }
+    .None
+}
+
+priv fn add_tie(mut tracks: Vec<Track>, i: u64, qa: [f64; 2], j: u64, qb: [f64; 2]) {
+    for k in 0..tracks.len() {
+        let a = tracks[k].at(i)
+        let b = tracks[k].at(j)
+        let near_a: bool = match a { .Some(p) => sight.geom.dist2(p, qa) < 4.0 && b.is_none(), .None => false }
+        let near_b: bool = match b { .Some(p) => sight.geom.dist2(p, qb) < 4.0 && a.is_none(), .None => false }
+        if near_a || near_b {
+            if a.is_none() { tracks[k].seen.push((i, qa)) }
+            if b.is_none() { tracks[k].seen.push((j, qb)) }
+            return
+        }
+    }
+    let seen: Vec<(u64, [f64; 2])> = []
+    seen.push((i, qa))
+    seen.push((j, qb))
+    tracks.push(Track { seen: move seen })
+}
+
+priv fn cents(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+priv fn cents2(p: [f64; 2]) -> sight.json.Value {
+    let pair: [f64; 2] = [cents(p[0]), cents(p[1])]
+    sight.json.Encode.encode(pair)
+}
+
+pub fn connect_scene(
+    mut sc: sight.scene.Scene,
+    scene_path: str,
+    pair_filter: Option<(str, str)>,
+    wide: bool,
+    max_ties: u64,
+    prefix: str,
+    apply: bool,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let views: Vec<str> = sc.views.keys()
+    if views.len() < 2 { fail sight.invalid("connect needs at least 2 views in the scene") }
+    let val_before = validate_scene_correspondences(sc)
+    let imgs: Vec<sight.image.Img> = []
+    for v in 0..views.len() {
+        let fp = sight.look.frame_path(sc, scene_path, views[v])?
+        imgs.push(sight.image.load(fp)?)
+    }
+    let cap: u64 = if wide { 1600 } else { 1400 }
+    let feats: Vec<Vec<sight.auto_types.Keypoint>> = sight.scheduler.map(
+        imgs.len(), |i| extract_affine_features(imgs[i], wide, cap),
+    )
+    let pairs_to_run: Vec<(u64, u64)> = []
+    for i in 0..views.len() {
+        for j in i + 1..views.len() {
+            if pair_filter is .Some(wanted) {
+                if !((views[i] == wanted.0 && views[j] == wanted.1) || (views[i] == wanted.1 && views[j] == wanted.0)) {
+                    continue
+                }
+            }
+            pairs_to_run.push((i, j))
+        }
+    }
+    if pairs_to_run.len() == 0 { fail sight.invalid("no matching view pair found") }
+    let results: Vec<PairMatchResult> = []
+    for k in 0..pairs_to_run.len() {
+        let (i, j) = pairs_to_run[k]
+        let size_i: [f64; 2] = [imgs[i].w.to_f64(), imgs[i].h.to_f64()]
+        let size_j: [f64; 2] = [imgs[j].w.to_f64(), imgs[j].h.to_f64()]
+        let r = match_keypoint_sets(feats[i], feats[j], size_i, size_j, max_ties)
+        r.va = views[i].clone()
+        r.vb = views[j].clone()
+        results.push(move r)
+    }
+
+    let tracks: Vec<Track> = []
+    for k in 0..results.len() {
+        let (i, j) = pairs_to_run[k]
+        for t in 0..results[k].ties.len() {
+            add_tie(mut tracks, i, results[k].ties[t].0, j, results[k].ties[t].1)
+        }
+    }
+    tracks.sort_by(|a, b| sight.linalg.total_order(b.seen.len().to_f64(), a.seen.len().to_f64()))
+    let chosen: Vec<Track> = []
+    for tr in tracks {
+        let too_close = false
+        for c in 0..chosen.len() {
+            for s in 0..tr.seen.len() {
+                if chosen[c].at(tr.seen[s].0) is .Some(q) && sight.geom.dist2(tr.seen[s].1, q) < 10.0 { too_close = true }
+            }
+        }
+        if !too_close {
+            chosen.push(Track { seen: tr.seen.clone() })
+            if chosen.len() >= max_ties { break }
+        }
+    }
+    let added: Vec<str> = []
+    if apply {
+        let idx: u64 = 1
+        for c in 0..chosen.len() {
+            while sc.points.contains("$prefix$idx") { idx += 1 }
+            let name = "$prefix$idx"
+            let marks: std.OrderedMap<str, sight.json.Value> = std.OrderedMap.new()
+            for s in 0..chosen[c].seen.len() {
+                let (vi, pt) = chosen[c].seen[s]
+                let snapped = sight.snap.snap_point(imgs[vi], pt, 4.0)
+                let p: [f64; 2] = if snapped.corner && snapped.moved < 3.0 { snapped.to } else { pt }
+                marks.insert(views[vi].clone(), cents2(p))
+            }
+            sc.points.insert(name.clone(), move marks)
+            added.push(move name)
+            idx += 1
+        }
+    }
+    let pair_json: Vec<sight.json.Value> = []
+    for k in 0..results.len() {
+        let m = sight.json.Map.new()
+        let named: [str; 2] = [results[k].va.clone(), results[k].vb.clone()]
+        m.put("views", named)
+        m.put("model", results[k].model.clone())
+        m.put("tiesFound", results[k].ties.len())
+        let median = results[k].median_err_px
+        if median.is_finite() { m.put("medianErrPx", cents(median)) } else { m.set("medianErrPx", .Null) }
+        pair_json.push(.Object(move m))
+    }
+    let track_json: Vec<sight.json.Value> = []
+    for k in 0..chosen.len() {
+        let picks = sight.json.Map.new()
+        for s in 0..chosen[k].seen.len() {
+            let (vi, pt) = chosen[k].seen[s]
+            picks.set(views[vi], cents2(pt))
+        }
+        let m = sight.json.Map.new()
+        m.put("name", "$prefix${k + 1}")
+        m.put("views", chosen[k].seen.len())
+        m.set("picks", .Object(move picks))
+        track_json.push(.Object(move m))
+    }
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("wide", wide)
+    out.set("pairs", .Array(move pair_json))
+    out.set("tracks", .Array(move track_json))
+    out.put("applied", apply)
+    out.put("addedPoints", added)
+    out.set("validation", val_before.to_json())
+    .Object(move out)
+}
