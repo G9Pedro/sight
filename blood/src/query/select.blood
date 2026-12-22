@@ -1,0 +1,127 @@
+/// Rust's `select_nth_unstable_by` over scored points: which of several equal distances it keeps,
+/// and in what order, shows in `nearest`'s answer.
+namespace sight.query
+
+@derive(Copy)
+priv struct Scored { d2: f64, index: u64 }
+
+/// `total_cmp` on the distances.
+priv fn closer(a: Scored, b: Scored) -> bool { sight.video.total_key(a.d2) < sight.video.total_key(b.d2) }
+
+priv fn exchange(mut v: [Scored], a: u64, b: u64) {
+    let held = v[a]
+    v[a] = v[b]
+    v[b] = held
+}
+
+/// Stable, so it is also Rust's `sort_by` on short lists.
+priv fn insertion_sort(mut v: [Scored], lo: u64, hi: u64) {
+    for i in lo + 1..hi {
+        let x = v[i]
+        let j = i
+        while j > lo && closer(x, v[j - 1]) {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+priv fn median3(v: [Scored], a: u64, b: u64, c: u64) -> u64 {
+    let x = closer(v[a], v[b])
+    let y = closer(v[a], v[c])
+    if x != y { return a }
+    let z = closer(v[b], v[c])
+    if z != x { c } else { b }
+}
+
+priv fn median3_rec(v: [Scored], a: u64, b: u64, c: u64, n: u64) -> u64 {
+    let pa = a
+    let pb = b
+    let pc = c
+    if n * 8 >= 64 {
+        let n8 = n / 8
+        pa = median3_rec(v, a, a + n8 * 4, a + n8 * 7, n8)
+        pb = median3_rec(v, b, b + n8 * 4, b + n8 * 7, n8)
+        pc = median3_rec(v, c, c + n8 * 4, c + n8 * 7, n8)
+    }
+    median3(v, pa, pb, pc)
+}
+
+/// Rust's cyclic Lomuto partition of `v[lo..hi]` around `v[pivot]`; returns the pivot's offset
+/// from `lo`. `reversed` partitions by "not greater than the pivot".
+priv fn partition(mut v: [Scored], lo: u64, hi: u64, pivot: u64, reversed: bool) -> u64 {
+    exchange(mut v, lo, pivot)
+    let p = v[lo]
+    let start = lo + 1
+    let count: u64 = 0
+    if start < hi {
+        let gap_value = v[start]
+        let gap = start
+        for right in start + 1..hi {
+            let below = if reversed { !closer(p, v[right]) } else { closer(v[right], p) }
+            v[gap] = v[start + count]
+            v[start + count] = v[right]
+            gap = right
+            if below { count += 1 }
+        }
+        let below = if reversed { !closer(p, gap_value) } else { closer(gap_value, p) }
+        v[gap] = v[start + count]
+        v[start + count] = gap_value
+        if below { count += 1 }
+    }
+    exchange(mut v, lo, lo + count)
+    count
+}
+
+/// Moves the element of rank `index` to `index`, smaller ones before it. The median-of-medians
+/// fallback, reached after sixteen unlucky pivots, is a plain sort here.
+priv fn select_nth(mut v: [Scored], index: u64) {
+    let lo: u64 = 0
+    let hi = v.len()
+    let want = index
+    if want + 1 == hi {
+        // The last rank is a search for the maximum, the later of equals.
+        let best: u64 = 0
+        for i in 1..hi { if !closer(v[i], v[best]) { best = i } }
+        exchange(mut v, best, want)
+        return
+    }
+    let ancestor: Option<Scored> = .None
+    let limit: u64 = 16
+    loop {
+        let len = hi - lo
+        if len <= 16 {
+            insertion_sort(mut v, lo, hi)
+            return
+        }
+        if limit == 0 {
+            insertion_sort(mut v, lo, hi)
+            return
+        }
+        limit -= 1
+        let eighth = len / 8
+        let a = lo
+        let b = lo + eighth * 4
+        let c = lo + eighth * 7
+        let pivot = if len < 64 { median3(v, a, b, c) } else { median3_rec(v, a, b, c, eighth) }
+        if ancestor is .Some(p) && !closer(p, v[pivot]) {
+            let mid = partition(mut v, lo, hi, pivot, true) + 1
+            if mid > want { return }
+            lo += mid
+            want -= mid
+            ancestor = .None
+            continue
+        }
+        let mid = partition(mut v, lo, hi, pivot, false)
+        if mid < want {
+            ancestor = .Some(v[lo + mid])
+            lo += mid + 1
+            want -= mid + 1
+        } else if mid > want {
+            hi = lo + mid
+        } else {
+            return
+        }
+    }
+}

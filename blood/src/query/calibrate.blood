@@ -1,0 +1,120 @@
+/// Apply a metric scale to a reconstruction and its camera metadata.
+namespace sight.query
+
+/// `v` with every number multiplied by `scale`, when it is an array.
+priv fn scaled_numbers(v: sight.json.Value, scale: f64) -> sight.json.Value {
+    let .Some(items) = v.as_array() else { return v.clone() }
+    let out: Vec<sight.json.Value> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        if items[i].as_f64() is .Some(x) {
+            out.push(.Float(x * scale))
+        } else {
+            out.push(items[i].clone())
+        }
+    }
+    .Array(move out)
+}
+
+priv fn scaled_camera(c: sight.json.Value, scale: f64) -> sight.json.Value {
+    if !(c is .Object(_) | .Null) { return c.clone() }
+    let out = c.clone()
+    out.set("center", scaled_numbers(member(c, "center"), scale))
+    out
+}
+
+priv fn scaled_scene(sc: sight.json.Value, scale: f64) -> sight.json.Value {
+    if !sc.is_object() { return sc.clone() }
+    let out = sc.clone()
+    if sc.get("focus") is .Some(_) { out.set("focus", scaled_numbers(member(sc, "focus"), scale)) }
+    if number_of(sc, "radius") is .Some(r) { out.put("radius", r * scale) }
+    if number_of(sc, "groundHeight") is .Some(g) { out.put("groundHeight", g * scale) }
+    let upright = member(sc, "toUpright")
+    if upright.is_object() && upright.get("translation") is .Some(_) {
+        let moved = upright.clone()
+        moved.set("translation", scaled_numbers(member(upright, "translation"), scale))
+        out.set("toUpright", move moved)
+    }
+    out
+}
+
+priv fn query_calibrate(
+    ctx: CloudContext, flags: std.OrderedMap<str, Option<str>>, priors: sight.priors.Priors,
+) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let .Some(run_dir) = ctx.run_dir.clone() else {
+        fail sight.invalid("calibrate requires a sight auto output directory containing result.json")
+    }
+    let scale = 0.0
+    let from = flag(flags, "from")
+    let to = flag(flags, "to")
+    let length = flag(flags, "length")
+    if flag(flags, "scale") is .Some(s) {
+        let .Some(v) = finite(s) else { fail sight.invalid("--scale \"$s\" is not a number") }
+        scale = v
+    } else if from is .Some(a) && to is .Some(b) && length is .Some(len_s) {
+        let pa = parse_v3(a)?
+        let pb = parse_v3(b)?
+        let raw_d = sight.geom.norm(sight.geom.sub(pb, pa))
+        if raw_d < 1e-9 { fail sight.invalid("calibrate: --from and --to are identical") }
+        let given: sight.json.Value = .String(len_s.clone())
+        let known = priors.length(given)?
+        scale = known.meters / raw_d
+    } else {
+        fail sight.invalid("calibrate: give --scale <factor> OR --from X,Y,Z --to X,Y,Z --length <meters|OBJECT.DIM>")
+    }
+    if !(scale.is_finite() && scale > 0.0) { fail sight.invalid("calibrate: scale must be positive and finite") }
+
+    // Scale the points and write the PLY back.
+    let scaled: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(ctx.points.len())
+    for i in 0..ctx.points.len() {
+        let p = ctx.points[i]
+        let xyz: [f32; 3] = [(p.xyz[0].to_f64() * scale).to_f32(), (p.xyz[1].to_f64() * scale).to_f32(), (p.xyz[2].to_f64() * scale).to_f32()]
+        if !(xyz[0].is_finite() && xyz[1].is_finite() && xyz[2].is_finite()) {
+            fail sight.invalid("calibrate: coordinates exceed PLY precision range")
+        }
+        scaled.push(sight.auto_types.DensePoint { xyz, normal: p.normal, rgb: p.rgb, sigma_m: (p.sigma_m.to_f64() * scale).to_f32() })
+    }
+    let out_dir: str = flag(flags, "out") ?? run_dir.clone()
+    if out_dir != "" {
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => fail sight.Error.Io { path: .Some(out_dir.clone()), text: "${e.kind}" } }
+    }
+    let ply_name: str = sight.render.rust_file_name(ctx.ply_path) ?? "dense.ply"
+    let out_ply: str = std.path.join(out_dir, ply_name).clone()
+    let faces: Vec<[u32; 3]> = []
+    sight.auto_types.write_ply(out_ply, scaled, faces)?
+
+    // Scale the cameras and scene hints of result.json.
+    let res: sight.json.Value = .Object(sight.json.Map.new())
+    if ctx.result_json is .Some(v) { res = v.clone() }
+    if !(res is .Object(_) | .Null) { fail sight.invalid("calibrate: result.json is not an object") }
+    res.put("frame", "local")
+    let cameras = member(res, "cameras")
+    if cameras.as_array() is .Some(items) {
+        let moved: Vec<sight.json.Value> = Vec.with_capacity(items.len())
+        for i in 0..items.len() { moved.push(scaled_camera(items[i], scale)) }
+        res.set("cameras", .Array(move moved))
+    } else {
+        res.set("cameras", cameras.clone())
+    }
+    res.set("scene", scaled_scene(member(res, "scene"), scale))
+    let calibration = sight.json.Map.new()
+    calibration.put("scaleFactor", r6(scale))
+    calibration.put("previousFrame", ctx.frame)
+    calibration.put("units", "m")
+    res.set("calibration", .Object(move calibration))
+    let res_path: str = std.path.join(out_dir, "result.json").clone()
+    let text = res.pretty()?
+    try { std.sys.Fs.write(res_path, std.bytes.of_str(text))? } catch { e => fail sight.invalid("$res_path: ${e.kind}") }
+
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("query", "calibrate")
+    out.put("scaleFactor", r6(scale))
+    out.put("frame", "local")
+    out.put("units", "m")
+    out.put("outDir", out_dir)
+    out.put("geometry", out_ply)
+    out.put("result", res_path)
+    out.put("points", scaled.len())
+    out.put("next", "sight cad $out_dir --out $out_dir --step --dxf")
+    .Object(move out)
+}

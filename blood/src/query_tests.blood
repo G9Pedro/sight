@@ -1,0 +1,367 @@
+/// The test of `src/query/tests.rs` and the answers of `oracle/query.rs`.
+namespace sight.query
+
+const RUST: str = r##"a.ply |
+{"ok":true,"query":"stats","path":"a.ply","frame":"unknown","units":"arbitrary","points":242,"normalCoverage":1.0,"colorCoverage":1.0,"aabb":{"min":[0.0,0.0,0.0],"max":[1.0,1.0,1.0],"size":[1.0,1.0,1.0],"centroid":[0.5,0.5,0.5],"diagonal":1.732051},"obb":{"size":[1.0,1.0,1.0],"volume":1.0,"axes":[[0.0,0.0,1.0],[1.0,0.0,0.0],[0.0,1.0,0.0]]},"upright":{"up":[0.0,0.0,1.0],"width":1.0,"depth":1.0,"height":1.0,"footprintArea":1.0,"elevation":{"min":0.0,"p01":0.0,"p10":0.0,"p50":1.0,"p90":1.0,"p99":1.0,"max":1.0}},"resolution":{"medianPointSpacing":0.1,"p90PointSpacing":0.1,"approxSurfaceDensityPerUnit2":100.0001}}
+run info |
+{"ok":true,"query":"stats","path":"run/dense.ply","frame":"local","units":"m","points":3000,"normalCoverage":0.8,"colorCoverage":0.857,"aabb":{"min":[-0.998979,0.000118,-0.25],"max":[1.999367,1.999308,0.499889],"size":[2.998345,1.999189,0.749889],"centroid":[0.502282,0.981113,0.004693],"diagonal":3.680919},"obb":{"size":[3.031756,2.037574,0.77907],"volume":4.812648,"axes":[[0.999849,-0.01603,-0.006663],[0.015973,0.999836,-0.008495],[0.006798,0.008387,0.999942]]},"upright":{"up":[0.0,0.099504,0.995037],"width":2.050656,"depth":2.998345,"height":0.93965,"footprintArea":6.148576,"elevation":{"min":-0.248468,"p01":-0.226832,"p10":-0.157052,"p50":0.050583,"p90":0.454179,"p99":0.623118,"max":0.691182}},"resolution":{"medianPointSpacing":0.05969,"p90PointSpacing":0.098518,"approxSurfaceDensityPerUnit2":280.668}}
+run measure 0,0,0 1,0,1 |
+{"ok":true,"query":"measure","units":"m","from":{"label":"point","point":[0.0,0.0,0.0]},"to":{"label":"point","point":[1.0,0.0,1.0]},"distance":1.414214,"horizontalDistance":1.004938,"verticalDelta":0.995037,"delta":[1.0,0.0,1.0],"sigma":0.0}
+run dist p1 p2 |
+{"ok":true,"query":"measure","units":"m","from":{"label":"cad:plane:p1","point":[0.0,0.0,0.0]},"to":{"label":"cad:plane:p2","point":[0.1,0.2,0.75]},"distance":0.782624,"horizontalDistance":0.159594,"verticalDelta":0.766179,"delta":[0.1,0.2,0.75],"sigma":0.002,"angleDeg":0.0,"parallelPlaneDistance":0.75}
+run dist c1 c2 |
+{"ok":true,"query":"measure","units":"m","from":{"label":"cad:cylinder:c1","point":[0.0,0.0,0.0]},"to":{"label":"cad:cylinder:c2","point":[0.6,0.8,0.3]},"distance":1.044031,"horizontalDistance":0.973155,"verticalDelta":0.378114,"delta":[0.6,0.8,0.3],"sigma":0.004,"angleDeg":0.0,"axisDistance":1.0,"surfaceClearance":0.75}
+run dist s1 s2 |
+{"ok":true,"query":"measure","units":"m","from":{"label":"cad:sphere:s1","point":[1.0,1.0,1.0]},"to":{"label":"cad:sphere:s2","point":[2.0,1.0,1.0]},"distance":1.0,"horizontalDistance":1.0,"verticalDelta":0.0,"delta":[1.0,0.0,0.0],"sigma":0.001,"surfaceClearance":0.5}
+run dist b1 p1 |
+{"ok":true,"query":"measure","units":"m","from":{"label":"cad:box:b1","point":[0.5,0.5,0.5]},"to":{"label":"cad:plane:p1","point":[0.0,0.0,0.0]},"distance":0.866025,"horizontalDistance":0.671189,"verticalDelta":-0.54727,"delta":[-0.5,-0.5,-0.5],"sigma":0.002}
+run dist c1  1, 2 ,3 |
+{"ok":true,"query":"measure","units":"m","from":{"label":"cad:cylinder:c1","point":[0.0,0.0,0.0]},"to":{"label":"point","point":[1.0,2.0,3.0]},"distance":3.741657,"horizontalDistance":1.965041,"verticalDelta":3.184119,"delta":[1.0,2.0,3.0],"sigma":0.004}
+run dist w p1 |
+error "w" is neither X,Y,Z nor a CAD primitive id in cad.json
+run dist p1 nope |
+error "nope" is neither X,Y,Z nor a CAD primitive id in cad.json
+a.ply nearest 0.05,0.05,0 |
+{"ok":true,"query":"nearest","units":"arbitrary","target":[0.05,0.05,0.0],"k":5,"matches":[{"index":0,"distance":0.070711,"xyz":[0.0,0.0,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]},{"index":22,"distance":0.070711,"xyz":[0.1,0.0,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]},{"index":2,"distance":0.070711,"xyz":[0.0,0.1,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]},{"index":24,"distance":0.070711,"xyz":[0.1,0.1,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]},{"index":4,"distance":0.158114,"xyz":[0.0,0.2,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]}]}
+a.ply nn 0.5,0.5,0.5 | k=7
+{"ok":true,"query":"nearest","units":"arbitrary","target":[0.5,0.5,0.5],"k":7,"matches":[{"index":120,"distance":0.5,"xyz":[0.5,0.5,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]},{"index":121,"distance":0.5,"xyz":[0.5,0.5,1.0],"normal":[0.0,0.0,1.0],"rgb":[220,180,120]},{"index":98,"distance":0.509902,"xyz":[0.4,0.5,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]},{"index":99,"distance":0.509902,"xyz":[0.4,0.5,1.0],"normal":[0.0,0.0,1.0],"rgb":[220,180,120]},{"index":118,"distance":0.509902,"xyz":[0.5,0.4,0.0],"normal":[0.0,0.0,1.0],"rgb":[120,180,220]},{"index":119,"distance":0.509902,"xyz":[0.5,0.4,1.0],"normal":[0.0,0.0,1.0],"rgb":[220,180,120]},{"index":143,"distance":0.509902,"xyz":[0.6,0.5,1.0],"normal":[0.0,0.0,1.0],"rgb":[220,180,120]}]}
+run nearest 0,1,0 | k=0
+{"ok":true,"query":"nearest","units":"m","target":[0.0,1.0,0.0],"k":1,"matches":[{"index":369,"distance":0.062657,"xyz":[0.031033,0.975986,-0.048849],"normal":[0.0,0.6,0.8],"rgb":[169,90,30]}]}
+a.ply nearest 0,0,0 | k=x
+error --k "x" is not a number
+a.ply slice z=0.0 | svg=a.svg
+{"ok":true,"query":"slice","spec":"z=0.0","units":"arbitrary","thickness":0.025981,"points":121,"plane":{"origin":[0.0,0.0,0.0],"normal":[0.0,0.0,1.0],"u":[0.0,1.0,0.0],"v":[-1.0,0.0,0.0]},"width":1.0,"depth":1.0,"convexArea":1.0,"convexPerimeter":4.0,"centroidUv":[0.5,-0.5],"hullVertices":4,"hullUv":[[0.0,-1.0],[1.0,-1.0],[1.0,0.0],[0.0,0.0]],"svg":"a.svg"}
+file a.svg 7117 5771702693097713341
+run section up=0.3 | svg=out/r.svg thickness=0.2
+{"ok":true,"query":"slice","spec":"up=0.3","units":"m","thickness":0.2,"points":763,"plane":{"origin":[0.0,0.00995,0.099504],"normal":[0.0,0.099504,0.995037],"u":[0.0,0.995037,-0.099504],"v":[-1.0,0.0,0.0]},"width":2.002246,"depth":2.986591,"convexArea":5.854338,"convexPerimeter":9.544815,"centroidUv":[1.036179,-0.481105],"hullVertices":18,"hullUv":[[-0.004501,-0.227371],[-0.00206,-1.385637],[0.013853,-1.595223],[0.063213,-1.898428],[0.205135,-1.998053],[1.438683,-1.995093],[1.780331,-1.983916],[1.942598,-1.978081],[1.989873,-1.698715],[1.997745,-1.206333],[1.99688,0.310717],[1.968324,0.909841],[1.804172,0.963017],[1.211078,0.981455],[0.519318,0.988537],[0.201109,0.971672],[0.045477,0.879591],[-0.000163,-0.028969]],"svg":"out/r.svg"}
+file out/r.svg 32966 856000717038761675
+run slice X=0.5 |
+{"ok":true,"query":"slice","spec":"X=0.5","units":"m","thickness":0.055214,"points":56,"plane":{"origin":[0.5,0.0,0.0],"normal":[1.0,0.0,0.0],"u":[0.0,0.0,1.0],"v":[0.0,-1.0,0.0]},"width":0.743033,"depth":1.95863,"convexArea":1.163198,"convexPerimeter":4.604364,"centroidUv":[-0.027334,-0.94673],"hullVertices":15,"hullUv":[[-0.249883,-1.450449],[-0.247228,-1.560294],[-0.221676,-1.840375],[-0.138378,-1.896978],[0.095388,-1.995946],[0.377395,-1.725295],[0.450162,-1.524672],[0.49315,-0.607533],[0.402354,-0.477467],[0.210924,-0.254448],[0.004462,-0.104563],[-0.195674,-0.037316],[-0.230301,-0.188357],[-0.244588,-0.450498],[-0.249186,-1.178139]],"svg":null}
+run slice n=1,2,3,0.4 |
+{"ok":true,"query":"slice","spec":"n=1,2,3,0.4","units":"m","thickness":0.055214,"points":134,"plane":{"origin":[0.106904,0.213809,0.320713],"normal":[0.267261,0.534522,0.801784],"u":[0.0,0.83205,-0.5547],"v":[-0.963624,0.14825,0.222375]},"width":1.643074,"depth":3.086254,"convexArea":2.811986,"convexPerimeter":7.736338,"centroidUv":[0.590545,-0.28028],"hullVertices":14,"hullUv":[[-0.208674,0.188772],[-0.176621,-0.094141],[-0.055784,-1.041128],[0.023479,-1.584916],[0.109057,-1.956898],[0.278334,-1.954353],[1.26776,0.512691],[1.355806,0.777669],[1.4344,1.08763],[1.412972,1.129317],[1.006414,1.129356],[0.912083,1.122993],[0.253699,0.934316],[-0.026254,0.695394]],"svg":null}
+run slice n=0,0,0,1 |
+error slice: expected a finite nonzero normal
+run slice n=1,0,1 |
+error n=nx,ny,nz,d requires 4 numbers
+run slice y=99 |
+error slice "y=99" with thickness 0.0552 matched 0 points
+run slice x=inf |
+error invalid x value "inf"
+run slice q=1 |
+error slice "q=1": use x=V, y=V, z=V, up=H, or n=nx,ny,nz,d
+run slice z |
+error slice "z": use x=V, y=V, z=V, up=H, or n=nx,ny,nz,d
+run crop | min=0,0,0 max=1,1,1 out=c.ply
+{"ok":true,"query":"crop","units":"m","inputPoints":3000,"keptPoints":215,"keptFraction":0.0717,"out":"c.ply"}
+file c.ply 6036 18160599418603392651
+run region | above=0.1 below=0.3
+{"ok":true,"query":"crop","units":"m","inputPoints":3000,"keptPoints":634,"keptFraction":0.2113,"out":null}
+run crop | above=z
+error --above "z"
+a.ply diff b.ply | out-heatmap=d.ply
+{"ok":true,"query":"diff","units":"arbitrary","queryPath":"a.ply","referencePath":"b.ply","evaluatedPoints":{"query":242,"reference":242},"chamfer":0.01,"accuracy":{"mean":0.01,"rmse":0.01,"p50":0.01,"p90":0.01,"p95":0.01,"p99":0.01,"max":0.01},"completeness":{"mean":0.01,"rmse":0.01,"p50":0.01,"p90":0.01,"p95":0.01,"p99":0.01,"max":0.01},"f1":[{"threshold":0.005,"precision":0.0,"recall":0.0,"f1":0.0},{"threshold":0.01,"precision":1.0,"recall":1.0,"f1":1.0},{"threshold":0.025,"precision":1.0,"recall":1.0,"f1":1.0},{"threshold":0.05,"precision":1.0,"recall":1.0,"f1":1.0}],"heatmap":"d.ply","seconds":0}
+file d.ply 6765 16655618820753572660
+run compare a.ply | thresholds=0.1, 0.4,1 max-points=500 out-heatmap=e.ply
+{"ok":true,"query":"diff","units":"m","queryPath":"run/dense.ply","referencePath":"a.ply","evaluatedPoints":{"query":500,"reference":242},"chamfer":0.473135,"accuracy":{"mean":0.571329,"rmse":0.651728,"p50":0.557998,"p90":0.987944,"p95":1.040658,"p99":1.238071,"max":1.367595},"completeness":{"mean":0.374941,"rmse":0.448067,"p50":0.542183,"p90":0.648086,"p95":0.672106,"p99":0.70125,"max":0.715557},"f1":[{"threshold":0.1,"precision":0.032,"recall":0.1116,"f1":0.0497},{"threshold":0.4,"precision":0.37,"recall":0.5,"f1":0.4253},{"threshold":1.0,"precision":0.922,"recall":1.0,"f1":0.9594}],"heatmap":"e.ply","seconds":0}
+file e.ply 13731 13514306419012498527
+a.ply diff b.ply | max-points=0
+error --max-points must be positive
+a.ply diff b.ply | max-points=-1
+error --max-points "-1"
+a.ply diff b.ply | thresholds=a
+error bad threshold "a"
+a.ply calibrate | scale=2
+error calibrate requires a sight auto output directory containing result.json
+run calibrate |
+error calibrate: give --scale <factor> OR --from X,Y,Z --to X,Y,Z --length <meters|OBJECT.DIM>
+run scale | scale=-1
+error calibrate: scale must be positive and finite
+run calibrate | from=0,0,0 to=0,0,0 length=1
+error calibrate: --from and --to are identical
+run calibrate | from=0,0,0 to=2,0,0 length=36in out=scaled
+{"ok":true,"query":"calibrate","scaleFactor":0.4572,"frame":"local","units":"m","outDir":"scaled","geometry":"scaled/dense.ply","result":"scaled/result.json","points":3000,"next":"sight cad scaled --out scaled --step --dxf"}
+file scaled/dense.ply 81232 16860494875339799210
+{
+  "frame": "local",
+  "scene": {
+    "up": [
+      0,
+      0.1,
+      1
+    ],
+    "focus": [
+      0.2286,
+      0.4572,
+      "x"
+    ],
+    "radius": 0.6858,
+    "groundHeight": -0.09144000000000001,
+    "toUpright": {
+      "rotation": [
+        1,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1
+      ],
+      "translation": [
+        0.1143,
+        0.0,
+        -0.4572
+      ]
+    }
+  },
+  "cameras": [
+    {
+      "id": "a",
+      "center": [
+        0.4572,
+        -0.4572,
+        0.27432
+      ]
+    },
+    {
+      "id": "b",
+      "center": null
+    },
+    {
+      "center": null
+    }
+  ],
+  "calibration": {
+    "scaleFactor": 0.4572,
+    "previousFrame": "local",
+    "units": "m"
+  }
+}
+a.ply wat |
+error unknown query "wat": use stats, measure, nearest, slice, crop, diff, or calibrate
+ |
+error sight query: give <cloud.ply | auto-dir> [stats|measure|nearest|slice|crop|diff|calibrate]
+a.ply measure 0,0,0 |
+error sight query <cloud> measure <X,Y,Z|primA> <X,Y,Z|primB>
+a.ply nearest |
+error sight query <cloud> nearest <X,Y,Z> [--k N]
+a.ply slice |
+error sight query <cloud> slice <x=V|y=V|z=V|up=H|n=nx,ny,nz,d> [--thickness M] [--svg out.svg]
+a.ply diff |
+error sight query <cloud> diff <reference.ply> [--thresholds 0.005,0.01,0.025] [--out-heatmap diff.ply]
+"##
+
+const RESULT: str = r#"{"frame":"local","scene":{"up":[0,0.1,1],"focus":[0.5,1,"x"],"radius":1.5,"groundHeight":-0.2,"toUpright":{"rotation":[1,0,0,0,1,0,0,0,1],"translation":[0.25,0,-1]}},"cameras":[{"id":"a","center":[1,-1,0.6]},{"id":"b"},null]}"#
+const CAD: str = r#"{"units":"mm","primitives":[{"id":"p1","type":"plane","point":[0,0,0],"normal":[0,0,1],"sigma":{"offset":0.002}},{"id":"p2","type":"plane","point":[0.1,0.2,0.75],"normal":[0,0,-2]},{"id":"c1","type":"cylinder","center":[0,0,0],"axis":[0,0,1],"radius":0.1,"sigma":{"position":0.004}},{"id":"c2","type":"cylinder","center":[0.6,0.8,0.3],"axis":[0,0,1],"radius":0.15},{"id":"s1","type":"sphere","center":[1,1,1],"radius":0.2,"sigma":{"center":0.001}},{"id":"s2","type":"sphere","center":[2,1,1],"radius":0.3},{"id":"b1","type":"box","center":[0.5,0.5,0.5]},{"id":"w","type":"torus","center":[0,0,0]}]}"#
+
+priv fn point(xyz: [f32; 3], rgb: [u8; 3]) -> sight.auto_types.DensePoint {
+    sight.auto_types.DensePoint { xyz, normal: [0.0, 0.0, 1.0], rgb, sigma_m: 0.001 }
+}
+
+priv fn cube(lift: f32) -> Vec<sight.auto_types.DensePoint> {
+    let out: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..11u64 {
+        for j in 0..11u64 {
+            let x = i.to_f32() * 0.1f32
+            let y = j.to_f32() * 0.1f32
+            out.push(point([x, y, lift], [120, 180, 220]))
+            out.push(point([x, y, 1.0f32 + lift], [220, 180, 120]))
+        }
+    }
+    out
+}
+
+priv fn scatter(n: u64) -> Vec<sight.auto_types.DensePoint> {
+    let s: u32 = 12345
+    let out: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..n {
+        let r: [f32; 3] = [0.0; 3]
+        for c in 0..3u64 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+            r[c] = (s >> 8).to_f32() / 16777216.0f32
+        }
+        let k: f32 = if i % 5 == 0 { 0.0f32 } else { 1.0f32 }
+        let rgb: [u8; 3] = [(i % 200).to_u8(), 90, 30]
+        if i % 7 == 0 { rgb = [0, 0, 0] }
+        out.push(sight.auto_types.DensePoint {
+            xyz: [r[0] * 3.0f32 - 1.0f32, r[1] * 2.0f32, r[2] * r[2] * 0.75f32 - 0.25f32],
+            normal: [0.0, k * 0.6f32, k * 0.8f32], rgb, sigma_m: 0.003,
+        })
+    }
+    out
+}
+
+priv struct Flags { map: std.OrderedMap<str, Option<str>>, label: str }
+
+priv fn flags_of(text: str) -> Flags {
+    let map: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    let label: str = ""
+    for pair in std.text.split(text, ";") {
+        if pair.len() == 0 { continue }
+        let .Some(at) = sight.cli.find_text(pair, "=") else { continue }
+        map.insert(pair[0..at].clone(), .Some(pair[at + 1..].clone()))
+        label = "$label $pair"
+    }
+    Flags { map, label }
+}
+
+priv fn show(args: [str], text: str) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let flags = flags_of(text)
+    let pos: Vec<str> = ["query"]
+    let label: str = ""
+    for i in 0..args.len() {
+        pos.push(args[i].clone())
+        if i > 0 { label = "$label " }
+        label = "$label${args[i]}"
+    }
+    let priors = sight.priors.Priors.builtin()?
+    let answer: str = ""
+    try {
+        let value = run(pos, flags.map, priors)?
+        if value.get("seconds") is .Some(_) { value.put("seconds", 0u64) }
+        answer = value.compact()?
+    } catch {
+        e => {
+            let message: str = e.message().clone()
+            answer = "error $message"
+        },
+    }
+    let tail = flags.label
+    "$label |$tail\n$answer\n"
+}
+
+priv fn file_line(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let h: u64 = 14695981039346656037
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    let n = bytes.len()
+    "file $path $n $h\n"
+}
+
+priv fn fixtures() -> () needs { std.sys.Fs } fails { sight.Error, std.sys.IoError } {
+    let faces: Vec<[u32; 3]> = []
+    sight.auto_types.write_ply("a.ply", cube(0.0f32), faces)?
+    sight.auto_types.write_ply("b.ply", cube(0.01f32), faces)?
+    sight.auto_types.write_ply("run/dense.ply", scatter(3000), faces)?
+    std.sys.Fs.write("run/result.json", std.bytes.of_str(RESULT))?
+    std.sys.Fs.write("run/cad.json", std.bytes.of_str(CAD))?
+}
+
+priv fn transcript() -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error, std.sys.IoError } {
+    fixtures()?
+    let out: str = ""
+    out = "$out${show(["a.ply"], "")?}"
+    out = "$out${show(["run", "info"], "")?}"
+    out = "$out${show(["run", "measure", "0,0,0", "1,0,1"], "")?}"
+    out = "$out${show(["run", "dist", "p1", "p2"], "")?}"
+    out = "$out${show(["run", "dist", "c1", "c2"], "")?}"
+    out = "$out${show(["run", "dist", "s1", "s2"], "")?}"
+    out = "$out${show(["run", "dist", "b1", "p1"], "")?}"
+    out = "$out${show(["run", "dist", "c1", " 1, 2 ,3"], "")?}"
+    out = "$out${show(["run", "dist", "w", "p1"], "")?}"
+    out = "$out${show(["run", "dist", "p1", "nope"], "")?}"
+    out = "$out${show(["a.ply", "nearest", "0.05,0.05,0"], "")?}"
+    out = "$out${show(["a.ply", "nn", "0.5,0.5,0.5"], "k=7")?}"
+    out = "$out${show(["run", "nearest", "0,1,0"], "k=0")?}"
+    out = "$out${show(["a.ply", "nearest", "0,0,0"], "k=x")?}"
+    out = "$out${show(["a.ply", "slice", "z=0.0"], "svg=a.svg")?}"
+    out = "$out${file_line("a.svg")?}"
+    out = "$out${show(["run", "section", "up=0.3"], "svg=out/r.svg;thickness=0.2")?}"
+    out = "$out${file_line("out/r.svg")?}"
+    out = "$out${show(["run", "slice", "X=0.5"], "")?}"
+    out = "$out${show(["run", "slice", "n=1,2,3,0.4"], "")?}"
+    out = "$out${show(["run", "slice", "n=0,0,0,1"], "")?}"
+    out = "$out${show(["run", "slice", "n=1,0,1"], "")?}"
+    out = "$out${show(["run", "slice", "y=99"], "")?}"
+    out = "$out${show(["run", "slice", "x=inf"], "")?}"
+    out = "$out${show(["run", "slice", "q=1"], "")?}"
+    out = "$out${show(["run", "slice", "z"], "")?}"
+    out = "$out${show(["run", "crop"], "min=0,0,0;max=1,1,1;out=c.ply")?}"
+    out = "$out${file_line("c.ply")?}"
+    out = "$out${show(["run", "region"], "above=0.1;below=0.3")?}"
+    out = "$out${show(["run", "crop"], "above=z")?}"
+    out = "$out${show(["a.ply", "diff", "b.ply"], "out-heatmap=d.ply")?}"
+    out = "$out${file_line("d.ply")?}"
+    out = "$out${show(["run", "compare", "a.ply"], "thresholds=0.1, 0.4,1;max-points=500;out-heatmap=e.ply")?}"
+    out = "$out${file_line("e.ply")?}"
+    out = "$out${show(["a.ply", "diff", "b.ply"], "max-points=0")?}"
+    out = "$out${show(["a.ply", "diff", "b.ply"], "max-points=-1")?}"
+    out = "$out${show(["a.ply", "diff", "b.ply"], "thresholds=a")?}"
+    out = "$out${show(["a.ply", "calibrate"], "scale=2")?}"
+    out = "$out${show(["run", "calibrate"], "")?}"
+    out = "$out${show(["run", "scale"], "scale=-1")?}"
+    out = "$out${show(["run", "calibrate"], "from=0,0,0;to=0,0,0;length=1")?}"
+    out = "$out${show(["run", "calibrate"], "from=0,0,0;to=2,0,0;length=36in;out=scaled")?}"
+    out = "$out${file_line("scaled/dense.ply")?}"
+    let written = std.sys.Fs.read("scaled/result.json")?
+    let shown: str = std.text.from_utf8_lossy(written)
+    out = "$out$shown\n"
+    out = "$out${show(["a.ply", "wat"], "")?}"
+    out = "$out${show([], "")?}"
+    out = "$out${show(["a.ply", "measure", "0,0,0"], "")?}"
+    out = "$out${show(["a.ply", "nearest"], "")?}"
+    out = "$out${show(["a.ply", "slice"], "")?}"
+    out = "$out${show(["a.ply", "diff"], "")?}"
+    out
+}
+
+test "query answers as the Rust release does" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs, std.sys.Clock.Live } {
+        let got = try { transcript()? } catch { _ => { assert false; "" } }
+        let a = std.text.split(got, "\n")
+        let b = std.text.split(RUST, "\n")
+        for i in 0..std.num.min(a.len(), b.len()) {
+            let x: str = a[i].clone()
+            let y: str = b[i].clone()
+            assert x == y
+        }
+        assert a.len() == b.len()
+    }
+}
+
+test "stats slice measure and diff work on unit cube" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs, std.sys.Clock.Live } {
+        let ok = try {
+            unit_cube()?
+            true
+        } catch { _ => false }
+        assert ok
+    }
+}
+
+priv fn ask(args: [str], text: str) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let flags = flags_of(text)
+    let priors = sight.priors.Priors.builtin()?
+    run(args, flags.map, priors)?
+}
+
+priv fn num(v: sight.json.Value, path: str) -> f64 {
+    let out = 0.0
+    if v.pointer(path) is .Some(x) && x.as_f64() is .Some(n) { out = n }
+    out
+}
+
+priv fn unit_cube() -> () needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error, std.sys.IoError } {
+    fixtures()?
+    let st = ask(["query", "a.ply", "stats"], "")?
+    assert num(st, "/points") == 242.0
+    assert (num(st, "/aabb/size/0") - 1.0).abs() < 1e-4
+    let ms = ask(["query", "a.ply", "measure", "0,0,0", "1,0,1"], "")?
+    assert (num(ms, "/distance") - 2.0f64.sqrt()).abs() < 1e-4
+    let sl = ask(["query", "a.ply", "slice", "z=0.0"], "svg=slice.svg")?
+    assert num(sl, "/points") == 121.0
+    assert (num(sl, "/convexArea") - 1.0).abs() < 1e-3
+    assert sight.ingest.is_file("slice.svg")
+    let df = ask(["query", "a.ply", "diff", "b.ply"], "out-heatmap=diff.ply")?
+    assert (num(df, "/chamfer") - 0.01).abs() < 1e-3
+    assert sight.ingest.is_file("diff.ply")
+    let message: str = ""
+    try {
+        let _ = ask(["query", "a.ply", "diff", "b.ply"], "out-heatmap=diff.ply;max-points=0")?
+    } catch { e => { message = e.message().clone() } }
+    assert sight.cli.find_text(message, "--max-points") is .Some(_)
+    assert (try ask(["query", "a.ply", "nearest", "NaN,0,0"], "")).ok() is .None
+    assert (try ask(["query", "a.ply", "slice", "n=0,0,0,1"], "")).ok() is .None
+    assert (try ask(["query", "a.ply", "slice", "x=inf"], "")).ok() is .None
+}

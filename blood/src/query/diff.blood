@@ -1,0 +1,136 @@
+/// Bidirectional cloud distances and error heatmaps.
+namespace sight.query
+
+priv fn error_color(d: f64, scale: f64) -> [u8; 3] {
+    let t = std.f64.clamp(d / std.f64.max(scale, 1e-9), 0.0, 1.0)
+    // Emerald (0), cyan (0.33), amber (0.67), crimson (1.0).
+    if t < 0.33 {
+        let f = t / 0.33
+        [(34.0 + 22.0 * f).to_u8(), (197.0 - 8.0 * f).to_u8(), (94.0 + 154.0 * f).to_u8()]
+    } else if t < 0.67 {
+        let f = (t - 0.33) / 0.34
+        [(56.0 + 189.0 * f).to_u8(), (189.0 - 31.0 * f).to_u8(), (248.0 - 237.0 * f).to_u8()]
+    } else {
+        let f = (t - 0.67) / 0.33
+        [(245.0 - 6.0 * f).to_u8(), (158.0 - 90.0 * f).to_u8(), (11.0 + 57.0 * f).to_u8()]
+    }
+}
+
+priv fn mean_of(dists: Vec<f64>) -> f64 {
+    let s = -0.0
+    for i in 0..dists.len() { s += dists[i] }
+    s / std.num.max(dists.len(), 1).to_f64()
+}
+
+/// The summary of the distances, and their 95th percentile.
+priv fn dist_summary(dists: Vec<f64>) -> (sight.json.Value, Option<f64>) {
+    let m = sight.json.Map.new()
+    if dists.len() == 0 { return (.Object(move m), .None) }
+    let squares = -0.0
+    for i in 0..dists.len() { squares += dists[i] * dists[i] }
+    let rmse = (squares / dists.len().to_f64()).sqrt()
+    let mean = mean_of(dists)
+    let sorted = ordered(dists.clone())
+    m.put("mean", r6(mean))
+    m.put("rmse", r6(rmse))
+    m.put("p50", r6(percentile(sorted, 0.50)))
+    m.put("p90", r6(percentile(sorted, 0.90)))
+    let p95 = r6(percentile(sorted, 0.95))
+    m.put("p95", p95)
+    m.put("p99", r6(percentile(sorted, 0.99)))
+    m.put("max", r6(percentile(sorted, 1.0)))
+    (.Object(move m), .Some(p95))
+}
+
+priv fn every(points: Vec<sight.auto_types.DensePoint>, step: u64) -> Vec<sight.auto_types.DensePoint> {
+    let out: Vec<sight.auto_types.DensePoint> = []
+    let i: u64 = 0
+    while i < points.len() {
+        out.push(points[i])
+        i += step
+    }
+    out
+}
+
+priv fn positions(points: Vec<sight.auto_types.DensePoint>) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity(points.len())
+    for i in 0..points.len() { out.push(points[i].xyz) }
+    out
+}
+
+/// The distance from every point of `from` to its nearest in `tree`.
+priv fn distances(tree: KdTree, from: Vec<[f32; 3]>) -> Vec<f64> needs { sight.Par } {
+    sight.scheduler.map<f64>(from.len(), |i| tree.nearest_sq(from[i], .None).1.to_f64().sqrt())
+}
+
+priv fn within(dists: Vec<f64>, limit: f64) -> f64 {
+    let n: u64 = 0
+    for i in 0..dists.len() { if dists[i] <= limit { n += 1 } }
+    n.to_f64() / std.num.max(dists.len(), 1).to_f64()
+}
+
+priv fn query_diff(
+    ctx: CloudContext, other_path: str, thresholds: Vec<f64>, max_points: u64, out_heatmap: Option<str>,
+) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let t0 = std.sys.Clock.now()
+    let other = load_context(other_path)?
+    let q_step = std.num.max(ctx.points.len() / max_points, 1)
+    let r_step = std.num.max(other.points.len() / max_points, 1)
+    let q_pts = every(ctx.points, q_step)
+    let r_pts = every(other.points, r_step)
+    let q_xyz = positions(q_pts)
+    let r_xyz = positions(r_pts)
+
+    let tree_r = KdTree.build(r_xyz)
+    let tree_q = KdTree.build(q_xyz)
+    let acc = distances(tree_r, q_xyz)
+    let comp = distances(tree_q, r_xyz)
+
+    let (acc_stats, p95) = dist_summary(acc)
+    let (comp_stats, _) = dist_summary(comp)
+    let chamfer = 0.5 * (mean_of(acc) + mean_of(comp))
+
+    let table: Vec<sight.json.Value> = []
+    for i in 0..thresholds.len() {
+        let th = thresholds[i]
+        let prec = within(acc, th)
+        let rec = within(comp, th)
+        let f1 = if prec + rec > 0.0 { 2.0 * prec * rec / (prec + rec) } else { 0.0 }
+        let m = sight.json.Map.new()
+        m.put("threshold", th)
+        m.put("precision", r4(prec))
+        m.put("recall", r4(rec))
+        m.put("f1", r4(f1))
+        table.push(.Object(move m))
+    }
+
+    if out_heatmap is .Some(path) {
+        let scale = std.f64.max(p95 ?? 0.05, 1e-6)
+        let colored: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(q_pts.len())
+        for i in 0..q_pts.len() {
+            let p = q_pts[i]
+            let d = acc[i]
+            colored.push(sight.auto_types.DensePoint { xyz: p.xyz, normal: p.normal, rgb: error_color(d, scale), sigma_m: d.to_f32() })
+        }
+        let faces: Vec<[u32; 3]> = []
+        sight.auto_types.write_ply(path, colored, faces)?
+    }
+
+    let evaluated = sight.json.Map.new()
+    evaluated.put("query", q_pts.len())
+    evaluated.put("reference", r_pts.len())
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("query", "diff")
+    out.put("units", ctx.units)
+    out.put("queryPath", ctx.ply_path)
+    out.put("referencePath", other.ply_path)
+    out.set("evaluatedPoints", .Object(move evaluated))
+    out.put("chamfer", r6(chamfer))
+    out.set("accuracy", move acc_stats)
+    out.set("completeness", move comp_stats)
+    out.set("f1", .Array(move table))
+    if out_heatmap is .Some(p) { out.put("heatmap", p) } else { out.set("heatmap", .Null) }
+    out.put("seconds", r4((std.sys.Clock.now() - t0).to_f64() / 1e9))
+    .Object(move out)
+}

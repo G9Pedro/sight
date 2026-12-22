@@ -1,0 +1,128 @@
+/// Exact 3D nearest-neighbour search for spacing and cloud comparison.
+namespace sight.query
+
+priv struct KdNode {
+    pt: [f32; 3],
+    idx: u64,
+    axis: u64,
+    left: i64,
+    right: i64,
+}
+
+pub struct KdTree {
+    priv nodes: Vec<KdNode>,
+    priv root: i64,
+}
+
+/// An integer that orders like `f32::total_cmp`.
+priv fn key32(x: f32) -> u32 {
+    let b = x.to_bits()
+    if (b >> 31) != 0 { ~b } else { b | 0x80000000u32 }
+}
+
+/// Puts the element of rank `mid` of `order[lo..hi]` at `mid`, smaller keys before it. Which of
+/// several equal keys lands where changes the tree's shape but no distance it reports.
+priv fn split_at_rank(mut order: [u64], keys: [u32], lo: u64, hi: u64, mid: u64) {
+    let a = lo
+    let b = hi
+    while b - a > 1 {
+        let pivot = keys[order[a + (b - a) / 2]]
+        let less = a
+        let at = a
+        let more = b
+        while at < more {
+            let k = keys[order[at]]
+            if k < pivot {
+                let held = order[at]
+                order[at] = order[less]
+                order[less] = held
+                less += 1
+                at += 1
+            } else if k > pivot {
+                more -= 1
+                let held = order[at]
+                order[at] = order[more]
+                order[more] = held
+            } else {
+                at += 1
+            }
+        }
+        if mid < less {
+            b = less
+        } else if mid >= more {
+            a = more
+        } else {
+            return
+        }
+    }
+}
+
+priv fn build_range(
+    pts: [[f32; 3]], keys: [Vec<u32>; 3], mut order: [u64], lo: u64, hi: u64, depth: u64, mut nodes: Vec<KdNode>,
+) -> i64 {
+    if lo >= hi { return -1 }
+    let axis = depth % 3
+    let mid = lo + (hi - lo) / 2
+    split_at_rank(mut order, keys[axis], lo, hi, mid)
+    let idx = order[mid]
+    let my_id = nodes.len()
+    nodes.push(KdNode { pt: pts[idx], idx, axis, left: -1, right: -1 })
+    let left = build_range(pts, keys, mut order, lo, mid, depth + 1, mut nodes)
+    let right = build_range(pts, keys, mut order, mid + 1, hi, depth + 1, mut nodes)
+    nodes[my_id].left = left
+    nodes[my_id].right = right
+    my_id.to_i64()
+}
+
+pub fn KdTree.build(pts: [[f32; 3]]) -> KdTree {
+    let order: Vec<u64> = Vec.with_capacity(pts.len())
+    let keys: [Vec<u32>; 3] = [[], [], []]
+    for i in 0..pts.len() {
+        order.push(i)
+        for k in 0..3u64 { keys[k].push(key32(pts[i][k])) }
+    }
+    let nodes: Vec<KdNode> = Vec.with_capacity(pts.len())
+    let root = build_range(pts, keys, mut order, 0, pts.len(), 0, mut nodes)
+    KdTree { nodes, root }
+}
+
+/// The index and squared distance of the point nearest `q`, ignoring point `exclude`.
+pub fn KdTree.nearest_sq(tree: KdTree, q: [f32; 3], exclude: Option<u64>) -> (u64, f32) {
+    let best_idx: u64 = 0
+    let best_d2: f32 = std.f32.INFINITY
+    if tree.root < 0 { return (best_idx, best_d2) }
+    let skip: u64 = std.u64.MAX
+    if exclude is .Some(i) { skip = i }
+    let stack: [i64; 96] = [0i64; 96]
+    let sp: u64 = 0
+    stack[sp] = tree.root
+    sp += 1
+    while sp > 0 {
+        sp -= 1
+        let nid = stack[sp]
+        if nid < 0 { continue }
+        let n = tree.nodes[nid.to_u64()]
+        if n.idx != skip {
+            let dx = q[0] - n.pt[0]
+            let dy = q[1] - n.pt[1]
+            let dz = q[2] - n.pt[2]
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_idx = n.idx
+            }
+        }
+        let diff = q[n.axis] - n.pt[n.axis]
+        let near = if diff <= 0.0f32 { n.left } else { n.right }
+        let far = if diff <= 0.0f32 { n.right } else { n.left }
+        if far >= 0 && diff * diff < best_d2 && sp < 96 {
+            stack[sp] = far
+            sp += 1
+        }
+        if near >= 0 && sp < 96 {
+            stack[sp] = near
+            sp += 1
+        }
+    }
+    (best_idx, best_d2)
+}

@@ -1,0 +1,165 @@
+/// Cloud bounds, principal axes and sample spacing.
+namespace sight.query
+
+priv fn compute_stats(ctx: CloudContext) -> sight.json.Value needs { sight.Par } {
+    let n = ctx.points.len()
+    let bmin: [f64; 3] = [std.f64.INFINITY; 3]
+    let bmax: [f64; 3] = [-std.f64.INFINITY; 3]
+    let sum: [f64; 3] = [0.0; 3]
+    let n_normals: u64 = 0
+    let n_colored: u64 = 0
+    for i in 0..n {
+        let p = ctx.points[i]
+        for k in 0..3u64 {
+            let v = p.xyz[k].to_f64()
+            bmin[k] = std.f64.min(bmin[k], v)
+            bmax[k] = std.f64.max(bmax[k], v)
+            sum[k] += v
+        }
+        let nl = p.normal[0].to_f64().hypot(p.normal[1].to_f64()).hypot(p.normal[2].to_f64())
+        if nl > 1e-4 && nl.is_finite() { n_normals += 1 }
+        let black = p.rgb[0] == 0 && p.rgb[1] == 0 && p.rgb[2] == 0
+        let white = p.rgb[0] == 255 && p.rgb[1] == 255 && p.rgb[2] == 255
+        if !black && !white { n_colored += 1 }
+    }
+    let nf = n.to_f64()
+    let centroid: [f64; 3] = [sum[0] / nf, sum[1] / nf, sum[2] / nf]
+    let aabb_size = sight.geom.sub(bmax, bmin)
+    let diag = sight.geom.norm(aabb_size)
+
+    // PCA covariance for the oriented bounding box.
+    let stride = std.num.max(n / 25000, 1)
+    let cov: Vec<Vec<f64>> = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    let cnt: f64 = 0.0
+    let at: u64 = 0
+    while at < n {
+        let d = sight.geom.sub(wide(ctx.points[at].xyz), centroid)
+        for i in 0..3u64 {
+            for j in 0..3u64 { cov[i][j] += d[i] * d[j] }
+        }
+        cnt += 1.0
+        at += stride
+    }
+    for i in 0..3u64 {
+        for j in 0..3u64 { cov[i][j] /= std.f64.max(cnt, 1.0) }
+    }
+    let (_, vecs) = sight.linalg.sym_eig(cov)
+    // Principal axes, largest variance first.
+    let ax: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..3u64 { ax[i] = sight.geom.unit([vecs[2 - i][0], vecs[2 - i][1], vecs[2 - i][2]]) }
+    let obb_min: [f64; 3] = [std.f64.INFINITY; 3]
+    let obb_max: [f64; 3] = [-std.f64.INFINITY; 3]
+    let heights: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = wide(ctx.points[i].xyz)
+        let d = sight.geom.sub(v, centroid)
+        for k in 0..3u64 {
+            let proj = sight.geom.dot(d, ax[k])
+            obb_min[k] = std.f64.min(obb_min[k], proj)
+            obb_max[k] = std.f64.max(obb_max[k], proj)
+        }
+        heights.push(sight.geom.dot(v, ctx.up))
+    }
+    let obb_size: [f64; 3] = [obb_max[0] - obb_min[0], obb_max[1] - obb_min[1], obb_max[2] - obb_min[2]]
+    let obb_vol = obb_size[0] * obb_size[1] * obb_size[2]
+
+    let elev = ordered(move heights)
+    let e_min = percentile(elev, 0.0)
+    let e_p01 = percentile(elev, 0.01)
+    let e_p10 = percentile(elev, 0.10)
+    let e_p50 = percentile(elev, 0.50)
+    let e_p90 = percentile(elev, 0.90)
+    let e_p99 = percentile(elev, 0.99)
+    let e_max = percentile(elev, 1.0)
+
+    // Upright frame bounding box: width, depth, height along up.
+    let ref_v: [f64; 3] = if ctx.up[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let u_right = sight.geom.unit(sight.geom.cross(ctx.up, ref_v))
+    let u_fwd = sight.geom.unit(sight.geom.cross(ctx.up, u_right))
+    let u_min: [f64; 2] = [std.f64.INFINITY; 2]
+    let u_max: [f64; 2] = [-std.f64.INFINITY; 2]
+    for i in 0..n {
+        let v = wide(ctx.points[i].xyz)
+        let x = sight.geom.dot(v, u_right)
+        let y = sight.geom.dot(v, u_fwd)
+        u_min[0] = std.f64.min(u_min[0], x)
+        u_max[0] = std.f64.max(u_max[0], x)
+        u_min[1] = std.f64.min(u_min[1], y)
+        u_max[1] = std.f64.max(u_max[1], y)
+    }
+    let upright_w = u_max[0] - u_min[0]
+    let upright_d = u_max[1] - u_min[1]
+    let upright_h = e_max - e_min
+
+    // Sampled nearest-neighbour spacing (surface resolution).
+    let sample_cap = std.num.min(n, 20000)
+    let s_step = std.num.max(n / sample_cap, 1)
+    let sample: Vec<[f32; 3]> = []
+    let s: u64 = 0
+    while s < n {
+        sample.push(ctx.points[s].xyz)
+        s += s_step
+    }
+    let tree = KdTree.build(sample)
+    let probe_step = std.num.max(sample.len() / 2000, 1)
+    let probes = (sample.len() + probe_step - 1) / probe_step
+    let squares: Vec<f32> = sight.scheduler.map<f32>(probes, |i| {
+        let j = i * probe_step
+        tree.nearest_sq(sample[j], .Some(j)).1
+    })
+    let found: Vec<f64> = []
+    for d2 in squares {
+        if d2.is_finite() { found.push(d2.to_f64().sqrt()) }
+    }
+    let nn = ordered(move found)
+    // Adjust the spacing for the subsampling.
+    let spacing_scale = s_step.to_f64().sqrt()
+    let median_spacing = if nn.len() == 0 { 0.0 } else { percentile(nn, 0.5) / spacing_scale }
+    let p90_spacing = if nn.len() == 0 { 0.0 } else { percentile(nn, 0.9) / spacing_scale }
+    let density = if median_spacing > 1e-9 { 1.0 / (median_spacing * median_spacing) } else { 0.0 }
+
+    let aabb = sight.json.Map.new()
+    aabb.put("min", r6v(bmin))
+    aabb.put("max", r6v(bmax))
+    aabb.put("size", r6v(aabb_size))
+    aabb.put("centroid", r6v(centroid))
+    aabb.put("diagonal", r6(diag))
+    let obb = sight.json.Map.new()
+    obb.put("size", r6v(obb_size))
+    obb.put("volume", r6(obb_vol))
+    let axes: [[f64; 3]; 3] = [r6v(ax[0]), r6v(ax[1]), r6v(ax[2])]
+    obb.put("axes", axes)
+    let elevation = sight.json.Map.new()
+    elevation.put("min", r6(e_min))
+    elevation.put("p01", r6(e_p01))
+    elevation.put("p10", r6(e_p10))
+    elevation.put("p50", r6(e_p50))
+    elevation.put("p90", r6(e_p90))
+    elevation.put("p99", r6(e_p99))
+    elevation.put("max", r6(e_max))
+    let upright = sight.json.Map.new()
+    upright.put("up", r6v(ctx.up))
+    upright.put("width", r6(upright_w))
+    upright.put("depth", r6(upright_d))
+    upright.put("height", r6(upright_h))
+    upright.put("footprintArea", r6(upright_w * upright_d))
+    upright.set("elevation", .Object(move elevation))
+    let resolution = sight.json.Map.new()
+    resolution.put("medianPointSpacing", r6(median_spacing))
+    resolution.put("p90PointSpacing", r6(p90_spacing))
+    resolution.put("approxSurfaceDensityPerUnit2", r4(density))
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("query", "stats")
+    out.put("path", ctx.ply_path)
+    out.put("frame", ctx.frame)
+    out.put("units", ctx.units)
+    out.put("points", n)
+    out.put("normalCoverage", r4(n_normals.to_f64() / nf))
+    out.put("colorCoverage", r4(n_colored.to_f64() / nf))
+    out.set("aabb", .Object(move aabb))
+    out.set("obb", .Object(move obb))
+    out.set("upright", .Object(move upright))
+    out.set("resolution", .Object(move resolution))
+    .Object(move out)
+}

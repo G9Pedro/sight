@@ -1,0 +1,262 @@
+/// Plane sections, convex footprints and SVG export.
+namespace sight.query
+
+priv struct SliceMetrics {
+    u_span: f64,
+    v_span: f64,
+    area: f64,
+    perim: f64,
+}
+
+priv fn cross2(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+priv fn convex_hull_2d(pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if pts.len() < 3 { return pts.clone() }
+    let s: Vec<[f64; 2]> = pts.clone()
+    s.sort_by(|a, b| {
+        let first = sight.linalg.total_order(a[0], b[0])
+        if first is .Equal { sight.linalg.total_order(a[1], b[1]) } else { first }
+    })
+    let lower: Vec<[f64; 2]> = []
+    for i in 0..s.len() {
+        let p = s[i]
+        while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.truncate(lower.len() - 1)
+        }
+        lower.push(p)
+    }
+    let upper: Vec<[f64; 2]> = []
+    for i in 0..s.len() {
+        let p = s[s.len() - 1 - i]
+        while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.truncate(upper.len() - 1)
+        }
+        upper.push(p)
+    }
+    lower.truncate(lower.len() - 1)
+    upper.truncate(upper.len() - 1)
+    for i in 0..upper.len() { lower.push(upper[i]) }
+    lower
+}
+
+/// The plane a slice spec names, as a point on it and its unit normal.
+priv fn parse_slice_plane(ctx: CloudContext, spec: str) -> ([f64; 3], [f64; 3]) fails { sight.Error } {
+    let .Some(eq) = sight.cli.find_text(spec, "=") else {
+        fail sight.invalid("slice \"$spec\": use x=V, y=V, z=V, up=H, or n=nx,ny,nz,d")
+    }
+    let lhs: str = spec[0..eq].clone()
+    let rhs: str = spec[eq + 1..].clone()
+    let axis: str = std.text.lower(lhs).clone()
+    if axis == "x" {
+        let .Some(v) = finite(rhs) else { fail sight.invalid("invalid x value \"$rhs\"") }
+        return ([v, 0.0, 0.0], [1.0, 0.0, 0.0])
+    }
+    if axis == "y" {
+        let .Some(v) = finite(rhs) else { fail sight.invalid("invalid y value \"$rhs\"") }
+        return ([0.0, v, 0.0], [0.0, 1.0, 0.0])
+    }
+    if axis == "z" {
+        let .Some(v) = finite(rhs) else { fail sight.invalid("invalid z value \"$rhs\"") }
+        return ([0.0, 0.0, v], [0.0, 0.0, 1.0])
+    }
+    if axis == "up" {
+        let .Some(h) = finite(rhs) else { fail sight.invalid("invalid up height \"$rhs\"") }
+        let ground: Option<f64> = .None
+        if ctx.result_json is .Some(v) { ground = number_of(member(v, "scene"), "groundHeight") }
+        let base = 0.0
+        if ground is .Some(g) {
+            base = g
+        } else {
+            base = std.f64.INFINITY
+            for i in 0..ctx.points.len() { base = std.f64.min(base, sight.geom.dot(wide(ctx.points[i].xyz), ctx.up)) }
+        }
+        return (sight.geom.add([0.0; 3], ctx.up, base + h), ctx.up)
+    }
+    if axis == "n" {
+        let vals: Vec<f64> = []
+        for s in std.text.split(rhs, ",") {
+            let .Some(v) = finite(sight.ingest.trim_unicode(s)) else { fail sight.invalid("bad plane \"$rhs\"") }
+            vals.push(v)
+        }
+        if vals.len() != 4 { fail sight.invalid("n=nx,ny,nz,d requires 4 numbers") }
+        let raw: [f64; 3] = [vals[0], vals[1], vals[2]]
+        let length = sight.geom.norm(raw)
+        if !length.is_finite() || length == 0.0 { fail sight.invalid("slice: expected a finite nonzero normal") }
+        let n = sight.geom.unit(raw)
+        return (sight.geom.add([0.0; 3], n, vals[3]), n)
+    }
+    fail sight.invalid("slice \"$spec\": use x=V, y=V, z=V, up=H, or n=nx,ny,nz,d")
+}
+
+priv fn one(x: f64) -> str { sight.fmt.fixed(x, 1) }
+priv fn three(x: f64) -> str { sight.fmt.fixed(x, 3) }
+
+priv fn write_slice_svg(
+    path: str, spec: str, units: str, uv: Vec<[f64; 2]>, hull: Vec<[f64; 2]>, m: SliceMetrics,
+) -> () needs { std.sys.Fs } fails { sight.Error } {
+    let w = 960.0
+    let h = 720.0
+    let pad = 70.0
+    let umin = std.f64.INFINITY
+    let umax = -std.f64.INFINITY
+    let vmin = std.f64.INFINITY
+    let vmax = -std.f64.INFINITY
+    for i in 0..uv.len() {
+        umin = std.f64.min(umin, uv[i][0])
+        umax = std.f64.max(umax, uv[i][0])
+        vmin = std.f64.min(vmin, uv[i][1])
+        vmax = std.f64.max(vmax, uv[i][1])
+    }
+    let scale = std.f64.min((w - 2.0 * pad) / std.f64.max(umax - umin, 1e-6), (h - 2.0 * pad - 40.0) / std.f64.max(vmax - vmin, 1e-6))
+    let ox = 0.5 * w - 0.5 * (umin + umax) * scale
+    let oy = 0.5 * (h + 40.0) + 0.5 * (vmin + vmax) * scale
+
+    let svg = std.bytes.Bytes.new()
+    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"960\" height=\"720\" viewBox=\"0 0 960 720\">\n")
+    svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#0b0f17\"/>\n")
+    svg.push_str("<rect x=\"0\" y=\"0\" width=\"100%\" height=\"46\" fill=\"#0f172a\"/>\n")
+    svg.push_str("<line x1=\"0\" y1=\"46\" x2=\"960\" y2=\"46\" stroke=\"#38bdf8\" stroke-width=\"1.5\"/>\n")
+    svg.push_str("<text x=\"18\" y=\"29\" fill=\"#f8fafc\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"15\" font-weight=\"700\">SIGHT CROSS-SECTION  //  ")
+    svg.push_str(spec)
+    svg.push_str("</text>\n")
+    let u: str = if units == "m" { "m" } else { "u" }
+    let width = three(m.u_span)
+    let depth = three(m.v_span)
+    let area = three(m.area)
+    let perim = three(m.perim)
+    let summary: str = "<text x=\"942\" y=\"29\" text-anchor=\"end\" fill=\"#38bdf8\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"13\">W: $width$u  D: $depth$u  AREA: $area${u}2  PERIM: $perim$u</text>\n"
+    svg.push_str(summary)
+    // Grid lines.
+    for i in 0..9u64 {
+        let gx = one(pad + (w - 2.0 * pad) * i.to_f64() / 8.0)
+        let gy = one(56.0 + (h - 76.0) * i.to_f64() / 8.0)
+        let bottom = one(h - 20.0)
+        let right = one(w - pad)
+        let down: str = "<line x1=\"$gx\" y1=\"56\" x2=\"$gx\" y2=\"$bottom\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n"
+        let across: str = "<line x1=\"70\" y1=\"$gy\" x2=\"$right\" y2=\"$gy\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n"
+        svg.push_str(down)
+        svg.push_str(across)
+    }
+    // Points, thinned for a compact file.
+    let step = std.num.max(uv.len() / 6000, 1)
+    svg.push_str("<g fill=\"#38bdf8\" fill-opacity=\"0.65\">\n")
+    let i: u64 = 0
+    while i < uv.len() {
+        let x = one(ox + uv[i][0] * scale)
+        let y = one(oy - uv[i][1] * scale)
+        let dot: str = "<circle cx=\"$x\" cy=\"$y\" r=\"1.6\"/>\n"
+        svg.push_str(dot)
+        i += step
+    }
+    svg.push_str("</g>\n")
+    // Hull polygon.
+    if hull.len() >= 3 {
+        svg.push_str("<polygon points=\"")
+        for j in 0..hull.len() {
+            let x = one(ox + hull[j][0] * scale)
+            let y = one(oy - hull[j][1] * scale)
+            if j > 0 { svg.push_str(" ") }
+            let pair: str = "$x,$y"
+            svg.push_str(pair)
+        }
+        svg.push_str("\" fill=\"#f59e0b\" fill-opacity=\"0.08\" stroke=\"#fbbf24\" stroke-width=\"2\"/>\n")
+    }
+    svg.push_str("</svg>\n")
+    let dir = sight.render.parent_dir(path)
+    if dir != "" {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail sight.Error.Io { path: .Some(dir.clone()), text: "${e.kind}" } }
+    }
+    let bytes = svg.into_vec()
+    try { std.sys.Fs.write(path, bytes)? } catch { e => fail sight.Error.Io { path: .Some(path.clone()), text: "${e.kind}" } }
+}
+
+priv fn pair6(p: [f64; 2]) -> [f64; 2] { [r6(p[0]), r6(p[1])] }
+
+priv fn query_slice(
+    ctx: CloudContext, spec: str, thickness: Option<f64>, svg_out: Option<str>,
+) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let (origin, normal) = parse_slice_plane(ctx, spec)?
+    let bmin: [f64; 3] = [std.f64.INFINITY; 3]
+    let bmax: [f64; 3] = [-std.f64.INFINITY; 3]
+    for i in 0..ctx.points.len() {
+        let p = ctx.points[i]
+        for k in 0..3u64 {
+            bmin[k] = std.f64.min(bmin[k], p.xyz[k].to_f64())
+            bmax[k] = std.f64.max(bmax[k], p.xyz[k].to_f64())
+        }
+    }
+    let diag = sight.geom.norm(sight.geom.sub(bmax, bmin))
+    let thick = thickness ?? std.f64.max(diag * 0.015, 0.01)
+    let half = 0.5 * thick
+    let ref_v: [f64; 3] = if normal[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let u_ax = sight.geom.unit(sight.geom.cross(normal, ref_v))
+    let v_ax = sight.geom.unit(sight.geom.cross(normal, u_ax))
+
+    let uv: Vec<[f64; 2]> = []
+    for i in 0..ctx.points.len() {
+        let d = sight.geom.sub(wide(ctx.points[i].xyz), origin)
+        if sight.geom.dot(d, normal).abs() <= half { uv.push([sight.geom.dot(d, u_ax), sight.geom.dot(d, v_ax)]) }
+    }
+    if uv.len() == 0 {
+        let shown = sight.fmt.fixed(thick, 4)
+        fail sight.invalid("slice \"$spec\" with thickness $shown matched 0 points")
+    }
+    let umin = std.f64.INFINITY
+    let umax = -std.f64.INFINITY
+    let vmin = std.f64.INFINITY
+    let vmax = -std.f64.INFINITY
+    let sum: [f64; 2] = [0.0; 2]
+    for i in 0..uv.len() {
+        let u = uv[i][0]
+        let v = uv[i][1]
+        umin = std.f64.min(umin, u)
+        umax = std.f64.max(umax, u)
+        vmin = std.f64.min(vmin, v)
+        vmax = std.f64.max(vmax, v)
+        sum[0] += u
+        sum[1] += v
+    }
+    let hull = convex_hull_2d(uv)
+    let area = 0.0
+    let perim = 0.0
+    for i in 0..hull.len() {
+        let a = hull[i]
+        let b = hull[(i + 1) % hull.len()]
+        area += a[0] * b[1] - b[0] * a[1]
+        perim += (b[0] - a[0]).hypot(b[1] - a[1])
+    }
+    area = 0.5 * area.abs()
+    let u_span = umax - umin
+    let v_span = vmax - vmin
+    if svg_out is .Some(p) {
+        write_slice_svg(p, spec, ctx.units, uv, hull, SliceMetrics { u_span, v_span, area, perim })?
+    }
+    let plane = sight.json.Map.new()
+    plane.put("origin", r6v(origin))
+    plane.put("normal", r6v(normal))
+    plane.put("u", r6v(u_ax))
+    plane.put("v", r6v(v_ax))
+    let corners: Vec<[f64; 2]> = []
+    for i in 0..hull.len() { corners.push(pair6(hull[i])) }
+    let n = uv.len().to_f64()
+    let centroid: [f64; 2] = [r6(sum[0] / n), r6(sum[1] / n)]
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("query", "slice")
+    out.put("spec", spec)
+    out.put("units", ctx.units)
+    out.put("thickness", r6(thick))
+    out.put("points", uv.len())
+    out.set("plane", .Object(move plane))
+    out.put("width", r6(u_span))
+    out.put("depth", r6(v_span))
+    out.put("convexArea", r6(area))
+    out.put("convexPerimeter", r6(perim))
+    out.put("centroidUv", centroid)
+    out.put("hullVertices", hull.len())
+    out.put("hullUv", corners)
+    if svg_out is .Some(p) { out.put("svg", p) } else { out.set("svg", .Null) }
+    .Object(move out)
+}

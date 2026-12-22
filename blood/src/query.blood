@@ -1,0 +1,208 @@
+/// Load a cloud and dispatch spatial queries.
+namespace sight.query
+
+pub struct CloudContext {
+    pub ply_path: str,
+    pub run_dir: Option<str>,
+    pub points: Vec<sight.auto_types.DensePoint>,
+    pub result_json: Option<sight.json.Value>,
+    pub cad_json: Option<sight.json.Value>,
+    pub frame: str,
+    pub units: str,
+    pub up: [f64; 3],
+}
+
+priv fn r4(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 }
+priv fn r6(x: f64) -> f64 { (x * 1000000.0).round() / 1000000.0 }
+
+priv fn r6v(v: [f64; 3]) -> [f64; 3] { [r6(v[0]), r6(v[1]), r6(v[2])] }
+
+priv fn wide(p: [f32; 3]) -> [f64; 3] { [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()] }
+
+priv fn finite(s: str) -> Option<f64> {
+    let .Some(v) = (try std.num.parse_f64(s)).ok() else { return .None }
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// A count as Rust's `usize::from_str` reads it: digits after at most one `+`.
+priv fn count(s: str) -> Option<u64> {
+    let digits: str = if s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    let bytes: [u8] = digits
+    if bytes.len() == 0 { return .None }
+    for b in bytes { if b < '0' || b > '9' { return .None } }
+    (try std.text.parse_u64(digits)).ok()
+}
+
+priv fn parse_v3(s: str) -> [f64; 3] fails { sight.Error } {
+    let parts: Vec<f64> = []
+    for p in std.text.split(s, ",") {
+        let .Some(v) = finite(sight.ingest.trim_unicode(p)) else { fail sight.invalid("\"$s\": expected X,Y,Z") }
+        parts.push(v)
+    }
+    if parts.len() != 3 { fail sight.invalid("\"$s\": expected X,Y,Z") }
+    [parts[0], parts[1], parts[2]]
+}
+
+priv fn member(v: sight.json.Value, key: str) -> sight.json.Value {
+    let out: sight.json.Value = .Null
+    if v.get(key) is .Some(x) { out = x.to_owned() }
+    out
+}
+
+priv fn number_of(v: sight.json.Value, key: str) -> Option<f64> { member(v, key).as_f64() }
+
+priv fn text_of(v: sight.json.Value, key: str) -> Option<str> {
+    let x = member(v, key)
+    let out: Option<str> = .None
+    if x.as_str() is .Some(s) { out = .Some(s.to_owned()) }
+    out
+}
+
+priv fn read_json_v3(v: sight.json.Value) -> Option<[f64; 3]> {
+    let .Some(a) = v.as_array() else { return .None }
+    if a.len() < 3 { return .None }
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let .Some(x) = a[i].as_f64() else { return .None }
+        if !x.is_finite() { return .None }
+        out[i] = x
+    }
+    .Some(out)
+}
+
+/// The values in `total_cmp` order.
+priv fn ordered(move vals: Vec<f64>) -> Vec<f64> {
+    vals.sort_by_key(|v| sight.video.total_key(v))
+    vals
+}
+
+/// The value at quantile `q` of values already in order.
+priv fn percentile(sorted: [f64], q: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    sorted[((sorted.len() - 1).to_f64() * std.f64.clamp(q, 0.0, 1.0)).round().to_u64()]
+}
+
+priv fn flag(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if flags.get_view(key) is .Some(v) && v is .Some(s) { out = .Some(s.clone()) }
+    out
+}
+
+priv fn load_context(input: str) -> CloudContext needs { std.sys.Fs } fails { sight.Error } {
+    let files = sight.render.SceneFiles.open(input)?
+    let ply_path: str = files.ply_path.clone()
+    let cloud = sight.mesh_io.read_ply(ply_path)?
+    let points: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(cloud.points.len())
+    for i in 0..cloud.points.len() {
+        let p = cloud.points[i]
+        if p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite() { points.push(p) }
+    }
+    if points.len() == 0 { fail sight.invalid("$ply_path: no finite points") }
+    let result_json: Option<sight.json.Value> = files.result_json.clone()
+    let cad_json: Option<sight.json.Value> = files.cad_json.clone()
+    let frame: str = "unknown"
+    let up: Option<[f64; 3]> = .None
+    if result_json is .Some(v) {
+        if text_of(v, "frame") is .Some(f) { frame = f.clone() }
+        up = read_json_v3(member(member(v, "scene"), "up"))
+    }
+    let units: str = "arbitrary"
+    let cad_units: Option<str> = .None
+    if cad_json is .Some(c) {
+        cad_units = text_of(c, "units")
+        if up is .None { up = read_json_v3(member(member(c, "frame"), "up")) }
+    }
+    if frame == "local" || frame == "reference" {
+        units = "m"
+    } else if cad_units is .Some(u) {
+        units = u.clone()
+    }
+    let axis: [f64; 3] = [0.0, 0.0, 1.0]
+    if up is .Some(u) { axis = sight.geom.unit(u) }
+    CloudContext { ply_path, run_dir: files.run_dir.clone(), points, result_json, cad_json, frame, units, up: axis }
+}
+
+/// `sight query`: `pos` begins with the command's own name.
+pub fn run(
+    pos: [str], flags: std.OrderedMap<str, Option<str>>, priors: sight.priors.Priors,
+) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let input: str = ""
+    if pos.len() > 1 {
+        input = pos[1].clone()
+    } else if flag(flags, "input") is .Some(v) {
+        input = v.clone()
+    } else {
+        fail sight.invalid("sight query: give <cloud.ply | auto-dir> [stats|measure|nearest|slice|crop|diff|calibrate]")
+    }
+    let sub: str = if pos.len() > 2 { pos[2].clone() } else { "stats" }
+    let ctx = load_context(input)?
+    if sub == "stats" || sub == "bounds" || sub == "info" { return compute_stats(ctx) }
+    if sub == "measure" || sub == "dist" || sub == "clearance" {
+        if pos.len() < 5 { fail sight.invalid("sight query <cloud> measure <X,Y,Z|primA> <X,Y,Z|primB>") }
+        return query_measure(ctx, pos[3].clone(), pos[4].clone())?
+    }
+    if sub == "nearest" || sub == "nn" {
+        if pos.len() < 4 { fail sight.invalid("sight query <cloud> nearest <X,Y,Z> [--k N]") }
+        let q = parse_v3(pos[3].clone())?
+        let k: u64 = 5
+        if flag(flags, "k") is .Some(s) {
+            let .Some(n) = count(s) else { fail sight.invalid("--k \"$s\" is not a number") }
+            k = n
+        }
+        return query_nearest(ctx, q, k)
+    }
+    if sub == "slice" || sub == "section" {
+        if pos.len() < 4 {
+            fail sight.invalid("sight query <cloud> slice <x=V|y=V|z=V|up=H|n=nx,ny,nz,d> [--thickness M] [--svg out.svg]")
+        }
+        let thick: Option<f64> = .None
+        if flag(flags, "thickness") is .Some(s) {
+            let .Some(v) = finite(s) else { fail sight.invalid("--thickness \"$s\" is not a number") }
+            thick = .Some(v)
+        }
+        return query_slice(ctx, pos[3].clone(), thick, flag(flags, "svg"))?
+    }
+    if sub == "crop" || sub == "region" {
+        let mn: Option<[f64; 3]> = .None
+        if flag(flags, "min") is .Some(s) { mn = .Some(parse_v3(s)?) }
+        let mx: Option<[f64; 3]> = .None
+        if flag(flags, "max") is .Some(s) { mx = .Some(parse_v3(s)?) }
+        let above: Option<f64> = .None
+        if flag(flags, "above") is .Some(s) {
+            let .Some(v) = finite(s) else { fail sight.invalid("--above \"$s\"") }
+            above = .Some(v)
+        }
+        let below: Option<f64> = .None
+        if flag(flags, "below") is .Some(s) {
+            let .Some(v) = finite(s) else { fail sight.invalid("--below \"$s\"") }
+            below = .Some(v)
+        }
+        return query_crop(ctx, mn, mx, above, below, flag(flags, "out"))?
+    }
+    if sub == "diff" || sub == "compare" {
+        if pos.len() < 4 {
+            fail sight.invalid("sight query <cloud> diff <reference.ply> [--thresholds 0.005,0.01,0.025] [--out-heatmap diff.ply]")
+        }
+        let thresholds: Vec<f64> = []
+        if flag(flags, "thresholds") is .Some(s) {
+            for x in std.text.split(s, ",") {
+                let .Some(v) = finite(sight.ingest.trim_unicode(x)) else { fail sight.invalid("bad threshold \"$x\"") }
+                thresholds.push(v)
+            }
+        } else {
+            thresholds.push(0.005)
+            thresholds.push(0.01)
+            thresholds.push(0.025)
+            thresholds.push(0.05)
+        }
+        let max_points: u64 = 120000
+        if flag(flags, "max-points") is .Some(s) {
+            let .Some(n) = count(s) else { fail sight.invalid("--max-points \"$s\"") }
+            max_points = n
+        }
+        if max_points == 0 { fail sight.invalid("--max-points must be positive") }
+        return query_diff(ctx, pos[3].clone(), thresholds, max_points, flag(flags, "out-heatmap"))?
+    }
+    if sub == "calibrate" || sub == "scale" { return query_calibrate(ctx, flags, priors)? }
+    fail sight.invalid("unknown query \"$sub\": use stats, measure, nearest, slice, crop, diff, or calibrate")
+}

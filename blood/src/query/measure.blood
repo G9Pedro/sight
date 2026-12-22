@@ -1,0 +1,150 @@
+/// Point and CAD primitive distances, clearances and nearest samples.
+namespace sight.query
+
+priv struct Anchor {
+    point: [f64; 3],
+    label: str,
+    sigma: f64,
+    direction: Option<[f64; 3]>,
+    primitive: Option<sight.json.Value>,
+}
+
+priv fn find_cad_primitive(cad: sight.json.Value, id: str) -> Option<sight.json.Value> {
+    let list = member(cad, "primitives")
+    let .Some(items) = list.as_array() else { return .None }
+    for i in 0..items.len() {
+        if text_of(items[i], "id") is .Some(found) && found == id { return .Some(items[i].clone()) }
+    }
+    .None
+}
+
+priv fn cad_anchor(pr: sight.json.Value, id: str) -> Option<Anchor> {
+    let .Some(kind) = text_of(pr, "type") else { return .None }
+    let point_key: str = "center"
+    let sigma_key: str = "center"
+    let direction: Option<[f64; 3]> = .None
+    if kind == "plane" {
+        point_key = "point"
+        sigma_key = "offset"
+        direction = read_json_v3(member(pr, "normal"))
+    } else if kind == "cylinder" {
+        sigma_key = "position"
+        direction = read_json_v3(member(pr, "axis"))
+    } else if kind != "sphere" && kind != "box" {
+        return .None
+    }
+    let .Some(point) = read_json_v3(member(pr, point_key)) else { return .None }
+    let sigma = number_of(member(pr, "sigma"), sigma_key) ?? 0.0
+    .Some(Anchor { point, label: "cad:$kind:$id", sigma, direction, primitive: .Some(pr.clone()) })
+}
+
+priv fn resolve(ctx: CloudContext, tok: str) -> Anchor fails { sight.Error } {
+    if (try parse_v3(tok)).ok() is .Some(point) {
+        return Anchor { point, label: "point", sigma: 0.0, direction: .None, primitive: .None }
+    }
+    if ctx.cad_json is .Some(cad) && find_cad_primitive(cad, tok) is .Some(pr) {
+        if cad_anchor(pr, tok) is .Some(anchor) { return anchor }
+    }
+    fail sight.invalid("\"$tok\" is neither X,Y,Z nor a CAD primitive id in cad.json")
+}
+
+priv fn anchor_json(a: Anchor) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("label", a.label)
+    m.put("point", r6v(a.point))
+    .Object(move m)
+}
+
+priv fn query_measure(ctx: CloudContext, tok_a: str, tok_b: str) -> sight.json.Value fails { sight.Error } {
+    let from = resolve(ctx, tok_a)?
+    let to = resolve(ctx, tok_b)?
+    let delta = sight.geom.sub(to.point, from.point)
+    let dist = sight.geom.norm(delta)
+    let dz = sight.geom.dot(delta, ctx.up)
+    let horiz = std.f64.max(dist * dist - dz * dz, 0.0).sqrt()
+
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("query", "measure")
+    out.put("units", ctx.units)
+    out.set("from", anchor_json(from))
+    out.set("to", anchor_json(to))
+    out.put("distance", r6(dist))
+    out.put("horizontalDistance", r6(horiz))
+    out.put("verticalDelta", r6(dz))
+    out.put("delta", r6v(delta))
+    out.put("sigma", r6(from.sigma.hypot(to.sigma)))
+
+    if from.direction is .Some(u) && to.direction is .Some(v) {
+        let cos_a = std.f64.min(sight.geom.dot(sight.geom.unit(u), sight.geom.unit(v)).abs(), 1.0)
+        out.put("angleDeg", r4(cos_a.acos() * (180.0 / std.f64.PI)))
+    }
+    // Surface-to-surface clearance for CAD pairs.
+    if from.primitive is .Some(a) && to.primitive is .Some(b) {
+        let ta: str = text_of(a, "type") ?? ""
+        let tb: str = text_of(b, "type") ?? ""
+        if ta == "plane" && tb == "plane" {
+            if read_json_v3(member(a, "normal")) is .Some(na) && read_json_v3(member(b, "normal")) is .Some(nb) {
+                if sight.geom.dot(sight.geom.unit(na), sight.geom.unit(nb)).abs() > 0.995 {
+                    out.put("parallelPlaneDistance", r6(sight.geom.dot(delta, sight.geom.unit(na)).abs()))
+                }
+            }
+        } else if ta == "cylinder" && tb == "cylinder" {
+            let ra = number_of(a, "radius") ?? 0.0
+            let rb = number_of(b, "radius") ?? 0.0
+            if read_json_v3(member(a, "axis")) is .Some(aa) && read_json_v3(member(b, "axis")) is .Some(ab) {
+                if sight.geom.dot(sight.geom.unit(aa), sight.geom.unit(ab)).abs() > 0.995 {
+                    let ax = sight.geom.unit(aa)
+                    let along = sight.geom.add([0.0; 3], ax, sight.geom.dot(delta, ax))
+                    let axis_gap = sight.geom.norm(sight.geom.sub(delta, along))
+                    out.put("axisDistance", r6(axis_gap))
+                    out.put("surfaceClearance", r6(std.f64.max(axis_gap - ra - rb, 0.0)))
+                }
+            }
+        } else if ta == "sphere" && tb == "sphere" {
+            let ra = number_of(a, "radius") ?? 0.0
+            let rb = number_of(b, "radius") ?? 0.0
+            out.put("surfaceClearance", r6(std.f64.max(dist - ra - rb, 0.0)))
+        }
+    }
+    .Object(move out)
+}
+
+priv fn query_nearest(ctx: CloudContext, q: [f64; 3], wanted: u64) -> sight.json.Value needs { sight.Par } {
+    let k = std.num.clamp(wanted, 1, 50)
+    let scored: Vec<Scored> = Vec.with_capacity(ctx.points.len())
+    for i in 0..ctx.points.len() {
+        let p = ctx.points[i]
+        let dx = p.xyz[0].to_f64() - q[0]
+        let dy = p.xyz[1].to_f64() - q[1]
+        let dz = p.xyz[2].to_f64() - q[2]
+        scored.push(Scored { d2: dx * dx + dy * dy + dz * dz, index: i })
+    }
+    if scored.len() > k {
+        select_nth(mut scored, k)
+        scored.truncate(k)
+    }
+    let kept = scored.len()
+    insertion_sort(mut scored, 0, kept)
+    let matches: Vec<sight.json.Value> = []
+    for i in 0..scored.len() {
+        let s = scored[i]
+        let p = ctx.points[s.index]
+        let m = sight.json.Map.new()
+        m.put("index", s.index)
+        m.put("distance", r6(s.d2.sqrt()))
+        m.put("xyz", r6v(wide(p.xyz)))
+        let normal: [f64; 3] = [r4(p.normal[0].to_f64()), r4(p.normal[1].to_f64()), r4(p.normal[2].to_f64())]
+        m.put("normal", normal)
+        m.put("rgb", p.rgb)
+        matches.push(.Object(move m))
+    }
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("query", "nearest")
+    out.put("units", ctx.units)
+    out.put("target", r6v(q))
+    out.put("k", matches.len())
+    out.set("matches", .Array(move matches))
+    .Object(move out)
+}

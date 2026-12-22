@@ -1,0 +1,37 @@
+/// Region selection and point export.
+namespace sight.query
+
+priv fn inside(
+    v: [f64; 3], up: [f64; 3], min_pt: Option<[f64; 3]>, max_pt: Option<[f64; 3]>, above: Option<f64>, below: Option<f64>,
+) -> bool {
+    if min_pt is .Some(mn) && (v[0] < mn[0] || v[1] < mn[1] || v[2] < mn[2]) { return false }
+    if max_pt is .Some(mx) && (v[0] > mx[0] || v[1] > mx[1] || v[2] > mx[2]) { return false }
+    let h = sight.geom.dot(v, up)
+    if above is .Some(a) && h < a { return false }
+    if below is .Some(b) && h > b { return false }
+    true
+}
+
+priv fn query_crop(
+    ctx: CloudContext, min_pt: Option<[f64; 3]>, max_pt: Option<[f64; 3]>, above: Option<f64>, below: Option<f64>,
+    out_ply: Option<str>,
+) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let kept: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..ctx.points.len() {
+        let p = ctx.points[i]
+        if inside(wide(p.xyz), ctx.up, min_pt, max_pt, above, below) { kept.push(p) }
+    }
+    if out_ply is .Some(p) {
+        let faces: Vec<[u32; 3]> = []
+        sight.auto_types.write_ply(p, kept, faces)?
+    }
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("query", "crop")
+    out.put("units", ctx.units)
+    out.put("inputPoints", ctx.points.len())
+    out.put("keptPoints", kept.len())
+    out.put("keptFraction", r4(kept.len().to_f64() / std.num.max(ctx.points.len(), 1).to_f64()))
+    if out_ply is .Some(p) { out.put("out", p) } else { out.set("out", .Null) }
+    .Object(move out)
+}
