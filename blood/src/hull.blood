@@ -1,0 +1,207 @@
+/// Visual hull reconstruction and shared silhouette geometry.
+namespace sight.hull
+
+/// Outlines and camera templates of every masked frame.
+priv fn silhouettes(
+    packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel,
+) -> (Vec<Outline>, Vec<sight.auto_types.CameraPose>) needs { sight.Par } {
+    let found = sight.scheduler.map_dynamic(packet.frames.len(), 1, |frame| {
+        if frame < packet.masks.len() && packet.masks[frame] is .Some(mask) {
+            if outline_of(frame, mask) is .Some(outline) && template(packet, model, frame) is .Some(pose) {
+                return Option<(Outline, sight.auto_types.CameraPose)>.Some((outline, pose))
+            }
+        }
+        Option<(Outline, sight.auto_types.CameraPose)>.None
+    })
+    let outlines: Vec<Outline> = []
+    let bases: Vec<sight.auto_types.CameraPose> = []
+    for item in move found {
+        if move item is .Some(pair) {
+            let (outline, pose) = pair
+            outlines.push(outline)
+            bases.push(pose)
+        }
+    }
+    (outlines, bases)
+}
+
+priv fn carve_view(
+    packet: sight.auto_types.IngestedPacket, outline: Outline, pose: sight.auto_types.CameraPose, cautious: bool,
+) -> Option<CarveView> {
+    if !pose.registered { return .None }
+    let .Some(mask) = packet.masks[outline.frame] else { return .None }
+    let field = MaskField.new(mask, outline, cautious, 0.8)
+    let tolerance: f64 = if cautious { 1.0 } else { 0.25 }
+    .Some(CarveView { pose: pose.clone(), outline: outline.clone(), mask: mask.clone(), field, tolerance })
+}
+
+/// Orders views so that each is as far from parallel to the one before it as any left.
+priv fn spread_order(move views: Vec<CarveView>) -> Vec<CarveView> {
+    let order: Vec<CarveView> = Vec.with_capacity(views.len())
+    while views.len() > 0 {
+        let index: u64 = 0
+        if order.len() > 0 {
+            let axis = sight.geom.row(order[order.len() - 1].pose.r_w2c, 2)
+            let least = std.f64.INFINITY
+            for i in 0..views.len() {
+                let across = sight.geom.dot(axis, sight.geom.row(views[i].pose.r_w2c, 2)).abs()
+                if i == 0 || sight.linalg.total_order(across, least) is .Less {
+                    index = i
+                    least = across
+                }
+            }
+        }
+        if (try views.swap_remove(index)).ok() is .Some(view) { order.push(view) }
+    }
+    order
+}
+
+pub fn solve_silhouette_poses_and_hull(
+    packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel,
+    dense: Option<sight.auto_types.DenseCloud>,
+) -> Option<sight.auto_types.VisualHull> needs { sight.Par, std.sys.Fs, sight.gpu.Gpu } {
+    let none: Vec<sight.auto_types.FeatureSet> = []
+    solve_silhouette_poses_and_hull_with_features(packet, mut model, dense, none)
+}
+
+/// Recovers unregistered cameras from the masks, carves the hull, and records both in `model`.
+/// An empty `pre_features` makes the refinement detect its own.
+pub fn solve_silhouette_poses_and_hull_with_features(
+    packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel,
+    dense: Option<sight.auto_types.DenseCloud>, pre_features: [sight.auto_types.FeatureSet],
+) -> Option<sight.auto_types.VisualHull> needs { sight.Par, std.sys.Fs, sight.gpu.Gpu } {
+    let (outlines, bases) = silhouettes(packet, model)
+    if outlines.len() < 2 { return .None }
+    let registered: u64 = 0
+    for p in bases { if p.registered { registered += 1 } }
+    let recover = registered < outlines.len()
+    let poses: Vec<sight.auto_types.CameraPose> = []
+    let cautious = false
+    if recover {
+        let (found, tight) = initial_poses(outlines, bases)
+        poses = found
+        cautious = tight
+        refine_tangencies(mut poses, bases, outlines, cautious)
+    } else {
+        poses = bases.clone()
+    }
+    let made = sight.scheduler.map_dynamic(std.num.min(poses.len(), outlines.len()), 1, |i| {
+        carve_view(packet, outlines[i], poses[i], cautious)
+    })
+    let views: Vec<CarveView> = []
+    for item in move made { if move item is .Some(view) { views.push(view) } }
+    if views.len() < 2 { return .None }
+    let .Some((center, radius)) = reconstruction_bounds(views) else { return .None }
+    if recover {
+        let tracks = foreground_tracks(model, packet, bases)
+        refine_overlap(mut views, bases, tracks, center, radius, cautious)
+    }
+    views = spread_order(move views)
+    let votes: u64 = if views.len() >= 9 {
+        std.num.clamp(views.len() / (if cautious { 27u64 } else { 35u64 }), 1, 5)
+    } else {
+        0
+    }
+    let carved = carve(views, center, radius, votes)
+    if recover {
+        let locked: Vec<bool> = Vec.with_capacity(views.len())
+        for v in views { locked.push(anchored(bases, v.pose.frame_idx)) }
+        if refine_rims(mut views, locked, carved.surface) { carved = carve(views, center, radius, votes) }
+        let surface_points = oriented_points(carved.surface)
+        let refined: Vec<sight.auto_types.CameraPose> = Vec.with_capacity(views.len())
+        for v in views { refined.push(v.pose.clone()) }
+        let moved = sight.photo.refine_silhouette_poses_with_recarve(
+            packet, mut refined, locked, surface_points, pre_features,
+            |updated| {
+                for i in 0..std.num.min(views.len(), updated.len()) { views[i].pose = updated[i].clone() }
+                oriented_points(carve(views, center, radius, votes).surface)
+            },
+            mut model.notes,
+        )
+        if moved {
+            for i in 0..std.num.min(views.len(), refined.len()) { views[i].pose = refined[i].clone() }
+            carved = carve(views, center, radius, votes)
+        }
+    }
+    let size = carved.grid.step
+    if carved.surface.len() == 0 { return .None }
+    let faces = surface_faces(carved.surface)
+    let per_view = sight.scheduler.map_dynamic(views.len(), 1, |i| {
+        measured_iou(views[i], carved.surface, faces)
+    })
+    let (supported, framed) = audit(views, carved.surface, center)
+    if framed * 2 < views.len() { return .None }
+    let raw: f64 = -0.0
+    let repaired: f64 = -0.0
+    for v in per_view {
+        raw += v.0
+        repaired += v.1
+    }
+    let count = views.len().to_f64()
+    let total = views.len()
+    let share = sight.fmt.fixed(100.0 * supported, 1)
+    let raw_text = sight.fmt.fixed(raw / count, 4)
+    let repaired_text = sight.fmt.fixed(repaired / count, 4)
+    model.notes.push("hull audit: $share% of sampled vertices project into the foreground of at least 80% of $total views; hull center inside $framed/$total view frustums; silhouette IoU $raw_text raw, $repaired_text against hole-repaired masks")
+    let silhouette_iou = raw / count
+    let cloud = surface_cloud(packet, views, carved.surface, move faces, size)
+    if dense is .Some(extra) && registered > 0 { fuse(extra, mut cloud, views, carved.grid) }
+    let origin: [f64; 3] = [0.0; 3]
+    let scale: f64 = 1.0
+    if model.registered_count() == 0 {
+        let first: u64 = 0
+        for i in 1..views.len() { if views[i].pose.frame_idx < views[first].pose.frame_idx { first = i } }
+        origin = views[first].pose.center()
+        let distances: Vec<f64> = Vec.with_capacity(views.len())
+        for v in views { distances.push(sight.geom.norm(sight.geom.sub(v.pose.center(), center))) }
+        scale = 1.0 / std.f64.max(percentile(distances, 0.5), 1e-9)
+    }
+    for view in views { record_pose(mut model, view.pose, origin, scale, size) }
+    model.poses.sort_by { a, b => a.frame_idx.cmp(b.frame_idx) }
+    if scale != 1.0 || origin[0] != 0.0 || origin[1] != 0.0 || origin[2] != 0.0 {
+        for point in mut cloud.points {
+            let xyz: [f32; 3] = [0.0; 3]
+            for k in 0..3 { xyz[k] = ((point.xyz[k].to_f64() - origin[k]) * scale).to_f32() }
+            point.xyz = xyz
+            point.sigma_m *= scale.to_f32()
+        }
+    }
+    .Some(sight.auto_types.VisualHull { cloud, silhouette_iou, voxel_size_m: size * scale })
+}
+
+priv fn anchored(bases: [sight.auto_types.CameraPose], frame: u64) -> bool {
+    for b in bases { if b.registered && b.frame_idx == frame { return true } }
+    false
+}
+
+priv fn oriented_points(surface: [SurfaceCell]) -> Vec<([f64; 3], [f64; 3])> {
+    let out: Vec<([f64; 3], [f64; 3])> = Vec.with_capacity(surface.len())
+    for c in surface { out.push((c.xyz, c.normal)) }
+    out
+}
+
+/// Stores a recovered camera in the hull's output coordinates, leaving registered ones alone.
+priv fn record_pose(
+    mut model: sight.auto_types.SparseModel, recovered: sight.auto_types.CameraPose,
+    origin: [f64; 3], scale: f64, size: f64,
+) {
+    let pose = recovered.clone()
+    let any = false
+    for v in pose.cov_center { if v != 0.0 { any = true } }
+    if !any {
+        let u = size * 2.0
+        pose.cov_center = [u * u, 0.0, 0.0, 0.0, u * u, 0.0, 0.0, 0.0, u * u]
+    }
+    let c = sight.geom.sub(pose.center(), origin)
+    pose.t_w2c = negated(sight.geom.mv3(pose.r_w2c, [c[0] * scale, c[1] * scale, c[2] * scale]))
+    let cov = pose.cov_center
+    for k in 0..9 { cov[k] = cov[k] * scale * scale }
+    pose.cov_center = cov
+    for i in 0..model.poses.len() {
+        if model.poses[i].frame_idx == pose.frame_idx {
+            if !model.poses[i].registered { model.poses[i] = pose }
+            return
+        }
+    }
+    model.poses.push(pose)
+}

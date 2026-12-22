@@ -1,0 +1,495 @@
+/// Masked feature matching and staged silhouette pose refinement.
+namespace sight.photo
+
+/// Measurements and pose anchors held fixed through all adjustment rounds.
+priv struct Scene {
+    locked: Vec<bool>,
+    poses_ref: Vec<sight.auto_types.CameraPose>,
+    deadzone: f64,
+    sdirs: Vec<[f64; 2]>,
+    obs_sup: Vec<Vec<f64>>,
+    fields: Vec<Option<sight.hull.MaskField>>,
+    grays: Vec<Option<sight.features.Gray>>,
+    up: [f64; 3],
+    obj_center: [f64; 3],
+    sym_ratio: f64,
+    hull_radius: f64,
+    min_depth: f64,
+    ch_pts: Vec<[f64; 3]>,
+    surf_sub: Vec<([f64; 3], [f64; 3])>,
+}
+
+priv struct ForegroundView {
+    gray: sight.features.Gray,
+    field: Option<sight.hull.MaskField>,
+    equalized: Found,
+    highpass: Found,
+    support: Vec<f64>,
+}
+
+priv fn mean_point(surface: [([f64; 3], [f64; 3])]) -> [f64; 3] {
+    let center: [f64; 3] = [0.0; 3]
+    let share = 1.0 / surface.len().to_f64()
+    for s in surface { center = sight.geom.add(center, s.0, share) }
+    center
+}
+
+priv fn surface_radius(surface: [([f64; 3], [f64; 3])], center: [f64; 3]) -> f64 {
+    let farthest: f64 = 0.0
+    for s in surface { farthest = std.f64.max(farthest, sight.geom.norm(sight.geom.sub(s.0, center))) }
+    farthest * 1.15
+}
+
+/// The hull points and bounds bundle adjustment works against.
+priv struct Hull { points: Vec<[f64; 3]>, center: [f64; 3], radius: f64 }
+
+priv fn refreshed_hull(surface: [([f64; 3], [f64; 3])], initial_radius: f64) -> Option<Hull> {
+    if surface.len() < 100 { return .None }
+    let center = mean_point(surface)
+    let radius = std.f64.max(surface_radius(surface, center), initial_radius * 0.5)
+    .Some(Hull { points: outer_envelope(surface, center), center, radius })
+}
+
+priv fn file_present(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).ok() is .Some(_)
+}
+
+priv fn images_present(
+    packet: sight.auto_types.IngestedPacket, poses: [sight.auto_types.CameraPose],
+) -> bool needs { std.sys.Fs } {
+    for p in poses {
+        if packet.source_image(p.frame_idx) is .Some(_) { continue }
+        if p.frame_idx >= packet.frames.len() || !file_present(packet.frames[p.frame_idx].path) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn masks_present(
+    packet: sight.auto_types.IngestedPacket, poses: [sight.auto_types.CameraPose],
+) -> bool {
+    for p in poses {
+        if p.frame_idx >= packet.masks.len() || packet.masks[p.frame_idx].is_none() { return false }
+    }
+    true
+}
+
+/// Appends the detections that are not within two pixels of one already found.
+priv fn add_distinct(mut into: Found, extra: Found) {
+    for k in 0..extra.pts.len() {
+        let p = extra.pts[k]
+        let duplicate = false
+        for q in into.pts {
+            if (p[0] - q[0]).abs() < 2.0 && (p[1] - q[1]).abs() < 2.0 {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            into.pts.push(p)
+            for i in k * 128..(k + 1) * 128 { into.desc.push(extra.desc[i]) }
+        }
+    }
+}
+
+priv fn foreground_view(
+    packet: sight.auto_types.IngestedPacket, frame: u64, pre: [sight.auto_types.FeatureSet],
+    pre_at: Option<u64>, sdirs: [[f64; 2]], sym_ratio: f64,
+) -> Option<ForegroundView> needs { std.sys.Fs } {
+    let .Some(gray) = packet.frame_gray(frame) else { return .None }
+    let .Some(mask) = packet.masks[frame] else { return .None }
+    let field = sight.hull.MaskField.from_mask(mask)
+    let support = mask_support(mask, sdirs)
+    let .Some(area) = mask_bbox(mask, 20) else {
+        return .Some(ForegroundView { gray, field, equalized: Found {}, highpass: Found {}, support })
+    }
+    let (x0, y0, x1, y1) = area
+    let crop = crop_gray(gray, x0, y0, x1, y1)
+    let ox = x0.to_f64()
+    let oy = y0.to_f64()
+    let highpass = detect_cropped_dog(highpass_gray(crop), ox, oy, mask, 0.0022, 1800)
+    let equalized = Found {}
+    if pre_at is .Some(at) {
+        equalized = extract_pre_fg_features(pre[at], mask, gray.w, gray.h, 2400)
+        if sym_ratio >= 0.75 || equalized.pts.len() < 180 {
+            let found = detect_cropped_dog(sight.features.clahe(crop, 4, 2.5), ox, oy, mask, 0.0022, 1800)
+            if equalized.pts.len() == 0 {
+                equalized = found
+            } else {
+                add_distinct(mut equalized, found)
+            }
+        }
+    } else {
+        equalized = detect_cropped_dog(sight.features.clahe(crop, 4, 2.5), ox, oy, mask, 0.0022, 1800)
+    }
+    .Some(ForegroundView { gray, field, equalized, highpass, support })
+}
+
+/// The feature sets of every view, with its masked image evidence moved into `scene`.
+priv fn load_views(
+    packet: sight.auto_types.IngestedPacket, poses: [sight.auto_types.CameraPose],
+    pre: [sight.auto_types.FeatureSet], mut scene: Scene, mut features: Descriptors,
+) -> bool needs { sight.Par, std.sys.Fs } {
+    let by_frame: Map<u64, u64> = Map.new()
+    for i in 0..pre.len() { by_frame.insert(pre[i].frame_idx, i) }
+    let loaded = sight.scheduler.map_dynamic(poses.len(), 1, |i| {
+        let frame = poses[i].frame_idx
+        let pre_at: Option<u64> = if by_frame.get_view(frame) is .Some(at) {
+            Option<u64>.Some(at.to_owned())
+        } else {
+            Option<u64>.None
+        }
+        foreground_view(packet, frame, pre, pre_at, scene.sdirs, scene.sym_ratio)
+    })
+    for item in move loaded {
+        let .Some(view) = move item else { return false }
+        let ForegroundView { gray, field, equalized, highpass, support } = move view
+        let Found { pts: cl_pts, desc: cl_desc } = move equalized
+        let Found { pts: hp_pts, desc: hp_desc } = move highpass
+        scene.grays.push(.Some(gray))
+        scene.fields.push(field)
+        scene.obs_sup.push(support)
+        features.cl_pts.push(cl_pts)
+        features.cl_desc.push(cl_desc)
+        features.hp_pts.push(hp_pts)
+        features.hp_desc.push(hp_desc)
+    }
+    true
+}
+
+/// Each view's twenty nearest directions within 44 degrees, as new unordered pairs.
+priv fn close_pairs(dirs: [[f64; 3]], mut seen: Set<(u64, u64)>) -> Vec<(u64, u64)> {
+    let cos44 = (44.0 * (std.f64.PI / 180.0)).cos()
+    let out: Vec<(u64, u64)> = []
+    for a in 0..dirs.len() {
+        let order: Vec<(u64, f64)> = []
+        for b in 0..dirs.len() {
+            if b == a { continue }
+            let c = sight.geom.dot(dirs[a], dirs[b])
+            if c >= cos44 { order.push((b, c)) }
+        }
+        order.sort_by { x, y => sight.linalg.total_order(y.1, x.1) }
+        for i in 0..std.num.min(order.len(), 20) {
+            let b = order[i].0
+            let key = (std.num.min(a, b), std.num.max(a, b))
+            if !seen.contains(key) {
+                seen.insert(key)
+                out.push(key)
+            }
+        }
+    }
+    out
+}
+
+priv fn directions_from(center: [f64; 3], poses: [sight.auto_types.CameraPose]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(poses.len())
+    for p in poses { out.push(sight.geom.unit(sight.geom.sub(p.center(), center))) }
+    out
+}
+
+/// Mutual ratio matches of both feature sets of two views.
+priv fn descriptor_matches(features: Descriptors, a: u64, b: u64) -> Vec<Match> needs { sight.gpu.Gpu } {
+    let out: Vec<Match> = []
+    if features.hp_pts[a].len() >= 8 && features.hp_pts[b].len() >= 8 {
+        for m in sight.features.mutual_ratio_matches(features.hp_desc[a], features.hp_desc[b], 0.84) {
+            out.push(Match { src: 0, a: m[0].to_u64(), b: m[1].to_u64() })
+        }
+    }
+    if features.cl_pts[a].len() >= 8 && features.cl_pts[b].len() >= 8 {
+        for m in sight.features.mutual_ratio_matches(features.cl_desc[a], features.cl_desc[b], 0.84) {
+            out.push(Match { src: 1, a: m[0].to_u64(), b: m[1].to_u64() })
+        }
+    }
+    out
+}
+
+/// The matched pixel pairs, counting a pair found by both detectors once.
+priv fn distinct_coords(features: Descriptors, a: u64, b: u64, matches: [Match]) -> Vec<([f64; 2], [f64; 2])> {
+    let out: Vec<([f64; 2], [f64; 2])> = []
+    for m in matches {
+        let pa = feature_at(features, m.src, a, m.a)
+        let pb = feature_at(features, m.src, b, m.b)
+        let duplicate = false
+        for q in out {
+            let (qa, qb) = q
+            if (pa[0] - qa[0]).abs() < 2.0 && (pa[1] - qa[1]).abs() < 2.0 && (pb[0] - qb[0]).abs() < 2.0
+                && (pb[1] - qb[1]).abs() < 2.0 {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate { out.push((pa, pb)) }
+    }
+    out
+}
+
+/// The matches between views: coordinates for registration and indices for tracks.
+priv struct Matching { pairs: Vec<ViewPair>, lookup: Map<(u64, u64), u64>, indexed: Vec<IndexedPair> }
+
+priv fn match_views(features: Descriptors, keys: [(u64, u64)]) -> Matching needs { sight.Par, sight.gpu.Gpu } {
+    let matched = sight.scheduler.map_dynamic(keys.len(), 1, |i| {
+        let (a, b) = keys[i]
+        let matches = descriptor_matches(features, a, b)
+        let coords = distinct_coords(features, a, b, matches)
+        (matches, coords)
+    })
+    let out = Matching { pairs: [], lookup: Map.new(), indexed: [] }
+    let kept: Vec<ViewPair> = []
+    let at: u64 = 0
+    for item in move matched {
+        let (matches, coords) = move item
+        let (a, b) = keys[at]
+        at += 1
+        if coords.len() < 10 { continue }
+        out.indexed.push(IndexedPair { a, b, matches })
+        kept.push(ViewPair { a, b, coords })
+    }
+    kept.sort_by { x, y => if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) } }
+    for i in 0..kept.len() { out.lookup.insert((kept[i].a, kept[i].b), i) }
+    out.pairs = move kept
+    out
+}
+
+/// Adds the pairs that registration brought close, for tracks only.
+priv fn match_extra(
+    features: Descriptors, keys: [(u64, u64)], mut indexed: Vec<IndexedPair>,
+) needs { sight.Par, sight.gpu.Gpu } {
+    let matched = sight.scheduler.map_dynamic(keys.len(), 1, |i| {
+        descriptor_matches(features, keys[i].0, keys[i].1)
+    })
+    let at: u64 = 0
+    for matches in move matched {
+        let (a, b) = keys[at]
+        at += 1
+        if matches.len() >= 10 { indexed.push(IndexedPair { a, b, matches }) }
+    }
+}
+
+/// What the adjustment rounds report.
+priv struct Adjusted {
+    ran: bool = false,
+    tracks1: u64 = 0,
+    tracks2: u64 = 0,
+    guided: u64 = 0,
+    polished: u64 = 0,
+    polish_px: f64 = 0.0,
+    median_px: f64 = std.f64.NAN,
+}
+
+priv fn orbit_of(poses: [sight.auto_types.CameraPose], up: [f64; 3]) -> Orbit {
+    fit_camera_sphere(centers_of(poses), up)
+}
+
+priv fn bounds_of(hull: Hull, min_depth: f64) -> Bounds {
+    Bounds { center: hull.center, radius: hull.radius, min_depth }
+}
+
+priv fn recarve_hull(
+    mut hull: Hull, poses: [sight.auto_types.CameraPose], initial_radius: f64,
+    recarve: |[sight.auto_types.CameraPose]| -> Vec<([f64; 3], [f64; 3])>,
+) {
+    let surface = recarve(poses)
+    if refreshed_hull(surface, initial_radius) is .Some(updated) { hull = updated.clone() }
+}
+
+/// Drops two-view tracks once enough longer ones exist, except where a view needs them.
+priv fn prefer_long_tracks(move tracks: Vec<BaTrack>, views: u64) -> Vec<BaTrack> {
+    let long: u64 = 0
+    for t in tracks { if t.obs.len() >= 3 { long += 1 } }
+    if long < 500 { return tracks }
+    let per_view: Vec<u64> = Vec.filled(views, 0u64)
+    for t in tracks {
+        if t.obs.len() >= 3 { for o in t.obs { per_view[o.view] += 1 } }
+    }
+    let out: Vec<BaTrack> = []
+    for track in move tracks {
+        let keep = track.obs.len() >= 3
+        for o in track.obs { if per_view[o.view] < 35 { keep = true } }
+        if keep { out.push(track) }
+    }
+    out
+}
+
+priv fn median_reprojection(poses: [sight.auto_types.CameraPose], tracks: [BaTrack]) -> f64 {
+    let errors: Vec<f64> = []
+    for t in tracks {
+        for o in t.obs {
+            let .Some(q) = poses[o.view].project(t.xyz) else { continue }
+            errors.push((q[0] - o.uv[0]).hypot(q[1] - o.uv[1]))
+        }
+    }
+    if errors.len() == 0 { return std.f64.NAN }
+    percentile(errors, 0.5)
+}
+
+priv fn hull_copy(points: [[f64; 3]]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(points.len())
+    for p in points { out.push(p) }
+    out
+}
+
+/// The three rounds of tracks, guided completion, polishing and bundle adjustment.
+priv fn adjust(
+    mut poses: Vec<sight.auto_types.CameraPose>, scene: Scene, features: Descriptors,
+    indexed: [IndexedPair],
+    recarve: |[sight.auto_types.CameraPose]| -> Vec<([f64; 3], [f64; 3])>,
+) -> Adjusted needs { sight.Par } {
+    let out = Adjusted {}
+    let hull = Hull { points: hull_copy(scene.ch_pts), center: scene.obj_center, radius: scene.hull_radius }
+    if scene.sym_ratio < 0.75 { recarve_hull(mut hull, poses, scene.hull_radius, recarve) }
+    let orbit1 = orbit_of(poses, scene.up)
+    let tracks1 = build_clean_tracks(
+        poses, indexed, features, bounds_of(hull, scene.min_depth),
+        TrackPolicy { edge_px: 4.0, track_px: 3.2, max_tracks: 9000 },
+    )
+    out.ran = run_joint_ba(
+        mut poses, scene, mut tracks1, hull.points, orbit1,
+        Round { sil_base: 0.28, rad_base: 3.0, pose_base: 0.05, loss: Loss.Cauchy(1.5), max_iters: 35 },
+    )
+    out.tracks1 = tracks1.len()
+    if !out.ran { return out }
+
+    recarve_hull(mut hull, poses, scene.hull_radius, recarve)
+    let orbit2 = orbit_of(poses, scene.up)
+    let tracks2 = build_clean_tracks(
+        poses, indexed, features, bounds_of(hull, scene.min_depth),
+        TrackPolicy { edge_px: 2.4, track_px: 2.1, max_tracks: 12000 },
+    )
+    out.guided = guided_complete_tracks(poses, mut tracks2, features, bounds_of(hull, scene.min_depth), 2.0, 0.87)
+    let tracks2 = prefer_long_tracks(move tracks2, poses.len())
+    let first = polish_tracks(poses, mut tracks2, scene.grays, bounds_of(hull, scene.min_depth))
+    out.polished = first.0
+    out.polish_px = first.1
+    out.tracks2 = tracks2.len()
+    if tracks2.len() < 40 { return out }
+    let ran2 = run_joint_ba(
+        mut poses, scene, mut tracks2, hull.points, orbit2,
+        Round { sil_base: 0.14, rad_base: 2.2, pose_base: 0.02, loss: Loss.Huber(0.55), max_iters: 40 },
+    )
+    out.ran = out.ran || ran2
+
+    recarve_hull(mut hull, poses, scene.hull_radius, recarve)
+    let tracks3 = prune_tracks(poses, move tracks2, 1.5)
+    out.guided += guided_complete_tracks(poses, mut tracks3, features, bounds_of(hull, scene.min_depth), 1.6, 0.87)
+    if tracks3.len() < 40 { return out }
+    let second = polish_tracks(poses, mut tracks3, scene.grays, bounds_of(hull, scene.min_depth))
+    if second.0 > 0 {
+        out.polished = second.0
+        out.polish_px = second.1
+    }
+    out.tracks2 = tracks3.len()
+    let orbit3 = orbit_of(poses, scene.up)
+    let ran3 = run_joint_ba(
+        mut poses, scene, mut tracks3, hull.points, orbit3,
+        Round { sil_base: 0.08, rad_base: 1.8, pose_base: 0.01, loss: Loss.Huber(0.35), max_iters: 35 },
+    )
+    out.ran = out.ran || ran3
+    out.median_px = median_reprojection(poses, tracks3)
+    out
+}
+
+priv fn number(value: f64, decimals: u8) -> str {
+    if value.is_nan() { return "NaN" }
+    sight.fmt.fixed(value, decimals)
+}
+
+/// Refines silhouette poses against masked features and contours; false when there is
+/// not enough evidence. `surface` holds hull points with normals; `pre_features` may be empty.
+pub fn refine_silhouette_poses(
+    packet: sight.auto_types.IngestedPacket, mut poses: Vec<sight.auto_types.CameraPose>, locked: [bool],
+    surface: [([f64; 3], [f64; 3])], pre_features: [sight.auto_types.FeatureSet], mut notes: Vec<str>,
+) -> bool needs { sight.Par, std.sys.Fs, sight.gpu.Gpu } {
+    refine_silhouette_poses_with_recarve(
+        packet, mut poses, locked, surface, pre_features, |_| [], mut notes,
+    )
+}
+
+/// `refine_silhouette_poses`, carving the hull again from the poses between rounds.
+pub fn refine_silhouette_poses_with_recarve(
+    packet: sight.auto_types.IngestedPacket, mut poses: Vec<sight.auto_types.CameraPose>, locked: [bool],
+    surface: [([f64; 3], [f64; 3])], pre_features: [sight.auto_types.FeatureSet],
+    recarve: |[sight.auto_types.CameraPose]| -> Vec<([f64; 3], [f64; 3])>, mut notes: Vec<str>,
+) -> bool needs { sight.Par, std.sys.Fs, sight.gpu.Gpu } {
+    let n = poses.len()
+    let all_locked = true
+    for l in locked { if !l { all_locked = false } }
+    if n < 4 || locked.len() != n || surface.len() == 0 || !packet.has_masks || all_locked { return false }
+    if !images_present(packet, poses) || !masks_present(packet, poses) { return false }
+
+    let obj_center = mean_point(surface)
+    let hull_radius = surface_radius(surface, obj_center)
+    if !(hull_radius > 1e-9 && hull_radius.is_finite()) { return false }
+    let distances: Vec<f64> = []
+    for p in poses { distances.push(sight.geom.norm(sight.geom.sub(p.center(), obj_center))) }
+    let min_depth = 0.30 * std.f64.max(percentile(distances, 0.5), 1e-6)
+    let lifted: [f64; 3] = [0.0; 3]
+    for p in poses { lifted = sight.geom.add(lifted, sight.geom.sub(p.center(), obj_center), 1.0) }
+    let up = sight.geom.unit(lifted)
+    let stride = std.num.max(surface.len() / 4000, 1)
+    let surf_sub: Vec<([f64; 3], [f64; 3])> = []
+    let at: u64 = 0
+    while at < surface.len() {
+        surf_sub.push(surface[at])
+        at += stride
+    }
+    let locks: Vec<bool> = []
+    for l in locked { locks.push(l) }
+    let scene = Scene {
+        locked: locks,
+        poses_ref: [],
+        deadzone: 0.0,
+        sdirs: support_dirs(),
+        obs_sup: [],
+        fields: [],
+        grays: [],
+        up,
+        obj_center,
+        sym_ratio: hull_symmetry(surface, obj_center, up),
+        hull_radius,
+        min_depth,
+        ch_pts: outer_envelope(surface, obj_center),
+        surf_sub,
+    }
+    let features = Descriptors { hp_pts: [], hp_desc: [], cl_pts: [], cl_desc: [] }
+    if !load_views(packet, poses, pre_features, mut scene, mut features) { return false }
+
+    let seen: Set<(u64, u64)> = Set.new()
+    let keys = close_pairs(directions_from(obj_center, poses), mut seen)
+    let matching = match_views(features, keys)
+    if matching.pairs.len() == 0 { return false }
+    let bounds = Bounds { center: obj_center, radius: hull_radius, min_depth }
+    let before = feature_reproj_stats(poses, matching.pairs, bounds)
+
+    let registered = register_views(mut poses, scene, matching.pairs, matching.lookup)
+    let extra = close_pairs(directions_from(obj_center, poses), mut seen)
+    let Matching { pairs, lookup: _, indexed } = move matching
+    match_extra(features, extra, mut indexed)
+
+    scene.poses_ref = poses.clone()
+    let zone: f64 = if scene.sym_ratio >= 0.75 { 3.5 } else { 5.0 }
+    scene.deadzone = zone * (std.f64.PI / 180.0)
+    let done = adjust(mut poses, scene, features, indexed, recarve)
+
+    let after = feature_reproj_stats(poses, pairs, bounds)
+    let state: str = if done.ran { "ok" } else { "skip" }
+    let pair_count = pairs.len()
+    let sym = number(scene.sym_ratio, 3)
+    let edges0 = registered.kept[0]
+    let edges1 = registered.kept[1]
+    let wide = registered.wide
+    let tracks1 = done.tracks1
+    let tracks2 = done.tracks2
+    let guided = done.guided
+    let polished = done.polished
+    let polish_px = number(done.polish_px, 3)
+    let ba_med = number(done.median_px, 3)
+    let med0 = number(before.0, 2)
+    let med1 = number(after.0, 2)
+    let mean0 = number(before.1, 2)
+    let mean1 = number(after.1, 2)
+    let count0 = before.2
+    let count1 = after.2
+    notes.push("photo refine: sym=$sym, pairs=$pair_count, az_edges=$edges0/$edges1, wide_rescue=$wide, ba_tracks=$tracks1/$tracks2($state), guided=+$guided, polished=$polished(${polish_px}px), ba_med=${ba_med}px, masked-feature reproj med $med0->$med1 px (mean $mean0->$mean1 px over $count0->$count1 inliers)")
+    true
+}

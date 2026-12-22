@@ -1,0 +1,471 @@
+namespace sight.photo
+
+// Replays `oracle/photo.rs`: the orbit unit tests and `tests/photo_refine.rs` of the Rust tree.
+
+priv const PI: f64 = std.f64.PI
+
+priv fn make_pose(frame: u64, center: [f64; 3], f: f64) -> sight.auto_types.CameraPose {
+    let target: [f64; 3] = [0.0; 3]
+    let look = sight.geom.unit(sight.geom.sub(target, center))
+    let up_ref: [f64; 3] = [0.0, 0.0, 1.0]
+    let right = sight.geom.unit(sight.geom.cross(look, up_ref))
+    let down = sight.geom.cross(look, right)
+    let r: [f64; 9] = [
+        right[0], right[1], right[2], down[0], down[1], down[2], look[0], look[1], look[2],
+    ]
+    let t = sight.geom.mv3(r, center)
+    sight.auto_types.CameraPose {
+        frame_idx: frame, id: "$frame", r_w2c: r, t_w2c: [-t[0], -t[1], -t[2]],
+        focal: f, cx: 160.0, cy: 120.0, registered: true,
+    }
+}
+
+priv fn scaled3(v: [f64; 3], s: f64) -> [f64; 3] { [v[0] * s, v[1] * s, v[2] * s] }
+
+priv fn move_center(mut pose: sight.auto_types.CameraPose, scale: f64) {
+    let c = scaled3(pose.center(), scale)
+    let t = sight.geom.mv3(pose.r_w2c, c)
+    pose.t_w2c = [-t[0], -t[1], -t[2]]
+}
+
+priv fn rotate_about(
+    pose: sight.auto_types.CameraPose, axis: [f64; 3], angle: f64,
+) -> sight.auto_types.CameraPose {
+    let turn = sight.geom.rodrigues([axis[0] * angle, axis[1] * angle, axis[2] * angle])
+    let c = sight.geom.mv3(turn, pose.center())
+    let r = sight.geom.mul3(pose.r_w2c, sight.geom.tr3(turn))
+    let out = pose.clone()
+    out.r_w2c = r
+    let t = sight.geom.mv3(r, c)
+    out.t_w2c = [-t[0], -t[1], -t[2]]
+    out
+}
+
+priv fn texture_at(p: [f64; 3]) -> u8 {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let val: f64 = 0.5
+    let freqs: [(f64, f64, f64, f64); 5] = [
+        (17.0, 23.0, 19.0, 0.22),
+        (31.0, -29.0, 37.0, 0.18),
+        (-47.0, 41.0, 53.0, 0.15),
+        (67.0, 71.0, -61.0, 0.12),
+        (97.0, -89.0, 83.0, 0.08),
+    ]
+    for freq in freqs {
+        let (fx, fy, fz, amp) = freq
+        val += amp * (fx * x + fy * y + fz * z).sin() * (fy * x - fz * y + fx * z).cos()
+    }
+    let gx = (x * 24.0).floor().to_i64().to_i32().wrapping_mul(73856093)
+    let gy = (y * 24.0).floor().to_i64().to_i32().wrapping_mul(19349663)
+    let gz = (z * 24.0).floor().to_i64().to_i32().wrapping_mul(83492791)
+    let h = ((gx ^ gy ^ gz) & 255).to_f64() / 255.0 - 0.5
+    val += 0.28 * h
+    (std.num.clamp(val, 0.05, 0.95) * 255.0).round().to_u64().to_u8()
+}
+
+/// The solid a ray hits: an ellipsoid of radii `size`, or a box of half widths `size`.
+@derive(Copy)
+priv struct Solid { boxed: bool, size: [f64; 3] }
+
+priv fn solid_hit(s: Solid, origin: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    if s.boxed { box_hit(origin, dir, s.size) } else { ellipsoid_hit(origin, dir, s.size) }
+}
+
+priv fn normal_of(p: [f64; 3], radii: [f64; 3]) -> [f64; 3] {
+    sight.geom.unit([
+        p[0] / (radii[0] * radii[0]), p[1] / (radii[1] * radii[1]), p[2] / (radii[2] * radii[2]),
+    ])
+}
+
+priv fn ellipsoid_hit(origin: [f64; 3], dir: [f64; 3], radii: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let o: [f64; 3] = [origin[0] / radii[0], origin[1] / radii[1], origin[2] / radii[2]]
+    let d: [f64; 3] = [dir[0] / radii[0], dir[1] / radii[1], dir[2] / radii[2]]
+    let a = sight.geom.dot(d, d)
+    let b = sight.geom.dot(o, d)
+    let c = sight.geom.dot(o, o) - 1.0
+    let disc = b * b - a * c
+    if disc < 0.0 { return .None }
+    let t = (-b - disc.sqrt()) / a
+    if t <= 1e-6 { return .None }
+    let p: [f64; 3] = [origin[0] + t * dir[0], origin[1] + t * dir[1], origin[2] + t * dir[2]]
+    .Some((p, normal_of(p, radii)))
+}
+
+priv fn box_hit(origin: [f64; 3], dir: [f64; 3], half: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let tmin: f64 = 1e-6
+    let tmax: f64 = std.f64.INFINITY
+    let axis: u64 = 0
+    let sign: f64 = 1.0
+    for k in 0..3u64 {
+        if dir[k].abs() < 1e-12 {
+            if origin[k].abs() > half[k] { return .None }
+            continue
+        }
+        let inv = 1.0 / dir[k]
+        let t1 = (-half[k] - origin[k]) * inv
+        let t2 = (half[k] - origin[k]) * inv
+        let s: f64 = -1.0
+        if t1 > t2 {
+            let swap = t1
+            t1 = t2
+            t2 = swap
+            s = 1.0
+        }
+        if t1 > tmin {
+            tmin = t1
+            axis = k
+            sign = s
+        }
+        tmax = std.f64.min(tmax, t2)
+        if tmin > tmax { return .None }
+    }
+    let p: [f64; 3] = [origin[0] + tmin * dir[0], origin[1] + tmin * dir[1], origin[2] + tmin * dir[2]]
+    let n: [f64; 3] = [0.0; 3]
+    n[axis] = sign
+    .Some((p, n))
+}
+
+/// Renders every ground-truth view to a PNG under `dir` with its mask.
+priv fn render_scene(
+    dir: str, gt: [sight.auto_types.CameraPose], solid: Solid,
+) -> sight.auto_types.IngestedPacket needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+    let w: u64 = 320
+    let h: u64 = 240
+    for i in 0..gt.len() {
+        let cam = gt[i]
+        let center = cam.center()
+        let to_world = sight.geom.tr3(cam.r_w2c)
+        let data: Vec<u8> = Vec.filled(w * h * 3, 240u8)
+        let fg: Vec<u8> = Vec.filled(w * h, 0u8)
+        for y in 0..h {
+            for x in 0..w {
+                let d_cam: [f64; 3] = [(x.to_f64() - cam.cx) / cam.focal, (y.to_f64() - cam.cy) / cam.focal, 1.0]
+                let ray = sight.geom.unit(sight.geom.mv3(to_world, d_cam))
+                if solid_hit(solid, center, ray) is .Some(hit) {
+                    let idx = y * w + x
+                    fg[idx] = 1
+                    let light: [f64; 3] = [0.3, 0.2, 0.9]
+                    let shade = std.f64.min(
+                        0.55 + 0.45 * std.f64.max(sight.geom.dot(hit.1, sight.geom.unit(light)), 0.0), 1.0,
+                    )
+                    let tex = std.num.clamp(texture_at(hit.0).to_f64() * shade, 0.0, 255.0).to_u64().to_u8()
+                    data[idx * 3] = tex
+                    data[idx * 3 + 1] = tex
+                    data[idx * 3 + 2] = tex
+                }
+            }
+        }
+        let path = std.path.join(dir, "$i.png")
+        try { sight.image.save_png(sight.image.Img { w, h, px: data }, path)? } catch { _ => assert(false) }
+        frames.push(sight.auto_types.FrameEntry { id: cam.id.clone(), path, width: 320, height: 240 })
+        masks.push(.Some(sight.auto_types.MaskImage { width: 320, height: 240, foreground: fg }))
+    }
+    sight.auto_types.IngestedPacket {
+        feature_cache: sight.features.FeatureCache.new(), frames, masks, has_masks: true,
+    }
+}
+
+priv fn ring_cameras(low: f64, high: f64) -> Vec<sight.auto_types.CameraPose> {
+    let gt: Vec<sight.auto_types.CameraPose> = []
+    let rings: [(f64, f64); 2] = [(low, 0.0), (high, 15.0)]
+    let dist: f64 = 2.0
+    for ring in rings {
+        let el = ring.0 * (PI / 180.0)
+        for k in 0..12u64 {
+            let az = (k.to_f64() * (2.0 * PI) / 12.0) + ring.1 * (PI / 180.0)
+            let c: [f64; 3] = [dist * el.cos() * az.cos(), dist * el.cos() * az.sin(), dist * el.sin()]
+            gt.push(make_pose(gt.len(), c, 440.0))
+        }
+    }
+    gt
+}
+
+priv struct Trial {
+    packet: sight.auto_types.IngestedPacket,
+    surface: Vec<([f64; 3], [f64; 3])>,
+    gt: Vec<sight.auto_types.CameraPose>,
+    poses: Vec<sight.auto_types.CameraPose>,
+}
+
+priv const RADII: [f64; 3] = [0.28, 0.28, 0.16]
+
+priv fn ellipsoid_trial(dir: str) -> Trial needs { std.sys.Fs } {
+    let gt = ring_cameras(22.0, 46.0)
+    let radii = RADII
+    let surface: Vec<([f64; 3], [f64; 3])> = []
+    for k in 0..1600u64 {
+        let z = 1.0 - 2.0 * (k.to_f64() + 0.5) / 1600.0
+        let r = std.f64.max(1.0 - z * z, 0.0).sqrt()
+        let phi = k.to_f64() * PI * (3.0 - std.f64.sqrt(5.0))
+        let p: [f64; 3] = [radii[0] * r * phi.cos(), radii[1] * r * phi.sin(), radii[2] * z]
+        surface.push((p, normal_of(p, radii)))
+    }
+    let packet = render_scene(dir, gt, Solid { boxed: false, size: radii })
+    let poses: Vec<sight.auto_types.CameraPose> = []
+    let up: [f64; 3] = [0.0, 0.0, 1.0]
+    for i in 0..gt.len() {
+        let p = gt[i]
+        let daz = (4.2 * ((i.to_f64() * 1.7 + 0.3).sin())) * (PI / 180.0)
+        let del = (1.4 * ((i.to_f64() * 2.3 + 0.8).cos())) * (PI / 180.0)
+        let right: [f64; 3] = [p.r_w2c[0], p.r_w2c[1], p.r_w2c[2]]
+        let p1 = rotate_about(p, right, del)
+        let p2 = rotate_about(p1, up, daz)
+        move_center(mut p2, 1.0 + 0.02 * (i.to_f64() * 1.3).sin())
+        poses.push(p2)
+    }
+    Trial { packet, surface, gt, poses }
+}
+
+priv fn angle_deg(a: [f64; 9], b: [f64; 9]) -> f64 {
+    let r = sight.geom.mul3(a, sight.geom.tr3(b))
+    std.num.clamp((r[0] + r[4] + r[8] - 1.0) * 0.5, -1.0, 1.0).acos() * (180.0 / PI)
+}
+
+priv fn aligned_errors(
+    est: [sight.auto_types.CameraPose], gt: [sight.auto_types.CameraPose],
+) -> Vec<f64> {
+    let best_med: f64 = std.f64.INFINITY
+    let best: Vec<f64> = []
+    for i in 0..est.len() {
+        let align = sight.geom.mul3(sight.geom.tr3(gt[i].r_w2c), est[i].r_w2c)
+        let errors: Vec<f64> = []
+        for j in 0..est.len() {
+            let aligned = sight.geom.mul3(est[j].r_w2c, sight.geom.tr3(align))
+            errors.push(angle_deg(aligned, gt[j].r_w2c))
+        }
+        let middle = percentile(errors, 0.5)
+        if middle < best_med {
+            best_med = middle
+            best = errors
+        }
+    }
+    best
+}
+
+/// The upper median and the maximum, as the Rust tests take them.
+priv fn median_and_max(values: [f64]) -> (f64, f64) {
+    let sorted: Vec<f64> = []
+    for v in values { sorted.push(v) }
+    sorted.sort_by { a, b => sight.linalg.total_order(a, b) }
+    (sorted[sorted.len() / 2], sorted[sorted.len() - 1])
+}
+
+priv fn close(got: f64, want: f64, tolerance: f64) {
+    assert((got - want).abs() <= tolerance)
+}
+
+/// Median center distance and rotation of the free views, and mask intersection over union.
+priv fn anchored_scores(
+    poses: [sight.auto_types.CameraPose], gt: [sight.auto_types.CameraPose], locked: [bool],
+    packet: sight.auto_types.IngestedPacket,
+) -> (f64, f64, f64) {
+    let angles: Vec<f64> = []
+    let center_sq: f64 = 0.0
+    let both: u64 = 0
+    let either: u64 = 0
+    for i in 0..poses.len() {
+        let p = poses[i]
+        if locked[i] {
+            assert(p.r_w2c == gt[i].r_w2c)
+            assert(p.t_w2c == gt[i].t_w2c)
+            continue
+        }
+        let c = p.center()
+        let off = sight.geom.norm(sight.geom.sub(c, gt[i].center()))
+        center_sq += off * off
+        angles.push(angle_deg(p.r_w2c, gt[i].r_w2c))
+        let .Some(mask) = packet.masks[i] else { continue }
+        let inv = sight.geom.tr3(p.r_w2c)
+        for k in 0..mask.foreground.len() {
+            let x = (k % 320).to_f64()
+            let y = (k / 320).to_f64()
+            let ray = sight.geom.mv3(inv, [(x - p.cx) / p.focal, (y - p.cy) / p.focal, 1.0])
+            let hit = ellipsoid_hit(c, ray, RADII).is_some()
+            let fg = mask.foreground[k] != 0
+            if hit && fg { both += 1 }
+            if hit || fg { either += 1 }
+        }
+    }
+    angles.sort_by { a, b => sight.linalg.total_order(a, b) }
+    let n = angles.len()
+    let median = (angles[(n - 1) / 2] + angles[n / 2]) / 2.0
+    (median, (center_sq / n.to_f64()).sqrt(), both.to_f64() / either.to_f64())
+}
+
+priv fn detected_features(
+    packet: sight.auto_types.IngestedPacket, reversed: bool,
+) -> Vec<sight.auto_types.FeatureSet> needs { sight.Par, std.sys.Fs } {
+    let out: Vec<sight.auto_types.FeatureSet> = []
+    let n = packet.frames.len()
+    for at in 0..n {
+        let frame_idx = if reversed { n - 1 - at } else { at }
+        try {
+            let (_, gray) = sight.features.load_gray(packet.frames[frame_idx].path)?
+            let mask: Option<sight.auto_types.MaskImage> = packet.masks[frame_idx].clone()
+            let keypoints = sight.features.detect(gray, mask, 1200)
+            assert(keypoints.len() > 0)
+            out.push(sight.auto_types.FeatureSet { frame_idx, keypoints })
+        } catch { _ => assert(false) }
+    }
+    out
+}
+
+test "sparse poses do not activate the orbit prior" {
+    let centers: [[f64; 3]; 2] = [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]
+    let orbit = fit_camera_sphere(centers, [0.0, 1.0, 0.0])
+    assert(orbit.center == [2.0, 0.0, 0.0])
+    assert(orbit.constraint == OrbitConstraint.Unconstrained)
+}
+
+test "a spherical capture recovers the unit radius" {
+    let centers: [[f64; 3]; 6] = [
+        [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+    ]
+    let orbit = fit_camera_sphere(centers, [0.0, 1.0, 0.0])
+    assert(orbit.constraint == OrbitConstraint.Sphere)
+    assert((orbit.median - 1.0).abs() < 1e-10)
+}
+
+test "an anchored ellipsoid converges with reordered features" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.SystemFs } {
+        let Trial { packet, surface, gt, poses } = ellipsoid_trial("/tmp/sight_blood_photo_anchored")
+        let locked: Vec<bool> = []
+        for i in 0..gt.len() { locked.push(i % 6 == 0) }
+        for i in 0..gt.len() { if locked[i] { poses[i] = gt[i].clone() } }
+        let features = detected_features(packet, false)
+        let backwards = detected_features(packet, true)
+        let before = anchored_scores(poses, gt, locked, packet)
+        let ordered = poses.clone()
+        let notes: Vec<str> = []
+        assert(refine_silhouette_poses(packet, mut ordered, locked, surface, features, mut notes))
+        let other: Vec<str> = []
+        assert(refine_silhouette_poses(packet, mut poses, locked, surface, backwards, mut other))
+        let after = anchored_scores(poses, gt, locked, packet)
+        for i in 0..poses.len() {
+            assert(sight.geom.norm(sight.geom.sub(ordered[i].center(), poses[i].center())) < 1e-8)
+            for k in 0..9 { assert((ordered[i].r_w2c[k] - poses[i].r_w2c[k]).abs() < 1e-8) }
+        }
+        assert(after.0 < before.0 && after.0 < 0.25)
+        assert(after.1 < before.1 && after.1 < 0.01)
+        assert(after.2 > before.2 && after.2 >= 0.99)
+        assert(notes[0] == "photo refine: sym=1.000, pairs=71, az_edges=38/36, wide_rescue=0, ba_tracks=1975/1361(ok), guided=+916, polished=7234(0.021px), ba_med=0.076px, masked-feature reproj med 0.62->0.07 px (mean 0.87->0.22 px over 6006->6084 inliers)")
+        let want_r: [f64; 9] = [-0.4993691186251656, 0.8663893214648289, 0.00016436313125339582, 0.3242962904330194, 0.18709367434937885, -0.927269040262766, -0.8034067459107547, -0.46299622101067084, -0.37439564628201816]
+        let want_t: [f64; 3] = [-6.981748414580947e-5, 7.217978062823474e-5, 2.000098979840149]
+        for k in 0..9 { close(poses[1].r_w2c[k], want_r[k], 1e-6) }
+        for k in 0..3 { close(poses[1].t_w2c[k], want_t[k], 1e-6) }
+        close(before.0, 3.251561749041291, 1e-6)
+        close(after.0, 0.06590838159709858, 1e-6)
+        close(after.2, 0.9982113520272278, 1e-6)
+    }
+}
+
+test "a symmetric ellipsoid recovers azimuth and elevation" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.SystemFs } {
+        let Trial { packet, surface, gt, poses } = ellipsoid_trial("/tmp/sight_blood_photo_ellipsoid")
+        let initial = median_and_max(aligned_errors(poses, gt))
+        let locked: Vec<bool> = Vec.filled(poses.len(), false)
+        let none: Vec<sight.auto_types.FeatureSet> = []
+        let notes: Vec<str> = []
+        assert(refine_silhouette_poses(packet, mut poses, locked, surface, none, mut notes))
+        assert(notes[0].contains("photo refine:"))
+        let refined = median_and_max(aligned_errors(poses, gt))
+        assert(refined.0 < initial.0 * 0.35 && refined.0 < 0.8)
+        assert(refined.1 < initial.1 * 0.45 && refined.1 < 2.0)
+        assert(notes[0] == "photo refine: sym=1.000, pairs=69, az_edges=36/36, wide_rescue=0, ba_tracks=1827/1252(ok), guided=+828, polished=6517(0.021px), ba_med=0.074px, masked-feature reproj med 0.65->0.07 px (mean 0.92->0.23 px over 5402->5507 inliers)")
+        let want_r: [f64; 9] = [-0.5211102445324005, 0.8534893580825379, 0.0001693612677307897, 0.3189930908542034, 0.19494988063846347, -0.9274901358107962, -0.7916359775999715, -0.4832705863994901, -0.37384758831699094]
+        let want_t: [f64; 3] = [-9.393156856583672e-5, 0.00017637656361456418, 2.0012542168431096]
+        for k in 0..9 { close(poses[1].r_w2c[k], want_r[k], 1e-6) }
+        for k in 0..3 { close(poses[1].t_w2c[k], want_t[k], 1e-6) }
+    }
+}
+
+test "a thin slab rescues a large edge-on outlier" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.SystemFs } {
+        let half: [f64; 3] = [0.28, 0.045, 0.20]
+        let gt = ring_cameras(24.0, 48.0)
+        let surface: Vec<([f64; 3], [f64; 3])> = []
+        for a in 0..17u64 {
+            for b in 0..17u64 {
+                let u = -1.0 + 2.0 * a.to_f64() / 16.0
+                let v = -1.0 + 2.0 * b.to_f64() / 16.0
+                surface.push(([half[0], u * half[1], v * half[2]], [1.0, 0.0, 0.0]))
+                surface.push(([-half[0], u * half[1], v * half[2]], [-1.0, 0.0, 0.0]))
+                surface.push(([u * half[0], half[1], v * half[2]], [0.0, 1.0, 0.0]))
+                surface.push(([u * half[0], -half[1], v * half[2]], [0.0, -1.0, 0.0]))
+                surface.push(([u * half[0], v * half[1], half[2]], [0.0, 0.0, 1.0]))
+                surface.push(([u * half[0], v * half[1], -half[2]], [0.0, 0.0, -1.0]))
+            }
+        }
+        let packet = render_scene("/tmp/sight_blood_photo_slab", gt, Solid { boxed: true, size: half })
+        let up: [f64; 3] = [0.0, 0.0, 1.0]
+        let poses: Vec<sight.auto_types.CameraPose> = []
+        for i in 0..gt.len() {
+            let p = gt[i]
+            let right: [f64; 3] = [p.r_w2c[0], p.r_w2c[1], p.r_w2c[2]]
+            if i == 0 {
+                let p1 = rotate_about(p, right, 10.0 * (PI / 180.0))
+                let p2 = rotate_about(p1, up, 3.0 * (PI / 180.0))
+                move_center(mut p2, 1.05)
+                poses.push(p2)
+            } else {
+                let daz = (1.5 * (i.to_f64() * 1.9).sin()) * (PI / 180.0)
+                let del = (1.0 * (i.to_f64() * 2.1).cos()) * (PI / 180.0)
+                let p1 = rotate_about(p, right, del)
+                poses.push(rotate_about(p1, up, daz))
+            }
+        }
+        let first_errors = aligned_errors(poses, gt)
+        let initial_outlier = first_errors[0]
+        let locked: Vec<bool> = Vec.filled(poses.len(), false)
+        let none: Vec<sight.auto_types.FeatureSet> = []
+        let notes: Vec<str> = []
+        assert(refine_silhouette_poses(packet, mut poses, locked, surface, none, mut notes))
+        let errors = aligned_errors(poses, gt)
+        let refined = median_and_max(errors)
+        assert(errors[0] < 3.0 && errors[0] < initial_outlier * 0.35)
+        assert(refined.0 < 1.0 && refined.1 < 3.5)
+        for p in poses { assert(sight.geom.norm(p.center()).is_finite()) }
+        assert(notes[0] == "photo refine: sym=0.158, pairs=78, az_edges=10/7, wide_rescue=5, ba_tracks=1796/1260(ok), guided=+860, polished=4851(0.023px), ba_med=0.102px, masked-feature reproj med 0.27->0.09 px (mean 0.55->0.34 px over 3970->3970 inliers)")
+        let want_r: [f64; 9] = [-0.5012814563762843, 0.8652708460078624, -0.004823333091596626, 0.35395608487210045, 0.19996612310396897, -0.9136348502507896, -0.7895770966000007, -0.4596954564269794, -0.4065071904223894]
+        let want_t: [f64; 3] = [0.0013161154488560889, -0.001172875790785387, 2.01608657171701]
+        for k in 0..9 { close(poses[1].r_w2c[k], want_r[k], 1e-6) }
+        for k in 0..3 { close(poses[1].t_w2c[k], want_t[k], 1e-6) }
+    }
+}
+
+test "locked views or missing images change nothing" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.SystemFs } {
+        let centers: [[f64; 3]; 4] = [[2.0, 0.0, 1.0], [0.0, 2.0, 1.0], [-2.0, 0.0, 1.0], [0.0, -2.0, 1.0]]
+        let poses: Vec<sight.auto_types.CameraPose> = []
+        let frames: Vec<sight.auto_types.FrameEntry> = []
+        let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+        for i in 0..4u64 {
+            poses.push(make_pose(i, centers[i], 400.0))
+            frames.push(sight.auto_types.FrameEntry {
+                id: "$i", path: "nonexistent_photo_test_frame.png", width: 320, height: 240,
+            })
+            masks.push(.None)
+        }
+        let original = poses.clone()
+        let packet = sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(), frames, masks, has_masks: true,
+        }
+        let surface: [([f64; 3], [f64; 3]); 1] = [([0.1, 0.0, 0.0], [1.0, 0.0, 0.0])]
+        let none: Vec<sight.auto_types.FeatureSet> = []
+        let notes: Vec<str> = []
+        let all: [bool; 4] = [true; 4]
+        let free: [bool; 4] = [false; 4]
+        assert(!refine_silhouette_poses(packet, mut poses, all, surface, none, mut notes))
+        assert(!refine_silhouette_poses(packet, mut poses, free, surface, none, mut notes))
+        for i in 0..4 {
+            assert(poses[i].r_w2c == original[i].r_w2c)
+            assert(poses[i].t_w2c == original[i].t_w2c)
+        }
+    }
+}

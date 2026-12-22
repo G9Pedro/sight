@@ -1,0 +1,569 @@
+/// Triangulate consistent observations, extend tracks and refine pixels.
+namespace sight.photo
+
+/// A feature match between two views; `src` picks the high-pass (0) or equalized (1) set.
+@derive(Copy)
+priv struct Match { src: u8, a: u64, b: u64 }
+
+priv struct IndexedPair { a: u64, b: u64, matches: Vec<Match> }
+
+/// The masked features of every view.
+priv struct Descriptors {
+    hp_pts: Vec<Vec<[f64; 2]>>,
+    hp_desc: Vec<Vec<f32>>,
+    cl_pts: Vec<Vec<[f64; 2]>>,
+    cl_desc: Vec<Vec<f32>>,
+}
+
+@derive(Copy)
+priv struct TrackObs { view: u64, index: u64, uv: [f64; 2] }
+
+priv struct BaTrack { xyz: [f64; 3], src: u8, obs: Vec<TrackObs>, weights: Vec<f64> }
+
+priv struct TrackPolicy { edge_px: f64, track_px: f64, max_tracks: u64 }
+
+/// Camera centers and camera-to-world rotations of the current poses.
+priv struct Rig { centers: Vec<[f64; 3]>, to_world: Vec<[f64; 9]> }
+
+priv fn rig_of(poses: [sight.auto_types.CameraPose]) -> Rig {
+    let to_world: Vec<[f64; 9]> = Vec.with_capacity(poses.len())
+    for p in poses { to_world.push(sight.geom.tr3(p.r_w2c)) }
+    Rig { centers: centers_of(poses), to_world }
+}
+
+priv fn feature_at(f: Descriptors, src: u8, view: u64, index: u64) -> [f64; 2] {
+    if src == 0 { f.hp_pts[view][index] } else { f.cl_pts[view][index] }
+}
+
+priv fn union_root(mut parent: Vec<u64>, start: u64) -> u64 {
+    let x = start
+    while parent[x] != x {
+        let p = parent[x]
+        parent[x] = parent[p]
+        x = p
+    }
+    x
+}
+
+priv fn triangulate_track(
+    poses: [sight.auto_types.CameraPose], rig: Rig, obs: [TrackObs], cos_min: f64, bounds: Bounds,
+) -> Option<[f64; 3]> {
+    if obs.len() < 2 { return .None }
+    let a_mat: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let b_vec: [f64; 3] = [0.0; 3]
+    let rays: Vec<[f64; 3]> = Vec.with_capacity(obs.len())
+    for o in obs {
+        let r = pose_ray_world(poses[o.view], rig.to_world[o.view], o.uv)
+        rays.push(r)
+        let c = rig.centers[o.view]
+        for row in 0..3 {
+            for col in 0..3 {
+                let p = (if row == col { 1.0 } else { 0.0 }) - r[row] * r[col]
+                a_mat[row][col] += p
+                b_vec[row] += p * c[col]
+            }
+        }
+    }
+    let min_cos: f64 = 1.0
+    for i in 0..rays.len() {
+        for j in i + 1..rays.len() { min_cos = std.f64.min(min_cos, sight.geom.dot(rays[i], rays[j])) }
+    }
+    if min_cos > cos_min { return .None }
+    let .Some(inv) = inv3_mat(a_mat) else { return .None }
+    let x0 = mul_rows(inv, b_vec)
+    if !finite3(x0) || sight.geom.norm(sight.geom.sub(x0, bounds.center)) > bounds.radius * 1.25 { return .None }
+    let views: Vec<([f64; 9], [f64; 3], [f64; 7], f64, [f64; 2])> = Vec.with_capacity(obs.len())
+    for o in obs {
+        views.push((
+            poses[o.view].r_w2c,
+            poses[o.view].t_w2c,
+            sight.ba.lens_params(poses[o.view]),
+            sight.ba.lens_aspect(poses[o.view]),
+            o.uv,
+        ))
+    }
+    let x = sight.ba.refine_point_3d(views, x0, 5) ?? x0
+    if !finite3(x) || sight.geom.norm(sight.geom.sub(x, bounds.center)) > bounds.radius { return .None }
+    for o in obs { if poses[o.view].to_camera(x)[2] < bounds.min_depth { return .None } }
+    .Some(x)
+}
+
+priv fn finite3(v: [f64; 3]) -> bool { v[0].is_finite() && v[1].is_finite() && v[2].is_finite() }
+
+priv fn mul_rows(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+priv fn inv3_mat(a: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1]
+    let c01 = -(a[1][0] * a[2][2] - a[1][2] * a[2][0])
+    let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0]
+    let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02
+    if det.abs() < 1e-18 || !det.is_finite() { return .None }
+    let id = 1.0 / det
+    let c10 = -(a[0][1] * a[2][2] - a[0][2] * a[2][1])
+    let c11 = a[0][0] * a[2][2] - a[0][2] * a[2][0]
+    let c12 = -(a[0][0] * a[2][1] - a[0][1] * a[2][0])
+    let c20 = a[0][1] * a[1][2] - a[0][2] * a[1][1]
+    let c21 = -(a[0][0] * a[1][2] - a[0][2] * a[1][0])
+    let c22 = a[0][0] * a[1][1] - a[0][1] * a[1][0]
+    .Some([
+        [c00 * id, c10 * id, c20 * id],
+        [c01 * id, c11 * id, c21 * id],
+        [c02 * id, c12 * id, c22 * id],
+    ])
+}
+
+/// A two-view match that triangulates inside the object and reprojects within the edge limit.
+@derive(Copy)
+priv struct Edge { error: f64, a: u64, src: u8, ia: u64, b: u64, ib: u64 }
+
+priv fn pair_edges(
+    poses: [sight.auto_types.CameraPose], rig: Rig, pair: IndexedPair, features: Descriptors,
+    bounds: Bounds, edge_px: f64,
+) -> Vec<Edge> {
+    let cos_edge = (3.0 * (std.f64.PI / 180.0)).cos()
+    let pa = poses[pair.a]
+    let pb = poses[pair.b]
+    let ca = rig.centers[pair.a]
+    let cb = rig.centers[pair.b]
+    let out: Vec<Edge> = []
+    for m in pair.matches {
+        let uva = feature_at(features, m.src, pair.a, m.a)
+        let uvb = feature_at(features, m.src, pair.b, m.b)
+        let ra = pose_ray_world(pa, rig.to_world[pair.a], uva)
+        let rb = pose_ray_world(pb, rig.to_world[pair.b], uvb)
+        let along = sight.geom.dot(ra, rb)
+        if along > cos_edge { continue }
+        let det = 1.0 - along * along
+        if det < 1e-6 { continue }
+        let d = sight.geom.sub(cb, ca)
+        let s1 = (sight.geom.dot(d, ra) - along * sight.geom.dot(d, rb)) / det
+        let s2 = (along * sight.geom.dot(d, ra) - sight.geom.dot(d, rb)) / det
+        if s1 < bounds.min_depth || s2 < bounds.min_depth { continue }
+        let x: [f64; 3] = [
+            0.5 * (ca[0] + s1 * ra[0] + cb[0] + s2 * rb[0]),
+            0.5 * (ca[1] + s1 * ra[1] + cb[1] + s2 * rb[1]),
+            0.5 * (ca[2] + s1 * ra[2] + cb[2] + s2 * rb[2]),
+        ]
+        if sight.geom.norm(sight.geom.sub(x, bounds.center)) > bounds.radius { continue }
+        let .Some(qa) = pa.project(x) else { continue }
+        let .Some(qb) = pb.project(x) else { continue }
+        let ea = (qa[0] - uva[0]).hypot(qa[1] - uva[1])
+        let eb = (qb[0] - uvb[0]).hypot(qb[1] - uvb[1])
+        if ea < edge_px && eb < edge_px {
+            out.push(Edge { error: ea + eb, a: pair.a, src: m.src, ia: m.a, b: pair.b, ib: m.b })
+        }
+    }
+    out
+}
+
+priv fn edge_order(x: Edge, y: Edge) -> std.Ordering {
+    let first = sight.linalg.total_order(x.error, y.error)
+    if !(first is .Equal) { return first }
+    if x.a != y.a { return x.a.cmp(y.a) }
+    if x.b != y.b { return x.b.cmp(y.b) }
+    x.ia.cmp(y.ia)
+}
+
+/// A feature of one view.
+@derive(Copy)
+priv struct Node { view: u64, src: u8, index: u64 }
+
+/// Union-find over features, keeping one feature per view in each set.
+priv struct Forest { words: u64, ids: Map<(u64, u8, u64), u64>, nodes: Vec<Node>, parent: Vec<u64>, seen: Vec<u64> }
+
+priv fn node_id(mut f: Forest, node: Node) -> u64 {
+    let key = (node.view, node.src, node.index)
+    if f.ids.get_view(key) is .Some(id) { return id.to_owned() }
+    let id = f.nodes.len()
+    f.ids.insert(key, id)
+    f.nodes.push(node)
+    f.parent.push(id)
+    let base = f.seen.len()
+    for _ in 0..f.words { f.seen.push(0u64) }
+    f.seen[base + node.view / 64] |= 1u64 << (node.view % 64)
+    id
+}
+
+priv fn join(mut f: Forest, x: u64, y: u64) {
+    let ra = union_root(mut f.parent, x)
+    let rb = union_root(mut f.parent, y)
+    if ra == rb { return }
+    let a = ra * f.words
+    let b = rb * f.words
+    for w in 0..f.words { if (f.seen[a + w] & f.seen[b + w]) != 0 { return } }
+    f.parent[ra] = rb
+    for w in 0..f.words {
+        let bits = f.seen[a + w]
+        f.seen[b + w] |= bits
+    }
+}
+
+/// The feature sets of at least two views, by ascending root.
+priv fn connected_features(edges: [Edge], views: u64) -> Vec<Vec<Node>> {
+    let forest = Forest {
+        words: std.num.max(views / 64 + (if views % 64 == 0 { 0 } else { 1 }), 1),
+        ids: Map.new(), nodes: [], parent: [], seen: [],
+    }
+    for e in edges {
+        let a = node_id(mut forest, Node { view: e.a, src: e.src, index: e.ia })
+        let b = node_id(mut forest, Node { view: e.b, src: e.src, index: e.ib })
+        join(mut forest, a, b)
+    }
+    let rooted: Vec<(u64, u64)> = Vec.with_capacity(forest.nodes.len())
+    for id in 0..forest.nodes.len() {
+        let root = union_root(mut forest.parent, id)
+        rooted.push((root, id))
+    }
+    rooted.sort_by { a, b => a.0.cmp(b.0) }
+    let groups: Vec<Vec<Node>> = []
+    let start: u64 = 0
+    while start < rooted.len() {
+        let end = start + 1
+        while end < rooted.len() && rooted[end].0 == rooted[start].0 { end += 1 }
+        if end - start >= 2 {
+            let group: Vec<Node> = Vec.with_capacity(end - start)
+            for i in start..end { group.push(forest.nodes[rooted[i].1]) }
+            groups.push(group)
+        }
+        start = end
+    }
+    groups
+}
+
+/// Triangulates a feature set, dropping its worst observation until all reproject closely.
+priv fn track_of(
+    poses: [sight.auto_types.CameraPose], rig: Rig, nodes: [Node], features: Descriptors,
+    bounds: Bounds, track_px: f64,
+) -> Option<BaTrack> {
+    let cos_track = (3.8 * (std.f64.PI / 180.0)).cos()
+    let src = nodes[0].src
+    let obs: Vec<TrackObs> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        obs.push(TrackObs { view: n.view, index: n.index, uv: feature_at(features, n.src, n.view, n.index) })
+    }
+    obs.sort_by { a, b => a.view.cmp(b.view) }
+    let .Some(x) = triangulate_track(poses, rig, obs, cos_track, bounds) else { return .None }
+    loop {
+        let worst: u64 = 0
+        let worst_error: f64 = 0.0
+        let any = false
+        for i in 0..obs.len() {
+            let error: f64 = if poses[obs[i].view].project(x) is .Some(q) {
+                (q[0] - obs[i].uv[0]).hypot(q[1] - obs[i].uv[1])
+            } else {
+                std.f64.INFINITY
+            }
+            if error > worst_error {
+                worst_error = error
+                worst = i
+                any = true
+            }
+        }
+        if worst_error <= track_px && worst_error.is_finite() {
+            let weights: Vec<f64> = Vec.filled(obs.len(), 1.0)
+            return .Some(BaTrack { xyz: x, src, obs, weights })
+        }
+        if obs.len() <= 2 || !any { return .None }
+        let _ = obs.try_remove(worst)
+        let .Some(next) = triangulate_track(poses, rig, obs, cos_track, bounds) else { return .None }
+        x = next
+    }
+}
+
+/// Longest first, then by first observation.
+priv fn track_order(a: BaTrack, b: BaTrack) -> std.Ordering {
+    if a.obs.len() != b.obs.len() { return b.obs.len().cmp(a.obs.len()) }
+    let x = a.obs[0]
+    let y = b.obs[0]
+    if x.view != y.view { return x.view.cmp(y.view) }
+    let u = sight.linalg.total_order(x.uv[0], y.uv[0])
+    if !(u is .Equal) { return u }
+    let v = sight.linalg.total_order(x.uv[1], y.uv[1])
+    if !(v is .Equal) { return v }
+    if a.src != b.src { return a.src.cmp(b.src) }
+    x.index.cmp(y.index)
+}
+
+/// Keeps `max_tracks`, first those that still help some view reach 80 observations.
+priv fn cap_tracks(move tracks: Vec<BaTrack>, views: u64, max_tracks: u64) -> Vec<BaTrack> {
+    if tracks.len() <= max_tracks { return tracks }
+    let selected: Vec<bool> = Vec.filled(tracks.len(), false)
+    let per_view: Vec<u64> = Vec.filled(views, 0u64)
+    let count: u64 = 0
+    for i in 0..tracks.len() {
+        let wanted = false
+        for o in tracks[i].obs { if per_view[o.view] < 80 { wanted = true } }
+        if wanted {
+            selected[i] = true
+            count += 1
+            for o in tracks[i].obs { per_view[o.view] += 1 }
+            if count >= max_tracks { break }
+        }
+    }
+    if count < max_tracks {
+        for i in 0..selected.len() {
+            if !selected[i] {
+                selected[i] = true
+                count += 1
+                if count >= max_tracks { break }
+            }
+        }
+    }
+    let out: Vec<BaTrack> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for track in move tracks {
+        if selected[at] { out.push(track) }
+        at += 1
+    }
+    out
+}
+
+priv fn build_clean_tracks(
+    poses: [sight.auto_types.CameraPose], pairs: [IndexedPair], features: Descriptors,
+    bounds: Bounds, policy: TrackPolicy,
+) -> Vec<BaTrack> needs { sight.Par } {
+    let rig = rig_of(poses)
+    let parts = sight.scheduler.map_dynamic(pairs.len(), 1, |i| {
+        pair_edges(poses, rig, pairs[i], features, bounds, policy.edge_px)
+    })
+    let edges = sight.scheduler.concat(move parts)
+    edges.sort_by { a, b => edge_order(a, b) }
+    let groups = connected_features(edges, poses.len())
+    let found = sight.scheduler.map_dynamic(groups.len(), 16, |i| {
+        track_of(poses, rig, groups[i], features, bounds, policy.track_px)
+    })
+    let tracks: Vec<BaTrack> = []
+    for item in move found { if move item is .Some(track) { tracks.push(track) } }
+    tracks.sort_by { a, b => track_order(a, b) }
+    cap_tracks(move tracks, poses.len(), policy.max_tracks)
+}
+
+/// Feature indices of one view bucketed on a grid of 8 px cells.
+priv struct Buckets { x0: i64, y0: i64, width: i64, height: i64, cells: Vec<Vec<u64>> }
+
+priv fn cell_of(v: f64) -> i64 { (v / 8.0).floor().to_i64() }
+
+priv fn bucket_features(points: [[f64; 2]]) -> Buckets {
+    let lo: [i64; 2] = [0, 0]
+    let hi: [i64; 2] = [-1, -1]
+    for i in 0..points.len() {
+        for k in 0..2 {
+            let c = cell_of(points[i][k])
+            if i == 0 || c < lo[k] { lo[k] = c }
+            if i == 0 || c > hi[k] { hi[k] = c }
+        }
+    }
+    let width = hi[0] - lo[0] + 1
+    let height = hi[1] - lo[1] + 1
+    let cells: Vec<Vec<u64>> = []
+    for _ in 0..(width * height).to_u64() { cells.push([]) }
+    for i in 0..points.len() {
+        let at = (cell_of(points[i][1]) - lo[1]) * width + cell_of(points[i][0]) - lo[0]
+        cells[at.to_u64()].push(i)
+    }
+    Buckets { x0: lo[0], y0: lo[1], width, height, cells }
+}
+
+priv fn all_buckets(points: [Vec<[f64; 2]>]) -> Vec<Buckets> {
+    let out: Vec<Buckets> = []
+    for p in points { out.push(bucket_features(p)) }
+    out
+}
+
+/// The unused feature most like `mean` within `radius` of `at`, unless a second is as good.
+priv fn best_candidate(
+    buckets: Buckets, points: [[f64; 2]], descriptors: [f32], used: [bool], mean: [f32],
+    at: [f64; 2], radius: f64, min_cos: f32,
+) -> Option<u64> {
+    let gx = cell_of(at[0])
+    let gy = cell_of(at[1])
+    let best: Option<(u64, f32)> = .None
+    let second: f32 = -1.0
+    for dy in -1i64..2i64 {
+        for dx in -1i64..2i64 {
+            let cx = gx + dx - buckets.x0
+            let cy = gy + dy - buckets.y0
+            if cx < 0 || cy < 0 || cx >= buckets.width || cy >= buckets.height { continue }
+            for candidate in buckets.cells[(cy * buckets.width + cx).to_u64()] {
+                if used[candidate] { continue }
+                let uv = points[candidate]
+                if (uv[0] - at[0]).hypot(uv[1] - at[1]) > radius { continue }
+                let off = candidate * 128
+                if off + 128 > descriptors.len() { continue }
+                let s = sight.features.dot128(mean, descriptors[off..off + 128])
+                if best is .Some(b) {
+                    if s > b.1 {
+                        second = std.f32.max(second, b.1)
+                        best = .Some((candidate, s))
+                    } else if s > second {
+                        second = s
+                    }
+                } else {
+                    best = .Some((candidate, s))
+                }
+            }
+        }
+    }
+    let .Some(found) = best else { return .None }
+    if found.1 >= min_cos && (second < 0.0 || found.1 - second >= 0.06f32) { .Some(found.0) } else { .None }
+}
+
+/// The unit mean of a track's descriptors.
+priv fn mean_descriptor(obs: [TrackObs], descriptors: [Vec<f32>]) -> Option<[f32; 128]> {
+    let mean: [f32; 128] = [0.0f32; 128]
+    let count: u64 = 0
+    for o in obs {
+        let off = o.index * 128
+        if off + 128 <= descriptors[o.view].len() {
+            for k in 0..128 { mean[k] += descriptors[o.view][off + k] }
+            count += 1
+        }
+    }
+    if count == 0 { return .None }
+    let squares: f32 = -0.0
+    for v in mean { squares += v * v }
+    let length = squares.sqrt()
+    if length.is_nan() || length <= 1e-9 { return .None }
+    for k in 0..128 { mean[k] /= length }
+    .Some(mean)
+}
+
+priv fn mark_used(points: [Vec<[f64; 2]>], tracks: [BaTrack], src: u8) -> Vec<Vec<bool>> {
+    let used: Vec<Vec<bool>> = []
+    for p in points { used.push(Vec.filled(p.len(), false)) }
+    for t in tracks {
+        if t.src != src { continue }
+        for o in t.obs { if o.index < used[o.view].len() { used[o.view][o.index] = true } }
+    }
+    used
+}
+
+/// Extends each track into nearby views that show a matching feature where it projects.
+priv fn guided_complete_tracks(
+    poses: [sight.auto_types.CameraPose], mut tracks: Vec<BaTrack>, features: Descriptors,
+    bounds: Bounds, radius_px: f64, min_cos: f32,
+) -> u64 {
+    let n = poses.len()
+    let rig = rig_of(poses)
+    let dirs: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for c in rig.centers { dirs.push(sight.geom.unit(sight.geom.sub(c, bounds.center))) }
+    let used_hp = mark_used(features.hp_pts, tracks, 0)
+    let used_cl = mark_used(features.cl_pts, tracks, 1)
+    let grids_hp = all_buckets(features.hp_pts)
+    let grids_cl = all_buckets(features.cl_pts)
+    let added: u64 = 0
+    for i in 0..tracks.len() {
+        if tracks[i].src == 0 {
+            added += extend_track(
+                poses, rig, dirs, mut tracks[i], features.hp_pts, features.hp_desc, grids_hp, mut used_hp,
+                bounds, radius_px, min_cos,
+            )
+        } else {
+            added += extend_track(
+                poses, rig, dirs, mut tracks[i], features.cl_pts, features.cl_desc, grids_cl, mut used_cl,
+                bounds, radius_px, min_cos,
+            )
+        }
+    }
+    added
+}
+
+priv fn extend_track(
+    poses: [sight.auto_types.CameraPose], rig: Rig, dirs: [[f64; 3]], mut track: BaTrack,
+    points: [Vec<[f64; 2]>], descriptors: [Vec<f32>], grids: [Buckets], mut used: Vec<Vec<bool>>,
+    bounds: Bounds, radius_px: f64, min_cos: f32,
+) -> u64 {
+    let cos52 = (52.0 * (std.f64.PI / 180.0)).cos()
+    let seen: Vec<bool> = Vec.filled(poses.len(), false)
+    for o in track.obs { seen[o.view] = true }
+    let .Some(mean) = mean_descriptor(track.obs, descriptors) else { return 0 }
+    let added: u64 = 0
+    for v in 0..poses.len() {
+        if seen[v] { continue }
+        let near = false
+        for o in track.obs { if sight.geom.dot(dirs[v], dirs[o.view]) >= cos52 { near = true } }
+        if !near || poses[v].to_camera(track.xyz)[2] < bounds.min_depth { continue }
+        let .Some(at) = poses[v].project(track.xyz) else { continue }
+        let found = best_candidate(grids[v], points[v], descriptors[v], used[v], mean, at, radius_px, min_cos)
+        if found is .Some(candidate) {
+            used[v][candidate] = true
+            seen[v] = true
+            track.obs.push(TrackObs { view: v, index: candidate, uv: points[v][candidate] })
+            added += 1
+        }
+    }
+    if added > 0 {
+        track.obs.sort_by { a, b => a.view.cmp(b.view) }
+        track.weights = Vec.filled(track.obs.len(), 1.0)
+        let cos_min = (3.0 * (std.f64.PI / 180.0)).cos()
+        if triangulate_track(poses, rig, track.obs, cos_min, bounds) is .Some(x) { track.xyz = x }
+    }
+    added
+}
+
+/// Aligns every observation's pixel photometrically, then retriangulates.
+priv fn polish_tracks(
+    poses: [sight.auto_types.CameraPose], mut tracks: Vec<BaTrack>, grays: [Option<sight.features.Gray>],
+    bounds: Bounds,
+) -> (u64, f64) needs { sight.Par } {
+    if tracks.len() == 0 { return (0, 0.0) }
+    let prob = sight.ba.BaProblem {}
+    for p in poses {
+        let lens = prob.lenses.len()
+        prob.lenses.push(sight.ba.BaLens.fixed_with_aspect(sight.ba.lens_params(p), sight.ba.lens_aspect(p)))
+        prob.cameras.push(sight.ba.BaCamera {
+            r: p.r_w2c, t: p.t_w2c, lens, fixed: true, fixed_t: [true; 3],
+        })
+    }
+    for t in tracks {
+        let point = prob.points.len()
+        prob.points.push(t.xyz)
+        for o in t.obs { prob.obs.push(sight.ba.BaObs { cam: o.view, point, px: o.uv }) }
+    }
+    let polish = sight.ba.polish_problem_photometric_detailed(mut prob, grays)
+    if polish.moved > 0 {
+        let k: u64 = 0
+        for i in 0..tracks.len() {
+            tracks[i].weights = Vec.filled(tracks[i].obs.len(), 0.60)
+            for j in 0..tracks[i].obs.len() {
+                tracks[i].obs[j].uv = prob.obs[k].px
+                if polish.mask[k] { tracks[i].weights[j] = 1.0 }
+                k += 1
+            }
+        }
+        let rig = rig_of(poses)
+        let cos_min = (3.0 * (std.f64.PI / 180.0)).cos()
+        let points = sight.scheduler.map_min(tracks.len(), 32, |i| {
+            triangulate_track(poses, rig, tracks[i].obs, cos_min, bounds)
+        })
+        for i in 0..tracks.len() { if points[i] is .Some(x) { tracks[i].xyz = x } }
+    }
+    (polish.moved, polish.median)
+}
+
+/// Drops observations beyond `threshold_px`, and tracks left with fewer than two.
+priv fn prune_tracks(
+    poses: [sight.auto_types.CameraPose], move tracks: Vec<BaTrack>, threshold_px: f64,
+) -> Vec<BaTrack> {
+    let out: Vec<BaTrack> = []
+    for track in move tracks {
+        let obs: Vec<TrackObs> = Vec.with_capacity(track.obs.len())
+        let weights: Vec<f64> = Vec.with_capacity(track.obs.len())
+        for i in 0..track.obs.len() {
+            let o = track.obs[i]
+            let .Some(q) = poses[o.view].project(track.xyz) else { continue }
+            if (q[0] - o.uv[0]).hypot(q[1] - o.uv[1]) <= threshold_px {
+                obs.push(o)
+                weights.push(if i < track.weights.len() { track.weights[i] } else { 1.0 })
+            }
+        }
+        if obs.len() >= 2 { out.push(BaTrack { xyz: track.xyz, src: track.src, obs, weights }) }
+    }
+    out
+}

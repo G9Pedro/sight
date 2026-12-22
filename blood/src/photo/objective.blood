@@ -1,0 +1,222 @@
+/// Robust feature, contour, orbit and pose residuals for bundle adjustment.
+namespace sight.photo
+
+priv fn log_so3(r: [f64; 9]) -> [f64; 3] {
+    let cos_angle = std.num.clamp((r[0] + r[4] + r[8] - 1.0) * 0.5, -1.0, 1.0)
+    let angle = cos_angle.acos()
+    let v: [f64; 3] = [r[7] - r[5], r[2] - r[6], r[3] - r[1]]
+    if angle < 1e-7 { return [0.5 * v[0], 0.5 * v[1], 0.5 * v[2]] }
+    let s = angle / (2.0 * angle.sin())
+    [s * v[0], s * v[1], s * v[2]]
+}
+
+@derive(Copy)
+priv enum Loss { Cauchy(f64), Huber(f64) }
+
+/// The robust cost of a squared error and the weight it takes in the normal equations.
+priv fn cost_weight(loss: Loss, e2: f64) -> (f64, f64) {
+    match loss {
+        .Cauchy(c) => {
+            let c2 = std.f64.max(c * c, 1e-12)
+            (c2 * (1.0 + e2 / c2).ln(), 1.0 / (1.0 + e2 / c2))
+        }
+        .Huber(width) => {
+            let h = std.f64.max(width, 1e-6)
+            let h2 = h * h
+            if e2 <= h2 { return (e2, 1.0) }
+            let e = e2.sqrt()
+            (2.0 * h * e - h2, h / e)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ViewPriors { w_sil: f64, w_rad: f64, w_rot: f64, w_t: f64 }
+
+/// Priors weigh more on views with fewer feature observations.
+priv fn view_priors_for(
+    observations: u64, any_locked: bool, use_radius: bool, sil_base: f64, rad_base: f64, pose_base: f64,
+) -> ViewPriors {
+    if observations >= 35 {
+        let pose: f64 = if any_locked { 0.0 } else { pose_base }
+        ViewPriors { w_sil: sil_base, w_rad: if use_radius { rad_base } else { 0.0 }, w_rot: pose, w_t: pose }
+    } else if observations >= 22 {
+        let pose: f64 = if any_locked { 0.0 } else { pose_base * 1.5 }
+        ViewPriors {
+            w_sil: std.f64.max(std.num.clamp(sil_base * 1.8, 0.18, 0.36), sil_base),
+            w_rad: if use_radius { rad_base * 1.2 } else { 0.0 },
+            w_rot: pose,
+            w_t: pose,
+        }
+    } else if observations >= 10 {
+        let pose: f64 = if any_locked { 0.06 } else { std.f64.max(pose_base * 3.0, 0.08) }
+        ViewPriors {
+            w_sil: std.num.clamp(sil_base * 2.4, 0.28, 0.48),
+            w_rad: if use_radius { rad_base * 1.4 } else { 0.0 },
+            w_rot: pose,
+            w_t: pose,
+        }
+    } else {
+        ViewPriors {
+            w_sil: 0.62,
+            w_rad: if use_radius { std.f64.max(rad_base * 1.8, 4.5) } else { 0.0 },
+            w_rot: 0.72,
+            w_t: 0.72,
+        }
+    }
+}
+
+/// Trusts a contour residual more where the image has an edge.
+priv fn contour_grad_weight(gray: Option<sight.features.Gray>, u: f64, v: f64) -> f64 {
+    let .Some(g) = gray else { return 1.0 }
+    if u >= 2.0 && v >= 2.0 && u < g.w.to_f64() - 3.0 && v < g.h.to_f64() - 3.0 {
+        let (_, gx, gy) = g.sample_bicubic_with_grad(u, v)
+        std.num.clamp(0.75 + 4.5 * gx.hypot(gy), 0.75, 1.30)
+    } else {
+        1.0
+    }
+}
+
+/// The variables of a bundle adjustment.
+priv struct State {
+    rs: Vec<[f64; 9]>,
+    ts: Vec<[f64; 3]>,
+    xs: Vec<[f64; 3]>,
+    sphere_center: [f64; 3],
+    sphere_radius: f64,
+}
+
+/// What stays fixed while a proposed update is compared to the current state.
+priv struct Objective {
+    poses0: Vec<sight.auto_types.CameraPose>,
+    priors: Vec<ViewPriors>,
+    ch_pts: Vec<[f64; 3]>,
+    orbit: Orbit,
+    free_sphere: bool,
+    loss: Loss,
+    deadzone: f64,
+}
+
+priv fn camera_point(r: [f64; 9], t: [f64; 3], x: [f64; 3]) -> [f64; 3] {
+    let rx = sight.geom.mv3(r, x)
+    [rx[0] + t[0], rx[1] + t[1], rx[2] + t[2]]
+}
+
+priv fn pixel_of(pose: sight.auto_types.CameraPose, xc: [f64; 3]) -> [f64; 2] {
+    let d = pose.distort_normalized(xc[0] / xc[2], xc[1] / xc[2])
+    [pose.focal * d[0] + pose.cx, pose.fy() * d[1] + pose.cy]
+}
+
+/// The camera center of `(r, t)`.
+priv fn center_of(r: [f64; 9], t: [f64; 3]) -> [f64; 3] {
+    sight.geom.mv3(sight.geom.tr3(r), [-t[0], -t[1], -t[2]])
+}
+
+priv fn track_cost(o: Objective, s: State, track: BaTrack, x: [f64; 3]) -> Option<f64> {
+    let cost: f64 = 0.0
+    for i in 0..track.obs.len() {
+        let obs = track.obs[i]
+        let weight: f64 = if i < track.weights.len() { track.weights[i] } else { 1.0 }
+        let xc = camera_point(s.rs[obs.view], s.ts[obs.view], x)
+        if xc[2].is_nan() || xc[2] <= 1e-4 { return .None }
+        let uv = pixel_of(o.poses0[obs.view], xc)
+        let du = uv[0] - obs.uv[0]
+        let dv = uv[1] - obs.uv[1]
+        cost += weight * cost_weight(o.loss, du * du + dv * dv).0
+    }
+    .Some(cost)
+}
+
+/// The projected hull point furthest along each support direction, and how far.
+priv struct Extremes { reach: [f64; 64], index: [u64; 64], uv: [[f64; 2]; 64] }
+
+priv fn hull_extremes(
+    pose: sight.auto_types.CameraPose, r: [f64; 9], t: [f64; 3], ch_pts: [[f64; 3]], sdirs: [[f64; 2]],
+) -> Extremes {
+    let out = Extremes {
+        reach: [std.f64.NEG_INFINITY; 64], index: [ch_pts.len(); 64], uv: [[0.0; 2]; 64],
+    }
+    for i in 0..ch_pts.len() {
+        let xc = camera_point(r, t, ch_pts[i])
+        if xc[2] <= 1e-4 { continue }
+        let uv = pixel_of(pose, xc)
+        for k in 0..64 {
+            let along = sdirs[k][0] * uv[0] + sdirs[k][1] * uv[1]
+            if along > out.reach[k] {
+                out.reach[k] = along
+                out.index[k] = i
+                out.uv[k] = uv
+            }
+        }
+    }
+    out
+}
+
+priv fn silhouette_weight(priors: ViewPriors) -> f64 { priors.w_sil * (32.0 / SUPPORT_DIRS.to_f64()).sqrt() }
+
+priv fn view_cost(scene: Scene, o: Objective, s: State, v: u64, mut cost: f64) {
+    let pose = o.poses0[v]
+    let priors = o.priors[v]
+    let sil_loss = Loss.Huber(2.0)
+    if priors.w_sil > 0.0 && o.ch_pts.len() > 0 {
+        let far = hull_extremes(pose, s.rs[v], s.ts[v], o.ch_pts, scene.sdirs)
+        let sw = silhouette_weight(priors)
+        for k in 0..64 {
+            if !far.reach[k].is_finite() { continue }
+            let e = sw * (far.reach[k] - scene.obs_sup[v][k])
+            cost += cost_weight(sil_loss, e * e).0
+            if scene.fields[v] is .Some(field) {
+                let sdf = field.at(far.uv[k][0], far.uv[k][1])
+                if sdf.abs() <= 5.0 {
+                    let gw = contour_grad_weight(scene.grays[v], far.uv[k][0], far.uv[k][1])
+                    let ec = 0.35 * sw * gw * sdf
+                    cost += cost_weight(sil_loss, ec * ec).0
+                }
+            }
+        }
+    }
+    let deg = std.f64.PI / 180.0
+    if priors.w_rad > 0.0 {
+        let rel = sight.geom.sub(center_of(s.rs[v], s.ts[v]), s.sphere_center)
+        let dist = std.f64.max(sight.geom.norm(rel), 1e-9)
+        let e: f64 = if o.free_sphere {
+            priors.w_rad * (dist - s.sphere_radius) / o.orbit.sigma
+        } else {
+            let el = std.num.clamp(sight.geom.dot(rel, scene.up) / dist, -1.0, 1.0).asin()
+            priors.w_rad * (dist - (o.orbit.slope * el + o.orbit.intercept)) / o.orbit.sigma
+        }
+        cost += cost_weight(sil_loss, e * e).0
+    }
+    if priors.w_rot > 0.0 || priors.w_t > 0.0 {
+        let error = log_so3(sight.geom.mul3(s.rs[v], sight.geom.tr3(pose.r_w2c)))
+        let sr = priors.w_rot / deg
+        let st = priors.w_t / (0.02 * o.orbit.median)
+        for k in 0..3 {
+            let re = sr * error[k]
+            let te = st * (s.ts[v][k] - pose.t_w2c[k])
+            cost += re * re + te * te
+        }
+    }
+    if o.deadzone > 0.0 {
+        let error = log_so3(sight.geom.mul3(s.rs[v], sight.geom.tr3(scene.poses_ref[v].r_w2c)))
+        let angle = sight.geom.norm(error)
+        if angle > o.deadzone {
+            let e = (angle - o.deadzone) * (6.0 / deg)
+            cost += e * e
+        }
+    }
+}
+
+/// The total robust cost of a state, or `None` when a point falls behind a camera.
+priv fn objective_cost(
+    scene: Scene, o: Objective, tracks: [BaTrack], s: State,
+) -> Option<f64> needs { sight.Par } {
+    let parts = sight.scheduler.map_min(tracks.len(), 64, |j| { track_cost(o, s, tracks[j], s.xs[j]) })
+    let cost: f64 = -0.0
+    for part in parts {
+        let .Some(value) = part else { return .None }
+        cost += value
+    }
+    for v in 0..s.rs.len() { view_cost(scene, o, s, v, mut cost) }
+    if cost.is_finite() { .Some(cost) } else { .None }
+}

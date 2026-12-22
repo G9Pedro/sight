@@ -1,0 +1,511 @@
+/// Estimate relative azimuth and recover weak views with masked photometric alignment.
+namespace sight.photo
+
+/// The measured azimuth between two views.
+@derive(Copy)
+priv struct AzimuthEdge { a: u64, b: u64, degrees: f64, prominence: f64 }
+
+priv fn solve_irls_azimuth(
+    n: u64, edges: [AzimuthEdge], degree: [u64], locked: [bool], prior: f64,
+) -> Vec<f64> {
+    let delta: Vec<f64> = Vec.filled(n, 0.0)
+    if edges.len() == 0 { return delta }
+    let prior2 = prior * prior
+    for _ in 0..25 {
+        let a_mat: Vec<Vec<f64>> = []
+        for _ in 0..n { a_mat.push(Vec.filled(n, 0.0)) }
+        let rhs: Vec<f64> = Vec.filled(n, 0.0)
+        for i in 0..n { a_mat[i][i] = if locked[i] { 1e6 } else { prior2 } }
+        for e in edges {
+            let r = (delta[e.b] - delta[e.a]) - e.degrees
+            let huber: f64 = if r.abs() < 1.0 { 1.0 } else { 1.0 / r.abs() }
+            let w = huber * std.f64.min(e.prominence / 10.0, 2.5)
+            if degree[e.a] == 1 || degree[e.b] == 1 { w *= 0.3 }
+            a_mat[e.a][e.a] += w
+            a_mat[e.b][e.b] += w
+            a_mat[e.a][e.b] -= w
+            a_mat[e.b][e.a] -= w
+            rhs[e.a] -= w * e.degrees
+            rhs[e.b] += w * e.degrees
+        }
+        let .Some(solved) = sight.linalg.solve_small(a_mat, rhs) else { break }
+        let finite = true
+        for v in solved { if !v.is_finite() { finite = false } }
+        if !finite { break }
+        delta = solved.clone()
+    }
+    let any_locked = false
+    for l in locked { if l { any_locked = true } }
+    if !any_locked {
+        let middle = percentile(delta, 0.5)
+        for i in 0..n { delta[i] -= middle }
+    }
+    for i in 0..n {
+        delta[i] = if locked[i] { 0.0 } else { std.num.clamp(delta[i], -6.0, 6.0) }
+    }
+    delta
+}
+
+/// `base` turned by `x[0]` about its optical axis and translated by `x[1..4] * scale`.
+priv fn moved_pose(base: sight.auto_types.CameraPose, x: [f64], scale: f64) -> sight.auto_types.CameraPose {
+    let pose = base.clone()
+    pose.r_w2c = sight.geom.mul3(sight.geom.rodrigues([0.0, 0.0, x[0]]), base.r_w2c)
+    pose.t_w2c = [
+        base.t_w2c[0] + x[1] * scale, base.t_w2c[1] + x[2] * scale, base.t_w2c[2] + x[3] * scale,
+    ]
+    pose
+}
+
+priv fn support_residuals(
+    base: sight.auto_types.CameraPose, x: [f64], ch_pts: [[f64; 3]], sdirs: [[f64; 2]],
+    observed: [f64], scale: f64,
+) -> Vec<f64> {
+    let pose = moved_pose(base, x, scale)
+    let r = pose.r_w2c
+    let t = pose.t_w2c
+    let fy = base.fy()
+    let predicted: [f64; 64] = [std.f64.NEG_INFINITY; 64]
+    for p in ch_pts {
+        let c: [f64; 3] = [
+            r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + t[0],
+            r[3] * p[0] + r[4] * p[1] + r[5] * p[2] + t[1],
+            r[6] * p[0] + r[7] * p[1] + r[8] * p[2] + t[2],
+        ]
+        let z = std.f64.max(c[2], 1e-3 * scale)
+        let u = base.cx + base.focal * c[0] / z
+        let v = base.cy + fy * c[1] / z
+        for k in 0..64 {
+            let along = u * sdirs[k][0] + v * sdirs[k][1]
+            if along > predicted[k] { predicted[k] = along }
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(68)
+    for k in 0..64 {
+        let e = predicted[k] - observed[k]
+        out.push(e / (1.0 + e.abs() / 10.0).sqrt())
+    }
+    for i in 0..4 { out.push(x[i] * 0.05) }
+    out
+}
+
+/// Fits roll and translation to the mask's support; returns the pose and its RMS support error.
+priv fn fit_4dof_support(
+    base: sight.auto_types.CameraPose, scene: Scene, view: u64, scale: f64,
+) -> (sight.auto_types.CameraPose, f64) {
+    let start: [f64; 4] = [0.0; 4]
+    let (x, _) = sight.geom.lm_small(start, 24, |x: [f64]| {
+        support_residuals(base, x, scene.ch_pts, scene.sdirs, scene.obs_sup[view], scale)
+    })
+    let r = support_residuals(base, x, scene.ch_pts, scene.sdirs, scene.obs_sup[view], scale)
+    let squares: f64 = -0.0
+    for k in 0..64 { squares += r[k] * r[k] }
+    (moved_pose(base, x, scale), (squares / SUPPORT_DIRS.to_f64()).sqrt())
+}
+
+/// A surface point visible in the reference view, on a grid of half resolution.
+@derive(Copy)
+priv struct Splat { key: u64, z: f64, index: u64, u: f64, v: f64 }
+
+priv fn inside(uv: [f64; 2], gray: sight.features.Gray) -> bool {
+    uv[0] >= 3.0 && uv[0] < (gray.w - 4).to_f64() && uv[1] >= 3.0 && uv[1] < (gray.h - 4).to_f64()
+}
+
+priv fn sample(gray: sight.features.Gray, u: f64, v: f64) -> f64 {
+    gray.sample_bilinear(u.to_f32(), v.to_f32()).to_f64()
+}
+
+/// The frontmost surface point of each cell, as (point index, reference intensity).
+priv fn visible_surface(
+    pose: sight.auto_types.CameraPose, gray: sight.features.Gray, surface: [([f64; 3], [f64; 3])],
+) -> Vec<(u64, f64)> {
+    let gw = (gray.w + 1) / 2
+    let gh = (gray.h + 1) / 2
+    let center = pose.center()
+    let splats: Vec<Splat> = []
+    for i in 0..surface.len() {
+        let (p, normal) = surface[i]
+        let toward = sight.geom.unit(sight.geom.sub(center, p))
+        if sight.geom.dot(normal, toward) <= 0.12 { continue }
+        let pc = pose.to_camera(p)
+        if pc[2] <= 1e-4 { continue }
+        let .Some(uv) = pose.project(p) else { continue }
+        if !inside(uv, gray) { continue }
+        let key = (uv[1].round().to_u64() / 2) * gw + uv[0].round().to_u64() / 2
+        if key >= gw * gh { continue }
+        splats.push(Splat { key, z: pc[2], index: i, u: uv[0], v: uv[1] })
+    }
+    splats.sort_by { a, b => splat_order(a, b) }
+    let out: Vec<(u64, f64)> = []
+    for i in 0..splats.len() {
+        let s = splats[i]
+        if i > 0 && splats[i - 1].key == s.key { continue }
+        out.push((s.index, sample(gray, s.u, s.v)))
+    }
+    out
+}
+
+priv fn splat_order(a: Splat, b: Splat) -> std.Ordering {
+    if a.key != b.key { return a.key.cmp(b.key) }
+    if a.z < b.z { return std.Ordering.Less }
+    if a.z > b.z { return std.Ordering.Greater }
+    a.index.cmp(b.index)
+}
+
+/// Mean normalised cross-correlation of the visible surface with the neighbouring views.
+priv fn pairwise_zncc(
+    pose: sight.auto_types.CameraPose, view: u64, scene: Scene, snap: [sight.auto_types.CameraPose],
+    centers: [[f64; 3]], nbrs: [u64],
+) -> f64 {
+    let .Some(gray) = scene.grays[view] else { return 0.0 }
+    let visible = visible_surface(pose, gray, scene.surf_sub)
+    if visible.len() < 20 { return 0.0 }
+    let weighted: f64 = 0.0
+    let total: f64 = 0.0
+    for j in nbrs {
+        let .Some(other) = scene.grays[j] else { continue }
+        let ours: Vec<f64> = Vec.with_capacity(visible.len())
+        let theirs: Vec<f64> = Vec.with_capacity(visible.len())
+        for entry in visible {
+            let (p, normal) = scene.surf_sub[entry.0]
+            let toward = sight.geom.unit(sight.geom.sub(centers[j], p))
+            if sight.geom.dot(normal, toward) <= 0.15 { continue }
+            let .Some(uv) = snap[j].project(p) else { continue }
+            if !inside(uv, other) { continue }
+            ours.push(entry.1)
+            theirs.push(sample(other, uv[0], uv[1]))
+        }
+        let count = ours.len()
+        if count < 15 { continue }
+        let score = correlation(ours, theirs)
+        if score is .Some(value) {
+            weighted += value * count.to_f64()
+            total += count.to_f64()
+        }
+    }
+    if total > 0.0 { weighted / total } else { 0.0 }
+}
+
+priv fn correlation(a: [f64], b: [f64]) -> Option<f64> {
+    let sum_a: f64 = -0.0
+    for v in a { sum_a += v }
+    let sum_b: f64 = -0.0
+    for v in b { sum_b += v }
+    let mean_a = sum_a / a.len().to_f64()
+    let mean_b = sum_b / a.len().to_f64()
+    let num: f64 = 0.0
+    let da: f64 = 0.0
+    let db: f64 = 0.0
+    for i in 0..a.len() {
+        let xa = a[i] - mean_a
+        let xb = b[i] - mean_b
+        num += xa * xb
+        da += xa * xa
+        db += xb * xb
+    }
+    let den = (da * db).sqrt()
+    if den > 1e-5 { .Some(num / den) } else { .None }
+}
+
+priv fn radians(degrees: f64) -> f64 { degrees * (std.f64.PI / 180.0) }
+
+/// The best azimuth offset between two views, if the score has one clear peak.
+priv fn azimuth_peak(
+    scene: Scene, poses: [sight.auto_types.CameraPose], centers: [[f64; 3]], pair: ViewPair,
+    pivot: [f64; 3], degs: [f64], step: f64,
+) -> (f64, Option<AzimuthEdge>) {
+    let pa = poses[pair.a]
+    let ca = centers[pair.a]
+    let pb = poses[pair.b]
+    let steps = degs.len()
+    let bounds = Bounds { center: scene.obj_center, radius: scene.hull_radius, min_depth: scene.min_depth }
+    let scores: Vec<f64> = Vec.with_capacity(steps)
+    for d in degs {
+        let turned = rotate_pose_around(pb, pivot, scene.up, radians(d))
+        scores.push(pair_msac_score(pa, ca, turned, turned.center(), pair.coords, bounds, 2.0))
+    }
+    let unmoved = scores[steps / 2]
+    let best: u64 = 0
+    for k in 1..steps { if scores[k] > scores[best] { best = k } }
+    let peak = scores[best]
+    if peak < 7.0 || best == 0 || best + 1 == steps { return (unmoved, .None) }
+    let prominence = peak - percentile(scores, 0.5)
+    let far_cut = std.f64.max(step * 4.0, 2.0)
+    let second: f64 = 0.0
+    for k in 0..steps {
+        if (degs[k] - degs[best]).abs() > far_cut { second = std.f64.max(second, scores[k]) }
+    }
+    if prominence < 3.5 || second >= 0.85 * peak { return (unmoved, .None) }
+    let y0 = scores[best - 1]
+    let y1 = scores[best]
+    let y2 = scores[best + 1]
+    let denom = y0 - 2.0 * y1 + y2
+    let part: f64 = if denom.abs() > 1e-9 { std.num.clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5) } else { 0.0 }
+    let degrees = degs[best] + part * step
+    (unmoved, .Some(AzimuthEdge { a: pair.a, b: pair.b, degrees, prominence }))
+}
+
+/// Drops measurements that disagree with every two-edge path between the same views.
+priv fn cycle_consistent(edges: [AzimuthEdge], n: u64) -> Vec<AzimuthEdge> {
+    let adjacent: Vec<Map<u64, f64>> = []
+    for _ in 0..n { adjacent.push(Map.new()) }
+    for e in edges {
+        adjacent[e.a].insert(e.b, e.degrees)
+        adjacent[e.b].insert(e.a, -e.degrees)
+    }
+    let kept: Vec<AzimuthEdge> = []
+    for e in edges {
+        let smallest: f64 = std.f64.INFINITY
+        let common = false
+        for c in 0..n {
+            let .Some(ac) = adjacent[e.a].get_view(c) else { continue }
+            let .Some(cb) = adjacent[c].get_view(e.b) else { continue }
+            common = true
+            smallest = std.f64.min(smallest, ((ac.to_owned() + cb.to_owned()) - e.degrees).abs())
+        }
+        if common && smallest > 3.0 { continue }
+        kept.push(e)
+    }
+    kept
+}
+
+/// One pass of pairwise azimuth search and global adjustment; returns the edges kept.
+priv fn azimuth_pass(
+    mut poses: Vec<sight.auto_types.CameraPose>, scene: Scene, pairs: [ViewPair], pivot: [f64; 3],
+    pass: u64, mut unmoved: Vec<f64>,
+) -> u64 needs { sight.Par } {
+    let n = poses.len()
+    let max_degrees: f64 = if pass == 0 { 10.0 } else { 4.0 }
+    let step: f64 = if pass == 0 { 0.5 } else { 0.25 }
+    let steps = (2.0 * max_degrees / step).round().to_u64() + 1
+    let degs: Vec<f64> = Vec.with_capacity(steps)
+    for k in 0..steps { degs.push(-max_degrees + k.to_f64() * step) }
+    let centers = centers_of(poses)
+    let scored = sight.scheduler.map_dynamic(pairs.len(), 1, |i| {
+        azimuth_peak(scene, poses, centers, pairs[i], pivot, degs, step)
+    })
+    let measured: Vec<AzimuthEdge> = []
+    for i in 0..scored.len() {
+        if pass == 0 {
+            unmoved[pairs[i].a] += scored[i].0
+            unmoved[pairs[i].b] += scored[i].0
+        }
+        if scored[i].1 is .Some(edge) { measured.push(edge) }
+    }
+    let kept = cycle_consistent(measured, n)
+    let degree: Vec<u64> = Vec.filled(n, 0u64)
+    for e in kept {
+        degree[e.a] += 1
+        degree[e.b] += 1
+    }
+    let prior: f64 = if pass == 0 {
+        if scene.sym_ratio > 0.7 { 0.30 } else { 0.65 }
+    } else {
+        if scene.sym_ratio > 0.7 { 0.45 } else { 1.0 }
+    }
+    let delta = solve_irls_azimuth(n, kept, degree, scene.locked, prior)
+    for i in 0..n {
+        if !scene.locked[i] && delta[i].abs() > 1e-6 {
+            poses[i] = rotate_pose_around(poses[i], pivot, scene.up, radians(delta[i]))
+        }
+    }
+    kept.len()
+}
+
+/// Matches between a view and one neighbour, oriented from the view.
+priv struct NeighbourMatches { view: u64, coords: Vec<([f64; 2], [f64; 2])> }
+
+/// What one view's recovery search holds fixed.
+priv struct Search {
+    view: u64,
+    nbrs: Vec<u64>,
+    matches: Vec<NeighbourMatches>,
+    orbit: Orbit,
+}
+
+/// The poses and camera centers every view is compared against.
+priv struct Snapshot { poses: Vec<sight.auto_types.CameraPose>, centers: Vec<[f64; 3]> }
+
+priv fn radius_error(orbit: Orbit, up: [f64; 3], center: [f64; 3]) -> f64 {
+    let rel = sight.geom.sub(center, orbit.center)
+    let dist = sight.geom.norm(rel)
+    let el = std.num.clamp(sight.geom.dot(sight.geom.unit(rel), up), -1.0, 1.0).asin()
+    (dist - (orbit.slope * el + orbit.intercept)).abs()
+}
+
+/// Scores the view turned by `d_el` degrees about its right axis and `d_az` about up.
+priv fn evaluate(
+    scene: Scene, snap: Snapshot, search: Search, d_el: f64, d_az: f64,
+) -> (f64, sight.auto_types.CameraPose) {
+    let base = snap.poses[search.view]
+    let right: [f64; 3] = [base.r_w2c[0], base.r_w2c[1], base.r_w2c[2]]
+    let tilted = rotate_pose_around(base, scene.obj_center, right, radians(d_el))
+    let turned = rotate_pose_around(tilted, scene.obj_center, scene.up, radians(d_az))
+    let (pose, support_error) = fit_4dof_support(turned, scene, search.view, search.orbit.median)
+    let center = pose.center()
+    let bounds = Bounds { center: scene.obj_center, radius: scene.hull_radius, min_depth: scene.min_depth }
+    let features: f64 = 0.0
+    for m in search.matches {
+        features += pair_msac_score(
+            pose, center, snap.poses[m.view], snap.centers[m.view], m.coords, bounds, 2.5,
+        )
+    }
+    let zncc: f64 = if scene.sym_ratio < 0.75 {
+        pairwise_zncc(pose, search.view, scene, snap.poses, snap.centers, search.nbrs)
+    } else {
+        0.0
+    }
+    let penalty: f64 = if search.orbit.constraint != OrbitConstraint.Unconstrained {
+        radius_error(search.orbit, scene.up, center) / search.orbit.sigma
+    } else {
+        0.0
+    }
+    let radius_weight: f64 = if scene.sym_ratio < 0.75 { 0.20 } else { 0.25 }
+    let score = 2.0 * zncc + 0.06 * features - 0.55 * support_error - radius_weight * penalty
+    (score, pose)
+}
+
+/// The best pose found so far and the offsets that produced it.
+priv struct Best { score: f64, pose: sight.auto_types.CameraPose, el: f64, az: f64 }
+
+priv fn try_offset(scene: Scene, snap: Snapshot, search: Search, mut best: Best, el: f64, az: f64) {
+    let (score, pose) = evaluate(scene, snap, search, el, az)
+    if score > best.score {
+        best = Best { score, pose, el, az }
+    }
+}
+
+priv fn try_grid(scene: Scene, snap: Snapshot, search: Search, mut best: Best, els: [f64], azs: [f64]) {
+    for el in els {
+        for az in azs {
+            if el == 0.0 && az == 0.0 { continue }
+            try_offset(scene, snap, search, mut best, el, az)
+        }
+    }
+}
+
+priv fn refine_around(scene: Scene, snap: Snapshot, search: Search, mut best: Best, steps: [f64]) {
+    for step in steps {
+        let el = best.el
+        let az = best.az
+        let offsets: [f64; 3] = [-step, 0.0, step]
+        for de in offsets {
+            for da in offsets {
+                if de == 0.0 && da == 0.0 { continue }
+                try_offset(scene, snap, search, mut best, el + de, az + da)
+            }
+        }
+    }
+}
+
+priv fn stepped(from: i64, to: i64, step: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let v = from
+    while v <= to {
+        out.push(v.to_f64())
+        v += step.to_i64()
+    }
+    out
+}
+
+/// Searches elevation and azimuth offsets for a view, keeping the best fit.
+priv fn recover_view(
+    scene: Scene, snap: Snapshot, search: Search, wide: bool,
+) -> sight.auto_types.CameraPose {
+    let asymmetric = scene.sym_ratio < 0.75
+    if !asymmetric && !wide { return snap.poses[search.view].clone() }
+    let (score, pose) = evaluate(scene, snap, search, 0.0, 0.0)
+    let best = Best { score, pose, el: 0.0, az: 0.0 }
+    if asymmetric && wide {
+        try_grid(scene, snap, search, mut best, stepped(-18, 12, 3), stepped(-9, 9, 3))
+    } else if asymmetric {
+        try_grid(scene, snap, search, mut best, stepped(-2, 2, 1), stepped(-2, 2, 1))
+    } else {
+        try_grid(scene, snap, search, mut best, stepped(-4, 4, 1), stepped(-2, 2, 2))
+    }
+    if asymmetric && wide {
+        let steps: [f64; 3] = [1.0, 0.5, 0.25]
+        refine_around(scene, snap, search, mut best, steps)
+    } else {
+        let steps: [f64; 2] = [0.5, 0.25]
+        refine_around(scene, snap, search, mut best, steps)
+    }
+    best.pose.clone()
+}
+
+/// The nearest views in direction, preferring those that registered well, with their matches.
+priv fn search_for(
+    view: u64, dirs: [[f64; 3]], wide: [bool], pairs: [ViewPair], lookup: Map<(u64, u64), u64>,
+    orbit: Orbit,
+) -> Search {
+    let order: Vec<(u64, f64)> = []
+    for j in 0..dirs.len() {
+        if j != view { order.push((j, sight.geom.dot(dirs[view], dirs[j]))) }
+    }
+    order.sort_by { a, b => sight.linalg.total_order(b.1, a.1) }
+    let nbrs: Vec<u64> = []
+    for entry in order { if nbrs.len() < 8 && !wide[entry.0] { nbrs.push(entry.0) } }
+    if nbrs.len() < 4 {
+        nbrs = []
+        for entry in order { if nbrs.len() < 8 { nbrs.push(entry.0) } }
+    }
+    let matches: Vec<NeighbourMatches> = []
+    for j in nbrs {
+        let key = (std.num.min(view, j), std.num.max(view, j))
+        let .Some(at) = lookup.get_view(key) else { continue }
+        let found = at.to_owned()
+        let coords: Vec<([f64; 2], [f64; 2])> = Vec.with_capacity(pairs[found].coords.len())
+        for m in pairs[found].coords { coords.push(if view < j { m } else { (m.1, m.0) }) }
+        matches.push(NeighbourMatches { view: j, coords })
+    }
+    Search { view, nbrs, matches, orbit }
+}
+
+/// Which views sit far from the orbit or matched poorly.
+priv fn weak_views(scene: Scene, centers: [[f64; 3]], orbit: Orbit, unmoved: [f64]) -> Vec<bool> {
+    let typical = percentile(unmoved, 0.5)
+    let use_radius = orbit.constraint != OrbitConstraint.Unconstrained
+    let out: Vec<bool> = Vec.with_capacity(centers.len())
+    for i in 0..centers.len() {
+        let off = radius_error(orbit, scene.up, centers[i])
+        let z = off / orbit.sigma
+        if scene.sym_ratio < 0.75 {
+            out.push(unmoved[i] < 0.30 * typical || (use_radius && off > 0.015 * orbit.median && z > 3.0))
+        } else {
+            out.push(use_radius && z > 2.2)
+        }
+    }
+    out
+}
+
+/// What registration did: edges kept by each pass and the views searched widely.
+priv struct Registered { kept: [u64; 2], wide: u64 }
+
+priv fn register_views(
+    mut poses: Vec<sight.auto_types.CameraPose>, scene: Scene, pairs: [ViewPair], lookup: Map<(u64, u64), u64>,
+) -> Registered needs { sight.Par } {
+    let n = poses.len()
+    let dome = fit_camera_sphere(centers_of(poses), scene.up).center
+    let pivot = if scene.sym_ratio < 0.75 { dome } else { scene.obj_center }
+    let unmoved: Vec<f64> = Vec.filled(n, 0.0)
+    let kept: [u64; 2] = [0u64; 2]
+    for pass in 0..2u64 {
+        kept[pass] = azimuth_pass(mut poses, scene, pairs, pivot, pass, mut unmoved)
+    }
+    let centers = centers_of(poses)
+    let dirs: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for c in centers { dirs.push(sight.geom.unit(sight.geom.sub(c, scene.obj_center))) }
+    let orbit = fit_camera_sphere(centers, scene.up)
+    let wide = weak_views(scene, centers, orbit, unmoved)
+    let snap = Snapshot { poses: poses.clone(), centers }
+    let refined = sight.scheduler.map_dynamic(n, 1, |i| {
+        if scene.locked[i] {
+            snap.poses[i].clone()
+        } else {
+            recover_view(scene, snap, search_for(i, dirs, wide, pairs, lookup, orbit), wide[i])
+        }
+    })
+    for i in 0..n { poses[i] = refined[i].clone() }
+    let count: u64 = 0
+    for w in wide { if w { count += 1 } }
+    Registered { kept, wide: count }
+}

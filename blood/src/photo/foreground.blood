@@ -1,0 +1,350 @@
+/// Extract scale-space features from masked image crops.
+namespace sight.photo
+
+priv const DOG_SCALES: u64 = 3
+priv const DOG_SIGMA0: f32 = 1.6
+priv const DOG_EDGE_R: f64 = 10.0
+
+/// Feature positions in image pixels with their descriptors, 128 values each.
+priv struct Found { pts: Vec<[f64; 2]> = [], desc: Vec<f32> = [] }
+
+/// The foreground's bounding box grown by `pad`, upper bounds exclusive.
+priv fn mask_bbox(mask: sight.auto_types.MaskImage, pad: u64) -> Option<(u64, u64, u64, u64)> {
+    let w = mask.width.to_u64()
+    let h = mask.height.to_u64()
+    let x0 = w
+    let y0 = h
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            if mask.foreground[y * w + x] != 0 {
+                x0 = std.num.min(x0, x)
+                y0 = std.num.min(y0, y)
+                x1 = std.num.max(x1, x)
+                y1 = std.num.max(y1, y)
+            }
+        }
+    }
+    if x0 > x1 || y0 > y1 { return .None }
+    .Some((
+        std.u64.saturating_sub(x0, pad),
+        std.u64.saturating_sub(y0, pad),
+        std.num.min(x1 + pad + 1, w),
+        std.num.min(y1 + pad + 1, h),
+    ))
+}
+
+priv fn crop_gray(g: sight.features.Gray, x0: u64, y0: u64, x1: u64, y1: u64) -> sight.features.Gray {
+    let w = x1 - x0
+    let h = y1 - y0
+    let v: Vec<f32> = Vec.with_capacity(w * h)
+    for y in y0..y1 {
+        for x in x0..x1 { v.push(g.v[y * g.w + x]) }
+    }
+    sight.features.Gray { w, h, v }
+}
+
+priv fn highpass_gray(gray: sight.features.Gray) -> sight.features.Gray {
+    let low = sight.features.blur(gray, 4.0)
+    let v: Vec<f32> = Vec.with_capacity(gray.v.len())
+    for i in 0..gray.v.len() { v.push(std.num.clamp((gray.v[i] - low.v[i]) * 3.0 + 0.5, 0.0f32, 1.0f32)) }
+    sight.features.Gray { w: gray.w, h: gray.h, v }
+}
+
+priv fn orientation_histogram(g: sight.features.Gray, x: f32, y: f32, sigma: f32) -> [f32; 36] {
+    let sw = 1.5f32 * sigma
+    let rad = (3.0f32 * sw).round().to_i64()
+    let hist: [f32; 36] = [0.0f32; 36]
+    let cx = x.round().to_i64()
+    let cy = y.round().to_i64()
+    let fx = x - cx.to_f32()
+    let fy = y - cy.to_f32()
+    for dy in -rad..rad + 1 {
+        for dx in -rad..rad + 1 {
+            let px = cx + dx
+            let py = cy + dy
+            if px < 1 || py < 1 || px >= g.w.to_i64() - 1 || py >= g.h.to_i64() - 1 { continue }
+            let ox = dx.to_f32() - fx
+            let oy = dy.to_f32() - fy
+            let gx = g.at(px + 1, py) - g.at(px - 1, py)
+            let gy = g.at(px, py + 1) - g.at(px, py - 1)
+            let magnitude = (gx * gx + gy * gy).sqrt()
+            let weight = (-(ox * ox + oy * oy) / (2.0f32 * sw * sw)).exp()
+            let angle = gy.atan2(gx)
+            let bin = ((angle + std.f32.PI) / (2.0f32 * std.f32.PI) * 36.0f32).floor().to_i64()
+            hist[((bin % 36 + 36) % 36).to_u64()] += weight * magnitude
+        }
+    }
+    hist
+}
+
+/// Up to two dominant gradient directions around a keypoint.
+priv fn dog_orientations(g: sight.features.Gray, x: f32, y: f32, sigma: f32) -> Vec<f32> {
+    let hist = orientation_histogram(g, x, y, sigma)
+    for _ in 0..2 {
+        let h0 = hist
+        for i in 0..36u64 {
+            hist[i] = (h0[(i + 34) % 36] + h0[(i + 2) % 36]) * 0.0625f32
+                + (h0[(i + 35) % 36] + h0[(i + 1) % 36]) * 0.25f32
+                + h0[i] * 0.375f32
+        }
+    }
+    let top: f32 = 0.0
+    for v in hist { top = std.f32.max(top, v) }
+    if top.is_nan() || top <= 0.0 { return [0.0f32] }
+    let peaks: Vec<(f32, f32)> = []
+    for i in 0..36u64 {
+        let l = hist[(i + 35) % 36]
+        let r = hist[(i + 1) % 36]
+        let c = hist[i]
+        if c > l && c > r && c >= 0.8f32 * top {
+            let denom = l - 2.0f32 * c + r
+            let off: f32 = if denom.abs() > 1e-12 { 0.5f32 * (l - r) / denom } else { 0.0 }
+            let angle = (i.to_f32() + 0.5f32 + off) / 36.0f32 * (2.0f32 * std.f32.PI) - std.f32.PI
+            peaks.push((c, angle))
+        }
+    }
+    peaks.sort_by { a, b => sight.linalg.total_order(b.0.to_f64(), a.0.to_f64()) }
+    let out: Vec<f32> = []
+    for i in 0..std.num.min(peaks.len(), 2) { out.push(peaks[i].1) }
+    if out.len() == 0 { out.push(0.0f32) }
+    out
+}
+
+priv fn is_interior_fg(mask: sight.auto_types.MaskImage, x: i64, y: i64) -> bool {
+    mask.is_foreground(x, y) && mask.is_foreground(x - 1, y) && mask.is_foreground(x + 1, y)
+        && mask.is_foreground(x, y - 1) && mask.is_foreground(x, y + 1)
+}
+
+priv struct Octave { gauss: Vec<sight.features.Gray>, dog: Vec<sight.features.Gray> }
+
+priv fn two_to(e: f32) -> f32 { std.f64.pow(2.0, e.to_f64()).to_f32() }
+
+priv fn build_octaves(move base: sight.features.Gray) -> Vec<Octave> {
+    let sigmas: Vec<f32> = [DOG_SIGMA0]
+    let third: f32 = 1.0f32 / 3.0f32
+    for k in 1..DOG_SCALES + 3 {
+        let previous = DOG_SIGMA0 * two_to((k - 1).to_f32() / 3.0f32)
+        let total = previous * two_to(third)
+        sigmas.push((total * total - previous * previous).sqrt())
+    }
+    let octaves: Vec<Octave> = []
+    let current = base
+    for _ in 0..5 {
+        let gauss: Vec<sight.features.Gray> = [current.clone()]
+        for k in 1..DOG_SCALES + 3 {
+            let next = sight.features.blur(gauss[k - 1], sigmas[k])
+            gauss.push(next)
+        }
+        let dog: Vec<sight.features.Gray> = []
+        for k in 0..DOG_SCALES + 2 {
+            let v: Vec<f32> = Vec.with_capacity(gauss[k].v.len())
+            for i in 0..gauss[k].v.len() { v.push(gauss[k + 1].v[i] - gauss[k].v[i]) }
+            dog.push(sight.features.Gray { w: gauss[k].w, h: gauss[k].h, v })
+        }
+        let next = sight.features.downsample(gauss[DOG_SCALES])
+        octaves.push(Octave { gauss, dog })
+        if std.num.min(next.w, next.h) < 24 { break }
+        current = next
+    }
+    octaves
+}
+
+@derive(Copy)
+priv struct Candidate { response: f32, octave: u64, scale: u64, x: f32, y: f32, sigma: f32 }
+
+/// Whether pixel `i` of the middle layer exceeds all 26 neighbours in scale space.
+priv fn is_extremum(dog: [sight.features.Gray], s: u64, i: u64, w: u64) -> bool {
+    let v = dog[s].v[i]
+    for layer in s - 1..s + 2 {
+        for row in [i - w, i, i + w] {
+            for j in row - 1..row + 2 {
+                if layer == s && j == i { continue }
+                let u = dog[layer].v[j]
+                if (v > 0.0 && u >= v) || (v < 0.0 && u <= v) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn dog_at(dog: [sight.features.Gray], s: u64, x: u64, y: u64) -> f64 {
+    dog[s].v[y * dog[0].w + x].to_f64()
+}
+
+/// Where the quadratic fit puts an extremum, and the fit at the pixel it was taken at.
+priv struct Refined { x: u64, y: u64, s: u64, off: [f64; 3], grad: [f64; 3], value: f64, hessian: [f64; 9], det: f64 }
+
+priv fn refine_extremum(dog: [sight.features.Gray], x: u64, y: u64, s: u64) -> Option<Refined> {
+    let w = dog[0].w
+    let h = dog[0].h
+    let rx = x
+    let ry = y
+    let rs = s
+    for iter in 0..7u64 {
+        let c = dog_at(dog, rs, rx, ry)
+        let dx = 0.5 * (dog_at(dog, rs, rx + 1, ry) - dog_at(dog, rs, rx - 1, ry))
+        let dy = 0.5 * (dog_at(dog, rs, rx, ry + 1) - dog_at(dog, rs, rx, ry - 1))
+        let ds = 0.5 * (dog_at(dog, rs + 1, rx, ry) - dog_at(dog, rs - 1, rx, ry))
+        let dxx = dog_at(dog, rs, rx + 1, ry) + dog_at(dog, rs, rx - 1, ry) - 2.0 * c
+        let dyy = dog_at(dog, rs, rx, ry + 1) + dog_at(dog, rs, rx, ry - 1) - 2.0 * c
+        let dss = dog_at(dog, rs + 1, rx, ry) + dog_at(dog, rs - 1, rx, ry) - 2.0 * c
+        let dxy = 0.25 * (dog_at(dog, rs, rx + 1, ry + 1) - dog_at(dog, rs, rx - 1, ry + 1)
+            - dog_at(dog, rs, rx + 1, ry - 1) + dog_at(dog, rs, rx - 1, ry - 1))
+        let dxs = 0.25 * (dog_at(dog, rs + 1, rx + 1, ry) - dog_at(dog, rs + 1, rx - 1, ry)
+            - dog_at(dog, rs - 1, rx + 1, ry) + dog_at(dog, rs - 1, rx - 1, ry))
+        let dys = 0.25 * (dog_at(dog, rs + 1, rx, ry + 1) - dog_at(dog, rs + 1, rx, ry - 1)
+            - dog_at(dog, rs - 1, rx, ry + 1) + dog_at(dog, rs - 1, rx, ry - 1))
+        let hm: [f64; 9] = [dxx, dxy, dxs, dxy, dyy, dys, dxs, dys, dss]
+        let det = sight.sfm.det3(hm)
+        if det.abs() < 1e-18 || !det.is_finite() { return .None }
+        let id = 1.0 / det
+        let inv: [f64; 9] = [
+            (hm[4] * hm[8] - hm[5] * hm[7]) * id,
+            (hm[2] * hm[7] - hm[1] * hm[8]) * id,
+            (hm[1] * hm[5] - hm[2] * hm[4]) * id,
+            (hm[5] * hm[6] - hm[3] * hm[8]) * id,
+            (hm[0] * hm[8] - hm[2] * hm[6]) * id,
+            (hm[2] * hm[3] - hm[0] * hm[5]) * id,
+            (hm[3] * hm[7] - hm[4] * hm[6]) * id,
+            (hm[1] * hm[6] - hm[0] * hm[7]) * id,
+            (hm[0] * hm[4] - hm[1] * hm[3]) * id,
+        ]
+        let off: [f64; 3] = [
+            -(inv[0] * dx + inv[1] * dy + inv[2] * ds),
+            -(inv[3] * dx + inv[4] * dy + inv[5] * ds),
+            -(inv[6] * dx + inv[7] * dy + inv[8] * ds),
+        ]
+        let found = Refined { x: rx, y: ry, s: rs, off, grad: [dx, dy, ds], value: c, hessian: hm, det }
+        let limit: f64 = if iter < 5 { 0.5 } else { 0.58 }
+        if within(off, limit) { return .Some(found) }
+        let sx = std.num.clamp(off[0].round(), -1.0, 1.0).to_i64()
+        let sy = std.num.clamp(off[1].round(), -1.0, 1.0).to_i64()
+        let ss = std.num.clamp(off[2].round(), -1.0, 1.0).to_i64()
+        if sx == 0 && sy == 0 && ss == 0 {
+            if within(off, 0.6) { return .Some(found) }
+            return .None
+        }
+        let nx = rx.to_i64() + sx
+        let ny = ry.to_i64() + sy
+        let ns = rs.to_i64() + ss
+        if ns < 1 || ns > 3 || nx < 5 || ny < 5 || nx >= w.to_i64() - 5 || ny >= h.to_i64() - 5 { return .None }
+        rx = nx.to_u64()
+        ry = ny.to_u64()
+        rs = ns.to_u64()
+    }
+    .None
+}
+
+priv fn within(off: [f64; 3], limit: f64) -> bool {
+    for v in off { if !(v.is_finite() && v.abs() < limit) { return false } }
+    true
+}
+
+/// Contrast, curvature and edge tests on a refined extremum.
+priv fn accept_extremum(r: Refined, contrast: f32) -> Option<f64> {
+    let response = r.value + 0.5 * (r.grad[0] * r.off[0] + r.grad[1] * r.off[1] + r.grad[2] * r.off[2])
+    if !response.is_finite() || response.abs() < contrast.to_f64() { return .None }
+    let sign: f64 = if response > 0.0 { -1.0 } else { 1.0 }
+    let h00 = sign * r.hessian[0]
+    let h01 = sign * r.hessian[1]
+    let h11 = sign * r.hessian[4]
+    let h22 = sign * r.hessian[8]
+    let det2 = h00 * h11 - h01 * h01
+    if !(h00 > 0.0 && h11 > 0.0 && h22 > 0.0 && det2 > 0.0 && sign * r.det > 0.0) { return .None }
+    let trace = h00 + h11
+    if trace * trace * DOG_EDGE_R >= (DOG_EDGE_R + 1.0) * (DOG_EDGE_R + 1.0) * det2 { return .None }
+    .Some(response)
+}
+
+/// Difference-of-Gaussian keypoints of a crop at `(ox, oy)`, strongest first, inside the mask.
+priv fn detect_cropped_dog(
+    crop: sight.features.Gray, ox: f64, oy: f64, mask: sight.auto_types.MaskImage, contrast: f32, cap: u64,
+) -> Found {
+    let up = std.num.max(crop.w, crop.h) <= 720
+    let input: sight.features.Gray = if up { sight.features.upsample_bicubic(crop) } else { crop.clone() }
+    let initial: f32 = if up { 1.0 } else { 0.5 }
+    let coord_scale: f64 = if up { 0.5 } else { 1.0 }
+    let base = sight.features.blur(input, std.f32.max(DOG_SIGMA0 * DOG_SIGMA0 - initial * initial, 0.01f32).sqrt())
+    let octaves = build_octaves(move base)
+    let candidates: Vec<Candidate> = []
+    let pre = 0.5f32 * contrast
+    for o in 0..octaves.len() {
+        let dog = octaves[o].dog.clone()
+        let w = dog[0].w
+        let h = dog[0].h
+        let scale_k = (1u64 << o).to_f64() * coord_scale
+        let border: u64 = 5
+        if w <= 2 * border || h <= 2 * border { continue }
+        for s in 1..DOG_SCALES + 1 {
+            for y in border..h - border {
+                for x in border..w - border {
+                    let i = y * w + x
+                    let v = dog[s].v[i]
+                    if v.abs() < pre { continue }
+                    let ix = (ox + x.to_f64() * scale_k).round().to_i64()
+                    let iy = (oy + y.to_f64() * scale_k).round().to_i64()
+                    if !mask.is_foreground(ix, iy) || !is_extremum(dog, s, i, w) { continue }
+                    let .Some(r) = refine_extremum(dog, x, y, s) else { continue }
+                    let .Some(response) = accept_extremum(r, contrast) else { continue }
+                    let fx = (r.x.to_f64() + r.off[0]).to_f32()
+                    let fy = (r.y.to_f64() + r.off[1]).to_f32()
+                    let at_x = (ox + fx.to_f64() * scale_k).round().to_i64()
+                    let at_y = (oy + fy.to_f64() * scale_k).round().to_i64()
+                    if !is_interior_fg(mask, at_x, at_y) { continue }
+                    let sigma = DOG_SIGMA0 * two_to((r.s.to_f32() + r.off[2].to_f32()) / 3.0f32)
+                    candidates.push(Candidate {
+                        response: response.abs().to_f32(), octave: o, scale: r.s, x: fx, y: fy, sigma,
+                    })
+                }
+            }
+        }
+    }
+    candidates.sort_by { a, b => sight.linalg.total_order(b.response.to_f64(), a.response.to_f64()) }
+    candidates.truncate(cap)
+    let out = Found {}
+    for c in candidates {
+        let scale_k = (1u64 << c.octave).to_f64() * coord_scale
+        let angles = dog_orientations(octaves[c.octave].gauss[c.scale], c.x, c.y, c.sigma)
+        for angle in angles {
+            let d = sight.features.rootsift_desc(octaves[c.octave].gauss[c.scale], c.x, c.y, c.sigma, angle)
+            let any = false
+            for v in d { if v > 0.0 { any = true } }
+            if any {
+                out.pts.push([ox + c.x.to_f64() * scale_k, oy + c.y.to_f64() * scale_k])
+                for v in d { out.desc.push(v) }
+            }
+        }
+    }
+    out
+}
+
+/// The strongest of a frame's earlier features that lie inside the mask.
+priv fn extract_pre_fg_features(
+    fs: sight.auto_types.FeatureSet, mask: sight.auto_types.MaskImage, gw: u64, gh: u64, cap: u64,
+) -> Found {
+    let sx = mask.width.to_f64() / std.num.max(gw, 1).to_f64()
+    let sy = mask.height.to_f64() / std.num.max(gh, 1).to_f64()
+    let chosen: Vec<u64> = []
+    for i in 0..fs.keypoints.len() {
+        let x = (fs.keypoints[i].x.to_f64() * sx).round().to_i64()
+        let y = (fs.keypoints[i].y.to_f64() * sy).round().to_i64()
+        if !is_interior_fg(mask, x, y) { continue }
+        let any = false
+        for v in fs.keypoints[i].descriptor { if v > 0.0 { any = true } }
+        if any { chosen.push(i) }
+    }
+    if chosen.len() > cap {
+        chosen.sort_by { a, b =>
+            sight.linalg.total_order(fs.keypoints[b].response.to_f64(), fs.keypoints[a].response.to_f64())
+        }
+        chosen.truncate(cap)
+    }
+    let out = Found {}
+    for i in chosen {
+        out.pts.push([fs.keypoints[i].x.to_f64(), fs.keypoints[i].y.to_f64()])
+        for v in fs.keypoints[i].descriptor { out.desc.push(v) }
+    }
+    out
+}

@@ -1,0 +1,230 @@
+/// Silhouette support, camera geometry and two-view reprojection scores.
+namespace sight.photo
+
+priv const SUPPORT_DIRS: u64 = 64
+
+/// Where a triangulated point may lie: inside the object's ball and in front of each camera.
+@derive(Copy)
+priv struct Bounds { center: [f64; 3], radius: f64, min_depth: f64 }
+
+priv struct ViewPair { a: u64, b: u64, coords: Vec<([f64; 2], [f64; 2])> }
+
+priv fn percentile(input: [f64], fraction: f64) -> f64 {
+    if input.len() == 0 { return 0.0 }
+    let values: Vec<f64> = Vec.with_capacity(input.len())
+    for v in input { values.push(v) }
+    values.sort_by { a, b => sight.linalg.total_order(a, b) }
+    values[((values.len() - 1).to_f64() * fraction).round().to_u64()]
+}
+
+priv fn support_dirs() -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(SUPPORT_DIRS)
+    for k in 0..SUPPORT_DIRS {
+        let (s, c) = (k.to_f64() * std.f64.TAU / SUPPORT_DIRS.to_f64()).sin_cos()
+        out.push([c, s])
+    }
+    out
+}
+
+priv fn raise_support(mut sup: [f64], dirs: [[f64; 2]], u: f64, v: f64) {
+    for k in 0..dirs.len() {
+        let s = u * dirs[k][0] + v * dirs[k][1]
+        if s > sup[k] { sup[k] = s }
+    }
+}
+
+/// How far the mask reaches in each direction.
+priv fn mask_support(mask: sight.auto_types.MaskImage, dirs: [[f64; 2]]) -> Vec<f64> {
+    let w = mask.width.to_u64()
+    let h = mask.height.to_u64()
+    let sup: Vec<f64> = Vec.filled(dirs.len(), std.f64.NEG_INFINITY)
+    for y in 0..h {
+        let left = w
+        let right: u64 = 0
+        for x in 0..w {
+            if mask.foreground[y * w + x] != 0 {
+                if left == w { left = x }
+                right = x
+            }
+        }
+        if left <= right {
+            raise_support(mut sup, dirs, left.to_f64(), y.to_f64())
+            raise_support(mut sup, dirs, right.to_f64(), y.to_f64())
+        }
+    }
+    sup
+}
+
+/// The surface points that are extreme in one of 600 evenly spread directions.
+priv fn outer_envelope(surface: [([f64; 3], [f64; 3])], center: [f64; 3]) -> Vec<[f64; 3]> {
+    let count: u64 = 600
+    let golden = std.f64.PI * (3.0 - (5.0f64).sqrt())
+    let chosen: Vec<u64> = Vec.with_capacity(count)
+    for k in 0..count {
+        let y = 1.0 - 2.0 * (k.to_f64() + 0.5) / count.to_f64()
+        let r = std.f64.max(1.0 - y * y, 0.0).sqrt()
+        let th = golden * k.to_f64()
+        let d: [f64; 3] = [th.cos() * r, y, th.sin() * r]
+        let best = std.f64.NEG_INFINITY
+        let pick: u64 = 0
+        for i in 0..surface.len() {
+            let p = surface[i].0
+            let s = (p[0] - center[0]) * d[0] + (p[1] - center[1]) * d[1] + (p[2] - center[2]) * d[2]
+            if s > best {
+                best = s
+                pick = i
+            }
+        }
+        chosen.push(pick)
+    }
+    chosen.sort_by { a, b => a.cmp(b) }
+    let out: Vec<[f64; 3]> = []
+    for i in 0..chosen.len() {
+        if i == 0 || chosen[i] != chosen[i - 1] { out.push(surface[chosen[i]].0) }
+    }
+    out
+}
+
+/// The smallest over the largest horizontal radius among 16 azimuth bins.
+priv fn hull_symmetry(surface: [([f64; 3], [f64; 3])], center: [f64; 3], up: [f64; 3]) -> f64 {
+    let ax: [f64; 3] = if up[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let u = sight.geom.unit(sight.geom.add(ax, up, -sight.geom.dot(ax, up)))
+    let v = sight.geom.cross(up, u)
+    let bins: Vec<Vec<f64>> = []
+    for _ in 0..16 { bins.push([]) }
+    for entry in surface {
+        let rel = sight.geom.sub(entry.0, center)
+        let h = sight.geom.add(rel, up, -sight.geom.dot(rel, up))
+        let r = sight.geom.norm(h)
+        if r < 1e-12 { continue }
+        let ang = sight.geom.dot(h, v).atan2(sight.geom.dot(h, u))
+        let bin = std.num.clamp((((ang + std.f64.PI) / std.f64.TAU) * 16.0).floor(), 0.0, 15.0).to_u64()
+        bins[bin].push(r)
+    }
+    let lo = std.f64.INFINITY
+    let hi: f64 = 0.0
+    for i in 0..bins.len() {
+        if bins[i].len() < 4 { continue }
+        let r98 = percentile(bins[i], 0.98)
+        lo = std.f64.min(lo, r98)
+        hi = std.f64.max(hi, r98)
+    }
+    if hi > 1e-9 && lo.is_finite() { lo / hi } else { 0.0 }
+}
+
+priv fn skew(t: [f64; 3]) -> [f64; 9] {
+    [0.0, -t[2], t[1], t[2], 0.0, -t[0], -t[1], t[0], 0.0]
+}
+
+/// The world direction of the undistorted ray through `uv`.
+priv fn pose_ray_world(pose: sight.auto_types.CameraPose, to_world: [f64; 9], uv: [f64; 2]) -> [f64; 3] {
+    let n = sight.ba.undistort_aspect(sight.ba.lens_params(pose), sight.ba.lens_aspect(pose), uv)
+    sight.geom.unit(sight.geom.mv3(to_world, [n[0], n[1], 1.0]))
+}
+
+priv fn fundamental(pa: sight.auto_types.CameraPose, pb: sight.auto_types.CameraPose) -> [f64; 9] {
+    let rel = sight.geom.mul3(pb.r_w2c, sight.geom.tr3(pa.r_w2c))
+    let shift = sight.geom.sub(pb.t_w2c, sight.geom.mv3(rel, pa.t_w2c))
+    let e = sight.geom.mul3(skew(shift), rel)
+    let fya = pa.fy()
+    let fyb = pb.fy()
+    let ka: [f64; 9] = [1.0 / pa.focal, 0.0, -pa.cx / pa.focal, 0.0, 1.0 / fya, -pa.cy / fya, 0.0, 0.0, 1.0]
+    let kb: [f64; 9] = [1.0 / pb.focal, 0.0, -pb.cx / pb.focal, 0.0, 1.0 / fyb, -pb.cy / fyb, 0.0, 0.0, 1.0]
+    sight.geom.mul3(sight.geom.mul3(sight.geom.tr3(kb), e), ka)
+}
+
+priv fn sampson_px(f: [f64; 9], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let fa0 = f[0] * a[0] + f[1] * a[1] + f[2]
+    let fa1 = f[3] * a[0] + f[4] * a[1] + f[5]
+    let fa2 = f[6] * a[0] + f[7] * a[1] + f[8]
+    let ftb0 = f[0] * b[0] + f[3] * b[1] + f[6]
+    let ftb1 = f[1] * b[0] + f[4] * b[1] + f[7]
+    let num = b[0] * fa0 + b[1] * fa1 + fa2
+    let den = std.f64.max(fa0 * fa0 + fa1 * fa1 + ftb0 * ftb0 + ftb1 * ftb1, 1e-24)
+    num.abs() / den.sqrt()
+}
+
+priv fn midpoint_triangulate(
+    pa: sight.auto_types.CameraPose, ca: [f64; 3], pb: sight.auto_types.CameraPose, cb: [f64; 3],
+    a: [f64; 2], b: [f64; 2], min_depth: f64,
+) -> Option<[f64; 3]> {
+    let d1 = pose_ray_world(pa, sight.geom.tr3(pa.r_w2c), a)
+    let d2 = pose_ray_world(pb, sight.geom.tr3(pb.r_w2c), b)
+    let along = sight.geom.dot(d1, d2)
+    let denom = 1.0 - along * along
+    if denom <= 0.002 { return .None }
+    let w0 = sight.geom.sub(ca, cb)
+    let d = sight.geom.dot(d1, w0)
+    let e = sight.geom.dot(d2, w0)
+    let t1 = (-d + along * e) / denom
+    let t2 = (e - along * d) / denom
+    if t1 <= min_depth || t2 <= min_depth { return .None }
+    let x1 = sight.geom.add(ca, d1, t1)
+    let x2 = sight.geom.add(cb, d2, t2)
+    .Some([0.5 * (x1[0] + x2[0]), 0.5 * (x1[1] + x2[1]), 0.5 * (x1[2] + x2[2])])
+}
+
+/// The pose carried rigidly by a turn of `angle` about `axis` through `center`.
+priv fn rotate_pose_around(
+    base: sight.auto_types.CameraPose, center: [f64; 3], axis: [f64; 3], angle: f64,
+) -> sight.auto_types.CameraPose {
+    let turn_by = sight.geom.rodrigues([axis[0] * angle, axis[1] * angle, axis[2] * angle])
+    let moved = sight.geom.add(center, sight.geom.mv3(turn_by, sight.geom.sub(base.center(), center)), 1.0)
+    let pose = base.clone()
+    pose.r_w2c = sight.geom.mul3(base.r_w2c, sight.geom.tr3(turn_by))
+    let t = sight.geom.mv3(pose.r_w2c, moved)
+    pose.t_w2c = [-t[0], -t[1], -t[2]]
+    pose
+}
+
+/// How well two poses explain the matches: a truncated score over in-object epipolar inliers.
+priv fn pair_msac_score(
+    pa: sight.auto_types.CameraPose, ca: [f64; 3], pb: sight.auto_types.CameraPose, cb: [f64; 3],
+    matches: [([f64; 2], [f64; 2])], bounds: Bounds, threshold: f64,
+) -> f64 {
+    let f = fundamental(pa, pb)
+    let inverse = 1.0 / (threshold * threshold)
+    let score: f64 = 0.0
+    for m in matches {
+        let s = sampson_px(f, m.0, m.1)
+        if s >= threshold { continue }
+        if midpoint_triangulate(pa, ca, pb, cb, m.0, m.1, bounds.min_depth) is .Some(x) {
+            if sight.geom.norm(sight.geom.sub(x, bounds.center)) < bounds.radius { score += 1.0 - s * s * inverse }
+        }
+    }
+    score
+}
+
+priv fn centers_of(poses: [sight.auto_types.CameraPose]) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(poses.len())
+    for p in poses { out.push(p.center()) }
+    out
+}
+
+/// Median, mean and count of the matched features' reprojection errors below 8 px.
+priv fn feature_reproj_stats(
+    poses: [sight.auto_types.CameraPose], pairs: [ViewPair], bounds: Bounds,
+) -> (f64, f64, u64) {
+    let centers = centers_of(poses)
+    let errors: Vec<f64> = []
+    for pair in pairs {
+        let pa = poses[pair.a]
+        let pb = poses[pair.b]
+        for m in pair.coords {
+            let found = midpoint_triangulate(pa, centers[pair.a], pb, centers[pair.b], m.0, m.1, bounds.min_depth)
+            let .Some(x) = found else { continue }
+            if sight.geom.norm(sight.geom.sub(x, bounds.center)) >= bounds.radius { continue }
+            let .Some(qa) = pa.project(x) else { continue }
+            let .Some(qb) = pb.project(x) else { continue }
+            let ea = (qa[0] - m.0[0]).hypot(qa[1] - m.0[1])
+            let eb = (qb[0] - m.1[0]).hypot(qb[1] - m.1[1])
+            let e = 0.5 * (ea + eb)
+            if e < 8.0 && e.is_finite() { errors.push(e) }
+        }
+    }
+    if errors.len() == 0 { return (std.f64.NAN, std.f64.NAN, 0) }
+    let count = errors.len()
+    let sum: f64 = -0.0
+    for e in errors { sum += e }
+    (percentile(errors, 0.5), sum / count.to_f64(), count)
+}

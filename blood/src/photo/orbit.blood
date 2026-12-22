@@ -1,0 +1,129 @@
+/// Estimate orbit center, radius and elevation dependence from camera centers.
+namespace sight.photo
+
+/// A camera path can follow a sphere, a sloped radius profile, or neither.
+@derive(Copy)
+priv struct Orbit {
+    center: [f64; 3],
+    slope: f64,
+    intercept: f64,
+    sigma: f64,
+    median: f64,
+    constraint: OrbitConstraint,
+}
+
+@derive(Copy, Eq)
+priv enum OrbitConstraint { Unconstrained, RadiusProfile, Sphere }
+
+priv fn mean_of_centers(centers: [[f64; 3]]) -> [f64; 3] {
+    let share = 1.0 / std.num.max(centers.len(), 1).to_f64()
+    let mean: [f64; 3] = [0.0; 3]
+    for c in centers { mean = sight.geom.add(mean, c, share) }
+    mean
+}
+
+priv fn elevation_of(rel: [f64; 3], up: [f64; 3]) -> f64 {
+    std.num.clamp(sight.geom.dot(sight.geom.unit(rel), up), -1.0, 1.0).asin()
+}
+
+/// The sphere's center by reweighted linear least squares, starting from the mean.
+priv fn sphere_center(centers: [[f64; 3]]) -> [f64; 3] {
+    let n = centers.len()
+    let weights: Vec<f64> = Vec.filled(n, 1.0)
+    let dome = mean_of_centers(centers)
+    for _ in 0..4 {
+        let ata: Vec<Vec<f64>> = Vec.filled(4, Vec.filled(4, 0.0))
+        let atb: Vec<f64> = Vec.filled(4, 0.0)
+        for i in 0..n {
+            let c = centers[i]
+            let w = weights[i]
+            let row: [f64; 4] = [2.0 * c[0], 2.0 * c[1], 2.0 * c[2], 1.0]
+            let rhs = c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
+            for a in 0..4 {
+                atb[a] += w * row[a] * rhs
+                for b in 0..4 { ata[a][b] += w * row[a] * row[b] }
+            }
+        }
+        for a in 0..4 { ata[a][a] += 1e-10 }
+        let .Some(sol) = sight.linalg.solve_small(ata, atb) else { break }
+        let finite = true
+        for v in sol { if !v.is_finite() { finite = false } }
+        if !finite { break }
+        let candidate: [f64; 3] = [sol[0], sol[1], sol[2]]
+        let r2 = sol[3] + sight.geom.dot(candidate, candidate)
+        if r2.is_nan() || r2 <= 1e-12 { break }
+        let radius = r2.sqrt()
+        dome = candidate
+        let errors: Vec<f64> = Vec.with_capacity(n)
+        for c in centers { errors.push((sight.geom.norm(sight.geom.sub(c, dome)) - radius).abs()) }
+        let limit = 2.0 * std.f64.max(percentile(errors, 0.5), 1e-4 * radius)
+        for i in 0..n {
+            let e = errors[i]
+            weights[i] = if e <= limit { 1.0 } else { limit / e }
+        }
+    }
+    dome
+}
+
+priv fn fit_camera_sphere(centers: [[f64; 3]], up: [f64; 3]) -> Orbit {
+    let n = centers.len()
+    if n < 6 {
+        return Orbit {
+            center: mean_of_centers(centers),
+            slope: 0.0,
+            intercept: 1.0,
+            sigma: 0.01,
+            median: 1.0,
+            constraint: OrbitConstraint.Unconstrained,
+        }
+    }
+    let dome = sphere_center(centers)
+    let distances: Vec<f64> = Vec.with_capacity(n)
+    let elevations: Vec<f64> = Vec.with_capacity(n)
+    for c in centers {
+        let rel = sight.geom.sub(c, dome)
+        distances.push(sight.geom.norm(rel))
+        elevations.push(elevation_of(rel, up))
+    }
+    let (slope, intercept, deviation) = linear_fit_radius(elevations, distances)
+    let median = std.f64.max(percentile(distances, 0.5), 1e-6)
+    let residuals: Vec<f64> = Vec.with_capacity(n)
+    for d in distances { residuals.push((d - median).abs()) }
+    let mad = 1.4826 * percentile(residuals, 0.5)
+    let span = percentile(elevations, 0.92) - percentile(elevations, 0.08)
+    let profile = deviation / median < 0.05
+    let sphere = profile && mad / median < 0.015 && span >= 10.0 * (std.f64.PI / 180.0)
+    let constraint: OrbitConstraint = if sphere {
+        OrbitConstraint.Sphere
+    } else if profile {
+        OrbitConstraint.RadiusProfile
+    } else {
+        OrbitConstraint.Unconstrained
+    }
+    Orbit { center: dome, slope, intercept, sigma: std.f64.max(deviation, 0.004 * median), median, constraint }
+}
+
+/// Slope and intercept of distance against elevation, and the deviation of the distances.
+priv fn linear_fit_radius(elevations: [f64], distances: [f64]) -> (f64, f64, f64) {
+    let n = elevations.len().to_f64()
+    if n < 3.0 {
+        let first: f64 = if distances.len() > 0 { distances[0] } else { 1.0 }
+        return (0.0, first, 1.0)
+    }
+    let mx: f64 = -0.0
+    for x in elevations { mx += x }
+    mx /= n
+    let my: f64 = -0.0
+    for y in distances { my += y }
+    my /= n
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+    for i in 0..std.num.min(elevations.len(), distances.len()) {
+        sxx += (elevations[i] - mx) * (elevations[i] - mx)
+        sxy += (elevations[i] - mx) * (distances[i] - my)
+    }
+    let slope: f64 = if sxx > 1e-9 { sxy / sxx } else { 0.0 }
+    let squares: f64 = -0.0
+    for y in distances { squares += (y - my) * (y - my) }
+    (slope, my - slope * mx, (squares / n).sqrt())
+}

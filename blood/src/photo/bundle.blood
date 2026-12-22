@@ -1,0 +1,445 @@
+/// Assemble, solve and accept damped joint camera and track updates.
+namespace sight.photo
+
+priv struct Linearized { uv: [f64; 2], camera: [[f64; 6]; 2], point: [[f64; 3]; 2] }
+
+priv fn projection_jacobian(
+    r: [f64; 9], t: [f64; 3], pose: sight.auto_types.CameraPose, x: [f64; 3],
+) -> Option<Linearized> {
+    let rx = sight.geom.mv3(r, x)
+    let xc: [f64; 3] = [rx[0] + t[0], rx[1] + t[1], rx[2] + t[2]]
+    if xc[2].is_nan() || xc[2] <= 1e-6 { return .None }
+    let iz = 1.0 / xc[2]
+    let xn = xc[0] * iz
+    let yn = xc[1] * iz
+    let fx = pose.focal
+    let fy = pose.fy()
+    let k1 = pose.k1
+    let k2 = pose.k2
+    let p1 = pose.p1
+    let p2 = pose.p2
+    let r2 = xn * xn + yn * yn
+    let rad = 1.0 + k1 * r2 + k2 * r2 * r2
+    let drad = k1 + 2.0 * k2 * r2
+    let dxp = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+    let dyp = yn * rad + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+    let uv: [f64; 2] = [fx * dxp + pose.cx, fy * dyp + pose.cy]
+    if !uv[0].is_finite() || !uv[1].is_finite() { return .None }
+    let a = rad + 2.0 * xn * xn * drad + 2.0 * p1 * yn + 6.0 * p2 * xn
+    let b = 2.0 * xn * yn * drad + 2.0 * p1 * xn + 2.0 * p2 * yn
+    let d = rad + 2.0 * yn * yn * drad + 6.0 * p1 * yn + 2.0 * p2 * xn
+    let rows: [[f64; 3]; 2] = [
+        [fx * a * iz, fx * b * iz, -fx * (a * xn + b * yn) * iz],
+        [fy * b * iz, fy * d * iz, -fy * (b * xn + d * yn) * iz],
+    ]
+    let out = Linearized { uv, camera: [[0.0; 6]; 2], point: [[0.0; 3]; 2] }
+    for row in 0..2 {
+        let g = rows[row]
+        out.camera[row] = [
+            g[2] * rx[1] - g[1] * rx[2],
+            g[0] * rx[2] - g[2] * rx[0],
+            g[1] * rx[0] - g[0] * rx[1],
+            g[0],
+            g[1],
+            g[2],
+        ]
+        for k in 0..3 { out.point[row][k] = g[0] * r[k] + g[1] * r[3 + k] + g[2] * r[6 + k] }
+    }
+    .Some(out)
+}
+
+priv struct Round { sil_base: f64, rad_base: f64, pose_base: f64, loss: Loss, max_iters: u64 }
+
+/// One observation's blocks of the normal equations.
+@derive(Copy)
+priv struct CameraBlock { view: u64, hcc: [f64; 36], gc: [f64; 6], hcp: [[f64; 3]; 6] }
+
+priv struct TrackBlocks { cameras: Vec<CameraBlock>, hpp: [[f64; 3]; 3], gp: [f64; 3] }
+
+priv fn linearize_track(o: Objective, s: State, track: BaTrack, x: [f64; 3]) -> TrackBlocks {
+    let out = TrackBlocks { cameras: Vec.with_capacity(track.obs.len()), hpp: [[0.0; 3]; 3], gp: [0.0; 3] }
+    for i in 0..track.obs.len() {
+        let obs = track.obs[i]
+        let weight: f64 = if i < track.weights.len() { track.weights[i] } else { 1.0 }
+        let found = projection_jacobian(s.rs[obs.view], s.ts[obs.view], o.poses0[obs.view], x)
+        let .Some(jac) = found else { continue }
+        let res: [f64; 2] = [jac.uv[0] - obs.uv[0], jac.uv[1] - obs.uv[1]]
+        let w = weight * cost_weight(o.loss, res[0] * res[0] + res[1] * res[1]).1
+        let block = CameraBlock { view: obs.view, hcc: [0.0; 36], gc: [0.0; 6], hcp: [[0.0; 3]; 6] }
+        for row in 0..2 {
+            let value = res[row]
+            for a in 0..6u64 {
+                let ja = jac.camera[row][a]
+                block.gc[a] += w * ja * value
+                for b in a..6u64 {
+                    let term = w * ja * jac.camera[row][b]
+                    block.hcc[a * 6 + b] += term
+                    if a != b { block.hcc[b * 6 + a] += term }
+                }
+                for b in 0..3 { block.hcp[a][b] += w * ja * jac.point[row][b] }
+            }
+            for a in 0..3 {
+                let ja = jac.point[row][a]
+                out.gp[a] += w * ja * value
+                for b in 0..3 { out.hpp[a][b] += w * ja * jac.point[row][b] }
+            }
+        }
+        out.cameras.push(block)
+    }
+    out
+}
+
+/// The camera (and sphere) normal equations before the points are eliminated.
+priv struct Normal { nd: u64, h: Vec<f64>, g: Vec<f64> }
+
+/// Adds `weight * row * row'` to view `v`'s diagonal block and `weight * row * residual` to `g`.
+priv fn add_camera_row(mut n: Normal, v: u64, row: [f64; 6], weight: f64, residual: f64) {
+    let base = 6 * v
+    for a in 0..6u64 {
+        n.g[base + a] += weight * row[a] * residual
+        let at = (base + a) * n.nd + base
+        for b in 0..6u64 { n.h[at + b] += weight * row[a] * row[b] }
+    }
+}
+
+priv fn add_silhouette_rows(scene: Scene, o: Objective, s: State, v: u64, mut n: Normal) {
+    let priors = o.priors[v]
+    if !(priors.w_sil > 0.0 && o.ch_pts.len() > 0) { return }
+    let pose = o.poses0[v]
+    let sil_loss = Loss.Huber(2.0)
+    let far = hull_extremes(pose, s.rs[v], s.ts[v], o.ch_pts, scene.sdirs)
+    let sw = silhouette_weight(priors)
+    for k in 0..64 {
+        let index = far.index[k]
+        if index == o.ch_pts.len() { continue }
+        let .Some(jac) = projection_jacobian(s.rs[v], s.ts[v], pose, o.ch_pts[index]) else { continue }
+        let residual = sw * (far.reach[k] - scene.obs_sup[v][k])
+        let w = cost_weight(sil_loss, residual * residual).1
+        let row: [f64; 6] = [0.0; 6]
+        for a in 0..6 {
+            row[a] = sw * (scene.sdirs[k][0] * jac.camera[0][a] + scene.sdirs[k][1] * jac.camera[1][a])
+        }
+        add_camera_row(mut n, v, row, w, residual)
+        if scene.fields[v] is .Some(field) {
+            let (sdf, du, dv) = field.at_and_grad(jac.uv[0], jac.uv[1])
+            if sdf.abs() <= 5.0 {
+                let gw = contour_grad_weight(scene.grays[v], jac.uv[0], jac.uv[1])
+                let scale = 0.35 * sw * gw
+                let rc = scale * sdf
+                let wc = cost_weight(sil_loss, rc * rc).1
+                let contour: [f64; 6] = [0.0; 6]
+                for a in 0..6 { contour[a] = scale * (du * jac.camera[0][a] + dv * jac.camera[1][a]) }
+                add_camera_row(mut n, v, contour, wc, rc)
+            }
+        }
+    }
+}
+
+priv fn add_radius_rows(scene: Scene, o: Objective, s: State, v: u64, nc: u64, mut n: Normal) {
+    let priors = o.priors[v]
+    if !(priors.w_rad > 0.0) { return }
+    let sil_loss = Loss.Huber(2.0)
+    let base = 6 * v
+    let nd = n.nd
+    let t = s.ts[v]
+    let rel = sight.geom.sub(center_of(s.rs[v], t), s.sphere_center)
+    let dist = std.f64.max(sight.geom.norm(rel), 1e-9)
+    let along: [f64; 3] = [rel[0] / dist, rel[1] / dist, rel[2] / dist]
+    let scale = priors.w_rad / o.orbit.sigma
+    if o.free_sphere {
+        let residual = scale * (dist - s.sphere_radius)
+        let w = cost_weight(sil_loss, residual * residual).1
+        let a_cam = sight.geom.mv3(s.rs[v], [scale * along[0], scale * along[1], scale * along[2]])
+        let jw = sight.geom.cross(t, a_cam)
+        let cam: [f64; 6] = [jw[0], jw[1], jw[2], -a_cam[0], -a_cam[1], -a_cam[2]]
+        let sphere: [f64; 4] = [-scale * along[0], -scale * along[1], -scale * along[2], -scale]
+        for a in 0..6u64 {
+            n.g[base + a] += w * cam[a] * residual
+            let at = (base + a) * nd
+            for b in 0..6u64 { n.h[at + base + b] += w * cam[a] * cam[b] }
+            for k in 0..4u64 {
+                let term = w * cam[a] * sphere[k]
+                n.h[at + nc + k] += term
+                n.h[(nc + k) * nd + base + a] += term
+            }
+        }
+        for a in 0..4u64 {
+            n.g[nc + a] += w * sphere[a] * residual
+            let at = (nc + a) * nd + nc
+            for b in 0..4u64 { n.h[at + b] += w * sphere[a] * sphere[b] }
+        }
+        return
+    }
+    let up = scene.up
+    let sin_el = std.num.clamp(sight.geom.dot(along, up), -1.0, 1.0)
+    let el = sin_el.asin()
+    let cos_el = std.f64.max(std.f64.max(1.0 - sin_el * sin_el, 0.0).sqrt(), 0.05)
+    let residual = scale * (dist - (o.orbit.slope * el + o.orbit.intercept))
+    let w = cost_weight(sil_loss, residual * residual).1
+    let d_center: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        let d_el = (up[k] - sin_el * along[k]) / (dist * cos_el)
+        d_center[k] = scale * (along[k] - o.orbit.slope * d_el)
+    }
+    let a_cam = sight.geom.mv3(s.rs[v], d_center)
+    let jw = sight.geom.cross(t, a_cam)
+    add_camera_row(mut n, v, [jw[0], jw[1], jw[2], -a_cam[0], -a_cam[1], -a_cam[2]], w, residual)
+}
+
+priv fn add_pose_rows(scene: Scene, o: Objective, s: State, v: u64, mut n: Normal) {
+    let priors = o.priors[v]
+    let pose = o.poses0[v]
+    let base = 6 * v
+    let nd = n.nd
+    let deg = std.f64.PI / 180.0
+    if priors.w_rot > 0.0 || priors.w_t > 0.0 {
+        let error = log_so3(sight.geom.mul3(s.rs[v], sight.geom.tr3(pose.r_w2c)))
+        let sr = priors.w_rot / deg
+        let st = priors.w_t / (0.02 * o.orbit.median)
+        for k in 0..3u64 {
+            n.g[base + k] += sr * sr * error[k]
+            n.h[(base + k) * nd + (base + k)] += sr * sr
+            n.g[base + 3 + k] += st * st * (s.ts[v][k] - pose.t_w2c[k])
+            n.h[(base + 3 + k) * nd + (base + 3 + k)] += st * st
+        }
+    }
+    if o.deadzone > 0.0 {
+        let error = log_so3(sight.geom.mul3(s.rs[v], sight.geom.tr3(scene.poses_ref[v].r_w2c)))
+        let angle = sight.geom.norm(error)
+        if angle > o.deadzone {
+            let hk = 6.0 / deg
+            let hk2 = hk * hk
+            let excess = angle - o.deadzone
+            let u: [f64; 3] = [error[0] / angle, error[1] / angle, error[2] / angle]
+            let iso = 0.1 * hk2 * (excess / angle)
+            for a in 0..3u64 {
+                n.g[base + a] += hk2 * excess * u[a]
+                let at = (base + a) * nd + base
+                for b in 0..3u64 { n.h[at + b] += hk2 * u[a] * u[b] + (if a == b { iso } else { 0.0 }) }
+            }
+        }
+    }
+}
+
+/// Sums the track and prior blocks into the camera system.
+priv fn assemble(scene: Scene, o: Objective, s: State, blocks: [TrackBlocks], nd: u64) -> Normal {
+    let n = Normal { nd, h: Vec.filled(nd * nd, 0.0), g: Vec.filled(nd, 0.0) }
+    for track in blocks {
+        for c in track.cameras {
+            let base = 6 * c.view
+            for a in 0..6u64 {
+                n.g[base + a] += c.gc[a]
+                let at = (base + a) * nd + base
+                for b in 0..6u64 { n.h[at + b] += c.hcc[a * 6 + b] }
+            }
+        }
+    }
+    let views = s.rs.len()
+    for v in 0..views {
+        add_silhouette_rows(scene, o, s, v, mut n)
+        add_radius_rows(scene, o, s, v, 6 * views, mut n)
+        add_pose_rows(scene, o, s, v, mut n)
+    }
+    n
+}
+
+/// Eliminates the points of one track from the camera system, returning its damped inverse.
+priv fn reduce_track(
+    track: TrackBlocks, lambda: f64, nd: u64, mut s: Vec<f64>, mut rhs: Vec<f64>,
+) -> Option<[[f64; 3]; 3]> {
+    let damped = track.hpp
+    for a in 0..3 { damped[a][a] += lambda * std.f64.max(damped[a][a], 1e-5) + 1e-10 }
+    let .Some(inv) = inv3_mat(damped) else { return .None }
+    let ig = mul_rows(inv, track.gp)
+    for i in 0..track.cameras.len() {
+        let ha = track.cameras[i].hcp
+        let va = track.cameras[i].view
+        let base_a = 6 * va
+        for a in 0..6u64 { rhs[base_a + a] -= ha[a][0] * ig[0] + ha[a][1] * ig[1] + ha[a][2] * ig[2] }
+        let ha_inv: [[f64; 3]; 6] = [[0.0; 3]; 6]
+        for a in 0..6 {
+            for b in 0..3 { ha_inv[a][b] = ha[a][0] * inv[0][b] + ha[a][1] * inv[1][b] + ha[a][2] * inv[2][b] }
+        }
+        for j in 0..i + 1 {
+            let hb = track.cameras[j].hcp
+            let base_b = 6 * track.cameras[j].view
+            if i == j {
+                for a in 0..6u64 {
+                    let row = ha_inv[a]
+                    let at = (base_a + a) * nd + base_b
+                    for b in 0..a + 1 {
+                        s[at + b] -= row[0] * hb[b][0] + row[1] * hb[b][1] + row[2] * hb[b][2]
+                    }
+                }
+            } else if base_a >= base_b {
+                for a in 0..6u64 {
+                    let row = ha_inv[a]
+                    let at = (base_a + a) * nd + base_b
+                    for b in 0..6u64 {
+                        s[at + b] -= row[0] * hb[b][0] + row[1] * hb[b][1] + row[2] * hb[b][2]
+                    }
+                }
+            } else {
+                for b in 0..6u64 {
+                    let cross = hb[b]
+                    let at = (base_b + b) * nd + base_a
+                    for a in 0..6u64 {
+                        s[at + a] -= ha_inv[a][0] * cross[0] + ha_inv[a][1] * cross[1] + ha_inv[a][2] * cross[2]
+                    }
+                }
+            }
+        }
+    }
+    .Some(inv)
+}
+
+/// The damped Schur complement solved for the camera update.
+priv struct Step { dx: Vec<f64>, inverses: Vec<Option<[[f64; 3]; 3]>> }
+
+priv fn solve_step(
+    normal: Normal, blocks: [TrackBlocks], lambda: f64, locked: [bool],
+) -> Option<Step> needs { sight.Par } {
+    let nd = normal.nd
+    let s: Vec<f64> = normal.h.clone()
+    let rhs: Vec<f64> = normal.g.clone()
+    let inverses: Vec<Option<[[f64; 3]; 3]>> = Vec.with_capacity(blocks.len())
+    for track in blocks { inverses.push(reduce_track(track, lambda, nd, mut s, mut rhs)) }
+    for i in 0..nd {
+        s[i * nd + i] += lambda * std.f64.max(normal.h[i * nd + i], 1e-5) + 1e-10
+        for j in 0..i { s[j * nd + i] = s[i * nd + j] }
+    }
+    for v in 0..locked.len() {
+        if !locked[v] { continue }
+        for a in 0..6u64 {
+            let index = 6 * v + a
+            for b in 0..nd {
+                s[index * nd + b] = 0.0
+                s[b * nd + index] = 0.0
+            }
+            s[index * nd + index] = 1.0
+            rhs[index] = 0.0
+        }
+    }
+    let negated: Vec<f64> = Vec.with_capacity(nd)
+    for v in rhs { negated.push(-v) }
+    let factor: Vec<f64> = s.clone()
+    let dx: Vec<f64> = []
+    if sight.linalg.cholesky_lower_inplace(nd, mut factor) {
+        dx = sight.linalg.chol_solve_lower(nd, factor, negated)
+    } else if sight.linalg.cholesky_ridged(sight.linalg.Mat { n: nd, a: move s }) is .Some(ridged) {
+        dx = sight.linalg.chol_solve(ridged.0, negated)
+    } else {
+        return .None
+    }
+    for v in dx { if !v.is_finite() { return .None } }
+    .Some(Step { dx, inverses })
+}
+
+/// A track's point after back-substituting the camera update.
+priv fn updated_point(
+    track: TrackBlocks, inverse: Option<[[f64; 3]; 3]>, dx: [f64], x: [f64; 3],
+) -> [f64; 3] {
+    let .Some(inv) = inverse else { return x }
+    let sum = track.gp
+    for c in track.cameras {
+        for b in 0..3 {
+            for a in 0..6u64 { sum[b] += c.hcp[a][b] * dx[6 * c.view + a] }
+        }
+    }
+    let delta = mul_rows(inv, sum)
+    let step: [f64; 3] = [-delta[0], -delta[1], -delta[2]]
+    if finite3(step) { sight.geom.add(x, step, 1.0) } else { x }
+}
+
+priv fn candidate_state(
+    s: State, step: Step, blocks: [TrackBlocks], locked: [bool], free_sphere: bool,
+) -> State needs { sight.Par } {
+    let dx = step.dx.clone()
+    let views = s.rs.len()
+    let rs = s.rs.clone()
+    let ts = s.ts.clone()
+    for v in 0..views {
+        if locked[v] { continue }
+        let w: [f64; 3] = [dx[6 * v], dx[6 * v + 1], dx[6 * v + 2]]
+        let dt: [f64; 3] = [dx[6 * v + 3], dx[6 * v + 4], dx[6 * v + 5]]
+        rs[v] = sight.geom.mul3(sight.geom.rodrigues(w), s.rs[v])
+        ts[v] = sight.geom.add(s.ts[v], dt, 1.0)
+    }
+    let center = s.sphere_center
+    let radius = s.sphere_radius
+    if free_sphere {
+        let nc = 6 * views
+        center = [center[0] + dx[nc], center[1] + dx[nc + 1], center[2] + dx[nc + 2]]
+        radius = std.f64.max(radius + dx[nc + 3], 1e-4)
+    }
+    let xs = sight.scheduler.map_min(s.xs.len(), 64, |j| {
+        updated_point(blocks[j], step.inverses[j], dx, s.xs[j])
+    })
+    State { rs, ts, xs, sphere_center: center, sphere_radius: radius }
+}
+
+/// Levenberg-Marquardt over cameras and points; false when there is too little to adjust.
+priv fn run_joint_ba(
+    mut poses: Vec<sight.auto_types.CameraPose>, scene: Scene, mut tracks: Vec<BaTrack>,
+    ch_pts: [[f64; 3]], orbit: Orbit, round: Round,
+) -> bool needs { sight.Par } {
+    let n = poses.len()
+    let m = tracks.len()
+    if n < 4 || m < 20 { return false }
+    let use_radius = orbit.constraint != OrbitConstraint.Unconstrained
+    let any_locked = false
+    for l in scene.locked { if l { any_locked = true } }
+    let observed: Vec<u64> = Vec.filled(n, 0u64)
+    for t in tracks { for o in t.obs { observed[o.view] += 1 } }
+    let priors: Vec<ViewPriors> = Vec.with_capacity(n)
+    for v in 0..n {
+        priors.push(view_priors_for(
+            observed[v], any_locked, use_radius, round.sil_base, round.rad_base, round.pose_base,
+        ))
+    }
+    let free_sphere = use_radius && orbit.constraint == OrbitConstraint.Sphere && round.rad_base > 0.0 && n >= 8
+    let hull: Vec<[f64; 3]> = Vec.with_capacity(ch_pts.len())
+    for p in ch_pts { hull.push(p) }
+    let o = Objective {
+        poses0: poses.clone(), priors, ch_pts: hull, orbit, free_sphere, loss: round.loss,
+        deadzone: scene.deadzone,
+    }
+    let start = State { rs: [], ts: [], xs: [], sphere_center: orbit.center, sphere_radius: orbit.median }
+    for p in poses {
+        start.rs.push(p.r_w2c)
+        start.ts.push(p.t_w2c)
+    }
+    for t in tracks { start.xs.push(t.xyz) }
+    let state = start
+    let .Some(cost) = objective_cost(scene, o, tracks, state) else { return false }
+    let nd: u64 = if free_sphere { 6 * n + 4 } else { 6 * n }
+    let lambda: f64 = 1e-3
+    for _ in 0..round.max_iters {
+        let blocks = sight.scheduler.map_min(m, 16, |j| { linearize_track(o, state, tracks[j], state.xs[j]) })
+        let normal = assemble(scene, o, state, blocks, nd)
+        let accepted = false
+        let previous = cost
+        for _ in 0..8 {
+            if solve_step(normal, blocks, lambda, scene.locked) is .Some(step) {
+                let candidate = candidate_state(state, step, blocks, scene.locked, free_sphere)
+                if objective_cost(scene, o, tracks, candidate) is .Some(value) && value < cost {
+                    state = candidate
+                    cost = value
+                    lambda = std.f64.max(lambda * 0.35, 1e-8)
+                    accepted = true
+                    break
+                }
+            }
+            lambda = std.f64.min(lambda * 4.0, 1e8)
+        }
+        if !accepted || (previous - cost) / std.f64.max(previous, 1e-9) < 1e-7 { break }
+    }
+    for v in 0..n {
+        if !scene.locked[v] {
+            poses[v].r_w2c = state.rs[v]
+            poses[v].t_w2c = state.ts[v]
+        }
+    }
+    for j in 0..m { tracks[j].xyz = state.xs[j] }
+    true
+}
