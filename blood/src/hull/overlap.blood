@@ -1,0 +1,279 @@
+/// Nudge carve views so that the current hull overlaps its silhouettes better.
+namespace sight.hull
+
+/// A mask sampled on a coarse grid around its outline.
+priv struct CoarseProjection { first: [f64; 2], step: f64, width: u64, height: u64, mask: Vec<bool> }
+
+priv fn CoarseProjection.new(view: CarveView) -> CoarseProjection {
+    let o = view.outline
+    let width_px = o.max[0] - o.min[0] + 1
+    let height_px = o.max[1] - o.min[1] + 1
+    let step = std.num.max(width_px, height_px).to_f64() / 57.0
+    let width = (width_px.to_f64() / step).ceil().to_u64() + 12
+    let height = (height_px.to_f64() / step).ceil().to_u64() + 12
+    let first: [f64; 2] = [o.min[0].to_f64() - step * 6.0, o.min[1].to_f64() - step * 6.0]
+    let mask: Vec<bool> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            let u = first[0] + x.to_f64() * step
+            let v = first[1] + y.to_f64() * step
+            mask.push(view.mask.is_foreground(u.round().to_i64(), v.round().to_i64()))
+        }
+    }
+    CoarseProjection { first, step, width, height, mask }
+}
+
+/// Intersection over union of the mask and the discs the points project to.
+priv fn coarse_iou(
+    c: CoarseProjection, pose: sight.auto_types.CameraPose, points: [[f64; 3]], diameter: f64,
+) -> f64 {
+    let raster: Vec<bool> = Vec.filled(c.mask.len(), false)
+    for point in points {
+        let .Some(q) = pose.project(point) else { continue }
+        let x = (q[0] - c.first[0]) / c.step
+        let y = (q[1] - c.first[1]) / c.step
+        let depth = pose.to_camera(point)[2]
+        let radius = std.num.clamp(diameter * pose.focal / depth / c.step * 0.56, 0.7, 3.2)
+        let top = std.f64.max((y - radius).ceil(), 0.0)
+        let bottom = std.f64.min((y + radius).floor(), (c.height - 1).to_f64())
+        let left = std.f64.max((x - radius).ceil(), 0.0)
+        let right = std.f64.min((x + radius).floor(), (c.width - 1).to_f64())
+        if !(top <= bottom && left <= right) { continue }
+        for v in top.to_u64()..bottom.to_u64() + 1 {
+            let dy = v.to_f64() - y
+            for u in left.to_u64()..right.to_u64() + 1 {
+                let dx = u.to_f64() - x
+                if dx * dx + dy * dy <= radius * radius { raster[v * c.width + u] = true }
+            }
+        }
+    }
+    let inter: u64 = 0
+    let union: u64 = 0
+    for i in 0..raster.len() {
+        if raster[i] && c.mask[i] { inter += 1 }
+        if raster[i] || c.mask[i] { union += 1 }
+    }
+    inter.to_f64() / std.num.max(union, 1).to_f64()
+}
+
+priv fn seen_twice(
+    observations: [(u64, u64)], packet: sight.auto_types.IngestedPacket,
+    bases: [sight.auto_types.CameraPose], verified: Map<u64, u64>, p: [f64; 3],
+) -> bool {
+    let count: u64 = 0
+    for obs in observations {
+        if sees_foreground(obs.0, packet, bases, verified, p) {
+            count += 1
+            if count == 2 { return true }
+        }
+    }
+    false
+}
+
+priv fn sees_foreground(
+    frame: u64, packet: sight.auto_types.IngestedPacket,
+    bases: [sight.auto_types.CameraPose], verified: Map<u64, u64>, p: [f64; 3],
+) -> bool {
+    let at: u64 = if verified.get_view(frame) is .Some(found) { found.to_owned() } else { return false }
+    let .Some(q) = bases[at].project(p) else { return false }
+    if frame >= packet.masks.len() { return false }
+    let .Some(mask) = packet.masks[frame] else { return false }
+    mask.is_foreground(q[0].round().to_i64(), q[1].round().to_i64())
+}
+
+/// Sparse points a registered camera sees inside its mask.
+priv fn foreground_tracks(
+    model: sight.auto_types.SparseModel, packet: sight.auto_types.IngestedPacket,
+    bases: [sight.auto_types.CameraPose],
+) -> Vec<[f64; 3]> {
+    let verified: Map<u64, u64> = Map.new()
+    for i in 0..bases.len() { if bases[i].registered { verified.insert(bases[i].frame_idx, i) } }
+    let out: Vec<[f64; 3]> = []
+    for track in model.tracks {
+        if out.len() >= 384 { break }
+        let p = track.xyz
+        if !(track.reproj_err_px <= 2.5) || !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) { continue }
+        if seen_twice(track.obs, packet, bases, verified, p) { out.push(p) }
+    }
+    out
+}
+
+/// Cell centers on the surface of a coarse carve, or `None` when too many views exclude one.
+priv fn boundary_points(views: [CarveView], center: [f64; 3], radius: f64) -> (Vec<[f64; 3]>, f64)
+    needs { sight.Par } {
+    let resolution: u64 = 37
+    let step = radius * 2.0 / resolution.to_f64()
+    let origin = sight.geom.sub(center, [radius, radius, radius])
+    let limit = std.num.max(views.len() / 12, 1)
+    let points = sight.scheduler.map_spans(resolution * resolution * resolution, 1024, |span| {
+        let found: Vec<[f64; 3]> = []
+        for i in span.lo..span.hi {
+            let point: [f64; 3] = [
+                origin[0] + ((i % resolution).to_f64() + 0.5) * step,
+                origin[1] + ((i / resolution % resolution).to_f64() + 0.5) * step,
+                origin[2] + ((i / resolution / resolution).to_f64() + 0.5) * step,
+            ]
+            if on_boundary(views, point, step, limit) { found.push(point) }
+        }
+        found
+    })
+    (points, step)
+}
+
+priv fn on_boundary(views: [CarveView], point: [f64; 3], step: f64, limit: u64) -> bool {
+    let failures: u64 = 0
+    let boundary = false
+    for view in views {
+        let d = view_distance(view, point)
+        if d < -0.43 * step {
+            failures += 1
+            if failures > limit { return false }
+        }
+        if d < 0.8 * step { boundary = true }
+    }
+    boundary
+}
+
+/// Mean distance the foreground tracks fall outside a mask, in coarse cells, saturating at one.
+priv fn track_penalty(view: CarveView, coarse: CoarseProjection, pose: sight.auto_types.CameraPose,
+                      tracks: [[f64; 3]]) -> f64 {
+    let sum: f64 = -0.0
+    for p in tracks {
+        if pose.project(p) is .Some(q) {
+            sum += std.num.clamp(-view.field.at(q[0], q[1]) / coarse.step, 0.0, 1.0)
+        } else {
+            sum += 1.0
+        }
+    }
+    sum / std.num.max(tracks.len(), 1).to_f64()
+}
+
+priv fn overlap_score(
+    view: CarveView, coarse: CoarseProjection, pose: sight.auto_types.CameraPose,
+    positions: [[f64; 3]], tracks: [[f64; 3]], step: f64,
+) -> f64 {
+    coarse_iou(coarse, pose, positions, step) - 0.22 * track_penalty(view, coarse, pose, tracks)
+}
+
+priv fn overlapped_pose(
+    view: CarveView, positions: [[f64; 3]], tracks: [[f64; 3]], center: [f64; 3], step: f64, cautious: bool,
+) -> sight.auto_types.CameraPose {
+    let coarse = CoarseProjection.new(view)
+    let best = overlap_score(view, coarse, view.pose, positions, tracks, step)
+    let current = view.pose.clone()
+    if best >= 0.965 { return current }
+    let scale: f64 = if cautious { 0.0018 } else { 0.004 }
+    let signs: [f64; 2] = [-1.0, 1.0]
+    for axis in 0..6 {
+        for sign in signs {
+            let delta: [f64; 6] = [0.0; 6]
+            delta[axis] = sign * scale * (if axis < 3 { 1.0 } else { view.pose.to_camera(center)[2] * 0.6 })
+            let pose = adjust_pose(view.pose, delta)
+            let candidate = overlap_score(view, coarse, pose, positions, tracks, step)
+            if candidate > best + 0.0025 {
+                best = candidate
+                current = pose
+            }
+        }
+    }
+    current
+}
+
+priv fn refine_overlap(
+    mut views: Vec<CarveView>, bases: [sight.auto_types.CameraPose], tracks: [[f64; 3]],
+    center: [f64; 3], radius: f64, cautious: bool,
+) needs { sight.Par } {
+    let (positions, step) = boundary_points(views, center, radius)
+    if positions.len() < 60 { return }
+    let poses = sight.scheduler.map_dynamic(views.len(), 1, |i| {
+        // Flags line up with the views by position, as the outlines they came from do.
+        if i < bases.len() && bases[i].registered { return views[i].pose.clone() }
+        overlapped_pose(views[i], positions, tracks, center, step, cautious)
+    })
+    for i in 0..views.len() { views[i].pose = poses[i].clone() }
+}
+
+/// Samples along the rim of one view's silhouette, thinned to a few hundred.
+priv fn rim_samples(view: CarveView, samples: [SurfaceCell]) -> Vec<[f64; 3]> {
+    let eye = view.pose.center()
+    let rim: Vec<[f64; 3]> = []
+    for c in samples {
+        if !(sight.geom.dot(c.normal, sight.geom.unit(sight.geom.sub(c.xyz, eye))).abs() < 0.12) { continue }
+        if view.pose.project(c.xyz) is .Some(q) && view.field.at(q[0], q[1]).abs() < 6.0 { rim.push(c.xyz) }
+    }
+    rim
+}
+
+priv fn rim_moved(base: sight.auto_types.CameraPose, units: [f64; 6], x: [f64]) -> sight.auto_types.CameraPose {
+    let delta: [f64; 6] = [0.0; 6]
+    for k in 0..6 { delta[k] = x[k] * units[k] }
+    adjust_pose(base, delta)
+}
+
+priv fn rim_residual_of(view: CarveView, points: [[f64; 3]], units: [f64; 6], x: [f64]) -> Vec<f64> {
+    let pose = rim_moved(view.pose, units, x)
+    let out: Vec<f64> = Vec.with_capacity(points.len() + 6)
+    for p in points {
+        let error: f64 = if pose.project(p) is .Some(q) {
+            view.field.at(q[0], q[1]) + view.tolerance
+        } else {
+            -12.0
+        }
+        out.push(soft(error, 3.0))
+    }
+    for v in x { out.push(0.3 * v) }
+    out
+}
+
+/// Fits one view's pose so that the hull's rim lands on its silhouette boundary.
+priv fn rim_pose(view: CarveView, samples: [SurfaceCell]) -> Option<sight.auto_types.CameraPose> {
+    let rim = rim_samples(view, samples)
+    if rim.len() < 40 { return .None }
+    let keep = std.num.max(rim.len() / 500, 1)
+    let points: Vec<[f64; 3]> = []
+    let at: u64 = 0
+    while at < rim.len() {
+        points.push(rim[at])
+        at += keep
+    }
+    let share = 1.0 / points.len().to_f64()
+    let middle: [f64; 3] = [0.0; 3]
+    for p in points { middle = sight.geom.add(middle, p, share) }
+    let depth = std.f64.max(view.pose.to_camera(middle)[2], 1e-9)
+    let base = view.pose
+    let reach = 0.5 * std.num.max(view.mask.width, view.mask.height).to_f64()
+    let units: [f64; 6] = [
+        1.0 / base.focal, 1.0 / base.focal, 1.0 / base.focal,
+        depth / base.focal, depth / base.focal, depth / reach,
+    ]
+    let zero: [f64; 6] = [0.0; 6]
+    let start: f64 = -0.0
+    for v in rim_residual_of(view, points, units, zero) { start += v * v }
+    let (x, cost) = sight.geom.lm_small(zero, 15, |p| rim_residual_of(view, points, units, p))
+    if !(cost < start * 0.98) { return .None }
+    for v in x { if !v.is_finite() || v.abs() > 25.0 { return .None } }
+    .Some(rim_moved(view.pose, units, x))
+}
+
+/// Polishes unlocked views against their rims; true when any moved.
+priv fn refine_rims(mut views: Vec<CarveView>, locked: [bool], surface: [SurfaceCell]) -> bool needs { sight.Par } {
+    let stride = std.num.max(surface.len() / 60000, 1)
+    let samples: Vec<SurfaceCell> = []
+    let at: u64 = 0
+    while at < surface.len() {
+        samples.push(surface[at])
+        at += stride
+    }
+    let poses = sight.scheduler.map_dynamic(views.len(), 1, |i| {
+        if i < locked.len() && locked[i] { return Option<sight.auto_types.CameraPose>.None }
+        rim_pose(views[i], samples)
+    })
+    let moved = false
+    for i in 0..views.len() {
+        if poses[i] is .Some(pose) {
+            views[i].pose = pose.clone()
+            moved = true
+        }
+    }
+    moved
+}

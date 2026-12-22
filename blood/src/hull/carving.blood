@@ -1,0 +1,288 @@
+/// Find reconstruction bounds and carve an adaptive occupancy grid.
+namespace sight.hull
+
+priv const GRID: u64 = 256
+
+priv const EDGES: [[u64; 2]; 12] =
+    [[0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3], [2, 6], [3, 7], [4, 5], [4, 6], [5, 7], [6, 7]]
+
+/// The lattice and the number of views that may disagree about a kept point.
+@derive(Copy)
+priv struct Grid { origin: [f64; 3], step: f64, votes: u64 }
+
+@derive(Copy)
+priv struct SurfaceCell { grid: [u64; 3], xyz: [f64; 3], normal: [f64; 3], inside: u32 }
+
+priv struct Carved { grid: Grid, surface: Vec<SurfaceCell> }
+
+priv fn reconstruction_bounds(views: [CarveView]) -> Option<([f64; 3], f64)> {
+    let system: Vec<Vec<f64>> = Vec.filled(3, Vec.filled(3, 0.0))
+    let rhs: Vec<f64> = Vec.filled(3, 0.0)
+    for view in views {
+        let c = view.pose.center()
+        let d = sight.geom.unit(sight.geom.mv3(sight.geom.tr3(view.pose.r_w2c), camera_ray(view.pose, view.outline.centroid)))
+        for i in 0..3 {
+            for j in 0..3 {
+                let p = (if i == j { 1.0 } else { 0.0 }) - d[i] * d[j]
+                system[i][j] += p
+                rhs[i] += p * c[j]
+            }
+        }
+    }
+    let .Some(c) = sight.linalg.solve_small(system, rhs) else { return .None }
+    let center: [f64; 3] = [c[0], c[1], c[2]]
+    let samples: Vec<f64> = []
+    for view in views {
+        let z = view.pose.to_camera(center)[2]
+        let e = extent(view.outline)
+        if z > 1e-8 { samples.push(z * std.f64.max(e[0], e[1]) / (2.0 * view.pose.focal)) }
+    }
+    if samples.len() < 2 { return .None }
+    let radius = percentile(samples, 0.80)
+    if radius.is_finite() && radius > 1e-9 { .Some((center, radius * 1.48)) } else { .None }
+}
+
+priv fn world(g: Grid, at: [u64; 3]) -> [f64; 3] {
+    [
+        g.origin[0] + at[0].to_f64() * g.step,
+        g.origin[1] + at[1].to_f64() * g.step,
+        g.origin[2] + at[2].to_f64() * g.step,
+    ]
+}
+
+/// The signed distance to the hull that all but `votes` views agree on.
+priv fn hull_field(views: [CarveView], votes: u64, point: [f64; 3]) -> f64 {
+    let nearest: [f64; 6] = [std.f64.INFINITY; 6]
+    for view in views {
+        let distance = view_distance(view, point)
+        if distance >= nearest[votes] { continue }
+        let slot: u64 = 0
+        while slot < votes && nearest[slot] <= distance { slot += 1 }
+        let k = votes
+        while k > slot {
+            nearest[k] = nearest[k - 1]
+            k -= 1
+        }
+        nearest[slot] = distance
+    }
+    nearest[votes]
+}
+
+priv fn mixed(views: [CarveView], votes: u64, point: [f64; 3], radius: f64) -> bool {
+    let outside: u64 = 0
+    let uncertain: u64 = 0
+    for view in views {
+        let d = view_distance(view, point)
+        if d < -radius {
+            outside += 1
+            if outside > votes { return false }
+        }
+        if d <= radius { uncertain += 1 }
+    }
+    uncertain > votes
+}
+
+priv fn may_be_inside(views: [CarveView], votes: u64, point: [f64; 3], reach: f64) -> bool {
+    let outside: u64 = 0
+    for view in views {
+        if view_distance(view, point) < -reach {
+            outside += 1
+            if outside > votes { return false }
+        }
+    }
+    true
+}
+
+/// Shrinks the box to the occupied region when no more than `votes` views would be clipped.
+priv fn tighten(views: [CarveView], g: Grid, center: [f64; 3], radius: f64) -> ([f64; 3], f64) needs { sight.Par } {
+    let resolution: u64 = 64
+    let spacing = 2.0 * radius / resolution.to_f64()
+    let reach = 1.6 * spacing
+    let occupied = sight.scheduler.map_spans(resolution * resolution * resolution, 4096, |span| {
+        let found: Vec<[f64; 3]> = []
+        for i in span.lo..span.hi {
+            let point: [f64; 3] = [
+                g.origin[0] + ((i % resolution).to_f64() + 0.5) * spacing,
+                g.origin[1] + ((i / resolution % resolution).to_f64() + 0.5) * spacing,
+                g.origin[2] + ((i / resolution / resolution).to_f64() + 0.5) * spacing,
+            ]
+            if may_be_inside(views, g.votes, point, reach) { found.push(point) }
+        }
+        found
+    })
+    if occupied.len() < 8 { return (center, radius) }
+    let lo: [f64; 3] = [std.f64.INFINITY; 3]
+    let hi: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    for point in occupied {
+        for k in 0..3 {
+            lo[k] = std.f64.min(lo[k], point[k])
+            hi[k] = std.f64.max(hi[k], point[k])
+        }
+    }
+    let span = sight.geom.sub(hi, lo)
+    let widest = std.f64.max(std.f64.max(std.f64.max(0.0, span[0]), span[1]), span[2])
+    let reduced = widest * 0.5 + 0.85 * spacing
+    let middle: [f64; 3] = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]
+    if reduced < radius && covers(views, g.votes, middle, reduced) { (middle, reduced) } else { (center, radius) }
+}
+
+priv fn covers(views: [CarveView], votes: u64, center: [f64; 3], radius: f64) -> bool {
+    let clipped: u64 = 0
+    for view in views { if clips(view, center, radius) { clipped += 1 } }
+    clipped <= votes
+}
+
+priv fn clips(view: CarveView, center: [f64; 3], radius: f64) -> bool {
+    let lo: [f64; 2] = [std.f64.INFINITY; 2]
+    let hi: [f64; 2] = [std.f64.NEG_INFINITY; 2]
+    for corner in CORNERS {
+        let point: [f64; 3] = [0.0; 3]
+        for k in 0..3 { point[k] = center[k] + (if corner[k] == 0 { -radius } else { radius }) }
+        let .Some(q) = view.pose.project(point) else { return true }
+        for k in 0..2 {
+            lo[k] = std.f64.min(lo[k], q[k])
+            hi[k] = std.f64.max(hi[k], q[k])
+        }
+    }
+    for k in 0..2 {
+        if lo[k] > view.outline.min[k].to_f64() - 1.0 || hi[k] < view.outline.max[k].to_f64() + 1.0 { return true }
+    }
+    false
+}
+
+priv fn corner_index(at: [u64; 3]) -> u32 {
+    (at[0] + (GRID + 1) * (at[1] + (GRID + 1) * at[2])).to_u32()
+}
+
+priv fn surface_cell(views: [CarveView], g: Grid, at: [u64; 3], mut samples: Map<u32, f64>) -> Option<SurfaceCell> {
+    let points: [[f64; 3]; 8] = [[0.0; 3]; 8]
+    let values: [f64; 8] = [0.0; 8]
+    let inside: u32 = 0
+    for i in 0..8u64 {
+        let s = CORNERS[i]
+        let corner: [u64; 3] = [at[0] + s[0], at[1] + s[1], at[2] + s[2]]
+        points[i] = world(g, corner)
+        let key = corner_index(corner)
+        if samples.get_view(key) is .Some(v) {
+            values[i] = v.to_owned()
+        } else {
+            values[i] = hull_field(views, g.votes, points[i])
+            samples.insert(key, values[i])
+        }
+        if values[i] >= 0.0 { inside |= 1u32 << i.to_u32() }
+    }
+    if inside == 0 || inside == 255 { return .None }
+    let sum: [f64; 3] = [0.0; 3]
+    let count: u64 = 0
+    for edge in EDGES {
+        let a = edge[0]
+        let b = edge[1]
+        if (values[a] >= 0.0) == (values[b] >= 0.0) { continue }
+        let axis: u64 = if (a ^ b) == 1 { 0 } else if (a ^ b) == 2 { 1 } else { 2 }
+        let lo: f64 = 0.0
+        let hi: f64 = 1.0
+        let v0 = values[a]
+        let v1 = values[b]
+        let hit = points[a]
+        for _ in 0..2 {
+            let t = (lo + hi) * 0.5
+            hit[axis] = points[a][axis] + g.step * t
+            let value = hull_field(views, g.votes, hit)
+            if (value >= 0.0) == (v0 >= 0.0) {
+                lo = t
+                v0 = value
+            } else {
+                hi = t
+                v1 = value
+            }
+        }
+        let t = lo + (hi - lo) * v0 / (v0 - v1)
+        hit[axis] = points[a][axis] + g.step * t
+        sum = sight.geom.add(sum, hit, 1.0)
+        count += 1
+    }
+    let n = count.to_f64()
+    let outward: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let bit = 1u64 << k
+        let total: f64 = -0.0
+        for i in 0..8u64 { if (i & bit) == 0 { total += values[i] - values[i | bit] } }
+        outward[k] = total
+    }
+    let xyz: [f64; 3] = [sum[0] / n, sum[1] / n, sum[2] / n]
+    .Some(SurfaceCell { grid: at, xyz, normal: sight.geom.unit(outward), inside })
+}
+
+priv fn refine_octree(
+    views: [CarveView], g: Grid, at: [u64; 3], step: u64,
+    mut samples: Map<u32, f64>, mut surface: Vec<SurfaceCell>,
+) {
+    if step == 1 {
+        if surface_cell(views, g, at, mut samples) is .Some(cell) { surface.push(cell) }
+        return
+    }
+    let half = step / 2
+    let center = world(g, [at[0] + half, at[1] + half, at[2] + half])
+    if !mixed(views, g.votes, center, 2.45 * half.to_f64() * g.step) { return }
+    for s in CORNERS {
+        let child: [u64; 3] = [at[0] + s[0] * half, at[1] + s[1] * half, at[2] + s[2] * half]
+        refine_octree(views, g, child, half, mut samples, mut surface)
+    }
+}
+
+/// Two triangles for every lattice edge the surface crosses.
+priv fn surface_faces(surface: [SurfaceCell]) -> Vec<[u32; 3]> {
+    let indices: Map<u32, u32> = Map.new()
+    for i in 0..surface.len() { indices.insert(corner_index(surface[i].grid), i.to_u32()) }
+    let faces: Vec<[u32; 3]> = Vec.with_capacity(surface.len() * 2)
+    for i in 0..surface.len() {
+        let cell = surface[i]
+        for axis in 0..3u64 {
+            let inside = (cell.inside & 1) != 0
+            if inside == ((cell.inside & (1u32 << (1u32 << axis.to_u32()))) != 0) { continue }
+            let a = (axis + 1) % 3
+            let b = (axis + 2) % 3
+            let p = cell.grid
+            if p[a] == 0 || p[b] == 0 { continue }
+            p[a] -= 1
+            let ia: u32 = if indices.get_view(corner_index(p)) is .Some(found) { found.to_owned() } else { continue }
+            p[b] -= 1
+            let iab: u32 = if indices.get_view(corner_index(p)) is .Some(found) { found.to_owned() } else { continue }
+            p[a] += 1
+            let ib: u32 = if indices.get_view(corner_index(p)) is .Some(found) { found.to_owned() } else { continue }
+            let first = i.to_u32()
+            if inside {
+                faces.push([first, ia, iab])
+                faces.push([first, iab, ib])
+            } else {
+                faces.push([first, iab, ia])
+                faces.push([first, ib, iab])
+            }
+        }
+    }
+    faces
+}
+
+priv fn carve(views: [CarveView], center: [f64; 3], radius: f64, votes: u64) -> Carved needs { sight.Par } {
+    let start = Grid {
+        origin: [center[0] - radius, center[1] - radius, center[2] - radius],
+        step: radius * 2.0 / GRID.to_f64(),
+        votes,
+    }
+    let (middle, reach) = tighten(views, start, center, radius)
+    let g = Grid {
+        origin: [middle[0] - reach, middle[1] - reach, middle[2] - reach],
+        step: reach * 2.0 / GRID.to_f64(),
+        votes,
+    }
+    let initial: u64 = 16
+    let step = GRID / initial
+    let parts = sight.scheduler.map_dynamic(initial * initial * initial, 4, |i| {
+        let at: [u64; 3] = [i % initial * step, i / initial % initial * step, i / initial / initial * step]
+        let surface: Vec<SurfaceCell> = []
+        let samples: Map<u32, f64> = Map.new()
+        refine_octree(views, g, at, step, mut samples, mut surface)
+        surface
+    })
+    Carved { grid: g, surface: sight.scheduler.concat(move parts) }
+}

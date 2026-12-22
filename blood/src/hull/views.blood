@@ -1,0 +1,96 @@
+/// Camera construction and the silhouette views the other hull files share.
+namespace sight.hull
+
+priv const SUPPORT_DIRECTIONS: u64 = 32
+
+priv const CORNERS: [[u64; 3]; 8] =
+    [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]]
+
+priv fn percentile(input: [f64], fraction: f64) -> f64 {
+    let values: Vec<f64> = Vec.with_capacity(input.len())
+    for v in input { values.push(v) }
+    values.sort_by { a, b => sight.linalg.total_order(a, b) }
+    values[((values.len() - 1).to_f64() * fraction).round().to_u64()]
+}
+
+priv fn quotient_up(a: u64, b: u64) -> u64 { a / b + (if a % b == 0 { 0 } else { 1 }) }
+
+priv fn adjust_pose(base: sight.auto_types.CameraPose, x: [f64; 6]) -> sight.auto_types.CameraPose {
+    let pose = base.clone()
+    pose.r_w2c = sight.geom.mul3(sight.geom.rodrigues([x[0], x[1], x[2]]), base.r_w2c)
+    pose.t_w2c = [base.t_w2c[0] + x[3], base.t_w2c[1] + x[4], base.t_w2c[2] + x[5]]
+    pose
+}
+
+/// The undistorted viewing ray of a pixel, at unit depth.
+priv fn camera_ray(pose: sight.auto_types.CameraPose, p: [f64; 2]) -> [f64; 3] {
+    let target: [f64; 2] = [(p[0] - pose.cx) / pose.focal, (p[1] - pose.cy) / pose.focal]
+    let u = target
+    for _ in 0..6 {
+        let d = pose.distort_normalized(u[0], u[1])
+        u = [u[0] + target[0] - d[0], u[1] + target[1] - d[1]]
+    }
+    [u[0], u[1], 1.0]
+}
+
+priv fn camera_from_center(
+    base: sight.auto_types.CameraPose, center: [f64; 3], target: [f64; 3], roll: f64,
+) -> sight.auto_types.CameraPose {
+    let fwd = sight.geom.unit(sight.geom.sub(target, center))
+    let right = sight.geom.unit(sight.geom.cross(fwd, [0.0, 1.0, 0.0]))
+    let down = sight.geom.cross(fwd, right)
+    let r: [f64; 9] = [right[0], right[1], right[2], down[0], down[1], down[2], fwd[0], fwd[1], fwd[2]]
+    let pose = base.clone()
+    pose.r_w2c = sight.geom.mul3(sight.geom.rodrigues([0.0, 0.0, roll]), r)
+    pose.t_w2c = negated(sight.geom.mv3(pose.r_w2c, center))
+    pose.registered = true
+    pose
+}
+
+priv fn negated(v: [f64; 3]) -> [f64; 3] { [-v[0], -v[1], -v[2]] }
+
+priv fn template(
+    packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel, frame: u64,
+) -> Option<sight.auto_types.CameraPose> {
+    let pose = sight.auto_types.CameraPose { frame_idx: frame, id: packet.frames[frame].id.clone() }
+    for p in model.poses {
+        if p.frame_idx == frame {
+            if p.registered && p.focal > 0.0 { return .Some(p.clone()) }
+            pose = p.clone()
+            break
+        }
+    }
+    if packet.intrinsics is .Some(i) {
+        pose.focal = i.focal
+        pose.cx = i.cx
+        pose.cy = i.cy
+        pose.k1 = i.k1
+        pose.k2 = i.k2
+        pose.p1 = i.p1
+        pose.p2 = i.p2
+    }
+    if pose.focal.is_finite() && pose.focal > 0.0 { .Some(pose) } else { .None }
+}
+
+/// A registered camera with its mask's distance field.
+priv struct CarveView {
+    pose: sight.auto_types.CameraPose,
+    outline: Outline,
+    mask: sight.auto_types.MaskImage,
+    field: MaskField,
+    tolerance: f64,
+}
+
+/// Signed distance in world units from a point to this view's silhouette cone; positive inside.
+priv fn view_distance(view: CarveView, point: [f64; 3]) -> f64 {
+    let p = view.pose.to_camera(point)
+    if p[2] <= 1e-6 { return -1e6 }
+    let d = view.pose.distort_normalized(p[0] / p[2], p[1] / p[2])
+    let signed = view.field.at(view.pose.cx + view.pose.focal * d[0], view.pose.cy + view.pose.focal * d[1])
+    (signed + view.tolerance) * p[2] / view.pose.focal
+}
+
+priv fn is_foreground_at(view: CarveView, q: [f64; 2]) -> bool {
+    view.mask.is_foreground(q[0].round().to_i64(), q[1].round().to_i64())
+}
+

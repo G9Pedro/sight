@@ -1,0 +1,271 @@
+/// Camera hypotheses for thin rectangular objects, chosen into one consistent sequence.
+namespace sight.hull
+
+/// The pose seeing the outline's four corners as a flat rectangle, and its aspect ratio.
+priv fn homography_pose(
+    outline: Outline, base: sight.auto_types.CameraPose,
+) -> Option<(sight.auto_types.CameraPose, f64)> {
+    let .Some(corners) = quadrilateral(outline) else { return .None }
+    let local: [[f64; 2]; 4] = [[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]]
+    let rows: Vec<Vec<f64>> = []
+    let rhs: Vec<f64> = []
+    for i in 0..4 {
+        let x = local[i][0]
+        let y = local[i][1]
+        let ray = camera_ray(base, corners[i])
+        let u = ray[0]
+        let v = ray[1]
+        rows.push([x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y])
+        rows.push([0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y])
+        rhs.push(u)
+        rhs.push(v)
+    }
+    let .Some(h) = sight.linalg.solve_small(rows, rhs) else { return .None }
+    let a: [f64; 3] = [h[0], h[3], h[6]]
+    let b: [f64; 3] = [h[1], h[4], h[7]]
+    let scale = sight.geom.norm(b)
+    if scale < 1e-4 { return .None }
+    let x = sight.geom.unit(a)
+    let y = sight.geom.unit(sight.geom.add(b, x, -sight.geom.dot(b, x)))
+    let z = sight.geom.cross(x, y)
+    let pose = base.clone()
+    pose.r_w2c = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
+    pose.t_w2c = [h[2] / scale, h[5] / scale, 1.0 / scale]
+    pose.registered = true
+    .Some((pose, sight.geom.norm(a) / scale))
+}
+
+priv fn prism_residual(
+    p: [f64], base: sight.auto_types.CameraPose, vertices: [[f64; 3]], dirs: [[f64; 2]], observed: [f64],
+) -> Vec<f64> {
+    let pose = adjust_pose(base, [p[0], p[1], p[2], p[3], p[4], p[5]])
+    let projected: Vec<[f64; 2]> = Vec.with_capacity(8)
+    for v in vertices { if pose.project(v) is .Some(q) { projected.push(q) } }
+    let out: Vec<f64> = Vec.with_capacity(38)
+    for i in 0..dirs.len() {
+        if projected.len() == 8 {
+            out.push(soft(support(projected, dirs[i]) - observed[i], 12.0))
+        } else {
+            out.push(1e4)
+        }
+    }
+    for v in p { out.push(v * 2.0) }
+    out
+}
+
+/// Refines a pose so that the box of half sides `radius` covers the outline's support values.
+priv fn fit_prism(
+    base: sight.auto_types.CameraPose, outline: Outline, radius: [f64; 3], iterations: u64,
+) -> (sight.auto_types.CameraPose, f64) {
+    let dirs = directions()
+    let observed: Vec<f64> = Vec.with_capacity(dirs.len())
+    for d in dirs { observed.push(support(outline.polygon, d)) }
+    let vertices: Vec<[f64; 3]> = Vec.with_capacity(8)
+    for c in CORNERS {
+        let at: [f64; 3] = [0.0; 3]
+        for k in 0..3 { at[k] = if c[k] == 0 { -radius[k] } else { radius[k] } }
+        vertices.push(at)
+    }
+    let start: [f64; 6] = [0.0; 6]
+    let (solution, score) = sight.geom.lm_small(start, iterations, |p| prism_residual(p, base, vertices, dirs, observed))
+    let pose = adjust_pose(base, [solution[0], solution[1], solution[2], solution[3], solution[4], solution[5]])
+    (pose, (score / SUPPORT_DIRECTIONS.to_f64()).sqrt())
+}
+
+priv struct Hypothesis { pose: sight.auto_types.CameraPose, error: f64 }
+
+priv const BOX_SYMMETRIES: [[f64; 9]; 4] = [
+    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
+    [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+    [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0],
+]
+
+priv fn rotation_gap(a: [f64; 9], b: [f64; 9]) -> f64 {
+    let trace: f64 = -0.0
+    for k in 0..9 { trace += a[k] * b[k] }
+    std.num.clamp((trace - 1.0) * 0.5, -1.0, 1.0).acos()
+}
+
+priv fn direction_gap(a: sight.auto_types.CameraPose, b: sight.auto_types.CameraPose) -> f64 {
+    let across = sight.geom.dot(sight.geom.unit(a.center()), sight.geom.unit(b.center()))
+    std.num.clamp(across, -1.0, 1.0).acos()
+}
+
+/// Whether two rotations describe the same box pose up to its symmetries.
+priv fn same_box(a: [f64; 9], b: [f64; 9]) -> bool {
+    for s in BOX_SYMMETRIES {
+        if rotation_gap(a, sight.geom.mul3(b, s)) < 0.08 { return true }
+    }
+    false
+}
+
+/// Distinct low-error poses of one view from many starting directions, each in all four symmetries.
+priv fn prism_hypotheses(
+    base: sight.auto_types.CameraPose, outline: Outline, radius: [f64; 3],
+    centered: [f64; 3], init: Option<sight.auto_types.CameraPose>,
+) -> Vec<Hypothesis> {
+    let found: Vec<Hypothesis> = []
+    if init is .Some(start) {
+        let (pose, error) = fit_prism(start, outline, radius, 36)
+        found.push(Hypothesis { pose, error })
+    }
+    let elevations: [f64; 5] = [0.05, 0.4, 0.75, 1.1, 1.42]
+    for elevation in elevations {
+        for k in 0..6u64 {
+            let (s, c) = (k.to_f64() * std.f64.PI / 5.0).sin_cos()
+            let (se, ce) = elevation.sin_cos()
+            let start = camera_from_center(base, [s * ce, se, c * ce], [0.0; 3], 0.0)
+            start.t_w2c = centered
+            let (pose, error) = fit_prism(start, outline, radius, 34)
+            found.push(Hypothesis { pose, error })
+        }
+    }
+    let usable: Vec<Hypothesis> = []
+    for h in move found { if h.error.is_finite() && h.pose.t_w2c[2] > 0.0 { usable.push(h) } }
+    usable.sort_by { a, b => sight.linalg.total_order(a.error, b.error) }
+    let best: f64 = if usable.len() > 0 { usable[0].error } else { std.f64.INFINITY }
+    if usable.len() == 0 { usable.push(Hypothesis { pose: base.clone(), error: std.f64.INFINITY }) }
+    let kept: Vec<Hypothesis> = []
+    for h in usable {
+        if h.error > best * 1.6 + 0.2 || kept.len() >= 4 { break }
+        let duplicate = false
+        for other in kept { if same_box(other.pose.r_w2c, h.pose.r_w2c) { duplicate = true } }
+        if !duplicate { kept.push(Hypothesis { pose: h.pose.clone(), error: h.error }) }
+    }
+    let out: Vec<Hypothesis> = Vec.with_capacity(kept.len() * 4)
+    for h in kept {
+        for s in BOX_SYMMETRIES {
+            let pose = h.pose.clone()
+            pose.r_w2c = sight.geom.mul3(h.pose.r_w2c, s)
+            out.push(Hypothesis { pose, error: h.error })
+        }
+    }
+    out
+}
+
+/// One hypothesis per view, trading fit error against the step from the previous view.
+priv fn choose_sequence(views: [Vec<Hypothesis>]) -> Vec<u64> {
+    let n = views.len()
+    let best: Vec<f64> = Vec.with_capacity(n)
+    for v in views {
+        let least = std.f64.INFINITY
+        for h in v { least = std.f64.min(least, h.error) }
+        best.push(least)
+    }
+    let steps: Vec<f64> = []
+    for i in 1..n {
+        if views[i - 1].len() == 0 { continue }
+        let least = std.f64.INFINITY
+        let any = false
+        for h in views[i] {
+            if h.error > best[i] { continue }
+            let gap = direction_gap(views[i - 1][0].pose, h.pose)
+            if !any || sight.linalg.total_order(gap, least) is .Less {
+                least = gap
+                any = true
+            }
+        }
+        if any { steps.push(least) }
+    }
+    let smooth: f64 = if steps.len() == 0 {
+        0.0
+    } else {
+        0.6 * std.num.clamp((0.6 - percentile(steps, 0.5)) / 0.3, 0.0, 1.0)
+    }
+    let cost: Vec<f64> = []
+    for h in views[0] {
+        let gap = h.error - best[0]
+        cost.push(if gap.is_finite() { gap } else { 0.0 })
+    }
+    let back: Vec<Vec<u64>> = []
+    for i in 1..n {
+        let next: Vec<f64> = []
+        let from: Vec<u64> = []
+        for h in views[i] {
+            let pick: u64 = 0
+            let least = std.f64.INFINITY
+            for j in 0..cost.len() {
+                let total = cost[j] + smooth * std.f64.min(direction_gap(views[i - 1][j].pose, h.pose), 1.0)
+                if j == 0 || sight.linalg.total_order(total, least) is .Less {
+                    pick = j
+                    least = total
+                }
+            }
+            let gap = h.error - best[i]
+            next.push(least + (if gap.is_finite() { gap } else { 0.0 }))
+            from.push(pick)
+        }
+        cost = next
+        back.push(from)
+    }
+    let choice: Vec<u64> = Vec.filled(n, 0u64)
+    for j in 1..cost.len() {
+        if sight.linalg.total_order(cost[j], cost[choice[n - 1]]) is .Less { choice[n - 1] = j }
+    }
+    let i = n - 1
+    while i > 0 {
+        choice[i - 1] = back[i - 1][choice[i]]
+        i -= 1
+    }
+    choice
+}
+
+/// The narrowest width of the outline over all directions.
+priv fn min_width(polygon: [[f64; 2]]) -> f64 {
+    let least = std.f64.INFINITY
+    for i in 0..64u64 {
+        let (s, c) = (i.to_f64() * std.f64.PI / 64.0).sin_cos()
+        least = std.f64.min(least, support(polygon, [c, s]) + support(polygon, [-c, -s]))
+    }
+    least
+}
+
+/// Poses for a thin rectangular object, when the silhouettes look like one.
+priv fn prism_poses(
+    bases: [sight.auto_types.CameraPose], outlines: [Outline],
+) -> Option<(Vec<sight.auto_types.CameraPose>, [f64; 3])> needs { sight.Par } {
+    let n = std.num.min(outlines.len(), bases.len())
+    let fits = sight.scheduler.map_dynamic(n, 1, |i| { homography_pose(outlines[i], bases[i]) })
+    let samples: Vec<f64> = []
+    let narrowest = std.f64.INFINITY
+    let tall: u64 = 0
+    for i in 0..n {
+        let o = outlines[i]
+        let height = extent(o)[1]
+        if height > 60.0 { tall += 1 }
+        let area_ratio = o.area.to_f64() / (height * height)
+        if fits[i] is .Some(fit) {
+            let view_axis = sight.geom.row(fit.0.r_w2c, 2)[2].abs()
+            if view_axis > 0.62 && fit.1 >= 0.20 && fit.1 < 1.40 { samples.push(fit.1) }
+        }
+        narrowest = std.f64.min(narrowest, min_width(o.polygon) / height)
+        if !area_ratio.is_finite() { return .None }
+    }
+    if samples.len() * 3 < n || narrowest > 0.17 || tall * 2 < n { return .None }
+    let aspect = percentile(samples, 0.48)
+    let radius: [f64; 3] = [aspect, 1.0, std.num.clamp(0.82 * narrowest, 0.012, 0.15)]
+    let options = sight.scheduler.map_dynamic(n, 1, |i| {
+        let o = outlines[i]
+        let base = bases[i]
+        let e = extent(o)
+        let depth = 2.0 * base.focal / std.f64.max(e[1], e[0])
+        let centered: [f64; 3] = [
+            (o.centroid[0] - base.cx) * depth / base.focal,
+            (o.centroid[1] - base.cy) * depth / base.focal,
+            depth,
+        ]
+        let init: Option<sight.auto_types.CameraPose> = .None
+        if fits[i] is .Some(fit) && fit.0.t_w2c[2] >= 2.0 && fit.0.t_w2c[2] < 40.0 { init = .Some(fit.0.clone()) }
+        prism_hypotheses(base, o, radius, centered, init)
+    })
+    let choice = choose_sequence(options)
+    let errors: Vec<f64> = Vec.with_capacity(n)
+    let poses: Vec<sight.auto_types.CameraPose> = Vec.with_capacity(n)
+    for i in 0..n {
+        errors.push(options[i][choice[i]].error)
+        poses.push(options[i][choice[i]].pose.clone())
+    }
+    if percentile(errors, 0.65) > 4.0 { return .None }
+    .Some((poses, radius))
+}

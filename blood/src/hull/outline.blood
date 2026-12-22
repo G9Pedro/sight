@@ -1,0 +1,300 @@
+/// Mask boundary extraction and signed distance sampling.
+namespace sight.hull
+
+priv struct Outline {
+    frame: u64,
+    polygon: Vec<[f64; 2]>,
+    upper: Vec<[f64; 2]>,
+    centroid: [f64; 2],
+    min: [u64; 2],
+    max: [u64; 2],
+    area: u64,
+}
+
+/// Twice the signed area of the triangle `a b c`.
+priv fn turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+priv fn by_x_then_y(a: [f64; 2], b: [f64; 2]) -> std.Ordering {
+    let x = sight.linalg.total_order(a[0], b[0])
+    if x is .Equal { sight.linalg.total_order(a[1], b[1]) } else { x }
+}
+
+priv fn convex_hull(move points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.sort_by { a, b => by_x_then_y(a, b) }
+    let hull: Vec<[f64; 2]> = []
+    let n = points.len()
+    for dir in 0..2 {
+        let start = hull.len()
+        for j in 0..n {
+            let p = points[if dir == 0 { j } else { n - 1 - j }]
+            while hull.len() >= start + 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                hull.truncate(hull.len() - 1)
+            }
+            hull.push(p)
+        }
+        hull.truncate(std.u64.saturating_sub(hull.len(), 1))
+    }
+    hull
+}
+
+/// How far the points reach in direction `dir`.
+priv fn support(points: [[f64; 2]], dir: [f64; 2]) -> f64 {
+    let best = std.f64.NEG_INFINITY
+    for p in points { best = std.f64.max(best, p[0] * dir[0] + p[1] * dir[1]) }
+    best
+}
+
+priv fn outline_of(frame: u64, mask: sight.auto_types.MaskImage) -> Option<Outline> {
+    let w = mask.width.to_u64()
+    let h = mask.height.to_u64()
+    if w < 3 || h < 3 || w * h != mask.foreground.len() { return .None }
+    let edge: Vec<[f64; 2]> = []
+    let upper: Vec<u64> = Vec.filled(w, h)
+    let lo: [u64; 2] = [w, h]
+    let hi: [u64; 2] = [0, 0]
+    let sum: [u64; 2] = [0, 0]
+    let area: u64 = 0
+    for y in 0..h {
+        let left = w
+        let right: u64 = 0
+        let at = y * w
+        for x in 0..w {
+            if mask.foreground[at + x] != 0 {
+                area += 1
+                sum[0] += x
+                sum[1] += y
+                left = std.num.min(left, x)
+                right = x
+                if y < upper[x] { upper[x] = y }
+            }
+        }
+        if left <= right {
+            edge.push([left.to_f64() - 0.5, y.to_f64()])
+            edge.push([right.to_f64() + 0.5, y.to_f64()])
+            lo = [std.num.min(lo[0], left), std.num.min(lo[1], y)]
+            hi = [std.num.max(hi[0], right), y]
+        }
+    }
+    if area < 24 { return .None }
+    let step = std.num.max((hi[0] - lo[0]) / 90, 1)
+    let top: Vec<[f64; 2]> = []
+    let x = lo[0]
+    while x <= hi[0] {
+        if upper[x] < h { top.push([x.to_f64(), upper[x].to_f64() - 0.5]) }
+        x += step
+    }
+    let centroid: [f64; 2] = [sum[0].to_f64() / area.to_f64(), sum[1].to_f64() / area.to_f64()]
+    .Some(Outline { frame, polygon: convex_hull(move edge), upper: top, centroid, min: lo, max: hi, area })
+}
+
+priv fn extent(o: Outline) -> [f64; 2] {
+    [(o.max[0] - o.min[0] + 1).to_f64(), (o.max[1] - o.min[1] + 1).to_f64()]
+}
+
+priv fn directions() -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.with_capacity(SUPPORT_DIRECTIONS)
+    for k in 0..SUPPORT_DIRECTIONS {
+        let (s, c) = (k.to_f64() * std.f64.TAU / SUPPORT_DIRECTIONS.to_f64()).sin_cos()
+        out.push([c, s])
+    }
+    out
+}
+
+/// The outline's polygon reduced to four corners: top left, top right, bottom right, bottom left.
+priv fn quadrilateral(o: Outline) -> Option<[[f64; 2]; 4]> {
+    let v = o.polygon.clone()
+    while v.len() > 4 {
+        let n = v.len()
+        let flattest: u64 = 0
+        let least: f64 = 0.0
+        for k in 0..n {
+            let area = turn(v[(k + n - 1) % n], v[k], v[(k + 1) % n]).abs()
+            if k == 0 || sight.linalg.total_order(area, least) is .Less {
+                flattest = k
+                least = area
+            }
+        }
+        let _ = v.try_remove(flattest)
+    }
+    if v.len() != 4 { return .None }
+    v.sort_by { a, b => sight.linalg.total_order(a[1], b[1]) }
+    let top: Vec<[f64; 2]> = [v[0], v[1]]
+    let bottom: Vec<[f64; 2]> = [v[2], v[3]]
+    top.sort_by { a, b => sight.linalg.total_order(a[0], b[0]) }
+    bottom.sort_by { a, b => sight.linalg.total_order(a[0], b[0]) }
+    .Some([top[0], top[1], bottom[1], bottom[0]])
+}
+
+/// A mask's signed distance in eighths of a pixel over its bounding box; positive inside.
+pub struct MaskField {
+    priv first: [i64; 2],
+    priv size: [u64; 2],
+    priv distance: Vec<i32>,
+}
+
+pub fn MaskField.from_mask(mask: sight.auto_types.MaskImage) -> Option<MaskField> {
+    let .Some(outline) = outline_of(0, mask) else { return .None }
+    .Some(MaskField.new(mask, outline, true, 0.0))
+}
+
+priv fn fill_pinholes(mut bits: Vec<bool>, w: u64, h: u64) {
+    let seen: Vec<bool> = Vec.filled(bits.len(), false)
+    let component: Vec<u64> = []
+    for i in 0..bits.len() {
+        if bits[i] || seen[i] { continue }
+        component.truncate(0)
+        component.push(i)
+        seen[i] = true
+        let cursor: u64 = 0
+        while cursor < component.len() {
+            let p = component[cursor]
+            let x = p % w
+            let y = p / w
+            let around: [u64; 4] = [p, p, p, p]
+            if x > 0 { around[0] = p - 1 }
+            if x + 1 < w { around[1] = p + 1 }
+            if y > 0 { around[2] = p - w }
+            if y + 1 < h { around[3] = p + w }
+            for q in around {
+                if !bits[q] && !seen[q] {
+                    seen[q] = true
+                    component.push(q)
+                }
+            }
+            cursor += 1
+        }
+        if component.len() <= 36 { for p in component { bits[p] = true } }
+    }
+}
+
+/// A 3-4 chamfer distance to the mask boundary, unsigned.
+priv fn chamfer(bits: [bool], w: u64, h: u64) -> Vec<i32> {
+    let distance: Vec<i32> = Vec.filled(bits.len(), 16000i32)
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let b = bits[i]
+            if bits[i - 1] != b || bits[i + 1] != b || bits[i - w] != b || bits[i + w] != b { distance[i] = 4 }
+        }
+    }
+    for y in 1..h {
+        for x in 0..w {
+            let i = y * w + x
+            let d = std.num.min(distance[i], distance[i - w] + 8)
+            if x > 0 { d = std.num.min(std.num.min(d, distance[i - 1] + 8), distance[i - w - 1] + 11) }
+            if x + 1 < w { d = std.num.min(d, distance[i - w + 1] + 11) }
+            distance[i] = d
+        }
+    }
+    let y = h - 1
+    while y > 0 {
+        y -= 1
+        let x = w
+        while x > 0 {
+            x -= 1
+            let i = y * w + x
+            let d = std.num.min(distance[i], distance[i + w] + 8)
+            if x + 1 < w { d = std.num.min(std.num.min(d, distance[i + 1] + 8), distance[i + w + 1] + 11) }
+            if x > 0 { d = std.num.min(d, distance[i + w - 1] + 11) }
+            distance[i] = d
+        }
+    }
+    distance
+}
+
+/// Adds `margin` pixels to the inside of parts that are thinner than three pixels.
+priv fn thicken(mut distance: Vec<i32>, w: u64, h: u64, margin: f64) {
+    let reach: u64 = 5
+    let rows: Vec<i32> = Vec.filled(distance.len(), 0i32)
+    for y in 0..h {
+        for x in 0..w {
+            let best: i32 = 0
+            for k in std.u64.saturating_sub(x, reach)..std.num.min(x + reach, w - 1) + 1 {
+                best = std.num.max(best, distance[y * w + k])
+            }
+            rows[y * w + x] = best
+        }
+    }
+    let add = (margin * 8.0).round().to_i32()
+    for y in 0..h {
+        for x in 0..w {
+            let thickest: i32 = 0
+            for k in std.u64.saturating_sub(y, reach)..std.num.min(y + reach, h - 1) + 1 {
+                thickest = std.num.max(thickest, rows[k * w + x])
+            }
+            if thickest > 0 && thickest < 24 { distance[y * w + x] += add }
+        }
+    }
+}
+
+priv fn MaskField.new(mask: sight.auto_types.MaskImage, outline: Outline, repair: bool, thin_margin: f64) -> MaskField {
+    let padding: u64 = 9
+    let first: [i64; 2] = [outline.min[0].to_i64() - 9, outline.min[1].to_i64() - 9]
+    let w = outline.max[0] - outline.min[0] + 1 + 2 * padding
+    let h = outline.max[1] - outline.min[1] + 1 + 2 * padding
+    let bits: Vec<bool> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w { bits.push(mask.is_foreground(x.to_i64() + first[0], y.to_i64() + first[1])) }
+    }
+    if repair { fill_pinholes(mut bits, w, h) }
+    let distance = chamfer(bits, w, h)
+    for i in 0..bits.len() { if !bits[i] { distance[i] = -distance[i] } }
+    if thin_margin > 0.0 { thicken(mut distance, w, h, thin_margin) }
+    MaskField { first, size: [w, h], distance }
+}
+
+/// Signed distance in pixels at `(u, v)`, bilinear inside the box.
+pub fn MaskField.at(f: MaskField, u: f64, v: f64) -> f64 {
+    let w = f.size[0]
+    let h = f.size[1]
+    let u = u - f.first[0].to_f64()
+    let v = v - f.first[1].to_f64()
+    if !(u >= 0.0 && v >= 0.0 && u < (w - 1).to_f64() && v < (h - 1).to_f64()) {
+        let x = std.f64.max(std.f64.max(-u, u - (w - 1).to_f64()), 0.0)
+        let y = std.f64.max(std.f64.max(-v, v - (h - 1).to_f64()), 0.0)
+        return -7.0 - x.hypot(y)
+    }
+    let x = u.to_u64()
+    let y = v.to_u64()
+    let i = y * w + x
+    let a = u - x.to_f64()
+    let b = v - y.to_f64()
+    let v00 = f.distance[i].to_f64()
+    let v10 = f.distance[i + 1].to_f64()
+    let v01 = f.distance[i + w].to_f64()
+    let v11 = f.distance[i + w + 1].to_f64()
+    let top = v00 + a * (v10 - v00)
+    let bottom = v01 + a * (v11 - v01)
+    (top + b * (bottom - top)) * 0.125
+}
+
+/// `at` with its gradient.
+pub fn MaskField.at_and_grad(f: MaskField, u: f64, v: f64) -> (f64, f64, f64) {
+    let w = f.size[0]
+    let h = f.size[1]
+    let lu = u - f.first[0].to_f64()
+    let lv = v - f.first[1].to_f64()
+    if !(lu >= 0.0 && lv >= 0.0 && lu < (w - 1).to_f64() && lv < (h - 1).to_f64()) {
+        let dx: f64 = if lu < 0.0 { lu } else if lu > (w - 1).to_f64() { lu - (w - 1).to_f64() } else { 0.0 }
+        let dy: f64 = if lv < 0.0 { lv } else if lv > (h - 1).to_f64() { lv - (h - 1).to_f64() } else { 0.0 }
+        let r = std.f64.max(dx.hypot(dy), 1e-9)
+        return (-7.0 - r, -dx / r, -dy / r)
+    }
+    let x = lu.to_u64()
+    let y = lv.to_u64()
+    let i = y * w + x
+    let a = lu - x.to_f64()
+    let b = lv - y.to_f64()
+    let v00 = f.distance[i].to_f64()
+    let v10 = f.distance[i + 1].to_f64()
+    let v01 = f.distance[i + w].to_f64()
+    let v11 = f.distance[i + w + 1].to_f64()
+    let top = v00 + a * (v10 - v00)
+    let bottom = v01 + a * (v11 - v01)
+    let value = (top + b * (bottom - top)) * 0.125
+    let du = ((1.0 - b) * (v10 - v00) + b * (v11 - v01)) * 0.125
+    let dv = (bottom - top) * 0.125
+    (value, du, dv)
+}

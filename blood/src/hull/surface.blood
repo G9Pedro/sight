@@ -1,0 +1,171 @@
+/// Audit mask overlap, sample visible colors and fuse dense observations.
+namespace sight.hull
+
+priv fn raster_triangle(mut raster: [bool], w: u64, h: u64, p: [[f64; 2]; 3]) {
+    let low: [f64; 2] = [std.f64.INFINITY; 2]
+    let high: [f64; 2] = [std.f64.NEG_INFINITY; 2]
+    for point in p {
+        for k in 0..2 {
+            low[k] = std.f64.min(low[k], point[k])
+            high[k] = std.f64.max(high[k], point[k])
+        }
+    }
+    let min_x = std.f64.max(low[0].ceil(), 0.0).to_u64()
+    let min_y = std.f64.max(low[1].ceil(), 0.0).to_u64()
+    let max_x = std.f64.min(high[0].floor(), (w - 1).to_f64())
+    let max_y = std.f64.min(high[1].floor(), (h - 1).to_f64())
+    if min_x.to_f64() > max_x || min_y.to_f64() > max_y { return }
+    let sign = turn(p[0], p[1], p[2]).signum()
+    for y in min_y..max_y.to_u64() + 1 {
+        for x in min_x..max_x.to_u64() + 1 {
+            let index = y * w + x
+            if raster[index] { continue }
+            let q: [f64; 2] = [x.to_f64(), y.to_f64()]
+            if sign * turn(p[0], p[1], q) >= -1e-10
+                && sign * turn(p[1], p[2], q) >= -1e-10
+                && sign * turn(p[2], p[0], q) >= -1e-10 {
+                raster[index] = true
+            }
+        }
+    }
+}
+
+priv fn sees(view: CarveView, point: [f64; 3]) -> bool {
+    let .Some(q) = view.pose.project(point) else { return false }
+    view.field.at(q[0], q[1]) + view.tolerance >= -1.0
+}
+
+priv fn frames_point(view: CarveView, point: [f64; 3]) -> bool {
+    let .Some(q) = view.pose.project(point) else { return false }
+    q[0] >= 0.0 && q[1] >= 0.0 && q[0] < view.mask.width.to_f64() && q[1] < view.mask.height.to_f64()
+}
+
+/// The share of sampled vertices that 80% of the views support, and how many views hold the center.
+priv fn audit(views: [CarveView], surface: [SurfaceCell], center: [f64; 3]) -> (f64, u64) needs { sight.Par } {
+    let stride = std.num.max(surface.len() / 4000, 1)
+    let samples = quotient_up(surface.len(), stride)
+    let needed = quotient_up(views.len() * 4, 5)
+    let votes = sight.scheduler.map_min(samples, 64, |i| {
+        let cell = surface[i * stride]
+        let seen: u64 = 0
+        for view in views { if sees(view, cell.xyz) { seen += 1 } }
+        seen >= needed
+    })
+    let supported: u64 = 0
+    for v in votes { if v { supported += 1 } }
+    let framed: u64 = 0
+    for view in views { if frames_point(view, center) { framed += 1 } }
+    (supported.to_f64() / std.num.max(samples, 1).to_f64(), framed)
+}
+
+/// Silhouette IoU of the projected surface against the mask, and against the repaired mask.
+priv fn measured_iou(view: CarveView, surface: [SurfaceCell], faces: [[u32; 3]]) -> (f64, f64) {
+    let skip: u64 = if std.num.max(view.mask.width, view.mask.height) > 700 { 2 } else { 1 }
+    let w = quotient_up(view.mask.width.to_u64(), skip)
+    let h = quotient_up(view.mask.height.to_u64(), skip)
+    let pixels: Vec<Option<[f64; 2]>> = Vec.with_capacity(surface.len())
+    for c in surface {
+        let at: Option<[f64; 2]> = .None
+        if view.pose.project(c.xyz) is .Some(p) { at = .Some([p[0] / skip.to_f64(), p[1] / skip.to_f64()]) }
+        pixels.push(at)
+    }
+    let raster: Vec<bool> = Vec.filled(w * h, false)
+    for f in faces {
+        if pixels[f[0].to_u64()] is .Some(a) && pixels[f[1].to_u64()] is .Some(b) && pixels[f[2].to_u64()] is .Some(c) {
+            raster_triangle(mut raster, w, h, [a, b, c])
+        }
+    }
+    let raw: [u64; 2] = [0, 0]
+    let repaired: [u64; 2] = [0, 0]
+    for i in 0..raster.len() {
+        let predicted = raster[i]
+        let x = (i % w) * skip
+        let y = (i / w) * skip
+        let observed = view.mask.is_foreground(x.to_i64(), y.to_i64())
+        if predicted && observed { raw[0] += 1 }
+        if predicted || observed { raw[1] += 1 }
+        let filled = view.field.at(x.to_f64(), y.to_f64()) >= 0.0
+        if predicted && filled { repaired[0] += 1 }
+        if predicted || filled { repaired[1] += 1 }
+    }
+    (
+        raw[0].to_f64() / std.num.max(raw[1], 1).to_f64(),
+        repaired[0].to_f64() / std.num.max(repaired[1], 1).to_f64(),
+    )
+}
+
+priv fn vertex_color(views: [CarveView], images: [(u64, [f64; 3], sight.image.Img)], cell: SurfaceCell) -> [u8; 3] {
+    let color: [u8; 3] = [160; 3]
+    let best: f64 = -1.0
+    for entry in images {
+        let front = sight.geom.dot(cell.normal, sight.geom.unit(sight.geom.sub(entry.1, cell.xyz)))
+        if front > best {
+            let view = entry.0
+            if views[view].pose.project(cell.xyz) is .Some(q) && is_foreground_at(views[view], q) {
+                color = entry.2.sample(q[0], q[1])
+                best = front
+            }
+        }
+    }
+    color
+}
+
+priv fn narrow(v: [f64; 3]) -> [f32; 3] { [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()] }
+
+priv fn surface_cloud(
+    packet: sight.auto_types.IngestedPacket, views: [CarveView], surface: [SurfaceCell],
+    move faces: Vec<[u32; 3]>, size: f64,
+) -> sight.auto_types.DenseCloud needs { sight.Par, std.sys.Fs } {
+    let count = std.num.min(views.len(), 12)
+    let loaded = sight.scheduler.map_dynamic(count, 1, |i| {
+        let at = i * (views.len() - 1) / (count - 1)
+        if packet.frame_rgb(views[at].pose.frame_idx) is .Some(img) {
+            return Option<(u64, [f64; 3], sight.image.Img)>.Some((at, views[at].pose.center(), img))
+        }
+        Option<(u64, [f64; 3], sight.image.Img)>.None
+    })
+    let images: Vec<(u64, [f64; 3], sight.image.Img)> = []
+    for item in move loaded { if move item is .Some(entry) { images.push(entry) } }
+    let points = sight.scheduler.map_min(surface.len(), 256, |i| {
+        let c = surface[i]
+        sight.auto_types.DensePoint {
+            xyz: narrow(c.xyz),
+            normal: narrow(c.normal),
+            rgb: vertex_color(views, images, c),
+            sigma_m: size.to_f32(),
+        }
+    })
+    sight.auto_types.DenseCloud { points, faces, kind: "visual hull" }
+}
+
+priv fn inside_every_mask(views: [CarveView], point: [f64; 3]) -> bool {
+    for v in views {
+        let .Some(q) = v.pose.project(point) else { return false }
+        if !is_foreground_at(v, q) { return false }
+    }
+    true
+}
+
+/// Adds the dense points that stand clear of the hull surface inside every silhouette, one a voxel.
+priv fn fuse(
+    dense: sight.auto_types.DenseCloud, mut hull: sight.auto_types.DenseCloud, views: [CarveView], g: Grid,
+) {
+    let occupied: Map<(i64, i64, i64), bool> = Map.new()
+    for point in dense.points {
+        let xyz: [f64; 3] = [point.xyz[0].to_f64(), point.xyz[1].to_f64(), point.xyz[2].to_f64()]
+        if !(xyz[0].is_finite() && xyz[1].is_finite() && xyz[2].is_finite())
+            || !point.sigma_m.is_finite() || point.sigma_m < 0.0 {
+            continue
+        }
+        let clearance = hull_field(views, g.votes, xyz)
+        if clearance < std.f64.max(2.0 * g.step, point.sigma_m.to_f64() * 1.25) || !inside_every_mask(views, xyz) {
+            continue
+        }
+        let key = ((xyz[0] / g.step).floor().to_i64(), (xyz[1] / g.step).floor().to_i64(), (xyz[2] / g.step).floor().to_i64())
+        if occupied.get_view(key) is .None {
+            occupied.insert(key, true)
+            hull.points.push(point)
+        }
+    }
+    if occupied.len() > 0 { hull.kind = "dense MVS" }
+}

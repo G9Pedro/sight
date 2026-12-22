@@ -1,0 +1,338 @@
+/// Recover initial views and align complete silhouette orbits.
+namespace sight.hull
+
+priv struct Circle { center_camera: [f64; 3], axis_camera: [f64; 3], error: f64 }
+
+priv struct Frontier { rays: Vec<[f64; 3]>, middle: [f64; 3] }
+
+/// The camera-space circle described by its centre and two tilt angles.
+priv fn circle_of(p: [f64]) -> ([f64; 3], [f64; 3]) {
+    let (sp, cp) = p[3].sin_cos()
+    let (sr, cr) = p[4].sin_cos()
+    ([p[0], p[1], p[2].exp()], [sr * cp, -cr * cp, -sp])
+}
+
+priv fn soft(error: f64, scale: f64) -> f64 { error / (1.0 + (error / scale).abs()).sqrt() }
+
+priv fn rim_residual(
+    p: [f64], samples: [[f64; 3]], focal: f64, start_pitch: f64, start_depth: f64,
+) -> Vec<f64> {
+    let (c, n) = circle_of(p)
+    let dist = sight.geom.dot(c, n)
+    let out: Vec<f64> = Vec.with_capacity(samples.len() + 5)
+    for ray in samples {
+        let z = dist / std.f64.min(sight.geom.dot(ray, n), -0.02)
+        let at: [f64; 3] = [ray[0] * z - c[0], ray[1] * z - c[1], ray[2] * z - c[2]]
+        let error = (sight.geom.norm(at) - 1.0) * focal / std.f64.max(c[2], 0.1)
+        out.push(soft(error, 12.0))
+    }
+    out.push(4.0 * (p[3] - start_pitch))
+    out.push(3.0 * p[4])
+    out.push(8.0 * (p[2] - start_depth))
+    out.push(500.0 * (p[3] - std.num.clamp(p[3], 0.06, 1.48)))
+    out.push(200.0 * (p[4] - std.num.clamp(p[4], -0.8, 0.8)))
+    out
+}
+
+/// Fits the upper silhouette as one rim of a circle seen in perspective.
+priv fn fit_rim(outline: Outline, pose: sight.auto_types.CameraPose) -> Option<Circle> {
+    if outline.upper.len() < 16 { return .None }
+    let center_x = (outline.min[0].to_f64() + outline.max[0].to_f64()) * 0.5
+    let size = extent(outline)
+    let radius = size[0] * 0.5
+    let samples: Vec<[f64; 3]> = []
+    for p in outline.upper {
+        if (p[0] - center_x).abs() < radius * 0.96 { samples.push(camera_ray(pose, p)) }
+    }
+    if samples.len() < 12 { return .None }
+    let start_pitch = std.num.clamp(size[1] / size[0] * 0.80, 0.10, 0.98).asin()
+    let distance = pose.focal / radius
+    let start: [f64; 5] = [
+        (center_x - pose.cx) / radius,
+        (outline.min[1].to_f64() + size[1] * 0.43 - pose.cy) / radius,
+        distance.ln(),
+        start_pitch,
+        0.0,
+    ]
+    let (solution, cost) = sight.geom.lm_small(start, 36, |p| rim_residual(p, samples, pose.focal, start_pitch, start[2]))
+    let (center, normal) = circle_of(solution)
+    let error = (cost / samples.len().to_f64()).sqrt()
+    if error.is_finite() && center[2] > 1.0 {
+        .Some(Circle { center_camera: center, axis_camera: normal, error })
+    } else {
+        .None
+    }
+}
+
+/// Azimuths that step evenly once around over the frame numbers.
+priv fn ring_phase(bases: [sight.auto_types.CameraPose]) -> Vec<f64> {
+    if bases.len() == 0 { return [] }
+    let first = bases[0].frame_idx
+    let span = (bases[bases.len() - 1].frame_idx - first + 1).to_f64()
+    let out: Vec<f64> = Vec.with_capacity(bases.len())
+    for b in bases { out.push((b.frame_idx - first).to_f64() * std.f64.TAU / span) }
+    out
+}
+
+priv fn circle_poses(bases: [sight.auto_types.CameraPose], fits: [Circle]) -> Vec<sight.auto_types.CameraPose> {
+    let n = bases.len()
+    let phase = ring_phase(bases)
+    let pitches: Vec<f64> = Vec.with_capacity(fits.len())
+    for f in fits { pitches.push((-f.axis_camera[2]).asin()) }
+    let groups: Vec<u64> = [0]
+    for i in 1..n {
+        if pitches[i - 1] - pitches[i] > 0.30 && i - groups[groups.len() - 1] >= 4 { groups.push(i) }
+    }
+    if groups.len() >= 4 && n - groups[groups.len() - 1] >= 4 {
+        let count = groups.len().to_f64()
+        groups.push(n)
+        for g in 0..groups.len() - 1 {
+            let lo = groups[g]
+            let hi = groups[g + 1]
+            let rolls: Vec<f64> = Vec.with_capacity(hi - lo)
+            let sum: f64 = -0.0
+            for i in lo..hi {
+                let roll = fits[i].axis_camera[0].atan2(-fits[i].axis_camera[1])
+                rolls.push(roll)
+                sum += roll
+            }
+            let mean = sum / (hi - lo).to_f64()
+            for i in lo..hi { phase[i] = g.to_f64() * std.f64.TAU / count + 1.10 * (rolls[i - lo] - mean) }
+        }
+    }
+    let out: Vec<sight.auto_types.CameraPose> = Vec.with_capacity(n)
+    for i in 0..n {
+        let pitch = pitches[i]
+        let roll = fits[i].axis_camera[0].atan2(-fits[i].axis_camera[1])
+        let (s, c) = phase[i].sin_cos()
+        let r = pitch.cos()
+        let pose = camera_from_center(bases[i], [r * s, pitch.sin(), r * c], [0.0; 3], roll)
+        pose.t_w2c = fits[i].center_camera
+        out.push(pose)
+    }
+    out
+}
+
+priv fn ring_poses(
+    bases: [sight.auto_types.CameraPose], outlines: [Outline], elevations: [f64], phases: [f64], scaled: bool,
+) -> Vec<sight.auto_types.CameraPose> {
+    let sizes: Vec<f64> = Vec.with_capacity(outlines.len())
+    for i in 0..std.num.min(outlines.len(), bases.len()) {
+        let e = extent(outlines[i])
+        sizes.push(std.f64.max(e[0], e[1]) / bases[i].focal)
+    }
+    let median = percentile(sizes, 0.5)
+    let out: Vec<sight.auto_types.CameraPose> = Vec.with_capacity(bases.len())
+    for i in 0..bases.len() {
+        let base = bases[i]
+        let e = extent(outlines[i])
+        let distance: f64 = if scaled {
+            std.num.clamp(median * base.focal / std.f64.max(e[0], e[1]), 0.92, 1.08)
+        } else {
+            1.0
+        }
+        let (s, c) = elevations[i].sin_cos()
+        let radius = c * distance
+        let (sa, ca) = phases[i].sin_cos()
+        let pose = camera_from_center(base, [radius * sa, distance * s, radius * ca], [0.0; 3], 0.0)
+        let ray = camera_ray(base, outlines[i].centroid)
+        pose.t_w2c[0] = ray[0] * distance
+        pose.t_w2c[1] = ray[1] * distance
+        out.push(pose)
+    }
+    out
+}
+
+/// Indices where the silhouette jumps enough to start another ring.
+priv fn arc_breaks(outlines: [Outline]) -> Vec<u64> {
+    let n = outlines.len()
+    let jumps: Vec<f64> = []
+    for i in 0..std.u64.saturating_sub(n, 1) {
+        let a = outlines[i]
+        let b = outlines[i + 1]
+        let ea = extent(a)
+        let size = std.f64.max(std.f64.max(ea[0], ea[1]), 1.0)
+        let shift = (b.centroid[0] - a.centroid[0]).hypot(b.centroid[1] - a.centroid[1]) / size
+        let eb = extent(b)
+        let grow = (std.f64.max(eb[0], eb[1]) / size).ln().abs()
+        let fill = (b.area.to_f64() / std.f64.max(a.area.to_f64(), 1.0)).ln().abs()
+        jumps.push(shift + grow + 0.5 * fill)
+    }
+    if n < 8 { return [] }
+    let threshold = std.f64.max(5.0 * percentile(jumps.clone(), 0.5), 0.25)
+    let order: Vec<u64> = []
+    for i in 0..jumps.len() { if jumps[i] > threshold { order.push(i) } }
+    order.sort_by { a, b => sight.linalg.total_order(jumps[b], jumps[a]) }
+    let breaks: Vec<u64> = []
+    for i in order {
+        let start = i + 1
+        let clear = start >= 4 && std.u64.saturating_sub(n, start) >= 4
+        for edge in breaks { if std.num.max(start, edge) - std.num.min(start, edge) < 4 { clear = false } }
+        if clear && breaks.len() < 3 { breaks.push(start) }
+    }
+    breaks.sort_by { a, b => a.cmp(b) }
+    breaks
+}
+
+priv struct Layout { elevations: Vec<f64>, phases: Vec<f64> }
+
+priv fn set_bits(mask: u64) -> u64 {
+    let count: u64 = 0
+    for bit in 0..4u64 { if (mask & (1u64 << bit)) != 0 { count += 1 } }
+    count
+}
+
+/// Single orbits at fixed elevations and, where the silhouettes break into arcs, stacked rings.
+priv fn ring_layouts(bases: [sight.auto_types.CameraPose], outlines: [Outline]) -> Vec<Layout> {
+    let n = bases.len()
+    let phase = ring_phase(bases)
+    let layouts: Vec<Layout> = []
+    let singles: [f64; 14] = [0.0, 0.08, 0.15, 0.25, 0.35, 0.5, 0.65, 0.8, 1.0, 1.25, -0.15, -0.32, -0.53, -0.75]
+    for e in singles { layouts.push(Layout { elevations: Vec.filled(n, e), phases: phase.clone() }) }
+    let breaks = arc_breaks(outlines)
+    if breaks.len() == 0 { return layouts }
+    let edges: Vec<u64> = [0]
+    for b in breaks { edges.push(b) }
+    edges.push(n)
+    let rings = edges.len() - 1
+    let phases: Vec<f64> = Vec.filled(n, 0.0)
+    for r in 0..rings {
+        let lo = edges[r]
+        let hi = edges[r + 1]
+        let part = ring_phase(bases[lo..hi])
+        for i in lo..hi { phases[i] = part[i - lo] }
+    }
+    let levels: [f64; 4] = [0.22, 0.42, 0.65, 0.9]
+    for mask in 0..16u64 {
+        if set_bits(mask) != rings { continue }
+        let chosen: Vec<f64> = []
+        for bit in 0..4u64 { if (mask & (1u64 << bit)) != 0 { chosen.push(levels[bit]) } }
+        for descending in [false, true] {
+            let elevations: Vec<f64> = Vec.filled(n, 0.0)
+            for r in 0..rings {
+                let level = chosen[if descending { rings - 1 - r } else { r }]
+                for i in edges[r]..edges[r + 1] { elevations[i] = level }
+            }
+            layouts.push(Layout { elevations, phases: phases.clone() })
+        }
+    }
+    layouts
+}
+
+priv fn pair_errors(
+    poses: [sight.auto_types.CameraPose], frontiers: [Frontier], pairs: [(u64, u64)],
+) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        out.push(tangent_error(poses[pair.0], poses[pair.1], frontiers[pair.0], frontiers[pair.1]) ?? 0.045)
+    }
+    out
+}
+
+priv fn total_of(values: [f64]) -> f64 {
+    let sum: f64 = -0.0
+    for v in values { sum += v }
+    sum
+}
+
+priv struct Scored { key: f64, poses: Vec<sight.auto_types.CameraPose>, errors: Vec<f64> }
+
+/// Whether a candidate's pair errors are indistinguishable from the best candidate's.
+priv fn ties_with(errors: [f64], best: [f64]) -> bool {
+    let count = std.num.max(best.len(), 1).to_f64()
+    let n = std.num.min(errors.len(), best.len())
+    let gaps: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { gaps.push(errors[i] - best[i]) }
+    let mean = total_of(gaps) / count
+    let squares: f64 = -0.0
+    for g in gaps { squares += (g - mean) * (g - mean) }
+    let spread = (squares / count).sqrt()
+    let level = total_of(best) / count
+    mean <= std.f64.max(2.0 * spread / count.sqrt(), 0.25 * level) + 1e-12
+}
+
+priv fn rim_fits(outlines: [Outline], bases: [sight.auto_types.CameraPose]) -> Option<Vec<Circle>> needs { sight.Par } {
+    let found = sight.scheduler.map_dynamic(std.num.min(outlines.len(), bases.len()), 1, |i| {
+        fit_rim(outlines[i], bases[i])
+    })
+    let fits: Vec<Circle> = Vec.with_capacity(found.len())
+    for item in move found {
+        let .Some(fit) = move item else { return .None }
+        fits.push(fit)
+    }
+    .Some(fits)
+}
+
+/// Whether the rim fits describe a sharp circular object photographed at varied elevations.
+priv fn rims_explain(outlines: [Outline], fits: [Circle]) -> bool {
+    let errors: Vec<f64> = []
+    let elevations: Vec<f64> = []
+    for f in fits {
+        errors.push(f.error)
+        elevations.push(-f.axis_camera[2])
+    }
+    let widths: Vec<f64> = []
+    for o in outlines { widths.push(extent(o)[0]) }
+    percentile(errors, 0.78) < 2.0
+        && percentile(elevations.clone(), 0.88) - percentile(elevations, 0.12) > 0.22
+        && percentile(widths.clone(), 0.87) < 1.20 * percentile(widths, 0.12)
+}
+
+/// Picks a starting camera per outline; the flag says the measured shape prior was used.
+priv fn initial_poses(
+    outlines: [Outline], bases: [sight.auto_types.CameraPose],
+) -> (Vec<sight.auto_types.CameraPose>, bool) needs { sight.Par } {
+    if prism_poses(bases, outlines) is .Some(found) {
+        let (poses, _) = found
+        align_initial(mut poses, bases)
+        return (poses, true)
+    }
+    if rim_fits(outlines, bases) is .Some(fits) && rims_explain(outlines, fits) {
+        let poses = circle_poses(bases, fits)
+        align_initial(mut poses, bases)
+        return (poses, true)
+    }
+    let frontiers: Vec<Frontier> = Vec.with_capacity(outlines.len())
+    for i in 0..std.num.min(outlines.len(), bases.len()) {
+        let rays: Vec<[f64; 3]> = Vec.with_capacity(outlines[i].polygon.len())
+        for p in outlines[i].polygon { rays.push(camera_ray(bases[i], p)) }
+        frontiers.push(Frontier { rays, middle: camera_ray(bases[i], outlines[i].centroid) })
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..bases.len() {
+        for j in angle_pairs(bases.len(), i) { pairs.push((i, j)) }
+    }
+    let layouts = ring_layouts(bases, outlines)
+    let scored = sight.scheduler.map_dynamic(layouts.len() * 2, 1, |at| {
+        let layout = layouts[at / 2]
+        let scaled = at % 2 == 1
+        let poses = ring_poses(bases, outlines, layout.elevations, layout.phases, scaled)
+        let errors = pair_errors(poses, frontiers, pairs)
+        let tilt: f64 = 0.0
+        for e in layout.elevations { tilt = std.f64.max(tilt, e.abs()) }
+        Scored { key: tilt + (if scaled { 1.0 } else { 0.0 }) * 1e-9, poses, errors }
+    })
+    let best: u64 = 0
+    let least = total_of(scored[0].errors)
+    for i in 1..scored.len() {
+        let total = total_of(scored[i].errors)
+        if sight.linalg.total_order(total, least) is .Less {
+            best = i
+            least = total
+        }
+    }
+    let pick = best
+    let key = std.f64.INFINITY
+    let found = false
+    for i in 0..scored.len() {
+        if !ties_with(scored[i].errors, scored[best].errors) { continue }
+        if !found || sight.linalg.total_order(scored[i].key, key) is .Less {
+            pick = i
+            key = scored[i].key
+            found = true
+        }
+    }
+    let poses = scored[pick].poses.clone()
+    align_initial(mut poses, bases)
+    (poses, false)
+}

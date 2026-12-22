@@ -1,0 +1,243 @@
+/// Frontier-point consistency between silhouettes, and alignment to already registered cameras.
+namespace sight.hull
+
+priv fn tangent_support(
+    frontier: Frontier, pose: sight.auto_types.CameraPose, u: [f64; 3], v: [f64; 3],
+) -> Option<[f64; 2]> {
+    let a = sight.geom.mv3(pose.r_w2c, u)
+    let b = sight.geom.mv3(pose.r_w2c, v)
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for ray in frontier.rays {
+        let denom = sight.geom.dot(a, ray)
+        if denom < 0.045 { return .None }
+        let slope = sight.geom.dot(b, ray) / denom
+        lo = std.f64.min(lo, slope)
+        hi = std.f64.max(hi, slope)
+    }
+    .Some([lo.atan(), hi.atan()])
+}
+
+/// How far two silhouettes disagree about the epipolar planes tangent to the object.
+priv fn tangent_error(
+    a: sight.auto_types.CameraPose, b: sight.auto_types.CameraPose, p: Frontier, q: Frontier,
+) -> Option<f64> {
+    let baseline = sight.geom.sub(b.center(), a.center())
+    let length = sight.geom.norm(baseline)
+    if length < 1e-6 { return .None }
+    let baseline = sight.geom.unit(baseline)
+    let x = sight.geom.unit(sight.geom.mv3(sight.geom.tr3(a.r_w2c), p.middle))
+    let y = sight.geom.unit(sight.geom.mv3(sight.geom.tr3(b.r_w2c), q.middle))
+    let middle = sight.geom.add(x, y, 1.0)
+    let toward = sight.geom.add(middle, baseline, -sight.geom.dot(middle, baseline))
+    if sight.geom.norm(toward) < 0.7 { return .None }
+    let u = sight.geom.unit(toward)
+    let v = sight.geom.cross(baseline, u)
+    let .Some(first) = tangent_support(p, a, u, v) else { return .None }
+    let .Some(second) = tangent_support(q, b, u, v) else { return .None }
+    let error = (first[0] - second[0]).abs() + (first[1] - second[1]).abs()
+    .Some(error / (1.0 + error / 0.04).sqrt())
+}
+
+/// The views each view is compared with: neighbours and a few further around the orbit.
+priv fn angle_pairs(count: u64, i: u64) -> Vec<u64> {
+    let steps: [u64; 5] = [1, 2, 3, count / 7, count / 4]
+    let out: Vec<u64> = []
+    for d in steps {
+        if d == 0 || d >= count / 2 + 1 { continue }
+        let after = (i + d) % count
+        let before = (i + count - d) % count
+        if after != i { out.push(after) }
+        if before != i { out.push(before) }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    let unique: Vec<u64> = Vec.with_capacity(out.len())
+    for j in out { if unique.len() == 0 || unique[unique.len() - 1] != j { unique.push(j) } }
+    unique
+}
+
+priv struct Similarity { scale: f64, rotation: [f64; 9], shift: [f64; 3] }
+
+priv fn mean_point(points: [[f64; 3]]) -> [f64; 3] {
+    let share = 1.0 / points.len().to_f64()
+    let mean: [f64; 3] = [0.0; 3]
+    for p in points { mean = sight.geom.add(mean, p, share) }
+    mean
+}
+
+/// The similarity taking `from` onto `to`, from the largest quaternion eigenvector.
+priv fn similarity(from: [[f64; 3]], to: [[f64; 3]]) -> Option<Similarity> needs { sight.Par } {
+    let mx = mean_point(from)
+    let my = mean_point(to)
+    let m: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let spread: f64 = 0.0
+    for k in 0..std.num.min(from.len(), to.len()) {
+        let x = sight.geom.sub(from[k], mx)
+        let y = sight.geom.sub(to[k], my)
+        for i in 0..3 {
+            for j in 0..3 { m[i][j] += x[i] * y[j] }
+        }
+        spread += sight.geom.dot(x, x)
+    }
+    let n: Vec<Vec<f64>> = [
+        [m[0][0] + m[1][1] + m[2][2], m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0]],
+        [m[1][2] - m[2][1], m[0][0] - m[1][1] - m[2][2], m[0][1] + m[1][0], m[2][0] + m[0][2]],
+        [m[2][0] - m[0][2], m[0][1] + m[1][0], -m[0][0] + m[1][1] - m[2][2], m[1][2] + m[2][1]],
+        [m[0][1] - m[1][0], m[2][0] + m[0][2], m[1][2] + m[2][1], -m[0][0] - m[1][1] + m[2][2]],
+    ]
+    let (values, vectors) = sight.linalg.sym_eig(n)
+    let finite = true
+    for v in values { if !v.is_finite() { finite = false } }
+    if spread.is_nan() || spread <= 1e-12 || !finite { return .None }
+    let q = vectors[vectors.len() - 1]
+    let w = q[0]
+    let x = q[1]
+    let y = q[2]
+    let z = q[3]
+    let r: [f64; 9] = [
+        w * w + x * x - y * y - z * z,
+        2.0 * (x * y - w * z),
+        2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z),
+        w * w - x * x + y * y - z * z,
+        2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y),
+        2.0 * (y * z + w * x),
+        w * w - x * x - y * y + z * z,
+    ]
+    let along: f64 = -0.0
+    for k in 0..std.num.min(from.len(), to.len()) {
+        along += sight.geom.dot(sight.geom.sub(to[k], my), sight.geom.mv3(r, sight.geom.sub(from[k], mx)))
+    }
+    let scale = along / spread
+    let shift = sight.geom.add(my, sight.geom.mv3(r, mx), -scale)
+    if scale.is_finite() && scale > 1e-9 { .Some(Similarity { scale, rotation: r, shift }) } else { .None }
+}
+
+/// Moves recovered poses into the frame of the registered ones.
+priv fn align_initial(mut poses: Vec<sight.auto_types.CameraPose>, bases: [sight.auto_types.CameraPose])
+    needs { sight.Par } {
+    let anchors: Vec<u64> = []
+    for i in 0..bases.len() { if bases[i].registered { anchors.push(i) } }
+    if anchors.len() == 0 { return }
+    let fitted: Option<Similarity> = .None
+    if anchors.len() >= 3 {
+        let from: Vec<[f64; 3]> = []
+        let to: Vec<[f64; 3]> = []
+        for i in anchors {
+            from.push(poses[i].center())
+            to.push(bases[i].center())
+        }
+        fitted = similarity(from, to)
+    }
+    let found: Similarity = if fitted is .Some(s) {
+        Similarity { scale: s.scale, rotation: s.rotation, shift: s.shift }
+    } else {
+        anchored_similarity(poses, bases, anchors)
+    }
+    for i in 0..poses.len() {
+        if bases[i].registered {
+            poses[i] = bases[i].clone()
+            continue
+        }
+        let position = sight.geom.add(found.shift, sight.geom.mv3(found.rotation, poses[i].center()), found.scale)
+        poses[i].r_w2c = sight.geom.mul3(poses[i].r_w2c, sight.geom.tr3(found.rotation))
+        poses[i].t_w2c = negated(sight.geom.mv3(poses[i].r_w2c, position))
+        poses[i].registered = true
+    }
+}
+
+/// Alignment from the first registered camera, with the scale from the others' distances to it.
+priv fn anchored_similarity(
+    poses: [sight.auto_types.CameraPose], bases: [sight.auto_types.CameraPose], anchors: [u64],
+) -> Similarity {
+    let anchor = anchors[0]
+    let reference = bases[anchor].center()
+    let origin = poses[anchor].center()
+    let rotation = sight.geom.mul3(sight.geom.tr3(bases[anchor].r_w2c), poses[anchor].r_w2c)
+    let ratios: Vec<f64> = []
+    for i in anchors {
+        let length = sight.geom.norm(sight.geom.sub(poses[i].center(), origin))
+        if length > 1e-5 {
+            let ratio = sight.geom.norm(sight.geom.sub(bases[i].center(), reference)) / length
+            if ratio > 1e-6 && ratio.is_finite() { ratios.push(ratio) }
+        }
+    }
+    let scale: f64 = if ratios.len() == 0 { 1.0 } else { percentile(ratios, 0.5) }
+    let shift = sight.geom.add(reference, sight.geom.mv3(rotation, origin), -scale)
+    Similarity { scale, rotation, shift }
+}
+
+/// Nudges unanchored poses until neighbouring silhouettes agree on their tangent planes.
+priv fn refine_tangencies(
+    mut poses: Vec<sight.auto_types.CameraPose>, bases: [sight.auto_types.CameraPose],
+    outlines: [Outline], constrained: bool,
+) needs { sight.Par } {
+    let frontiers: Vec<Frontier> = Vec.with_capacity(outlines.len())
+    for i in 0..std.num.min(outlines.len(), poses.len()) {
+        let rays: Vec<[f64; 3]> = Vec.with_capacity(outlines[i].polygon.len())
+        for p in outlines[i].polygon { rays.push(camera_ray(poses[i], p)) }
+        frontiers.push(Frontier { rays, middle: camera_ray(poses[i], outlines[i].centroid) })
+    }
+    let n = poses.len()
+    let pairs: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for i in 0..n { pairs.push(angle_pairs(n, i)) }
+    let initial = poses.clone()
+    let decay: f64 = 1.0
+    for _ in 0..5 {
+        let previous = poses.clone()
+        let shrink = decay
+        poses = sight.scheduler.map_dynamic(n, 1, |i| {
+            nudge(i, previous, bases, initial[i], frontiers, pairs[i], shrink, constrained)
+        })
+        decay *= 0.72
+    }
+}
+
+priv struct Nudge { view: u64, initial: sight.auto_types.CameraPose, length: f64, weight: f64 }
+
+priv fn tangency_score(
+    n: Nudge, pose: sight.auto_types.CameraPose, previous: [sight.auto_types.CameraPose],
+    frontiers: [Frontier], pairs: [u64],
+) -> f64 {
+    let loss: f64 = 0.0
+    for j in pairs {
+        loss += tangent_error(pose, previous[j], frontiers[n.view], frontiers[j]) ?? 0.045
+    }
+    let modulus = sight.geom.norm(sight.geom.sub(pose.center(), n.initial.center())) / n.length
+    let angle: f64 = -0.0
+    for k in 0..9 {
+        let gap = pose.r_w2c[k] - n.initial.r_w2c[k]
+        angle += gap * gap
+    }
+    loss / std.num.max(pairs.len(), 1).to_f64() + n.weight * (modulus * modulus + angle).sqrt()
+}
+
+priv fn nudge(
+    i: u64, previous: [sight.auto_types.CameraPose], bases: [sight.auto_types.CameraPose],
+    initial: sight.auto_types.CameraPose, frontiers: [Frontier], pairs: [u64],
+    decay: f64, constrained: bool,
+) -> sight.auto_types.CameraPose {
+    let current = previous[i].clone()
+    if bases[i].registered { return current }
+    let length = std.f64.max(current.t_w2c[2].abs(), 0.1)
+    let angular = (if constrained { 0.0025 } else { 0.012 }) * decay
+    let translation = 0.50 * length * angular
+    let weight: f64 = if constrained { 0.38 } else { 0.13 }
+    let context = Nudge { view: i, initial: initial.clone(), length, weight }
+    let best = tangency_score(context, current, previous, frontiers, pairs)
+    let signs: [f64; 2] = [-1.0, 1.0]
+    for axis in 0..6 {
+        for sign in signs {
+            let delta: [f64; 6] = [0.0; 6]
+            delta[axis] = sign * (if axis < 3 { angular } else { translation })
+            let candidate = adjust_pose(current, delta)
+            let loss = tangency_score(context, candidate, previous, frontiers, pairs)
+            if loss < best {
+                best = loss
+                current = candidate
+            }
+        }
+    }
+    current
+}
