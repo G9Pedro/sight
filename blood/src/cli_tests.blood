@@ -99,3 +99,20 @@ test "failed numeric edits never write null coordinates" {
     let _ = apply(mut scene, parse(["pick", "p@main=12.5,10"]))?
     assert scene.point_pixel("p", "main") == .Some([12.5, 10.0])
 }
+
+// The half of Rust's `cad_surfaces_reach_parser` that does not need the command catalog.
+test "the CAD tool arguments reach the parser" {
+    let request = cli_value(r#"{"input":"a.ply","out":"out","step":false,"sections":["x=1","y=2"],"maxPoints":120,"minInliers":8,"tolerance":0.01,"voxel":0.05,"units":"m"}"#)
+    let argv = sight.command_spec.cad_argv(request)?
+    let a = parse(argv)
+    let c = sight.cad.parse_args(a.pos, a.flags, argv)?
+    assert !c.export.step && c.export.dxf && !c.export.ply
+    assert c.sections.len() == 2
+    assert c.sections[0] == "x=1"
+    assert c.sections[1] == "y=2"
+    assert c.max_points == .Some(120)
+    assert c.min_inliers == .Some(8)
+    assert c.tolerance == .Some(0.01)
+    assert c.voxel == .Some(0.05)
+    assert c.units == .Some("m")
+}

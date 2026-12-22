@@ -202,7 +202,14 @@ priv fn kernel(cmd: str, a: Args) -> sight.json.Value needs { sight.cli.Host } f
     let input = sight.json.parse(sight.priors.strip_bom(raw))?
     if cmd == "prove" { fail unported(cmd, "sight.proof") }
     if cmd == "capture" { fail unported(cmd, "sight.guide") }
-    if cmd == "edge-cad" { fail unported(cmd, "sight.cad") }
+    if cmd == "edge-cad" {
+        let request: sight.edge_cad.Request = try {
+            sight.json.Decode.decode(input)?
+        } catch {
+            e => fail e.context("invalid request"),
+        }
+        return try { sight.edge_cad.solve_request(move request)? } catch { e => fail e.context("edge-cad") }
+    }
     let request: sight.motion.Capture = try {
         sight.json.Decode.decode(input)?
     } catch {

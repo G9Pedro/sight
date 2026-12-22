@@ -94,3 +94,6 @@ sight cad cloud.ply
 sight cad missing.ply --out c
 sight cad cloud.ply --out c
 sight cad cloud.ply --out c --step --dxf --section z:0 --section x:0.5
+sight edge-cad
+sight edge-cad prove.json
+sight edge-cad points.json
