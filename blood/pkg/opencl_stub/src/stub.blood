@@ -1,0 +1,15 @@
+/// A stand-in OpenCL runtime written in C (`c/stub.c`), for tests of the failure paths.
+namespace opencl_stub
+
+/// Chooses the fault, hands out the stand-in entry points and reads back what was called.
+pub shareable extern service Stub {
+    /// Forgets the record and arms one fault with its parameters.
+    fn reset(fault: i32, a: u64, b: u64, c: u64) = "stub_reset";
+    /// The address of entry point `i`, in the order of `opencl.symbol_name`.
+    fn entry(i: u32) -> u64 = "stub_entry";
+    fn probes() -> u64 = "stub_probes";
+    fn created(mut out: [u64]) -> u64 = "stub_created";
+    fn released(mut out: [u64]) -> u64 = "stub_released";
+    fn range_count() -> u64 = "stub_range_count";
+    fn range(i: u64, mut global: [u64], mut local: [u64]) -> u32 = "stub_range";
+}

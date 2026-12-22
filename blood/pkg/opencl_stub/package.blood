@@ -1,0 +1,7 @@
+Package {
+    name: "opencl_stub"
+    ffi: Ffi {
+        symbols: ["stub_reset", "stub_entry", "stub_probes", "stub_created", "stub_released", "stub_range_count", "stub_range"]
+        common: Link { c_sources: ["c/stub.c"] }
+    }
+}
