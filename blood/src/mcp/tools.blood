@@ -1,0 +1,241 @@
+/// Turns documented MCP arguments into the same validated commands as the CLI. Values stay
+/// opaque: a path beginning with "--" is still a positional path.
+namespace sight.mcp
+
+priv fn required(args: sight.json.Value, key: str) -> str fails { sight.Error } {
+    if args.get(key) is .Some(v) && v.as_str() is .Some(s) && s != "" { return s.to_owned() }
+    fail sight.invalid("missing required argument: $key")
+}
+
+priv fn optional<T: sight.json.Decode>(args: sight.json.Value, key: str) -> Option<T> fails { sight.Error } {
+    let .Some(v) = args.get(key) else { return .None }
+    try {
+        let value: T = sight.json.Decode.decode(v.clone())?
+        return .Some(move value)
+    } catch {
+        e => fail sight.invalid("invalid argument $key: ${e.message()}"),
+    }
+}
+
+priv fn scene(args: sight.json.Value, ctx: sight.cli.Ctx) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
+    let path = required(args, "scene")?
+    let action = required(args, "action")?
+    let full: Option<bool> = optional(args, "full")?
+    let local = sight.cli.Ctx { priors: ctx.priors.clone(), no_solve: false, pretty: false, full: full ?? false }
+    let argv: Vec<str> = [action.clone()]
+    if action == "batch" {
+        let commands = required(args, "commands")?
+        return sight.cli.batch(local, path, sight.priors.strip_bom(commands))?
+    } else if action == "next" {
+        let top: Option<u64> = optional(args, "top")?
+        if top is .Some(n) { argv.push("--top=$n") }
+    } else if action != "init" && action != "solve" && action != "explain" && action != "validate" && action != "predict" {
+        fail sight.invalid("unknown sight_scene action \"$action\"")
+    }
+    argv.push("--")
+    argv.push(move path)
+    sight.cli.exec_value(argv, local)?
+}
+
+priv fn query(args: sight.json.Value, ctx: sight.cli.Ctx) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
+    let input = required(args, "input")?
+    let subquery = required(args, "subquery")?
+    let pos: Vec<str> = ["query", move input, move subquery]
+    let rest: Option<Vec<str>> = optional(args, "args")?
+    if rest is .Some(items) {
+        for item in items { pos.push(item.clone()) }
+    }
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    if args.get("flags") is .Some(raw) {
+        let .Some(entries) = raw.as_object() else { fail sight.invalid("query flags must be an object") }
+        for i in 0..entries.len() {
+            let key: str = entries.key_at(i).to_owned()
+            let value = entries.value_at(i)
+            let text: str = if value.as_str() is .Some(s) {
+                s.to_owned()
+            } else if value.is_number() || value is .Bool(_) {
+                value.compact()?
+            } else {
+                fail sight.invalid("invalid scalar query flag $key")
+            }
+            let _ = flags.insert(move key, .Some(move text))
+        }
+    }
+    sight.query.run(pos, flags, ctx.priors.clone())?
+}
+
+/// How one argument travels on the command line.
+@derive(Copy)
+priv enum Arg {
+    Switch
+    Count
+    Number
+    Text
+}
+
+/// A command line in the making: the options given first, then the fields of the table, then
+/// the positionals after "--".
+priv struct Line {
+    command: str
+    options: Vec<str>
+    fields: Vec<(str, str, Arg)>
+    positionals: Vec<str>
+}
+
+priv fn line(command: str, move fields: Vec<(str, str, Arg)>) -> Line {
+    Line { command: command.clone(), options: [], fields: move fields, positionals: [] }
+}
+
+priv fn tool_line(name: str, args: sight.json.Value) -> Line fails { sight.Error } {
+    if name == "sight_auto" {
+        let l = line("auto", [
+            ("input", "input", .Text), ("quality", "quality", .Text),
+            ("frameLenses", "frame-lenses", .Switch), ("maxFrames", "max-frames", .Count),
+            ("mesh", "mesh", .Switch), ("cad", "cad", .Switch), ("tiles", "tiles", .Switch),
+            ("render", "render", .Switch), ("report", "report", .Switch),
+        ])
+        l.options.push("--out=${required(args, "out")?}")
+        let videos: Option<Vec<str>> = optional(args, "video")?
+        if videos is .Some(items) {
+            for video in items { l.options.push("--video=$video") }
+        }
+        return l
+    }
+    if name == "sight_render" {
+        let l = line("render", [
+            ("out", "out", .Text), ("views", "views", .Text), ("color", "color", .Text),
+            ("title", "title", .Text), ("width", "width", .Count), ("height", "height", .Count),
+            ("az", "az", .Number), ("el", "el", .Number), ("zoom", "zoom", .Number),
+            ("frames", "frames", .Count),
+        ])
+        l.positionals.push(required(args, "input")?)
+        return l
+    }
+    if name == "sight_mesh" {
+        let l = line("mesh", [("targetTris", "target-tris", .Count), ("voxel", "voxel", .Number)])
+        l.positionals.push(required(args, "input")?)
+        l.options.push("--out=${required(args, "out")?}")
+        return l
+    }
+    if name == "sight_tile" {
+        let l = line("tile", [("normals", "normals", .Switch)])
+        l.options.push("--input=${required(args, "input")?}")
+        l.options.push("--out=${required(args, "out")?}")
+        return l
+    }
+    if name == "sight_report" {
+        let l = line("report", [("out", "out", .Text), ("title", "title", .Text), ("maxPoints", "max-points", .Count)])
+        l.positionals.push(required(args, "input")?)
+        return l
+    }
+    if name == "sight_splat" {
+        let l = line("splat", [
+            ("frames", "frames", .Text), ("out", "out", .Text), ("steps", "steps", .Count),
+            ("maxGaussians", "max-gaussians", .Count),
+        ])
+        l.positionals.push(required(args, "input")?)
+        return l
+    }
+    if name == "sight_gpu_bench" { return line("gpu-bench", [("n", "n", .Count)]) }
+    if name == "sight_map" {
+        let l = line("map", [("footprints", "footprints", .Text), ("out", "out", .Text)])
+        l.positionals.push(required(args, "action")?)
+        l.positionals.push(required(args, "input")?)
+        return l
+    }
+    if name == "sight_model" {
+        let l = line("model", [("formats", "formats", .Text)])
+        l.positionals.push(required(args, "input")?)
+        l.options.push("--out=${required(args, "out")?}")
+        return l
+    }
+    if name == "sight_grab" {
+        let l = line("grab", [
+            ("at", "at", .Text), ("start", "start", .Text), ("end", "end", .Text),
+            ("res", "res", .Text), ("every", "every", .Number), ("maxFrames", "max-frames", .Count),
+        ])
+        l.positionals.push(required(args, "source")?)
+        l.options.push("--out=${required(args, "out")?}")
+        return l
+    }
+    if name == "sight_look" {
+        let l = line("look", [("out", "out", .Text), ("svg", "svg", .Text)])
+        l.positionals.push(required(args, "target")?)
+        if args.get("view") is .Some(_) { l.positionals.push(required(args, "view")?) }
+        if args.get("mode") is .Some(_) { l.command = required(args, "mode")? }
+        if l.command == "edge-pair" {
+            l.positionals.push(required(args, "pointA")?)
+            l.positionals.push(required(args, "pointB")?)
+        } else if l.command != "look" && l.command != "overlay" {
+            fail sight.invalid("invalid sight_look mode: ${l.command}")
+        }
+        return l
+    }
+    fail sight.invalid("unknown MCP tool \"$name\"")
+}
+
+priv fn command(name: str, args: sight.json.Value, ctx: sight.cli.Ctx) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
+    let l = tool_line(name, args)?
+    let argv: Vec<str> = [l.command.clone()]
+    for option in l.options { argv.push(option.clone()) }
+    for i in 0..l.fields.len() {
+        let field: str = l.fields[i].0.clone()
+        let flag: str = l.fields[i].1.clone()
+        let .Some(value) = args.get(field) else { continue }
+        let bad = "invalid $name argument $field"
+        match l.fields[i].2 {
+            .Switch => {
+                let .Some(on) = value.as_bool() else { fail sight.invalid(bad) }
+                if on { argv.push("--$flag") }
+            },
+            .Count => {
+                let .Some(n) = value.as_u64() else { fail sight.invalid(bad) }
+                argv.push("--$flag=$n")
+            },
+            .Number => {
+                let .Some(x) = value.as_f64() else { fail sight.invalid(bad) }
+                argv.push("--$flag=${sight.fmt.display(x)}")
+            },
+            .Text => {
+                let .Some(s) = value.as_str() else { fail sight.invalid(bad) }
+                argv.push("--$flag=${s.to_owned()}")
+            },
+        }
+    }
+    argv.push("--")
+    for p in l.positionals { argv.push(p.clone()) }
+    sight.cli.exec_value(argv, ctx)?
+}
+
+priv fn dashed_command(s: str) -> str {
+    s.replace("_", "-").clone()
+}
+
+/// Runs one tool and gives its answer.
+pub fn call_tool(name: str, args: sight.json.Value, ctx: sight.cli.Ctx) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
+    if !args.is_object() { fail sight.invalid("tool arguments must be an object") }
+    if name == "sight_prove" || name == "sight_capture" || name == "sight_motion" || name == "sight_edge_cad" {
+        let bare: str = name[6u64..].clone()
+        let kernel = dashed_command(bare)
+        return sight.kernel.dispatch(kernel, args.clone())?
+    }
+    if name == "sight_doctor" { return sight.inspect.doctor(ctx.priors) }
+    if name == "sight_guide" {
+        let topic: Option<str> = optional(args, "topic")?
+        let markdown: Option<bool> = optional(args, "markdown")?
+        return sight.inspect.guide(topic, markdown ?? false)
+    }
+    if name == "sight_schema" {
+        let wanted: Option<str> = optional(args, "command")?
+        return sight.inspect.schema_json(wanted)?
+    }
+    if name == "sight_inspect" { return sight.inspect.inspect_path(required(args, "path")?, ctx)? }
+    if name == "sight_priors" {
+        let words: Option<str> = optional(args, "query")?
+        return sight.cli.prior_list(ctx, words)
+    }
+    if name == "sight_query" { return query(args, ctx)? }
+    if name == "sight_cad" { return sight.cli.exec_value(sight.command_spec.cad_argv(args)?, ctx)? }
+    if name == "sight_scene" { return scene(args, ctx)? }
+    command(name, args, ctx)?
+}

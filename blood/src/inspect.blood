@@ -1,0 +1,651 @@
+/// What a path holds, what this build can do, and the schema and help of every command.
+namespace sight.inspect
+
+// `sight bench` is not ported; its help is the text the Rust harness prints.
+const BENCH_USAGE: str = r#"sight bench: score sight binaries on accuracy, completeness and speed
+  sight bench --bin [label=]<sight binary> [--engine-args "<flags>"] [--frame-scale 0.5]
+              [--bin ...]                      more binaries: the first is the baseline of the deltas
+              [--scenes tower,yard,model,mug,drum|none] rendered scenes with exact ground truth (default: all)
+              [--eth3d <scene dir>]...         unpacked ETH3D scenes (laser-scan ground truth)
+              [--eth3d-divisor 3]              ETH3D photos are fed shrunk by this whole factor
+              [--real <frames dir>]...         frame sequences without ground truth (repeatability)
+              [--repeats 2] [--width 1920] [--frames N] [--seed 7] [--thresholds 1,2,4]
+              [--out <dir>] [--cache <dir>] [--keep-runs]
+--engine-args and --frame-scale apply to the --bin before them. Scenes, runs and scorecards go
+under the system temp directory unless --cache / --out say otherwise."#
+
+priv fn text_at(v: sight.json.Value, k: str) -> str {
+    match v.get(k) {
+        .Some(x) => (x.as_str() ?? "").to_owned(),
+        .None => "",
+    }
+}
+
+priv fn member(v: sight.json.Value, k: str) -> sight.json.Value {
+    match v.get(k) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn array_len(v: sight.json.Value, k: str) -> u64 {
+    match v.get(k) {
+        .Some(.Array(items)) => items.len(),
+        _ => 0,
+    }
+}
+
+priv fn object() -> sight.json.Map { sight.json.Map.new() }
+
+priv fn strings(items: [str]) -> sight.json.Value {
+    let out: Vec<sight.json.Value> = []
+    for s in items { out.push(.String(s.clone())) }
+    .Array(move out)
+}
+
+priv fn os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "",
+    }
+}
+
+priv fn arch_name() -> str {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "aarch64",
+        _ => "",
+    }
+}
+
+// Only Linux names the running binary through the file system; elsewhere it is null.
+priv fn executable() -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_link("/proc/self/exe")).ok()
+}
+
+/// The version, the machine and what this build can do on it.
+pub fn doctor(priors: sight.priors.Priors) -> sight.json.Value needs { std.sys.Fs, sight.Par, sight.gpu.Gpu } {
+    let gpu = sight.gpu.Gpu.probe_status()
+    let has_gpu = match gpu.get("available") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let build = object()
+    build.put("version", sight.cli.VERSION)
+    build.put("os", os_name())
+    build.put("arch", arch_name())
+    build.put("threads", sight.scheduler.Lanes.count())
+    build.put("executable", executable())
+    build.put("priorsLoaded", priors.objects.len())
+    let able = object()
+    able.put("gpuAcceleration", has_gpu)
+    able.put("gpuFeatureMatching", has_gpu)
+    able.put("gpuDenseMvs", has_gpu)
+    able.put("gpuGaussianSplatting", has_gpu)
+    able.put("asiftWideBaselineRescue", true)
+    able.put("blurSpecularResilience", true)
+    able.put("planarPriorLowTextureFill", has_gpu)
+    able.put("imageReconstruction", true)
+    able.put("videoReconstruction", true)
+    able.put("videoDurationProbe", true)
+    able.put("videoUrlIngest", false)
+    able.put("metrologySolver", true)
+    able.put("scanToCad", true)
+    able.put("surfaceMesh", true)
+    able.put("streamingTiles", true)
+    able.put("zeroGpuRender3d", true)
+    able.put("spatialQuery3d", true)
+    able.put("standaloneHtmlReport", true)
+    able.put("mcpServer", true)
+    let server = object()
+    server.put("command", "sight")
+    server.set("args", strings(["mcp"]))
+    let m = object()
+    m.put("ok", true)
+    m.put("sight", build)
+    m.set("gpu", move gpu)
+    m.put("tools", object())
+    m.put("capabilities", able)
+    m.set("hints", strings(["Use local MP4/MOV files. Video support depends on the encoded samples."]))
+    m.put("mcpConfig", server)
+    .Object(move m)
+}
+
+/// The catalog, or the entry of one command.
+pub fn schema_json(cmd: Option<str>) -> sight.json.Value fails { sight.Error } {
+    let all = command_catalog()
+    let m = object()
+    m.put("ok", true)
+    m.put("version", sight.cli.VERSION)
+    if cmd is .Some(name) {
+        for c in all {
+            if text_at(c, "name") == name {
+                m.set("command", c.clone())
+                return .Object(move m)
+            }
+        }
+        fail sight.invalid("no schema for command \"$name\" (run `sight schema` to list all)")
+    }
+    let codes = object()
+    codes.put("0", "completed")
+    codes.put("1", "command or requested output failed")
+    codes.put("2", "unavailable")
+    codes.put("3", "strict reliability check failed")
+    let flags = object()
+    flags.put("--pretty", "Pretty-print JSON output")
+    flags.put("--device auto|gpu|cpu", "Select the compute backend")
+    flags.put("--strict", "Exit 3 on blocked or review results from solve, explain or auto")
+    flags.put("--no-solve", "Save scene changes without running the joint solver")
+    flags.put("--full", "Include full point/bar/camera breakdown in solve output")
+    flags.put("--priors <file>", "Load additional physical object priors JSON (repeatable)")
+    m.put("exitCodes", codes)
+    m.put("globalFlags", flags)
+    m.put("count", all.len())
+    m.set("commands", .Array(move all))
+    .Object(move m)
+}
+
+// `text` followed by spaces up to `width` characters.
+priv fn padded(text: str, width: u64) -> str {
+    let n: u64 = 0
+    for (_, _) in text.char_indices() { n += 1 }
+    let out: str = text.clone()
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+priv fn section(mut out: str, entry: sight.json.Value, key: str, title: str, width: u64) {
+    if entry.get(key) is .Some(.Object(rows)) {
+        out.push(title)
+        for i in 0..rows.len() {
+            let about: str = (rows.value_at(i).as_str() ?? "").to_owned()
+            out.push("  ${padded(rows.key_at(i).to_owned(), width)} $about\n")
+        }
+    }
+}
+
+priv fn request_fields(mut out: str, schema: sight.json.Value) {
+    let .Some(.Object(fields)) = schema.get("properties") else { return }
+    out.push("\nRequest JSON (use - for stdin):\n")
+    for i in 0..fields.len() {
+        let key: str = fields.key_at(i).to_owned()
+        let required = false
+        if schema.get("required") is .Some(.Array(names)) {
+            for name in names {
+                if (name.as_str() ?? "") == key { required = true }
+            }
+        }
+        let kind: str = match fields.value_at(i).get("type") {
+            .Some(t) => (t.as_str() ?? "value").to_owned(),
+            .None => "value",
+        }
+        let label = if required { "required" } else { "optional" }
+        out.push("  ${padded(key, 18)} ${padded(kind, 8)} $label\n")
+    }
+}
+
+/// The text of `sight help <command>`, when there is such a command.
+pub fn command_help(cmd: str) -> Option<str> {
+    if cmd == "bench" { return .Some(BENCH_USAGE.clone()) }
+    for c in command_catalog() {
+        if text_at(c, "name") != cmd { continue }
+        let out: str = "sight $cmd — ${text_at(c, "summary")}\n\nUsage:\n  ${text_at(c, "usage")}\n"
+        section(mut out, c, "flags", "\nFlags:\n", 18)
+        if c.get("inputSchema") is .Some(schema) { request_fields(mut out, schema) }
+        section(mut out, c, "subqueries", "\nSubqueries:\n", 32)
+        if c.get("examples") is .Some(.Array(lines)) {
+            out.push("\nExamples:\n")
+            for line in lines {
+                if line.as_str() is .Some(text) { out.push("  ${text.to_owned()}\n") }
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn lower_extension(path: str) -> str {
+    if std.path.extension_view_in(std.path.host_flavor(), path) is .Some(e) {
+        return std.text.lower(e.to_owned()).clone()
+    }
+    ""
+}
+
+// The size of what `path` leads to, zero when it cannot be read.
+priv fn byte_length(path: str) -> u64 needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return 0 }
+    if !(st.kind is .Symlink) { return st.len }
+    let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { return 0 }
+    let .Some(target) = (try std.sys.Fs.stat(real)).ok() else { return 0 }
+    target.len
+}
+
+priv fn little_u32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+priv fn starts_with_bytes(b: [u8], prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if b.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if b[i] != p[i] { return false }
+    }
+    true
+}
+
+priv fn count_obj(mut m: sight.json.Map, path: str) needs { std.sys.Fs } {
+    let .Some(text) = (try sight.cli.read_utf8(path)).ok() else { return }
+    let vertices: u64 = 0
+    let faces: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("v ") {
+            vertices += 1
+        } else if line.starts_with("f ") {
+            faces += 1
+        }
+    }
+    m.put("vertices", vertices)
+    m.put("faces", faces)
+}
+
+priv fn count_stl(mut m: sight.json.Map, bytes: [u8]) {
+    if bytes.len() >= 84 && !starts_with_bytes(bytes, "solid ") {
+        m.put("triangles", little_u32(bytes, 80))
+        m.put("encoding", "binary")
+        return
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let triangles: u64 = 0
+    for line in text.split("\n") {
+        if sight.ingest.trim_unicode(line).starts_with("facet normal") { triangles += 1 }
+    }
+    m.put("triangles", triangles)
+    m.put("encoding", "ascii")
+}
+
+priv fn describe_glb(mut m: sight.json.Map, bytes: [u8]) {
+    if bytes.len() < 20 || !starts_with_bytes(bytes, "glTF") { return }
+    let length = little_u32(bytes, 12)
+    m.put("gltfVersion", little_u32(bytes, 4))
+    if bytes.len() < 20 + length { return }
+    let .Some(v) = (try sight.json.parse_bytes(bytes[20..20 + length])).ok() else { return }
+    m.put("meshes", array_len(v, "meshes"))
+    m.put("accessors", array_len(v, "accessors"))
+}
+
+priv fn inspect_mesh(path: str, ext: str) -> sight.json.Value needs { std.sys.Fs } {
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "mesh")
+    m.put("format", ext.clone())
+    m.put("path", path.clone())
+    m.put("bytes", byte_length(path))
+    if ext == "obj" {
+        count_obj(mut m, path)
+    } else if (try std.sys.Fs.read(path)).ok() is .Some(bytes) {
+        if ext == "stl" { count_stl(mut m, bytes) } else { describe_glb(mut m, bytes) }
+    }
+    .Object(move m)
+}
+
+priv fn read_json(path: str) -> Option<sight.json.Value> needs { std.sys.Fs } {
+    let .Some(text) = (try sight.cli.read_utf8(path)).ok() else { return .None }
+    (try sight.json.parse(text)).ok()
+}
+
+priv fn cad_summary(cad: sight.json.Value) -> sight.json.Value {
+    let m = object()
+    m.set("units", member(cad, "units"))
+    m.put("primitives", array_len(cad, "primitives"))
+    m.put("dimensions", array_len(cad, "dimensions"))
+    m.put("relationships", array_len(cad, "relationships"))
+    m.set("exports", member(cad, "exports"))
+    .Object(move m)
+}
+
+priv fn entry_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if dir != "" && (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+        for e in entries { names.push(e.name.clone()) }
+    }
+    names
+}
+
+priv fn inspect_auto_dir(dir: str, res: sight.json.Value) -> sight.json.Value needs { std.sys.Fs } {
+    let has_cad = sight.ingest.is_file(sight.cli.join_path(dir, "cad.json"))
+    let has_mesh = sight.ingest.is_file(sight.cli.join_path(dir, "mesh.glb"))
+    let has_tiles = sight.ingest.is_file(sight.cli.join_path(sight.cli.join_path(dir, "tiles"), "tileset.json"))
+    let has_report = sight.ingest.is_file(sight.cli.join_path(dir, "report.html"))
+    let frame: str = match res.get("frame") {
+        .Some(f) => (f.as_str() ?? "unknown").to_owned(),
+        .None => "unknown",
+    }
+    let status: str = match res.get("status") {
+        .Some(s) => (s.as_str() ?? "ok").to_owned(),
+        .None => "ok",
+    }
+
+    let next: Vec<str> = []
+    next.push("sight render $dir --views sheet --out $dir/sheet.png")
+    next.push("sight query $dir stats")
+    if !has_cad { next.push("sight cad $dir --out $dir --step --dxf") }
+    if !has_mesh { next.push("sight mesh $dir/dense.ply --out $dir/mesh.glb") }
+    if !has_tiles { next.push("sight tile --input $dir/dense.ply --out $dir/tiles") }
+    if !has_report { next.push("sight report $dir --out $dir/report.html") }
+    if frame == "arbitrary_scale" {
+        next.push("sight query $dir calibrate --from X1,Y1,Z1 --to X2,Y2,Z2 --length <meters>")
+    }
+
+    let cad: sight.json.Value = match read_json(sight.cli.join_path(dir, "cad.json")) {
+        .Some(c) => cad_summary(c),
+        .None => member(res, "cad"),
+    }
+    let wall: sight.json.Value = match res.get("cost") {
+        .Some(c) => member(c, "wallSeconds"),
+        .None => .Null,
+    }
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "auto_run")
+    m.put("path", dir.clone())
+    m.put("status", status)
+    m.put("frame", frame)
+    m.put("cameras", array_len(res, "cameras"))
+    m.set("geometry", member(res, "geometry"))
+    m.set("mesh", member(res, "mesh"))
+    m.set("cad", move cad)
+    m.put("hasTiles", has_tiles)
+    m.put("hasReport", has_report)
+    m.set("runtime", member(res, "runtime"))
+    m.set("scene", member(res, "scene"))
+    m.set("warnings", member(res, "warnings"))
+    m.set("wallSeconds", move wall)
+    m.put("files", entry_names(dir))
+    m.put("nextCommands", next)
+    .Object(move m)
+}
+
+priv fn inspect_input_dir(dir: str) -> sight.json.Value needs { std.sys.Fs } {
+    let nested = sight.cli.join_path(dir, "frames")
+    let frames_dir: str = if sight.ingest.is_dir(nested) { move nested } else { dir.clone() }
+    let images: Vec<str> = []
+    let videos: u64 = 0
+    // The listing is sorted by name, so the first image is the one sampled.
+    for name in entry_names(frames_dir) {
+        let p = sight.cli.join_path(frames_dir, name)
+        if !sight.ingest.is_file(p) { continue }
+        let ext = lower_extension(p)
+        if ext == "png" || ext == "jpg" || ext == "jpeg" {
+            images.push(move p)
+        } else if ext == "mp4" || ext == "mov" || ext == "mkv" || ext == "webm" || ext == "avi" {
+            videos += 1
+        }
+    }
+    let resolution: Option<[f64; 2]> = .None
+    if images.len() > 0 {
+        resolution = (try sight.imgsize.image_size(images[0])).ok()
+    }
+    let next: str = if images.len() > 0 {
+        "sight auto --input $dir --out $dir-out --quality standard --mesh --cad --tiles --render --report"
+    } else if videos > 0 {
+        "sight auto --video $dir --out $dir-out --mesh --cad --tiles --render --report"
+    } else {
+        "Place PNG/JPG frames in $dir/frames/ or pass --video <file>"
+    }
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "capture_directory")
+    m.put("path", dir.clone())
+    m.put("imageCount", images.len())
+    m.put("videoCount", videos)
+    m.put("sampleResolution", resolution)
+    m.put("hasMasks", sight.ingest.is_dir(sight.cli.join_path(dir, "masks")))
+    m.put("hasIntrinsics", sight.ingest.is_file(sight.cli.join_path(dir, "intrinsics.json")))
+    m.put("hasInputs", sight.ingest.is_file(sight.cli.join_path(dir, "inputs.json")))
+    m.set("nextCommands", strings([next]))
+    .Object(move m)
+}
+
+priv fn inspect_cloud(target: str, ctx: sight.cli.Ctx) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let pos: Vec<str> = ["query", target.clone(), "stats"]
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    let stats = sight.query.run(pos, flags, ctx.priors.clone())?
+    stats.put("kind", "point_cloud")
+    stats.put("bytes", byte_length(target))
+    let next: Vec<str> = []
+    next.push("sight render $target --views sheet")
+    next.push("sight cad $target --out cad-out --step --dxf")
+    next.push("sight mesh $target --out mesh.glb")
+    next.push("sight tile --input $target --out tiles")
+    next.push("sight report $target --out report.html")
+    stats.put("nextCommands", next)
+    stats
+}
+
+priv fn telemetry_summary(movie: sight.video.Movie) -> sight.json.Value needs { std.sys.Fs } {
+    let m = object()
+    try {
+        let t = movie.telemetry()?
+        m.put("gyroSamples", t.gyro.len())
+        m.put("accelerometerSamples", t.accel.len())
+        let units: Option<str> = .None
+        let orientation: Option<str> = .None
+        if t.gyro.len() > 0 {
+            units = .Some(t.gyro[0].units.clone())
+            orientation = t.gyro[0].orientation.clone()
+        }
+        m.put("gyroUnits", units)
+        m.put("gyroOrientation", orientation)
+        let focal: Option<f32> = .None
+        let ticks: Option<u64> = .None
+        let rate: Option<u64> = .None
+        let packets: u64 = 0
+        if t.dji is .Some(dji) {
+            focal = dji.focal_pixels.clone()
+            ticks = dji.readout_ticks.clone()
+            rate = dji.imu_rate_hz.clone()
+            packets = dji.attitudes.len()
+        }
+        m.put("djiFocalPixels", focal)
+        m.put("djiReadoutTicks", ticks)
+        m.put("djiImuHz", rate)
+        m.put("djiAttitudePackets", packets)
+        m.put("fieldCount", t.fields.len())
+        m.put("unsupportedTracks", t.unsupported.clone())
+        m.put("timing", "packet-interpolated")
+    } catch {
+        e => {
+            m = object()
+            m.put("error", e.message())
+        },
+    }
+    .Object(move m)
+}
+
+priv fn inspect_video(target: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let movie = sight.video.Movie.open(target)?
+    let telemetry = telemetry_summary(movie)
+    let sync: u64 = 0
+    for s in movie.video.samples {
+        if s.sync { sync += 1 }
+    }
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "video")
+    m.put("path", target.clone())
+    m.put("codec", std.text.from_utf8_lossy(movie.video.codec))
+    m.put("durationS", movie.duration)
+    m.put("rotation", movie.video.rotation)
+    m.put("samples", movie.video.samples.len())
+    m.put("syncSamples", sync)
+    m.set("telemetry", move telemetry)
+    .Object(move m)
+}
+
+priv fn inspect_image(target: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let img = sight.image.load(target)?
+    let metadata = sight.codec.read_metadata(target)?
+    let next: Vec<str> = []
+    next.push("sight look $target")
+    next.push("sight init scene.json && sight view scene.json a --frame $target")
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "image")
+    m.put("focalMm", metadata.focal_mm)
+    m.put("focal35mm", metadata.focal_35mm)
+    m.put("focalPxHint", metadata.focal_px(img.w, img.h))
+    m.put("path", target.clone())
+    m.put("width", img.w)
+    m.put("height", img.h)
+    m.put("aspectRatio", std.f64.round(img.w.to_f64() / std.num.max(img.h, 1).to_f64() * 1000.0) / 1000.0)
+    m.put("meanLuma", std.f64.round(img.mean_luma() * 10.0) / 10.0)
+    m.put("bytes", byte_length(target))
+    m.put("nextCommands", next)
+    .Object(move m)
+}
+
+priv fn inspect_cad(target: str, v: sight.json.Value) -> sight.json.Value {
+    let counts = object()
+    if v.get("primitives") is .Some(.Array(primitives)) {
+        for p in primitives {
+            let kind: str = match p.get("type") {
+                .Some(t) => (t.as_str() ?? "unknown").to_owned(),
+                .None => "unknown",
+            }
+            let seen: u64 = match counts.get(kind) {
+                .Some(n) => n.as_u64() ?? 0,
+                .None => 0,
+            }
+            counts.put(kind, seen + 1)
+        }
+    }
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "cad")
+    m.put("schema", "sight.cad/1")
+    m.put("path", target.clone())
+    m.set("units", member(v, "units"))
+    m.set("frame", member(v, "frame"))
+    m.put("counts", counts)
+    m.set("dimensions", member(v, "dimensions"))
+    m.put("relationshipCount", array_len(v, "relationships"))
+    m.set("exports", member(v, "exports"))
+    .Object(move m)
+}
+
+priv fn inspect_tileset(target: str, v: sight.json.Value) -> sight.json.Value {
+    let nodes: u64 = match v.get("nodes") {
+        .Some(n) => array_len(n, "points"),
+        .None => 0,
+    }
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "tileset")
+    m.put("path", target.clone())
+    m.set("points", member(v, "points"))
+    m.set("bounds", member(v, "bounds"))
+    m.set("encoding", member(v, "encoding"))
+    m.set("files", member(v, "files"))
+    m.put("nodes", nodes)
+    .Object(move m)
+}
+
+priv fn inspect_scene(target: str, sc: sight.scene.Scene, ctx: sight.cli.Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } {
+    let views: Vec<str> = []
+    for i in 0..sc.views.len() {
+        if sc.views.key_view_at(i) is .Some(name) { views.push(name.to_owned()) }
+    }
+    let measures: Vec<str> = []
+    for measure in sc.measures { measures.push(measure.label()) }
+    let sizes: Option<std.OrderedMap<str, [f64; 2]>> = (try sight.cli.sizes(sc, target)).ok()
+    let next = sight.cli.next_step(ctx, sc, target, sizes)
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "metrology_scene")
+    m.put("path", target.clone())
+    m.put("views", views)
+    m.put("points", sc.points.len())
+    m.put("bars", sc.bars.len())
+    m.put("rects", sc.rects.len())
+    m.put("circles", sc.circles.len())
+    m.put("cylinders", sc.cylinders.len())
+    m.put("measures", measures)
+    m.put("next", next)
+    .Object(move m)
+}
+
+priv fn parse_document(target: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    // Rust reports both failures as plain invalid input, with the path the user typed.
+    let text: str = try {
+        sight.cli.read_utf8(target)?
+    } catch {
+        e => fail sight.invalid("$target: ${plain_io(e)}"),
+    }
+    try {
+        return sight.json.parse(sight.priors.strip_bom(text))?
+    } catch {
+        e => fail sight.invalid("$target: ${e.message()}"),
+    }
+}
+
+// The reason of a read failure without the path `read_utf8` puts in front of it.
+priv fn plain_io(e: sight.Error) -> str {
+    match e {
+        .Io { path: _, text } => text.clone(),
+        _ => e.message(),
+    }
+}
+
+priv fn inspect_json(target: str, ctx: sight.cli.Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let v = parse_document(target)?
+    if text_at(v, "schema") == "sight.cad/1" { return inspect_cad(target, v) }
+    if text_at(v, "format") == "sight-tiles" { return inspect_tileset(target, v) }
+    if v.get("frame") is .Some(_) && (v.get("cameras") is .Some(_) || v.get("status") is .Some(_)) {
+        return inspect_auto_dir(sight.cli.parent_dir(target), v)
+    }
+    if (try sight.cli.load(target)).ok() is .Some(sc) { return inspect_scene(target, sc, ctx) }
+    let keys: Vec<str> = []
+    if v.as_object() is .Some(members) {
+        for k in members.keys() { keys.push(k.clone()) }
+    }
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "json")
+    m.put("path", target.clone())
+    m.put("topKeys", keys)
+    .Object(move m)
+}
+
+/// Says what `target` is and what to run on it next.
+pub fn inspect_path(target: str, ctx: sight.cli.Ctx) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let .Some(kind) = sight.ingest.file_kind(target) else { fail sight.invalid("$target: no such file or directory") }
+    if kind is .Dir {
+        let result = sight.cli.join_path(target, "result.json")
+        if !sight.ingest.is_file(result) { return inspect_input_dir(target) }
+        let text = sight.cli.read_utf8(result)?
+        try {
+            let v = sight.json.parse(text)?
+            return inspect_auto_dir(target, v)
+        } catch {
+            e => fail sight.invalid("$result: ${e.message()}"),
+        }
+    }
+    let ext = lower_extension(target)
+    if ext == "ply" { return inspect_cloud(target, ctx)? }
+    if ext == "glb" || ext == "stl" || ext == "obj" { return inspect_mesh(target, ext) }
+    if ext == "mp4" || ext == "mov" || ext == "m4v" { return inspect_video(target)? }
+    if ext == "png" || ext == "jpg" || ext == "jpeg" { return inspect_image(target)? }
+    if ext == "json" { return inspect_json(target, ctx)? }
+    let m = object()
+    m.put("ok", true)
+    m.put("kind", "file")
+    m.put("path", target.clone())
+    m.put("extension", ext.clone())
+    m.put("bytes", byte_length(target))
+    .Object(move m)
+}

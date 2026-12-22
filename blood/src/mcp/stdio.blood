@@ -1,0 +1,146 @@
+/// Newline-delimited and Content-Length framed JSON-RPC over standard input and output.
+namespace sight.mcp
+
+/// Standard input, read in the pieces the host gives.
+priv struct Input {
+    held: Vec<u8>
+    at: u64
+    ended: bool
+}
+
+priv fn fill(mut input: Input) needs { std.sys.Stdio } fails { sight.Error } {
+    let chunk = std.bytes.Bytes.new()
+    try {
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 { input.ended = true }
+    } catch {
+        e => fail sight.Error.Io { path: .None, text: sight.codec.os_text(e) },
+    }
+    if input.at > 0 {
+        let rest: Vec<u8> = []
+        for i in input.at..input.held.len() { rest.push(input.held[i]) }
+        input.held = move rest
+        input.at = 0
+    }
+    for b in chunk.view_of() { input.held.push(b) }
+}
+
+// Up to the next newline or `count` bytes, whichever comes first; less only at the end.
+priv fn take_held(mut input: Input, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in input.at..end { out.push(input.held[i]) }
+    input.at = end
+    out
+}
+
+priv fn read_line(mut input: Input) -> Option<str> needs { std.sys.Stdio } fails { sight.Error } {
+    let scanned: u64 = 0
+    loop {
+        let found: Option<u64> = .None
+        let i = input.at + scanned
+        while i < input.held.len() {
+            if input.held[i] == '\n' {
+                found = .Some(i + 1)
+                break
+            }
+            i += 1
+        }
+        scanned = input.held.len() - input.at
+        if found.is_none() {
+            if !input.ended {
+                fill(mut input)?
+                continue
+            }
+            if scanned == 0 { return .None }
+        }
+        let bytes = take_held(mut input, found ?? input.held.len())
+        if !bytes.view_of().is_valid_utf8() {
+            fail sight.Error.Io { path: .None, text: "stream did not contain valid UTF-8" }
+        }
+        return .Some(std.text.from_utf8_lossy(bytes))
+    }
+}
+
+priv fn read_exact(mut input: Input, count: u64) -> Vec<u8> needs { std.sys.Stdio } fails { sight.Error } {
+    while input.held.len() - input.at < count && !input.ended { fill(mut input)? }
+    if input.held.len() - input.at < count { fail sight.format("truncated MCP frame") }
+    take_held(mut input, input.at + count)
+}
+
+// The length a `Content-Length` header line states, as Rust parses it.
+priv fn frame_length(line: str) -> Option<str> {
+    let raw: [u8] = line
+    for i in 0..raw.len() {
+        if raw[i] != ':' { continue }
+        if std.text.ascii_lower_str(line[0..i].clone()) != "content-length" { return .None }
+        return .Some(line[i + 1..].clone())
+    }
+    .None
+}
+
+priv fn parse_length(text: str) -> u64 fails { sight.Error } {
+    let digits = sight.ingest.trim_unicode(text)
+    let raw: [u8] = digits
+    let start: u64 = if raw.len() > 0 && raw[0] == '+' { 1 } else { 0 }
+    try {
+        if start == 1 && raw.len() > 1 && raw[1] == '+' { fail sight.format("invalid Content-Length header") }
+        return std.text.parse_u64(digits[start..].clone())?
+    } catch {
+        _ => fail sight.format("invalid Content-Length header"),
+    }
+}
+
+priv fn skip_headers(mut input: Input) needs { std.sys.Stdio } fails { sight.Error } {
+    loop {
+        let .Some(header) = read_line(mut input)? else { return }
+        if sight.ingest.trim_unicode(header) == "" { return }
+    }
+}
+
+priv fn send(reply: sight.json.Value, framed: bool) needs { std.sys.Stdio } fails { sight.Error } {
+    let body = reply.compact()?
+    let out: str = if framed { "Content-Length: ${body.len()}\r\n\r\n$body" } else { "$body\n" }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out))?
+    } catch {
+        e => fail sight.Error.Io { path: .None, text: sight.codec.os_text(e) },
+    }
+}
+
+priv fn parse_reply(text: str) -> sight.json.Value {
+    let body = sight.json.Map.new()
+    body.put("code", -32700i64)
+    body.put("message", "parse error: $text")
+    envelope(.Null, "error", .Object(move body))
+}
+
+/// Serves requests until standard input ends.
+pub fn serve_stdio() needs { sight.cli.Host } fails { sight.Error } {
+    let ctx = sight.cli.Ctx { priors: sight.priors.Priors.load([])?, no_solve: false, pretty: false, full: false }
+    let input = Input { held: [], at: 0, ended: false }
+    loop {
+        let .Some(line) = read_line(mut input)? else { return }
+        let trimmed = sight.ingest.trim_unicode(line)
+        if trimmed == "" { continue }
+        let framed = false
+        let raw: Vec<u8> = []
+        if frame_length(trimmed) is .Some(stated) {
+            let count = parse_length(stated)?
+            skip_headers(mut input)?
+            raw = read_exact(mut input, count)?
+            framed = true
+        }
+        let parsed: (Option<sight.json.Value>, str) = try {
+            let v = if framed { sight.json.parse_bytes(raw)? } else { sight.json.parse(trimmed)? }
+            (.Some(move v), "")
+        } catch {
+            e => (.None, e.message()),
+        }
+        match parsed.0 {
+            .Some(req) => {
+                if handle_request(req, ctx) is .Some(reply) { send(reply, framed)? }
+            },
+            .None => send(parse_reply(parsed.1), framed)?,
+        }
+    }
+}

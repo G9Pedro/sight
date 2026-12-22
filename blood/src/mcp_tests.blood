@@ -1,0 +1,125 @@
+/// The tests of `src/mcp.rs` and `src/mcp/tools.rs`, the MCP part of `tests/library_contract.rs`
+/// and the replies of `oracle/inspect.rs`.
+namespace sight.mcp
+
+priv fn mcp_context() -> sight.cli.Ctx {
+    let priors: sight.priors.Priors = try {
+        sight.priors.Priors.builtin()?
+    } catch {
+        _ => sight.priors.Priors { objects: std.OrderedMap.new() },
+    }
+    sight.cli.Ctx { priors: move priors, no_solve: false, pretty: false, full: false }
+}
+
+priv fn parsed_request(text: str) -> sight.json.Value {
+    let v: sight.json.Value = try { sight.json.parse(text)? } catch { _ => .Null }
+    v
+}
+
+priv fn reply_to(request: str) -> str needs { sight.cli.Host } {
+    match handle_request(parsed_request(request), mcp_context()) {
+        .Some(reply) => {
+            let text: str = try { reply.compact()? } catch { _ => "" }
+            text
+        },
+        .None => "",
+    }
+}
+
+priv fn reply_digest(request: str) -> (u64, u64) needs { sight.cli.Host } {
+    let text = reply_to(request)
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    (text.len(), h)
+}
+
+priv fn call_request(name: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}"
+}
+
+priv fn protocol() needs { sight.cli.Host } {
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}") == (443, 9699484295092443329)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\"}") == (445, 7205795215822744054)
+    assert reply_to("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+    assert reply_to("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}") == ""
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") == (39, 15063626157315912921)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") == (12757, 2810468792428441763)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}") == (594, 4538201972338536275)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"sight://guide\"}}") == (1072, 16304375711268535339)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"sight://schema\"}}") == (28561, 17813451782259482196)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"sight://priors\"}}") == (31435, 16749724015011526859)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"sight://no\"}}") == (96, 8776066660278679575)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/list\"}") == (982, 17667100208306929207)
+    assert reply_digest("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"nope\"}") == (83, 14383970539788565101)
+    assert reply_digest("{\"id\":8}") == (79, 16201433782491804056)
+}
+
+priv fn prompt_digests(name: str, bare: (u64, u64), filled: (u64, u64)) needs { sight.cli.Host } {
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"$name\""
+    assert reply_digest("$head}}") == bare
+    assert reply_digest("$head,\"arguments\":{\"input\":\"i\",\"out\":\"o\",\"query\":\"q\",\"reference\":\"r\"}}}") == filled
+}
+
+priv fn prompt_replies() needs { sight.cli.Host } {
+    prompt_digests("reconstruct-and-inspect", (496, 7421210467430264726), (464, 16275790383504380527))
+    prompt_digests("scan-to-cad", (351, 17595365779665843565), (341, 1816169758925938746))
+    prompt_digests("cloud-diff-audit", (355, 1702876433217717738), (327, 17314352541318277465))
+    prompt_digests("no", (82, 8002446997671260648), (82, 8002446997671260648))
+}
+
+priv fn tool_replies() needs { sight.cli.Host } {
+    assert reply_digest(call_request("sight_look", "{\"target\":\"scene.json\",\"mode\":\"doctor\"}")) == (300, 12508303914285439966)
+    assert reply_digest(call_request("sight_guide", "{\"markdown\":\"false\"}")) == (324, 7858264719815647242)
+    assert reply_digest(call_request("sight_guide", "{\"topic\":5}")) == (316, 5708292881746889174)
+    assert reply_digest(call_request("sight_priors", "{\"query\":42}")) == (316, 426704479615793034)
+    assert reply_digest(call_request("sight_auto", "{\"out\":\"ignored\",\"video\":true}")) == (314, 12754801880839140582)
+    assert reply_digest(call_request("sight_doctor", "[]")) == (302, 8837134259161574774)
+    assert reply_digest(call_request("sight_inspect", "{}")) == (300, 12531946477454153222)
+    assert reply_digest(call_request("sight_inspect", "{\"path\":\"\"}")) == (300, 12531946477454153222)
+    assert reply_digest(call_request("sight_query", "{\"input\":\"x.ply\",\"subquery\":\"stats\",\"flags\":3}")) == (296, 6449168032323973282)
+    assert reply_digest(call_request("sight_query", "{\"input\":\"x.ply\",\"subquery\":\"stats\",\"flags\":{\"k\":[1]}}")) == (292, 5991468024599006502)
+    assert reply_digest(call_request("sight_scene", "{\"scene\":\"s.json\",\"action\":\"dance\"}")) == (314, 11769484497097633456)
+    assert reply_digest(call_request("sight_scene", "{\"scene\":\"s.json\",\"action\":\"next\",\"top\":-1}")) == (310, 14467797933272575180)
+    assert reply_digest(call_request("sight_render", "{\"input\":\"c.ply\",\"width\":1.5}")) == (308, 551776126245428014)
+    assert reply_digest(call_request("sight_mesh", "{\"input\":\"c.ply\"}")) == (298, 12909907604712511926)
+    assert reply_digest(call_request("sight_cad", "{\"input\":\"c.ply\"}")) == (298, 12909907604712511926)
+    assert reply_digest(call_request("sight_guide", "{\"topic\":\"mcp\"}")) == (1205, 10639477697637576865)
+    assert reply_digest(call_request("sight_schema", "{\"command\":\"nope\"}")) == (368, 3934893941522477110)
+    assert reply_digest(call_request("sight_priors", "{\"query\":\"rail\"}")) == (6879, 10974931441803917379)
+    assert reply_digest(call_request("bogus", "{}")) == (294, 3061299500608343170)
+}
+
+priv fn typed_answers() needs { sight.cli.Host } {
+    let doctor = reply_to(call_request("sight_doctor", "{}"))
+    assert doctor.contains("\"isError\":false") && doctor.contains("\"mcpServer\":true")
+    assert reply_to(call_request("sight_guide", "{\"markdown\":true}")).contains("# sight guide: overview")
+    let failed = handle_request(parsed_request(call_request("sight_motion", "{\"timesS\":42}")), mcp_context())
+    assert failed.is_some()
+    if failed is .Some(reply) {
+        let structured: sight.json.Value = match reply.pointer("/result/structuredContent") {
+            .Some(v) => v.to_owned(),
+            .None => .Null,
+        }
+        let text: str = match reply.pointer("/result/content/0/text") {
+            .Some(t) => (t.as_str() ?? "").to_owned(),
+            .None => "",
+        }
+        assert parsed_request(text) == structured
+        assert structured.get("errorCode") is .Some(code) && (code.as_str() ?? "") == "json"
+    }
+}
+
+test "the protocol, prompt and argument replies are Rust's" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { std.tasks.PoolTasks } {
+                provide { sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
+                    protocol()
+                    prompt_replies()
+                    tool_replies()
+                    typed_answers()
+                }
+            }
+        }
+    }
+}

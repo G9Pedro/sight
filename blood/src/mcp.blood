@@ -1,0 +1,208 @@
+/// The Model Context Protocol server: one JSON-RPC 2.0 request to its reply.
+namespace sight.mcp
+
+const INSTRUCTIONS: str =
+    "Sight is a deterministic pure-Rust 3D photogrammetry, metrology, scan-to-CAD, zero-GPU 3D rendering, and spatial query engine. Start with sight_doctor or sight_inspect on any path."
+
+/// A JSON-RPC error: its code and message.
+priv struct Refusal {
+    code: i64
+    message: str
+}
+
+priv fn text_param(params: sight.json.Value, key: str, fallback: str) -> str {
+    if params.get(key) is .Some(v) && v.as_str() is .Some(s) { return s.to_owned() }
+    fallback.clone()
+}
+
+priv fn arguments(params: sight.json.Value) -> sight.json.Value {
+    match params.get("arguments") {
+        .Some(a) => a.to_owned(),
+        .None => .Object(sight.json.Map.new()),
+    }
+}
+
+priv fn pretty_text(v: sight.json.Value) -> str {
+    let text: str = try { v.pretty()? } catch { _ => "" }
+    text
+}
+
+priv fn initialize(params: sight.json.Value) -> sight.json.Value {
+    let listed = sight.json.Map.new()
+    listed.put("listChanged", false)
+    let watched = sight.json.Map.new()
+    watched.put("subscribe", false)
+    watched.put("listChanged", false)
+    let capabilities = sight.json.Map.new()
+    capabilities.put("tools", listed.clone())
+    capabilities.put("resources", watched)
+    capabilities.put("prompts", listed)
+    let server = sight.json.Map.new()
+    server.put("name", "sight")
+    server.put("version", sight.cli.VERSION)
+    let m = sight.json.Map.new()
+    m.put("protocolVersion", text_param(params, "protocolVersion", "2024-11-05"))
+    m.put("capabilities", capabilities)
+    m.put("serverInfo", server)
+    m.put("instructions", INSTRUCTIONS)
+    .Object(move m)
+}
+
+priv fn single(key: str, value: sight.json.Value) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put(key, value)
+    .Object(move m)
+}
+
+priv fn call(params: sight.json.Value, ctx: sight.cli.Ctx) -> sight.json.Value needs { sight.cli.Host } {
+    let name = text_param(params, "name", "")
+    let value: sight.json.Value = try {
+        call_tool(name, arguments(params), ctx)?
+    } catch {
+        e => e.response(),
+    }
+    let outcome = sight.cli.Outcome.from_result(value, false)
+    let block = sight.json.Map.new()
+    block.put("type", "text")
+    block.put("text", pretty_text(value))
+    let m = sight.json.Map.new()
+    m.set("content", .Array([.Object(move block)]))
+    m.put("structuredContent", value)
+    m.put("isError", !(outcome is .Completed))
+    .Object(move m)
+}
+
+priv fn contents(uri: str, mime: str, text: str) -> sight.json.Value {
+    let block = sight.json.Map.new()
+    block.put("uri", uri.clone())
+    block.put("mimeType", mime.clone())
+    block.put("text", text.clone())
+    single("contents", .Array([.Object(move block)]))
+}
+
+priv fn prior_resource(priors: sight.priors.Priors) -> str {
+    let list: Vec<sight.json.Value> = []
+    for i in 0..priors.objects.len() {
+        let .Some(id) = priors.objects.key_view_at(i) else { continue }
+        let .Some(o) = priors.objects.value_view_at(i) else { continue }
+        let m = sight.json.Map.new()
+        m.put("id", id.to_owned())
+        m.put("category", o.category.clone())
+        m.put("name", o.name.clone())
+        m.put("dims", o.all_dims())
+        m.put("sigma", o.sigma.clone())
+        list.push(.Object(move m))
+    }
+    let out = sight.json.Map.new()
+    out.put("count", list.len())
+    out.put("priors", list)
+    pretty_text(.Object(move out))
+}
+
+priv fn read_resource(params: sight.json.Value, ctx: sight.cli.Ctx) -> sight.json.Value fails { Refusal } {
+    let uri = text_param(params, "uri", "")
+    if uri == "sight://guide" {
+        let playbook = sight.inspect.guide(.None, true)
+        return contents(uri, "text/markdown", text_param(playbook, "markdown", ""))
+    }
+    if uri == "sight://schema" {
+        let schema: sight.json.Value = try {
+            sight.inspect.schema_json(.None)?
+        } catch {
+            _ => .Object(sight.json.Map.new()),
+        }
+        return contents(uri, "application/json", pretty_text(schema))
+    }
+    if uri == "sight://priors" { return contents(uri, "application/json", prior_resource(ctx.priors)) }
+    fail Refusal { code: -32602, message: "unknown resource uri \"$uri\"" }
+}
+
+priv fn prompt(description: str, text: str) -> sight.json.Value {
+    let content = sight.json.Map.new()
+    content.put("type", "text")
+    content.put("text", text.clone())
+    let message = sight.json.Map.new()
+    message.put("role", "user")
+    message.put("content", content)
+    let m = sight.json.Map.new()
+    m.put("description", description.clone())
+    m.set("messages", .Array([.Object(move message)]))
+    .Object(move m)
+}
+
+priv fn get_prompt(params: sight.json.Value) -> sight.json.Value fails { Refusal } {
+    let name = text_param(params, "name", "")
+    let a = arguments(params)
+    if name == "reconstruct-and-inspect" {
+        let inp = text_param(a, "input", "<capture-dir>")
+        let out = text_param(a, "out", "<out-dir>")
+        return prompt(
+            "End-to-end 3D reconstruction, CAD extraction, visual verification, and interactive showcase",
+            "Use sight_inspect on '$inp', then run sight_auto with input='$inp', out='$out', mesh=true, cad=true, tiles=true, render=true, report=true. Inspect the rendered PNG contact sheets and run sight_query stats to report exact dimensions, primitives, and quality metrics.",
+        )
+    }
+    if name == "scan-to-cad" {
+        let inp = text_param(a, "input", "<cloud.ply>")
+        return prompt(
+            "Scan-to-CAD extraction and clearance audit",
+            "Run sight_inspect on '$inp', extract primitives with sight_cad (step=true, dxf=true), render CAD overlays with sight_render (views='modes'), and measure key clearances with sight_query.",
+        )
+    }
+    if name == "cloud-diff-audit" {
+        let q = text_param(a, "query", "<candidate.ply>")
+        let r = text_param(a, "reference", "<reference.ply>")
+        return prompt(
+            "Metrology point cloud comparison",
+            "Run sight_query diff comparing '$q' against '$r' with an out-heatmap PLY, then render the deviation heatmap with sight_render and summarize accuracy, completeness, Chamfer, and F1.",
+        )
+    }
+    fail Refusal { code: -32602, message: "unknown prompt \"$name\"" }
+}
+
+priv fn answer(method: str, params: sight.json.Value, ctx: sight.cli.Ctx) -> sight.json.Value needs { sight.cli.Host } fails { Refusal } {
+    if method == "initialize" { return initialize(params) }
+    if method == "ping" { return .Object(sight.json.Map.new()) }
+    if method == "tools/list" { return single("tools", tools()) }
+    if method == "tools/call" { return call(params, ctx) }
+    if method == "resources/list" { return single("resources", resources()) }
+    if method == "resources/read" { return read_resource(params, ctx)? }
+    if method == "prompts/list" { return single("prompts", prompts()) }
+    if method == "prompts/get" { return get_prompt(params)? }
+    fail Refusal { code: -32601, message: "method not found: $method" }
+}
+
+priv fn envelope(id: sight.json.Value, key: str, body: sight.json.Value) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("jsonrpc", "2.0")
+    m.put("id", id)
+    m.put(key, body)
+    .Object(move m)
+}
+
+priv fn error_body(code: i64, message: str) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("code", code)
+    m.put("message", message.clone())
+    .Object(move m)
+}
+
+/// The reply to one request, or none for a notification.
+pub fn handle_request(req: sight.json.Value, ctx: sight.cli.Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } {
+    let method = text_param(req, "method", "")
+    let params: sight.json.Value = match req.get("params") {
+        .Some(p) => p.to_owned(),
+        .None => .Object(sight.json.Map.new()),
+    }
+    let given = req.get("id")
+    if given.is_none() && (method.starts_with("notifications/") || method == "initialized") { return .None }
+    let id: sight.json.Value = match req.get("id") {
+        .Some(v) => v.to_owned(),
+        .None => .Null,
+    }
+    try {
+        let result = answer(method, params, ctx)?
+        return .Some(envelope(id, "result", result))
+    } catch {
+        r => return .Some(envelope(id, "error", error_body(r.code, r.message))),
+    }
+}

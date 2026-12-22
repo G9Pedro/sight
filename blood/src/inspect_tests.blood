@@ -1,0 +1,117 @@
+/// The tests of `src/inspect.rs`, the inspect part of `tests/agent_spatial.rs` and the digests of
+/// `oracle/inspect.rs`.
+namespace sight.inspect
+
+priv fn text_digest(text: str) -> (u64, u64) {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    (text.len(), h)
+}
+
+priv fn compact(v: sight.json.Value) -> str {
+    let text: str = try { v.compact()? } catch { _ => "" }
+    text
+}
+
+test "the schema lists every command as Rust does" {
+    let all: sight.json.Value = try { schema_json(.None)? } catch { _ => .Null }
+    assert text_digest(compact(all)) == (20581, 14350592498072640455)
+}
+
+test "one command's schema is found and an unknown one is refused" {
+    let query: sight.json.Value = try { schema_json(.Some("query"))? } catch { _ => .Null }
+    assert compact(query).contains("\"command\":{\"name\":\"query\"")
+    let refusal: str = try {
+        let _ = schema_json(.Some("qury"))?
+        ""
+    } catch {
+        e => e.message(),
+    }
+    assert refusal == "no schema for command \"qury\" (run `sight schema` to list all)"
+}
+
+test "every help page reads as Rust writes it" {
+    let pages: str = ""
+    for c in command_catalog() {
+        assert sight.cli.is_command(text_at(c, "name"))
+        pages.push(command_help(text_at(c, "name")) ?? "")
+    }
+    assert text_digest(pages) == (18322, 888258333052358496)
+    assert command_help("frobnicate").is_none()
+}
+
+test "a misspelt command is matched to the nearest one" {
+    assert sight.cli.suggest_command("qury") == .Some("query")
+    assert sight.cli.suggest_command("rendr") == .Some("render")
+    assert sight.cli.suggest_command("insepct") == .Some("inspect")
+}
+
+test "the playbooks read as Rust writes them" {
+    let topics: [Option<str>; 7] = [
+        .None, .Some("AUTO"), .Some("render"), .Some("query"), .Some("metrology"), .Some("mcp"), .Some("nope"),
+    ]
+    let out: str = ""
+    for i in 0..7u64 {
+        out.push("${compact(guide(topics[i], false))}\n")
+        out.push("${compact(guide(topics[i], true))}\n")
+    }
+    assert text_digest(out) == (10747, 872320692807862215)
+}
+
+priv fn inspected(target: str) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let ctx = sight.cli.Ctx { priors: sight.priors.Priors.builtin()?, no_solve: false, pretty: false, full: false }
+    compact(inspect_path(target, ctx)?)
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => assert false }
+}
+
+priv fn inspect_scratch() needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all("/inspect/run")? } catch { _ => assert false }
+    put("/inspect/run/result.json", "{\"frame\":\"arbitrary_scale\",\"cameras\":[1,2]}")
+    let run = inspected("/inspect/run")?
+    assert run.contains("\"kind\":\"auto_run\"") && run.contains("\"cameras\":2")
+    assert run.contains("calibrate --from") && run.contains("\"files\":[\"result.json\"]")
+    put("/inspect/shape.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    assert inspected("/inspect/shape.obj")? == "{\"ok\":true,\"kind\":\"mesh\",\"format\":\"obj\",\"path\":\"/inspect/shape.obj\",\"bytes\":32,\"vertices\":3,\"faces\":1}"
+    put("/inspect/other.json", "\u{feff}{\"alpha\":1,\"points\":3}")
+    assert inspected("/inspect/other.json")?.contains("\"topKeys\":[\"alpha\",\"points\"]")
+    let missing: str = try { inspected("/inspect/nothing")? } catch { e => e.message() }
+    assert missing == "/inspect/nothing: no such file or directory"
+}
+
+test "inspect tells a run, a mesh, a plain document and a missing path apart" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            provide { sight.scheduler.Lanes.Of(4) } {
+                let failed: str = try {
+                    inspect_scratch()?
+                    ""
+                } catch {
+                    e => e.message(),
+                }
+                assert failed == ""
+            }
+        }
+    }
+    }
+}
+
+test "doctor reports the core capabilities" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            provide { sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
+                let priors: Option<sight.priors.Priors> = (try sight.priors.Priors.builtin()).ok()
+                assert priors.is_some()
+                if priors is .Some(known) {
+                    assert known.objects.len() > 10
+                    let report = compact(doctor(known))
+                    assert report.contains("\"zeroGpuRender3d\":true") && report.contains("\"mcpServer\":true")
+                    assert report.contains("\"threads\":4")
+                }
+            }
+        }
+    }
+}
