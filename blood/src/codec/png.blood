@@ -1,0 +1,296 @@
+/// PNG: every color type and depth, Adam7, and an encoder for 8-bit gray and RGB.
+namespace sight.codec
+
+priv const CRC: [[u32; 256]; 8] = crc_tables()
+
+priv fn crc_tables() -> [[u32; 256]; 8] {
+    let t: [[u32; 256]; 8] = [[0u32; 256]; 8]
+    for i in 0..256u64 {
+        let x = i.to_u32()
+        for row in 0..8 {
+            for _ in 0..8 { x = (x >> 1) ^ (if x & 1 == 1 { 0xedb88320u32 } else { 0u32 }) }
+            t[row][i] = x
+        }
+    }
+    t
+}
+
+/// CRC-32 by slicing eight bytes at a time.
+priv fn crc(data: [u8]) -> u32 {
+    let v: u32 = 0xffffffff
+    let at: u64 = 0
+    while at + 8 <= data.len() {
+        let a = v ^ std.bytes.load_u32_le(data, at)
+        let b = std.bytes.load_u32_le(data, at + 4)
+        v = CRC[7][(a & 255).to_u64()]
+            ^ CRC[6][((a >> 8) & 255).to_u64()]
+            ^ CRC[5][((a >> 16) & 255).to_u64()]
+            ^ CRC[4][(a >> 24).to_u64()]
+            ^ CRC[3][(b & 255).to_u64()]
+            ^ CRC[2][((b >> 8) & 255).to_u64()]
+            ^ CRC[1][((b >> 16) & 255).to_u64()]
+            ^ CRC[0][(b >> 24).to_u64()]
+        at += 8
+    }
+    for x in data[at..] { v = CRC[0][((v ^ x.to_u32()) & 255).to_u64()] ^ (v >> 8) }
+    v ^ 0xffffffff
+}
+
+priv fn push_long(mut out: Vec<u8>, x: u64) {
+    for k in 0..4u64 { out.push((x >> (24 - 8 * k)).to_u8()) }
+}
+priv fn chunk(mut out: Vec<u8>, tag: str, data: [u8]) {
+    push_long(mut out, data.len())
+    let start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let sum = crc(out[start..])
+    push_long(mut out, sum.to_u64())
+}
+
+/// A PNG of `w * h` pixels with `ch` channels (1 gray or 3 RGB), every row filtered by the byte
+/// to its left.
+pub fn encode_png(px: [u8], w: u64, h: u64, ch: u64) -> Vec<u8> fails { sight.Error } {
+    if (ch != 1 && ch != 3) || pixels(w, h)? * ch != px.len() { fail bad("invalid PNG input") }
+    let out: Vec<u8> = []
+    out.push_bytes(PNG_SIGNATURE)
+    let header: Vec<u8> = []
+    push_long(mut header, w)
+    push_long(mut header, h)
+    header.push(8)
+    header.push((ch - 1).to_u8())
+    for _ in 0..3 { header.push(0) }
+    chunk(mut out, "IHDR", header)
+    let stride = w * ch
+    let data: Vec<u8> = Vec.with_capacity(px.len() + h)
+    for y in 0..h {
+        let row = px[y * stride..(y + 1) * stride]
+        data.push(1)
+        data.push_bytes(row[..ch])
+        for i in ch..stride { data.push(row[i].wrapping_sub(row[i - ch])) }
+    }
+    let packed = deflate(data)
+    chunk(mut out, "IDAT", packed)
+    chunk(mut out, "IEND", [])
+    out
+}
+
+/// The nearest predictor switches at the two trisection points.
+@inline
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let lo = std.num.min(a, b)
+    let hi = std.num.max(a, b)
+    let t = 3 * c.to_i32() - a.to_i32() - b.to_i32()
+    if t <= lo.to_i32() {
+        hi
+    } else if t >= hi.to_i32() {
+        lo
+    } else {
+        c
+    }
+}
+
+/// Undoes the filter of `row` in place; `prev` is the row above, already undone.
+priv fn unfilter(mut row: [u8], prev: [u8], step: u64, filter: u8) fails { sight.Error } {
+    let n = row.len()
+    if filter == 0 {
+    } else if filter == 1 {
+        for i in step..n { row[i] = row[i].wrapping_add(row[i - step]) }
+    } else if filter == 2 {
+        for i in 0..n { row[i] = row[i].wrapping_add(prev[i]) }
+    } else if filter == 3 {
+        for i in 0..std.num.min(step, n) { row[i] = row[i].wrapping_add(prev[i] / 2) }
+        for i in step..n {
+            row[i] = row[i].wrapping_add(((row[i - step].to_u16() + prev[i].to_u16()) / 2).to_u8())
+        }
+    } else if filter == 4 {
+        for i in 0..std.num.min(step, n) { row[i] = row[i].wrapping_add(prev[i]) }
+        for i in step..n { row[i] = row[i].wrapping_add(paeth(row[i - step], prev[i], prev[i - step])) }
+    } else {
+        fail bad("invalid PNG filter")
+    }
+}
+
+/// Start and step of each interlace pass: x, y, dx, dy.
+priv const ADAM7: [[u64; 4]; 7] = [
+    [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
+]
+
+priv struct Header { w: u64, h: u64, depth: u64, kind: u8, channels: u64, passes: Vec<[u64; 4]> }
+
+/// What the chunks before `IEND` hold.
+struct Chunks { header: Vec<u8>, palette: Vec<u8>, data: Vec<u8>, first_idat: u64, after_idat: u64 }
+
+priv fn read_chunks(s: [u8]) -> Chunks fails { sight.Error } {
+    let c = Chunks { header: [], palette: [], data: [], first_idat: 0, after_idat: 0 }
+    let at: u64 = 0
+    let header = false
+    let palette = false
+    let idat = false
+    let ended = false
+    loop {
+        let start = at
+        let n = long(s, mut at)?
+        let raw = take(s, mut at, n + 4)?
+        let expected = long(s, mut at)?
+        let tag = raw[..4]
+        let data = raw[4..]
+        let is_idat = std.bytes.eq(tag, "IDAT")
+        if !is_idat && crc(raw).to_u64() != expected { fail bad("PNG CRC mismatch") }
+        if !header && !std.bytes.eq(tag, "IHDR") { fail bad("missing PNG header") }
+        if idat && !is_idat { ended = true }
+        if std.bytes.eq(tag, "IHDR") && !header && n == 13 {
+            header = true
+            c.header.push_bytes(data)
+        } else if std.bytes.eq(tag, "PLTE") && !idat && !palette && n > 0 && n <= 768 && n % 3 == 0 {
+            palette = true
+            c.palette.push_bytes(data)
+        } else if is_idat && !ended {
+            if !idat { c.first_idat = start }
+            idat = true
+            c.after_idat = at
+            c.data.push_bytes(data)
+        } else if std.bytes.eq(tag, "IEND") && idat && n == 0 {
+            break
+        } else if tag[0] & 32 == 0 {
+            fail bad("invalid or unsupported PNG chunk")
+        }
+    }
+    if !header { fail bad("missing PNG header") }
+    c
+}
+
+priv fn read_header(b: [u8], palette: bool) -> Header fails { sight.Error } {
+    let at: u64 = 0
+    let w = long(b, mut at)?
+    let h = long(b, mut at)?
+    let _ = pixels(w, h)?
+    let depth = b[8].to_u64()
+    let kind = b[9]
+    let channels: u64 = 0
+    let deep = depth == 8 || depth == 16
+    let shallow = depth == 1 || depth == 2 || depth == 4
+    if kind == 0 && (deep || shallow) {
+        channels = 1
+    } else if kind == 2 && deep {
+        channels = 3
+    } else if kind == 3 && (shallow || depth == 8) && palette {
+        channels = 1
+    } else if kind == 4 && deep {
+        channels = 2
+    } else if kind == 6 && deep {
+        channels = 4
+    } else {
+        fail bad("invalid PNG color type or depth")
+    }
+    if b[10] != 0 || b[11] != 0 || b[12] > 1 { fail bad("unsupported PNG method") }
+    let passes: Vec<[u64; 4]> = []
+    if b[12] == 1 {
+        for p in ADAM7 { passes.push(p) }
+    } else {
+        passes.push([0, 0, 1, 1])
+    }
+    Header { w, h, depth, kind, channels, passes }
+}
+
+/// Bytes in one row of a pass that starts at column `x0` and steps by `dx`.
+priv fn row_len(head: Header, x0: u64, dx: u64) -> u64 {
+    (head.channels * head.depth * ((head.w - x0 + dx - 1) / dx) + 7) / 8
+}
+
+priv fn check_crcs(s: [u8]) fails { sight.Error } {
+    let at: u64 = 0
+    while at < s.len() {
+        let n = long(s, mut at)?
+        let raw = take(s, mut at, n + 4)?
+        if crc(raw).to_u64() != long(s, mut at)? { fail bad("PNG CRC mismatch") }
+    }
+}
+
+priv fn luma_of(r: f32, g: f32, b: f32) -> f32 { 0.299f32 * r + 0.587f32 * g + 0.114f32 * b }
+
+priv fn decode_png(s: [u8], with_luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+    let c = read_chunks(s)?
+    let head = read_header(c.header, c.palette.len() > 0)?
+    let size: u64 = 0
+    for p in head.passes {
+        let (x0, y0, dx, dy) = (p[0], p[1], p[2], p[3])
+        if x0 < head.w && y0 < head.h { size += (row_len(head, x0, dx) + 1) * ((head.h - y0 + dy - 1) / dy) }
+    }
+    check_crcs(s[c.first_idat..c.after_idat])?
+    let raw = inflate(c.data, size)?
+    let count = head.w * head.h
+    let px: Vec<u8> = Vec.filled(count * 3, 0u8)
+    let luma: Vec<f32> = []
+    if with_luma { luma = Vec.filled(count, 0.0f32) }
+    let at: u64 = 0
+    for p in head.passes {
+        let (x0, y0, dx, dy) = (p[0], p[1], p[2], p[3])
+        if x0 >= head.w || y0 >= head.h { continue }
+        let len = row_len(head, x0, dx)
+        let prev: Vec<u8> = Vec.filled(len, 0u8)
+        let row: Vec<u8> = Vec.filled(len, 0u8)
+        let y = y0
+        while y < head.h {
+            let filter = byte(raw, mut at)?
+            let line = take(raw, mut at, len)?
+            std.slice.copy_from(mut row[0..len], line)
+            unfilter(mut row[0..len], prev, (head.channels * head.depth + 7) / 8, filter)?
+            if head.depth == 8 && head.kind == 2 && dx == 1 && x0 == 0 {
+                std.slice.copy_from(mut px[3 * y * head.w..3 * (y + 1) * head.w], row)
+                if with_luma {
+                    for x in 0..head.w {
+                        luma[y * head.w + x] = luma_of(row[3 * x].to_f32(), row[3 * x + 1].to_f32(), row[3 * x + 2].to_f32()) / 255.0f32
+                    }
+                }
+            } else {
+                expand(head, row, c.palette, x0, dx, y * head.w, mut px, mut luma)?
+            }
+            std.mem.swap(mut row, mut prev)
+            y += dy
+        }
+    }
+    (sight.image.Img { w: head.w, h: head.h, px }, luma)
+}
+
+/// Writes one pass row of any layout into the RGB8 picture; `base` is its first pixel's index.
+priv fn expand(head: Header, row: [u8], palette: [u8], x0: u64, dx: u64, base: u64, mut px: Vec<u8>, mut luma: Vec<f32>) fails { sight.Error } {
+    let depth = head.depth
+    let bpp = head.channels * depth
+    let x = x0
+    let i: u64 = 0
+    while x < head.w {
+        let dst = base + x
+        let bit = i * bpp
+        let at = bit / 8
+        let first = row[at]
+        if depth < 8 { first = (first >> (8 - depth - bit % 8).to_u8()) & ((1u8 << depth.to_u8()) - 1) }
+        let rgb: [u8; 3] = [first; 3]
+        if head.kind == 3 {
+            let j = first.to_u64() * 3
+            if j + 3 > palette.len() { fail bad("PNG palette index out of range") }
+            rgb = [palette[j], palette[j + 1], palette[j + 2]]
+        } else if head.channels < 3 {
+            if depth < 8 { rgb = [first * (255u8 / ((1u8 << depth.to_u8()) - 1)); 3] }
+        } else if depth == 8 {
+            rgb = [row[at], row[at + 1], row[at + 2]]
+        } else {
+            rgb = [row[at], row[at + 2], row[at + 4]]
+        }
+        for k in 0..3 { px[3 * dst + k] = rgb[k] }
+        if luma.len() > 0 {
+            let v: [f32; 3] = [0.0f32; 3]
+            for k in 0..3u64 {
+                if depth == 16 {
+                    let j = at + (if head.channels < 3 { 0 } else { 2 * k })
+                    v[k] = ((row[j].to_u32() << 8) | row[j + 1].to_u32()).to_f32() / 65535.0f32
+                } else {
+                    v[k] = rgb[k].to_f32() / 255.0f32
+                }
+            }
+            luma[dst] = luma_of(v[0], v[1], v[2])
+        }
+        x += dx
+        i += 1
+    }
+}

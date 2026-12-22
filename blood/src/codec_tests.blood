@@ -1,0 +1,290 @@
+/// Parity with the Rust codecs, against the digests `oracle/codec.rs` prints.
+namespace sight.codec
+
+priv struct Fnv { sum: u64 }
+
+priv fn Fnv.new() -> Fnv { Fnv { sum: 14695981039346656037 } }
+priv fn Fnv.add(mut h: Fnv, b: [u8]) {
+    for x in b { h.sum = (h.sum ^ x.to_u64()).wrapping_mul(1099511628211) }
+}
+priv fn Fnv.num(mut h: Fnv, x: u64) {
+    for k in 0..8u64 { h.sum = (h.sum ^ ((x >> (8 * k)) & 255)).wrapping_mul(1099511628211) }
+}
+
+priv fn outcome(mut h: Fnv, s: [u8], luma: bool) {
+    try {
+        let (img, l) = decode(s, luma)?
+        h.num(1)
+        h.num(img.w)
+        h.num(img.h)
+        h.add(img.px)
+        h.num(l.len())
+        for v in l {
+            let bits = v.to_bits()
+            for k in 0..4u32 { h.add([(bits >> (8 * k)).to_u8()]) }
+        }
+    } catch {
+        e => {
+            h.num(0)
+            h.add(e.message())
+        },
+    }
+}
+
+priv fn fix_crcs(mut s: Vec<u8>) {
+    let at: u64 = 8
+    while at + 12 <= s.len() {
+        let n = std.bytes.load_u32_be(s, at).to_u64()
+        if n > s.len() - at - 12 { break }
+        let sum = crc(s[at + 4..at + 8 + n])
+        for k in 0..4u64 { s[at + 8 + n + k] = (sum >> (24 - 8 * k).to_u32()).to_u8() }
+        at += 12 + n
+    }
+}
+
+priv fn truncations(s: [u8]) -> u64 {
+    let h = Fnv.new()
+    for n in 0..s.len() { outcome(mut h, s[..n], true) }
+    h.sum
+}
+
+priv fn flips(s: [u8]) -> u64 {
+    let h = Fnv.new()
+    let png = std.bytes.starts_with(s, b"\x89PNG")
+    for i in 0..s.len() {
+        for x in [1u8, 128u8, 255u8] {
+            let m = bytes_of(s)
+            m[i] ^= x
+            if png {
+                if x == 1 { outcome(mut h, m, true) }
+                fix_crcs(mut m)
+            }
+            outcome(mut h, m, true)
+        }
+    }
+    h.sum
+}
+
+/// Every sampling factor for each component of a JPEG frame, one at a time.
+priv fn samplings(s: [u8]) -> u64 {
+    let h = Fnv.new()
+    let i: u64 = 0
+    while i + 10 < s.len() {
+        if s[i] == 255 && s[i + 1] >= 192 && s[i + 1] <= 194 {
+            for c in 0..s[i + 9].to_u64() {
+                let at = i + 11 + 3 * c
+                if at >= s.len() { break }
+                for a in 1..5u8 {
+                    for b in 1..5u8 {
+                        let m = bytes_of(s)
+                        m[at] = (a << 4u8) | b
+                        outcome(mut h, m, true)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    h.sum
+}
+
+priv fn inflated(mut h: Fnv, s: [u8], size: u64) {
+    try {
+        let v = inflate(s, size)?
+        h.num(1)
+        h.add(v)
+    } catch {
+        e => {
+            h.num(0)
+            h.add(e.message())
+        },
+    }
+}
+
+priv fn streams(s: [u8]) -> u64 {
+    let size = std.bytes.load_u32_be(s, 0).to_u64()
+    let z = s[4..]
+    let h = Fnv.new()
+    for n in [size, size - 1, size + 1, 0, 100, size + 1000] { inflated(mut h, z, n) }
+    for n in 0..z.len() { inflated(mut h, z[..n], size) }
+    for i in 0..z.len() {
+        for x in [1u8, 16u8, 128u8, 255u8] {
+            let m = bytes_of(z)
+            m[i] ^= x
+            inflated(mut h, m, size)
+        }
+    }
+    h.sum
+}
+
+/// The corpus entry called `name`.
+priv fn picture(name: str) -> Vec<u8> {
+    for (n, s) in corpus() { if n == name { return s.clone() } }
+    []
+}
+
+/// Plain decoding, every truncation, byte flips and sampling factors of one picture.
+priv fn check(name: str, plain: u64, cut: u64, flipped: u64, sampled: u64) -> bool {
+    let s = picture(name)
+    let h = Fnv.new()
+    outcome(mut h, s, true)
+    outcome(mut h, s, false)
+    let got = [h.sum, truncations(s), flips(s), samplings(s)]
+    let want = [plain, cut, flipped, sampled]
+    for k in 0..4 {
+        if got[k] != want[k] { return false }
+    }
+    true
+}
+
+test "fixtures decode, fail and refuse as in Rust" {
+    assert check("fix_gray.jpg", 14984566182282273344, 11450223044623758988, 13937540406832374667, 8443790895046043973)
+    assert check("fix_ink-sequential.jpg", 9814912665183977909, 17096243592194154791, 7206207938400153488, 13354580699383632677)
+    assert check("fix_ink.jpg", 9814912665183977909, 17835182318178906386, 6096223483729564514, 13354580699383632677)
+    assert check("fix_progressive.jpg", 9694783925413400372, 17047817177589111536, 3831960079623767220, 5207922950440436707)
+    assert check("fix_adam7.png", 1698420115641502355, 4204439357990123096, 8558004622513878633, 14695981039346656037)
+    assert check("fix_gray16.png", 1983589640500213643, 8051084305915949730, 6610980850303680646, 14695981039346656037)
+}
+
+test "baseline and progressive JPEG decode, fail and refuse as in Rust" {
+    assert check("j444", 2107512360720094462, 9431423733555892097, 11600502157004144205, 9247215731203836486)
+    assert check("j422", 13077980034254985910, 4085514548743046247, 18165247786070930912, 8424417979013189869)
+    assert check("j420", 10990758506535468987, 9873648692219369220, 11041747669501531, 17147983177556782301)
+    assert check("j420q100", 17552059141838913654, 8358294796717022497, 7986308613120466318, 12663253103905714604)
+    assert check("jrestart", 4424136903138084351, 13507149379767083100, 8411332689368724904, 10597950005266388198)
+    assert check("jprog", 3987991876215826994, 887194949549931184, 9377800201611797169, 1297442137805589630)
+    assert check("jprog444", 13914498010633172210, 390324441858163870, 10783286313167464037, 2356843656042743883)
+    assert check("jgray", 13268442765598572612, 13049921413512845472, 655464491337647158, 244200419133689925)
+    assert check("jgrayprog", 8879096654237695223, 3552974303280965224, 9097991715570953943, 11539870813629669010)
+    assert check("jcmyk", 5590577589657978437, 14572673310349482044, 2172864171881872531, 15474360273089179781)
+    assert check("jrgb", 107412827711447710, 10575235327533207147, 4303165673206083355, 5668868974859571516)
+    assert check("joptimized", 14912312322863979527, 10103045624393779538, 8493897912314009883, 16004331584362855814)
+    assert check("jtiny", 5548614805304257876, 2954291387872830240, 14283543281307561280, 10739101446537973878)
+    assert check("jthin", 15745691737406303101, 10626102323803418150, 4454680356908268397, 4699249720198863269)
+    assert check("f_exif", 10990758506535468987, 3111591220200630702, 14038875804267362, 17147983177556782301)
+}
+
+test "PNG decode, fail and refuse as in Rust" {
+    assert check("p_g1", 12058152784164839268, 2534747254705823711, 12435304796472414556, 14695981039346656037)
+    assert check("p_g2", 16421011605667977729, 12078344562213509522, 15644911250938922086, 14695981039346656037)
+    assert check("p_g4", 17632813442049298015, 17885710048499138894, 1772454368532641202, 14695981039346656037)
+    assert check("p_g8", 8169840944421816463, 5183902796054218977, 4535088248528194999, 14695981039346656037)
+    assert check("p_g16", 13135085543387405176, 14685164606754637764, 5494323127136974323, 14695981039346656037)
+    assert check("p_rgb8", 4242106973483158884, 4797520641132994083, 12437039642907708495, 14695981039346656037)
+    assert check("p_rgb8i", 2397547874873934852, 16989710736473957532, 14631273536983413369, 14695981039346656037)
+    assert check("p_rgb16", 8755825880625407878, 689547105707410844, 3002805913479183562, 14695981039346656037)
+    assert check("p_pal1", 11650090877570214822, 6830885765892957341, 14570273442763585291, 14695981039346656037)
+    assert check("p_pal2", 6276514545965382046, 13717660161291737530, 17093258302064095027, 14695981039346656037)
+    assert check("p_pal4", 12156748959768080557, 14749459678434765832, 5383902425685599195, 14695981039346656037)
+    assert check("p_pal8", 3135899590233148747, 8168858598299180465, 3453980065191285936, 14695981039346656037)
+    assert check("p_ga8", 3618005602715485500, 17616443498569462294, 12860270950690965000, 14695981039346656037)
+    assert check("p_ga16", 5705645064936341235, 1396073851538371676, 8740152172593735713, 14695981039346656037)
+    assert check("p_rgba8", 7616770538526665582, 16674438575260606462, 8397017499096289814, 14695981039346656037)
+    assert check("p_rgba16", 17977972931745539285, 15110306943638332761, 4160819161180081447, 14695981039346656037)
+    assert check("p_tiny", 6531016152980444368, 12146105817039962228, 9361302077476792865, 14695981039346656037)
+    assert check("p_fixed", 16812672475036413937, 646754551212448924, 6825040327827044597, 6609903113324668501)
+    assert check("p_dyn", 9558837262664798564, 15771714100216094491, 2191170602313594148, 14695981039346656037)
+}
+
+test "lens tag files decode, fail and refuse as in Rust" {
+    assert check("m_le", 10958438990630128043, 17149522522657862321, 1089401484912899430, 14695981039346656037)
+    assert check("m_be", 10958438990630128043, 17149522522657862321, 1089401484912899430, 14695981039346656037)
+    assert check("m_tiff", 7159855341799738701, 15853403615302868005, 4290942435736866341, 14695981039346656037)
+    assert check("m_xmp1", 10958438990630128043, 16572136007366877828, 6521749723478864101, 14695981039346656037)
+    assert check("m_xmp2", 10958438990630128043, 5748099158716004871, 7565976046732630486, 14695981039346656037)
+    assert check("m_xmp3", 10958438990630128043, 6231813181173076638, 1356647156159360491, 14695981039346656037)
+    assert check("m_png", 15056332680590066589, 9737417922561630837, 578571025543822700, 14695981039346656037)
+}
+
+test "zlib streams inflate and are refused as in Rust" {
+    assert streams(picture("z_stored")) == 13146677446463690626
+    assert streams(picture("z_fast")) == 2130960143775063158
+    assert streams(picture("z_best")) == 14003933434516344107
+    assert streams(picture("z_fixed")) == 4278684079147072522
+}
+
+priv fn synthetic(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { v.push((i * 31 + i / 7 * 13 + i * i % 251).to_u8()) }
+    v
+}
+
+test "encoded JPEG, PNG and deflate bytes are Rust's" {
+    let jpeg = Fnv.new()
+    let png = Fnv.new()
+    let back = Fnv.new()
+    for (w, h) in [(1u64, 1u64), (2, 3), (16, 16), (17, 33), (64, 48), (123, 7)] {
+        let img = sight.image.Img { w, h, px: synthetic(w * h * 3) }
+        for q in [0u8, 1, 30, 50, 75, 90, 100, 255] {
+            let bytes = encode_jpeg(img, q)?
+            jpeg.add(bytes)
+            outcome(mut back, bytes, true)
+        }
+        png.add(encode_png(img.px, w, h, 3)?)
+        png.add(encode_png(synthetic(w * h), w, h, 1)?)
+        let flat: Vec<u8> = Vec.filled(w * h * 3, 7u8)
+        png.add(encode_png(flat, w, h, 3)?)
+    }
+    let w: u64 = 300
+    let h: u64 = 200
+    let tiled: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for i in 0..w * h * 3 { tiled.push(((i % 900) / 7 + i / 40000).to_u8()) }
+    png.add(encode_png(tiled, w, h, 3)?)
+    let pack = Fnv.new()
+    let zeros: Vec<u8> = Vec.filled(100_000, 0u8)
+    pack.add(deflate(zeros))
+    pack.add(deflate(synthetic(100_000)))
+    pack.add(deflate([]))
+    assert jpeg.sum == 13622319361388153992
+    assert png.sum == 11307633581900833777
+    assert pack.sum == 964945828305880918
+    assert back.sum == 13459054158421797295
+}
+
+test "lens tags are read as in Rust" {
+    let h = Fnv.new()
+    for (name, s) in corpus() {
+        if !std.text.starts_with(name, "m_") { continue }
+        for n in 0..s.len() + 1 { tags(mut h, s[..n]) }
+        for i in 0..s.len() {
+            let m = s.clone()
+            m[i] ^= 1
+            tags(mut h, m)
+        }
+    }
+    assert h.sum == 2971788144242394405
+}
+
+priv fn tags(mut h: Fnv, s: [u8]) {
+    let m = metadata(s)
+    for v in [m.focal_mm, m.focal_35mm, m.calibrated_focal_px] {
+        match v {
+            .Some(f) => h.num(f.to_bits()),
+            .None => h.num(1),
+        }
+    }
+}
+
+priv fn near(name: str, want: f64) -> bool {
+    match metadata(picture(name)).focal_px(4000, 3000) {
+        .Some(f) => std.f64.abs(f - want) <= want * 1.0e-14,
+        .None => false,
+    }
+}
+
+test "focal length in pixels prefers the calibrated tag" {
+    assert near("fix_progressive.jpg", 918.25)
+    assert near("m_le", 2773.5009811261452)
+    assert near("m_be", 4044.688930808962)
+    assert near("m_tiff", 3235.7511446471694)
+    assert near("m_xmp1", 3666.666504)
+    assert near("m_xmp2", 9.0)
+    assert near("m_xmp3", 12.5)
+    assert near("m_png", 1500.0)
+    assert near("f_exif", 2773.5009811261452)
+    assert metadata(picture("m_le")).focal_px(0, 10).is_none()
+    assert metadata(picture("j444")).focal_px(10, 10).is_none()
+}
+
+/// The test pictures, for the tests of [[sight.imgsize]].
+pub fn corpus_for_size() -> Vec<(str, Vec<u8>)> { corpus() }

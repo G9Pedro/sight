@@ -1,0 +1,181 @@
+/// The lens tags of a picture: Exif, DJI's XMP, or a bare TIFF block.
+namespace sight.codec
+
+@derive(Copy, Default)
+pub struct Metadata {
+    pub focal_mm: Option<f64>
+    pub focal_35mm: Option<f64>
+    pub calibrated_focal_px: Option<f64>
+}
+
+/// Assumes square pixels. A physical focal length alone cannot determine the field of view.
+pub fn Metadata.focal_px(m: Metadata, w: u64, h: u64) -> Option<f64> {
+    if w == 0 || h == 0 { return .None }
+    if m.calibrated_focal_px.is_some() { return m.calibrated_focal_px }
+    let f = m.focal_35mm?
+    .Some(f * w.to_f64().hypot(h.to_f64()) / 36.0f64.hypot(24.0))
+}
+
+/// How much of a file [[read_metadata]] looks at.
+pub const METADATA_PREFIX: u64 = 512 * 1024
+
+pub fn read_metadata(path: str) -> Metadata needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => { fail sight.invalid("$path: ${os_text(e)}") },
+    }
+    metadata(bytes[..std.num.min(bytes.len(), METADATA_PREFIX)])
+}
+
+/// Best effort: corrupt or absent metadata never prevents decoding the picture.
+pub fn metadata(bytes: [u8]) -> Metadata {
+    let m = Metadata.default()
+    if is_jpeg(bytes) {
+        jpeg_tags(bytes[2..], mut m)
+    } else if is_png(bytes) {
+        png_tags(bytes[8..], mut m)
+    } else {
+        tiff(bytes, mut m)
+    }
+    m
+}
+
+priv fn jpeg_tags(s: [u8], mut m: Metadata) {
+    let at: u64 = 0
+    while at < s.len() && s[at] == 255 {
+        while at < s.len() && s[at] == 255 { at += 1 }
+        if at >= s.len() { break }
+        let marker = s[at]
+        at += 1
+        if marker == 217 || marker == 218 { break }
+        if s.len() - at < 2 { break }
+        let len = (s[at].to_u64() << 8) | s[at + 1].to_u64()
+        at += 2
+        if len < 2 || len - 2 > s.len() - at { break }
+        let data = s[at..at + len - 2]
+        at += len - 2
+        if marker == 225 {
+            if std.bytes.starts_with(data, "Exif\0\0") {
+                tiff(data[6..], mut m)
+            } else if std.bytes.starts_with(data, "http://ns.adobe.com/xap/1.0/\0") {
+                xmp(data[29..], mut m)
+            }
+        }
+    }
+}
+
+priv fn png_tags(s: [u8], mut m: Metadata) {
+    let at: u64 = 0
+    while s.len() - at >= 8 {
+        let len = std.bytes.load_u32_be(s, at).to_u64()
+        let tag = s[at + 4..at + 8]
+        at += 8
+        if len + 4 > s.len() - at { break }
+        let data = s[at..at + len]
+        at += len + 4
+        if std.bytes.eq(tag, "eXIf") { tiff(data, mut m) }
+        if std.bytes.eq(tag, "iTXt") && std.bytes.starts_with(data, "XML:com.adobe.xmp\0\0") { xmp(data, mut m) }
+    }
+}
+
+/// An unsigned integer of `n` bytes at `at`, in the block's byte order.
+priv fn uint(b: [u8], at: u64, n: u64, little: bool) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = (v << 8) | b[at + (if little { n - 1 - k } else { k })].to_u64() }
+    v
+}
+
+priv fn positive(v: f64) -> Option<f64> {
+    if v.is_finite() && v > 0.0 { .Some(v) } else { .None }
+}
+
+/// The focal tags of the first directory and of the Exif directory it may point to.
+priv fn tiff(b: [u8], mut m: Metadata) {
+    if b.len() < 8 { return }
+    let little = std.bytes.starts_with(b, "II*\0")
+    if !little && !std.bytes.starts_with(b, "MM\0*") { return }
+    let offset = uint(b, 4, 4, little)
+    for _ in 0..2 {
+        if offset > b.len() || b.len() - offset < 2 { return }
+        let count = uint(b, offset, 2, little)
+        let exif: Option<u64> = .None
+        let entries = std.num.min(count, (b.len() - offset - 2) / 12)
+        for i in 0..entries {
+            let e = offset + 2 + 12 * i
+            if uint(b, e + 4, 4, little) != 1 { continue }
+            let tag = uint(b, e, 2, little)
+            let kind = uint(b, e + 2, 2, little)
+            if tag == 0x8769 && kind == 4 {
+                exif = .Some(uint(b, e + 8, 4, little))
+            } else if tag == 0xa405 && kind == 3 {
+                m.focal_35mm = positive(uint(b, e + 8, 2, little).to_f64())
+            } else if tag == 0x920a && kind == 5 {
+                let r = uint(b, e + 8, 4, little)
+                if r <= b.len() && b.len() - r >= 8 {
+                    m.focal_mm = positive(uint(b, r, 4, little).to_f64() / uint(b, r + 4, 4, little).to_f64())
+                }
+            }
+        }
+        let .Some(next) = exif else { return }
+        offset = next
+    }
+}
+
+/// The characters with the Unicode White_Space property.
+priv const SPACE: str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+
+priv fn xmp(bytes: [u8], mut m: Metadata) {
+    let xml = try { std.text.from_utf8_slice(bytes)? } catch { _ => { return } }
+    let s: [u8] = xml
+    for key in ["drone-dji:CalibratedFocalLength", "drone-dji:CalibratedFocalLengthInPixels"] {
+        let k: [u8] = key
+        let at: u64 = 0
+        while at + k.len() <= s.len() {
+            if !std.bytes.starts_with(s[at..], k) {
+                at += 1
+                continue
+            }
+            let from = at + k.len()
+            at = from
+            // The text after this key, up to the next one.
+            let to = from
+            while to < s.len() && !std.bytes.starts_with(s[to..], k) { to += 1 }
+            if attribute(s[from..to]) is .Some(f) {
+                m.calibrated_focal_px = .Some(f)
+                return
+            }
+        }
+    }
+}
+
+/// The positive number written as `>value<` or `="value"` at the start of `s`.
+priv fn attribute(s: [u8]) -> Option<f64> {
+    let at = spaces(s)
+    if at >= s.len() { return .None }
+    if s[at] == '>' {
+        let end = at + 1
+        while end < s.len() && s[end] != '<' { end += 1 }
+        return number(s[at + 1..end])
+    }
+    if s[at] != '=' { return .None }
+    at += 1
+    at += spaces(s[at..])
+    if at >= s.len() || (s[at] != '"' && s[at] != '\'') { return .None }
+    let end = at + 1
+    while end < s.len() && s[end] != s[at] { end += 1 }
+    number(s[at + 1..end])
+}
+
+/// Bytes of white space at the start of `s`.
+priv fn spaces(s: [u8]) -> u64 {
+    let text = try { std.text.from_utf8_slice(s)? } catch { _ => { return 0 } }
+    // The mark keeps the end from being trimmed.
+    let marked = "${text}x"
+    marked.len() - std.text.trim_matches(marked, SPACE).len()
+}
+
+priv fn number(s: [u8]) -> Option<f64> {
+    let text = try { std.text.from_utf8_slice(s)? } catch { _ => { return .None } }
+    let trimmed = std.text.trim_matches(text, SPACE)
+    let v = try { std.num.parse_f64(trimmed)? } catch { _ => { return .None } }
+    positive(v)
+}

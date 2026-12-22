@@ -1,0 +1,65 @@
+/// Pictures read from and written to files.
+namespace sight.image
+
+/// The RGB8 pixels of a PNG or JPEG file.
+pub fn load(path: str) -> Img needs { std.sys.Fs } fails { sight.Error } {
+    let (img, _) = read_image(path, false)?
+    img
+}
+
+/// The pixels and their luma in `0..1` from before the rounding to RGB8.
+pub fn load_with_luma(path: str) -> (Img, Vec<f32>) needs { std.sys.Fs } fails { sight.Error } {
+    read_image(path, true)?
+}
+
+/// [[load_with_luma]] with the focal length from the lens tags of the same bytes, for building
+/// the feature pyramid. A focal length outside 0.1 to 50 image widths is discarded.
+pub fn feature_input(path: str) -> (Img, Vec<f32>, Option<FocalHint>) needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = read_file(path)?
+    let (img, luma) = decode_file(bytes, path, true)?
+    let scale = std.num.max(img.w, img.h).to_f64()
+    let metadata = sight.codec.metadata(bytes)
+    let hint: Option<FocalHint> = .None
+    if metadata.focal_px(img.w, img.h) is .Some(pixels) {
+        let ratio = pixels / scale
+        if ratio >= 0.1 && ratio <= 50.0 {
+            hint = .Some(FocalHint { pixels, calibrated: metadata.calibrated_focal_px.is_some() })
+        }
+    }
+    (img, luma, hint)
+}
+
+/// Writes `img` as a PNG, creating the parent directory.
+pub fn save_png(img: Img, path: str) needs { std.sys.Fs } fails { sight.Error } {
+    if parent_of(path) is .Some(dir) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            e => { fail sight.Error.Io { path: .None, text: sight.codec.os_text(e) } },
+        }
+    }
+    let bytes = sight.codec.encode_png(img.px, img.w, img.h, 3)?
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        e => { fail sight.invalid("$path: ${sight.codec.os_text(e)}") },
+    }
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    let dir = try { std.path.parent(path)? } catch { _ => { return .None } }
+    if dir.len() == 0 { .None } else { .Some(dir) }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.read(path)? } catch {
+        e => { fail sight.Error.Io { path: .Some(path.clone()), text: sight.codec.os_text(e) } },
+    }
+}
+
+priv fn decode_file(bytes: [u8], path: str, luma: bool) -> (Img, Vec<f32>) fails { sight.Error } {
+    try { sight.codec.decode(bytes, luma)? } catch {
+        e => { fail sight.format("$path: ${e.message()}") },
+    }
+}
+
+priv fn read_image(path: str, luma: bool) -> (Img, Vec<f32>) needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = read_file(path)?
+    decode_file(bytes, path, luma)?
+}

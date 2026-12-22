@@ -1,0 +1,200 @@
+/// Baseline JFIF with 4:2:0 chroma.
+namespace sight.codec
+
+/// The ITU-T T.81 Annex K example quantization tables.
+priv const QUANT: [[u32; 64]; 2] = [
+    [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14,
+        17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49,
+        64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    ],
+    [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47,
+        66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    ],
+]
+/// The Annex K luminance Huffman tables: sixteen length counts, then the symbols. Both chroma
+/// components share them.
+priv const DC_CODES: [u8; 28] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+priv const AC_CODES: [u8; 178] = [
+    0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7,
+    34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22,
+    23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83,
+    84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121,
+    122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164,
+    165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199,
+    200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233,
+    234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250,
+]
+/// The `f32` bits of the forward transform's cosine basis, as the reference computes it with
+/// `cosf`, so that no math library can change an encoded byte.
+priv const BASIS: [[u32; 8]; 8] = [
+    [0x3eb504f3, 0x3eb504f3, 0x3eb504f3, 0x3eb504f3, 0x3eb504f3, 0x3eb504f3, 0x3eb504f3, 0x3eb504f3],
+    [0x3efb14be, 0x3ed4db31, 0x3e8e39d9, 0x3dc7c5bc, 0xbdc7c5c2, 0xbe8e39dc, 0xbed4db32, 0xbefb14bf],
+    [0x3eec835e, 0x3e43ef15, 0xbe43ef18, 0xbeec8360, 0xbeec835e, 0xbe43ef0b, 0x3e43ef1b, 0x3eec835f],
+    [0x3ed4db31, 0xbdc7c5c2, 0xbefb14bf, 0xbe8e39d6, 0x3e8e39dd, 0x3efb14be, 0x3dc7c5b1, 0xbed4db34],
+    [0x3eb504f3, 0xbeb504f3, 0xbeb504f1, 0x3eb504f7, 0x3eb504f3, 0xbeb504fb, 0xbeb504ef, 0x3eb504f4],
+    [0x3e8e39d9, 0xbefb14bf, 0x3dc7c5c8, 0x3ed4db2d, 0xbed4db34, 0xbdc7c5bb, 0x3efb14bf, 0xbe8e39e4],
+    [0x3e43ef15, 0xbeec835e, 0x3eec835f, 0xbe43ef25, 0xbe43ef06, 0x3eec835b, 0xbeec8362, 0x3e43ef25],
+    [0x3dc7c5bc, 0xbe8e39d6, 0x3ed4db2d, 0xbefb14bd, 0x3efb14c1, 0xbed4db31, 0x3e8e39e9, 0xbdc7c614],
+]
+
+priv struct Code { bits: u64, len: u64 }
+
+priv fn codes(data: [u8]) -> Vec<Code> {
+    let table: Vec<Code> = Vec.with_capacity(256)
+    for _ in 0..256 { table.push(Code { bits: 0, len: 0 }) }
+    let code: u64 = 0
+    let i: u64 = 16
+    for n in 0..16u64 {
+        code *= 2
+        for _ in 0..data[n] {
+            table[data[i].to_u64()] = Code { bits: code, len: n + 1 }
+            i += 1
+            code += 1
+        }
+    }
+    table
+}
+
+priv struct Writer { out: Vec<u8>, bits: u64, n: u64, dc: Vec<Code>, ac: Vec<Code> }
+
+priv fn Writer.segment(mut w: Writer, tag: u8, bytes: [u8]) {
+    w.out.push(255)
+    w.out.push(tag)
+    let n = bytes.len() + 2
+    w.out.push((n >> 8).to_u8())
+    w.out.push(n.to_u8())
+    w.out.push_bytes(bytes)
+}
+@inline
+priv fn Writer.put(mut w: Writer, v: u64, n: u64) {
+    w.bits = ((w.bits << n) | v) & 0xffffffff
+    w.n += n
+    while w.n >= 8 {
+        w.n -= 8
+        let x = (w.bits >> w.n).to_u8()
+        w.out.push(x)
+        if x == 255 { w.out.push(0) }
+    }
+}
+/// The bit length of `v` and its low bits, one less for a negative value.
+priv fn amplitude(v: i32) -> (u64, u64) {
+    let size = if v < 0 { -v } else { v }
+    let n = (32 - size.to_u32().leading_zeros()).to_u64()
+    let x = if v < 0 { v - 1 } else { v }
+    (n, (x.to_i64() & ((1i64 << n.to_i64()) - 1)).to_u64())
+}
+@inline
+priv fn Writer.dc_value(mut w: Writer, v: i32) {
+    let (n, low) = amplitude(v)
+    w.put(w.dc[n].bits, w.dc[n].len)
+    w.put(low, n)
+}
+@inline
+priv fn Writer.ac_code(mut w: Writer, symbol: u64) { w.put(w.ac[symbol].bits, w.ac[symbol].len) }
+
+/// Transposes while transforming so both passes use contiguous rows, without changing the
+/// accumulation order of a single output coefficient.
+priv fn transform(src: [[f32; 8]; 8], b: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let dst: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+    for i in 0..8 {
+        let sum: [f32; 8] = [0.0f32; 8]
+        for j in 0..8 {
+            for k in 0..8 { sum[k] += src[i][j] * b[j][k] }
+        }
+        for k in 0..8 { dst[k][i] = sum[k] }
+    }
+    dst
+}
+
+priv fn Writer.block(mut w: Writer, m: [[f32; 8]; 8], basis: [[f32; 8]; 8], q: [u8; 64], mut pred: i32) {
+    let coeff = transform(transform(m, basis), basis)
+    let quantized: [i32; 64] = [0i32; 64]
+    for i in 0..64 { quantized[i] = (coeff[ZZ[i] / 8][ZZ[i] % 8] / q[i].to_f32()).round().to_i32() }
+    w.dc_value(quantized[0] - pred)
+    pred = quantized[0]
+    let run: u64 = 0
+    for i in 1..64 {
+        let v = quantized[i]
+        if v == 0 {
+            run += 1
+            continue
+        }
+        while run >= 16 {
+            w.ac_code(240)
+            run -= 16
+        }
+        let (n, low) = amplitude(v)
+        w.ac_code(run * 16 + n)
+        w.put(low, n)
+        run = 0
+    }
+    if run != 0 { w.ac_code(0) }
+}
+
+/// A JPEG of `w * h` RGB8 pixels at `quality` 1 to 100. Partial edge blocks repeat the last
+/// valid sample.
+pub fn encode_jpeg(img: sight.image.Img, quality: u8) -> Vec<u8> fails { sight.Error } {
+    let w = img.w
+    let h = img.h
+    if w > 65535 || h > 65535 || pixels(w, h)? * 3 != img.px.len() { fail bad("invalid JPEG input") }
+    let writer = Writer { out: [255u8, 216u8], bits: 0, n: 0, dc: codes(DC_CODES), ac: codes(AC_CODES) }
+    writer.segment(224, "JFIF\0\u{1}\u{1}\0\0\u{1}\0\u{1}\0\0")
+    let level = std.num.clamp(quality, 1u8, 100u8).to_u32()
+    let scale = if level < 50 { 5000 / level } else { 200 - 2 * level }
+    let q: [[u8; 64]; 2] = [[0u8; 64]; 2]
+    for t in 0..2u64 {
+        for i in 0..64 {
+            q[t][i] = std.num.clamp((QUANT[t][ZZ[i]] * scale + 50) / 100, 1u32, 255u32).to_u8()
+        }
+        let seg: Vec<u8> = [t.to_u8()]
+        seg.push_bytes(q[t])
+        writer.segment(219, seg)
+    }
+    let frame: [u8; 15] = [8, (h >> 8).to_u8(), h.to_u8(), (w >> 8).to_u8(), w.to_u8(), 3, 1, 34, 0, 2, 17, 1, 3, 17, 1]
+    writer.segment(192, frame)
+    let dc: Vec<u8> = [0u8]
+    dc.push_bytes(DC_CODES)
+    writer.segment(196, dc)
+    let ac: Vec<u8> = [16u8]
+    ac.push_bytes(AC_CODES)
+    writer.segment(196, ac)
+    let scan: [u8; 10] = [3, 1, 0, 2, 0, 3, 0, 0, 63, 0]
+    writer.segment(218, scan)
+    let basis: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+    for k in 0..8 {
+        for x in 0..8 { basis[x][k] = std.f32.from_bits(BASIS[k][x]) }
+    }
+    let pred: [i32; 3] = [0; 3]
+    let top: u64 = 0
+    while top < h {
+        let left: u64 = 0
+        while left < w {
+            let y: [[[f32; 8]; 8]; 4] = [[[0.0f32; 8]; 8]; 4]
+            let cb: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+            let cr: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+            for j in 0..16u64 {
+                for i in 0..16u64 {
+                    let at = (std.num.min(top + j, h - 1) * w + std.num.min(left + i, w - 1)) * 3
+                    let r = img.px[at].to_f32()
+                    let g = img.px[at + 1].to_f32()
+                    let b = img.px[at + 2].to_f32()
+                    y[j / 8 * 2 + i / 8][j % 8][i % 8] = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b - 128.0f32
+                    cb[j / 2][i / 2] += 0.25f32 * (-0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b)
+                    cr[j / 2][i / 2] += 0.25f32 * (0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b)
+                }
+            }
+            for k in 0..4 { writer.block(y[k], basis, q[0], mut pred[0]) }
+            writer.block(cb, basis, q[1], mut pred[1])
+            writer.block(cr, basis, q[1], mut pred[2])
+            left += 16
+        }
+        top += 16
+    }
+    writer.put(127, 7)
+    writer.out.push(255)
+    writer.out.push(217)
+    writer.out.clone()
+}

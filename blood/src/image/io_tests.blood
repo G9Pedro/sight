@@ -1,0 +1,47 @@
+/// Reading and writing picture files; the messages are what `oracle/codec.rs` prints.
+namespace sight.image
+
+priv fn message_of_load(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = load(path)?
+        "loaded"
+    } catch {
+        e => e.message(),
+    }
+}
+
+priv fn message_of_save(img: Img, path: str) -> str needs { std.sys.Fs } {
+    try {
+        save_png(img, path)?
+        "saved"
+    } catch {
+        e => e.message(),
+    }
+}
+
+test "file errors read as in Rust" {
+    provide { std.sys.SystemFs } {
+        assert message_of_load("/nonexistent-sight/a.png") == "/nonexistent-sight/a.png: No such file or directory (os error 2)"
+        assert message_of_load("/proc/version") == "/proc/version: not a PNG or JPEG"
+        let img = Img.new(1, 1, [0; 3])
+        assert message_of_save(img, "/proc/version/a.png") == "File exists (os error 17)"
+        assert message_of_save(img, "/proc/a.png") == "/proc/a.png: No such file or directory (os error 2)"
+        assert message_of_save(img, "/") == "/: Is a directory (os error 21)"
+    }
+}
+
+test "a saved picture loads back with its luma and lens tags" {
+    provide { std.sys.SystemFs } {
+        let path = "/tmp/sight-blood-io-test/nested/picture.png"
+        let img = Img.new(3, 2, [10, 20, 30])
+        img.set(1, 1, [255, 0, 128])
+        save_png(img, path)?
+        let (back, luma) = load_with_luma(path)?
+        assert back.w == 3 && back.h == 2
+        for i in 0..img.px.len() { assert back.px[i] == img.px[i] }
+        assert luma.len() == 6
+        assert load(path)?.get(1, 1)[2] == 128
+        let (_, _, hint) = feature_input(path)?
+        assert hint.is_none()
+    }
+}

@@ -1,0 +1,62 @@
+/// In-memory PNG and JPEG codecs. Every decoder returns packed RGB8 and ignores alpha, as
+/// [[sight.image.Img]] does.
+namespace sight.codec
+
+priv const PNG_SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+/// The picture and, when `luma` is set, its luma in `0..1` from the samples before they are
+/// rounded to RGB8.
+pub fn decode(bytes: [u8], luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+    if is_png(bytes) {
+        decode_png(bytes[8..], luma)?
+    } else if is_jpeg(bytes) {
+        decode_jpeg(bytes[2..], luma)?
+    } else {
+        fail bad("not a PNG or JPEG")
+    }
+}
+
+priv fn is_png(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, PNG_SIGNATURE) }
+priv fn is_jpeg(bytes: [u8]) -> bool { bytes.len() >= 2 && bytes[0] == 255 && bytes[1] == 216 }
+priv fn bad(text: str) -> sight.Error { sight.invalid(text) }
+
+priv fn pixels(w: u64, h: u64) -> u64 fails { sight.Error } {
+    if w == 0 || h == 0 || w > 1_000_000 || h > 1_000_000 || w * h > 100_000_000 {
+        fail bad("invalid or oversized image")
+    }
+    w * h
+}
+
+/// The next `n` bytes at `at`, which moves past them.
+priv fn take(s: [u8], mut at: u64, n: u64) -> [u8] from { s } fails { sight.Error } {
+    if n > s.len() - at { fail bad("truncated image") }
+    let from = at
+    at += n
+    s[from..from + n]
+}
+priv fn byte(s: [u8], mut at: u64) -> u8 fails { sight.Error } { take(s, mut at, 1)?[0] }
+/// Big-endian 16 bits.
+priv fn word(s: [u8], mut at: u64) -> u64 fails { sight.Error } {
+    let b = take(s, mut at, 2)?
+    (b[0].to_u64() << 8) | b[1].to_u64()
+}
+/// Big-endian 32 bits.
+priv fn long(s: [u8], mut at: u64) -> u64 fails { sight.Error } {
+    let b = take(s, mut at, 4)?
+    (b[0].to_u64() << 24) | (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()
+}
+
+/// An I/O failure as Rust prints it.
+pub fn os_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .Other(c) => c,
+        _ => 0,
+    }
+    if code == 0 { e.kind.message().clone() } else { "${e.kind.message()} (os error $code)" }
+}

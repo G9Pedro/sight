@@ -1,0 +1,346 @@
+/// From JPEG coefficients to pixels: the two inverse transforms, chroma upsampling and color.
+/// Components of a YCbCr picture use the Q12 integer transform of the reference decoder, the
+/// rest a float one.
+namespace sight.codec
+
+priv fn dc_only(block: [i16; 64]) -> bool {
+    let sum: i16 = 0
+    for i in 1..64 { sum |= block[i] }
+    sum == 0
+}
+
+/// One pass of the float transform, transposing on write so it serves both dimensions.
+/// Constants are `cos(k * pi / 16) / 2`, with the DC term scaled by `1 / sqrt(2)`.
+@inline
+priv fn inverse(src: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let dst: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+    for k in 0..8 {
+        let ae = (src[0][k] + src[4][k]) * 0.35355338f32
+        let am = (src[0][k] - src[4][k]) * 0.35355338f32
+        let cg = src[2][k] * 0.46193975f32 + src[6][k] * 0.19134171f32
+        let cm = src[2][k] * 0.19134171f32 - src[6][k] * 0.46193975f32
+        let even = [ae + cg, am + cm, am - cm, ae - cg]
+        let p = 0.49039263f32
+        let q = 0.4157348f32
+        let r = 0.27778512f32
+        let t = 0.09754516f32
+        let b = src[1][k]
+        let d = src[3][k]
+        let f = src[5][k]
+        let h = src[7][k]
+        let odd = [
+            p * b + q * d + r * f + t * h,
+            q * b - t * d - p * f - r * h,
+            r * b - p * d + t * f + q * h,
+            t * b - r * d + q * f - p * h,
+        ]
+        for i in 0..4u64 {
+            dst[k][i] = even[i] + odd[i]
+            dst[k][7 - i] = even[i] - odd[i]
+        }
+    }
+    dst
+}
+
+priv fn idct_float(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
+    if dc_only(block) {
+        let flat = block[0].to_f32() * quant[0].to_f32() * 0.125f32
+        return [[flat; 8]; 8]
+    }
+    let src: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let i = y * 8 + x
+            src[y][x] = block[i].to_f32() * quant[i].to_f32()
+        }
+    }
+    let tmp = inverse(src)
+    inverse(tmp)
+}
+
+/// One pass of the Q12 integer transform: eight lanes at a time, transposing on write.
+@inline
+@overflow(wrap)
+priv fn pass(src: [[i32; 8]; 8], round: i32, shift: i32) -> [[i32; 8]; 8] {
+    let dst: [[i32; 8]; 8] = [[0i32; 8]; 8]
+    for k in 0..8 {
+        let sum = ((src[0][k] + src[4][k]) << 12) + round
+        let diff = ((src[0][k] - src[4][k]) << 12) + round
+        let cg = 2217 * (src[2][k] + src[6][k])
+        let u = cg + 3135 * src[2][k]
+        let v = cg - 7567 * src[6][k]
+        let even = [sum + u, diff + v, diff - v, sum - u]
+        let b = src[1][k]
+        let d = src[3][k]
+        let f = src[5][k]
+        let h = src[7][k]
+        let common = 4816 * (b + d + f + h)
+        let outer = common - 3685 * (b + h)
+        let inner = common - 10497 * (d + f)
+        let bf = 1597 * (b + f)
+        let dh = 8034 * (d + h)
+        let odd = [outer + 6149 * b - bf, inner + 12586 * d - dh, inner + 8410 * f - bf, outer + 1223 * h - dh]
+        for i in 0..4u64 {
+            dst[k][i] = (even[i] + odd[i]) >> shift
+            dst[k][7 - i] = (even[i] - odd[i]) >> shift
+        }
+    }
+    dst
+}
+
+priv fn idct_int(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
+    let out: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+    if dc_only(block) {
+        let dc = block[0].to_i32() * quant[0].to_i32()
+        let flat = std.num.clamp((dc + 4) >> 3, -128, 127).to_f32()
+        return [[flat; 8]; 8]
+    }
+    let src: [[i32; 8]; 8] = [[0i32; 8]; 8]
+    let large = false
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let i = y * 8 + x
+            let v = block[i].to_i32() * quant[i].to_i32()
+            src[y][x] = v
+            if v > 2048 || v < -2048 { large = true }
+        }
+    }
+    // Each transform row has absolute weight below 30720, so inputs up to 2048 keep both
+    // passes in i32 even for corrupt streams.
+    if large {
+        let exact = idct_float(block, quant)
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                out[y][x] = std.num.clamp((exact[y][x] + 0.5f32).floor(), -128.0f32, 127.0f32)
+            }
+        }
+        return out
+    }
+    // Two fractional bits survive the column pass. The row rounding includes a half unit at
+    // both the column and output scales.
+    let rows = pass(pass(src, 512, 10), 65536 + 512, 17)
+    for y in 0..8u64 {
+        for x in 0..8u64 { out[y][x] = std.num.clamp(rows[y][x], -128, 127).to_f32() }
+    }
+    out
+}
+
+/// The two source samples around output `x` and the weight of the second.
+priv fn coord(x: u64, size: u64, factor: u64, max: u64) -> (u64, u64, f32) {
+    let v = std.num.max((x.to_f32() + 0.5f32) * factor.to_f32() / max.to_f32() - 0.5f32, 0.0f32)
+    let i = v.to_u64()
+    (i, std.num.min(i + 1, size - 1), v - i.to_f32())
+}
+
+priv struct Mapped { left: u64, right: u64, weight: f32 }
+
+/// The upsampled rows of one component. Two block rows cover the vertical interpolation
+/// footprint at every sampling ratio.
+struct Rows {
+    width: u64
+    height: u64
+    /// Samples per cached line.
+    pad: u64
+    tag: [u64; 2]
+    data: Vec<f32>
+    map: Vec<Mapped>
+}
+
+priv fn Rows.new(c: Component, f: Frame) -> Rows {
+    let width = div_ceil(f.w * c.h, f.mh)
+    let height = div_ceil(f.h * c.v, f.mv)
+    let map: Vec<Mapped> = []
+    if c.h != f.mh && c.h * 2 != f.mh {
+        for x in 0..f.w {
+            let (left, right, weight) = coord(x, width, c.h, f.mh)
+            map.push(Mapped { left, right, weight })
+        }
+    }
+    let pad = div_ceil(width, 8) * 8
+    Rows { width, height, pad, tag: [std.u64.MAX; 2], data: Vec.filled(pad * 16, 0.0f32), map }
+}
+
+/// Writes output row `y` of the component into `dst`, in the range -128 to 127.
+priv fn Rows.row(mut r: Rows, c: Component, f: Frame, y: u64, mut dst: [f32]) fails { sight.Error } {
+    let (a, b, t) = coord(y, r.height, c.v, f.mv)
+    let integer = f.comps.len() == 3 && !f.rgb
+    for block_row in [a / 8, b / 8] {
+        let slot = block_row % 2
+        if r.tag[slot] == block_row { continue }
+        r.tag[slot] = block_row
+        for j in 0..div_ceil(r.width, 8) {
+            let index = block_row * c.stride + j
+            if index >= c.blocks.len() { fail bad("incomplete JPEG component") }
+            if !c.has_quant { fail bad("missing JPEG quantizer") }
+            let values = if integer { idct_int(c.blocks[index], c.quant) } else { idct_float(c.blocks[index], c.quant) }
+            for line in 0..8u64 {
+                let to = (slot * 8 + line) * r.pad + j * 8
+                for k in 0..8u64 { r.data[to + k] = values[line][k] }
+            }
+        }
+    }
+    let ua = (a / 8 % 2 * 8 + a % 8) * r.pad
+    let va = (b / 8 % 2 * 8 + b % 8) * r.pad
+    let u: view [f32] = r.data[ua..ua + r.width]
+    let v: view [f32] = r.data[va..va + r.width]
+    let n = dst.len()
+    if c.h * 2 == f.mh {
+        // Centered 2:1 chroma, reusing each vertically interpolated value for its left and
+        // right output pixels.
+        let fancy = c.v * 2 == f.mv && integer
+        let near = u[0] + t * (v[0] - u[0])
+        dst[0] = if fancy { (near + 0.5f32).floor() } else { near }
+        let pairs = std.num.min((n - 1) / 2, r.width - 1)
+        for i in 0..pairs {
+            let next = u[i + 1] + t * (v[i + 1] - u[i + 1])
+            let left = near * 0.75f32 + next * 0.25f32
+            let right = near * 0.25f32 + next * 0.75f32
+            // The 4:2:0 triangle filter has weights 9:3:3:1. Round once, alternating the half
+            // way tie as in fancy upsampling.
+            dst[2 * i + 1] = if fancy { (left + 0.4375f32).floor() } else { left }
+            dst[2 * i + 2] = if fancy { (right + 0.5f32).floor() } else { right }
+            near = next
+        }
+        if n % 2 == 0 { dst[n - 1] = if fancy { (near + 0.4375f32).floor() } else { near } }
+    } else if r.map.len() == 0 && t == 0.0f32 {
+        let _ = std.slice.copy_from(mut dst, u)
+    } else if r.map.len() == 0 {
+        for i in 0..n { dst[i] = u[i] + t * (v[i] - u[i]) }
+    } else {
+        for x in 0..n {
+            let m = r.map[x]
+            let top = u[m.left] + m.weight * (u[m.right] - u[m.left])
+            let bottom = v[m.left] + m.weight * (v[m.right] - v[m.left])
+            dst[x] = top + t * (bottom - top)
+        }
+    }
+}
+
+/// `v` rounded half up into a byte.
+@inline
+priv fn channel(v: f32) -> u8 { (v + 0.5f32).to_u8() }
+
+/// `v` clamped to a byte and rounded half to even: at 2^23 one unit in the last place is one
+/// channel level. Also returns the rounded value.
+@inline
+priv fn level(v: f32) -> (u8, f32) {
+    let shifted = std.num.clamp(v, 0.0f32, 255.0f32) + 8388608.0f32
+    ((shifted.to_bits() & 255).to_u8(), shifted - 8388608.0f32)
+}
+
+/// Adobe stores inverted CMYK. Its YCCK transform instead encodes ink amounts in the first
+/// three channels, with K still inverted. A device space conversion only, without ICC.
+priv fn render_ink(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+    let ycck = false
+    match f.adobe_transform {
+        .Some(0) => (),
+        .Some(2) => { ycck = true },
+        _ => fail bad("unknown four-channel JPEG color transform"),
+    }
+    let w = f.w
+    let h = f.h
+    let px: Vec<u8> = Vec.filled(3 * w * h, 0u8)
+    let luma: Vec<f32> = []
+    if with_luma { luma = Vec.filled(w * h, 0.0f32) }
+    let caches: Vec<Rows> = []
+    for c in f.comps { caches.push(Rows.new(c, f)) }
+    let rows: Vec<f32> = Vec.filled(4 * w, 0.0f32)
+    for y in 0..h {
+        for i in 0..4u64 { caches[i].row(f.comps[i], f, y, mut rows[i * w..(i + 1) * w])? }
+        for x in 0..w {
+            let a = rows[x] + 128.0f32
+            let b = rows[w + x]
+            let c = rows[2 * w + x]
+            let k = std.num.clamp(rows[3 * w + x] + 128.0f32, 0.0f32, 255.0f32) / 255.0f32
+            let light: [f32; 3] = [a, b + 128.0f32, c + 128.0f32]
+            if ycck {
+                // A component is bounded even when a coefficient overshoots, so clamp the
+                // ringing before the color transform.
+                let a1 = std.num.clamp(a, 0.0f32, 255.0f32)
+                let b1 = std.num.clamp(b, -128.0f32, 127.0f32)
+                let c1 = std.num.clamp(c, -128.0f32, 127.0f32)
+                light = [
+                    255.0f32 - (a1 + 1.402f32 * c1),
+                    255.0f32 - (a1 - 0.344136f32 * b1 - 0.714136f32 * c1),
+                    255.0f32 - (a1 + 1.772f32 * b1),
+                ]
+            }
+            let i = y * w + x
+            let rgb: [f32; 3] = [0.0f32; 3]
+            for j in 0..3u64 {
+                rgb[j] = std.num.clamp(light[j], 0.0f32, 255.0f32) * k
+                px[3 * i + j] = channel(rgb[j])
+            }
+            if with_luma {
+                luma[i] = std.num.clamp(
+                    (0.299f32 * rgb[0] + 0.587f32 * rgb[1] + 0.114f32 * rgb[2]) / 255.0f32, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    (sight.image.Img { w, h, px }, luma)
+}
+
+priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+    let unscanned = f.comps.len() == 0
+    for c in f.comps { if c.precision[0] == 255 { unscanned = true } }
+    if unscanned { fail bad("missing JPEG scan") }
+    let count = f.comps.len()
+    if count == 4 { return render_ink(f, with_luma)? }
+    let w = f.w
+    let h = f.h
+    let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
+    let luma: Vec<f32> = []
+    if with_luma { luma = Vec.filled(w * h, 0.0f32) }
+    // Some cameras store monochrome pictures as YCbCr. A component with no coefficients
+    // contributes zero at every sampling ratio, so it needs no cache.
+    let used: [bool; 3] = [false; 3]
+    let caches: Vec<Rows> = []
+    for i in 0..count {
+        for b in f.comps[i].blocks {
+            if b[0] != 0 || !dc_only(b) {
+                used[i] = true
+                break
+            }
+        }
+        caches.push(Rows.new(f.comps[i], f))
+    }
+    let rows: Vec<f32> = Vec.filled(3 * w, 0.0f32)
+    for y in 0..h {
+        for i in 0..count {
+            if used[i] { caches[i].row(f.comps[i], f, y, mut rows[i * w..(i + 1) * w])? }
+        }
+        let base = y * w
+        for x in 0..w {
+            let i = base + x
+            if count == 1 {
+                let v = rows[x]
+                let gray = channel(v + 128.0f32)
+                px[3 * i] = gray
+                px[3 * i + 1] = gray
+                px[3 * i + 2] = gray
+                if with_luma { luma[i] = std.num.clamp(v + 128.0f32, 0.0f32, 255.0f32) / 255.0f32 }
+            } else if f.rgb {
+                let r = rows[x] + 128.0f32
+                let g = rows[w + x] + 128.0f32
+                let b = rows[2 * w + x] + 128.0f32
+                px[3 * i] = channel(r)
+                px[3 * i + 1] = channel(g)
+                px[3 * i + 2] = channel(b)
+                if with_luma { luma[i] = std.num.clamp(luma_of(r, g, b), 0.0f32, 255.0f32) / 255.0f32 }
+            } else {
+                // Full range BT.601 with the reference decoder's 16 bit coefficients.
+                let l = rows[x] + 128.0f32
+                let cb = rows[w + x]
+                let cr = rows[2 * w + x]
+                let (r, fr) = level(l + cr * (91881.0f32 / 65536.0f32))
+                let (g, fg) = level(l - (cb * (22554.0f32 / 65536.0f32) + cr * (46802.0f32 / 65536.0f32)))
+                let (b, fb) = level(l + cb * (116130.0f32 / 65536.0f32))
+                px[3 * i] = r
+                px[3 * i + 1] = g
+                px[3 * i + 2] = b
+                if with_luma { luma[i] = luma_of(fr, fg, fb) / 255.0f32 }
+            }
+        }
+    }
+    (sight.image.Img { w, h, px }, luma)
+}

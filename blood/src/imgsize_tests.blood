@@ -1,0 +1,32 @@
+/// Parity with `imgsize.rs`, against the digest `oracle/codec.rs` prints.
+namespace sight.imgsize
+
+priv fn mix(sum: u64, b: u8) -> u64 { (sum ^ b.to_u64()).wrapping_mul(1099511628211) }
+priv fn number(sum: u64, x: u64) -> u64 {
+    let h = sum
+    for k in 0..8u64 { h = mix(h, ((x >> (8 * k)) & 255).to_u8()) }
+    h
+}
+priv fn size_digest(sum: u64, s: [u8]) -> u64 {
+    let h = sum
+    try {
+        let v = size_of(s, "x")?
+        h = number(number(number(h, 1), v[0].to_u64()), v[1].to_u64())
+    } catch {
+        e => {
+            h = number(h, 0)
+            let text: [u8] = e.message()
+            for b in text { h = mix(h, b) }
+        },
+    }
+    h
+}
+
+test "sizes and refusals match Rust for every prefix of the corpus" {
+    let h: u64 = 14695981039346656037
+    for (_, s) in sight.codec.corpus_for_size() {
+        for n in 0..std.num.min(s.len(), 700) { h = size_digest(h, s[..n]) }
+        h = size_digest(h, s)
+    }
+    assert h == 15059657933871930364
+}
