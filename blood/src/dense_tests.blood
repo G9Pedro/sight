@@ -319,3 +319,24 @@ test "sinf and cosf give the C library's bits" {
         assert cosf(at[i]).to_bits() == c
     }
 }
+
+/// Rust's figures come from a copy of the release that takes every OpenCL device type, on PoCL
+/// (`pocl/env.sh` on the dev VPS). Without a device this returns early.
+test "a slanted plane matched on a device gives Rust's cloud" {
+    provide { std.sys.Host } {
+        provide { opencl.Sys } {
+            provide { sight.gpu.Gpu.OpenCl(sight.gpu.DEVICE_ALL, "auto") } {
+                if sight.gpu.Gpu.device_name() is .Some(_) {
+                    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+                        let s = draw(false, 192, 160)
+                        try {
+                            let cloud = reconstruct_dense(s.packet, s.model, .Standard)?
+                            same("device plane", fingerprint(cloud),
+                                "39978 0 6355358173096958647 dense MVS")
+                        } catch { e => same("device plane", e.message(), "") }
+                    }
+                }
+            }
+        }
+    }
+}
