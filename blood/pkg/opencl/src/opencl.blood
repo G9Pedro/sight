@@ -1,0 +1,342 @@
+/// Raw bindings to the OpenCL 1.2 C API. Every function takes the table of entry points resolved
+/// from the loaded library; handles are the `u64` values of the C pointers, zero for null.
+namespace opencl
+
+/// The system loader and the calls through resolved entry points.
+pub shareable extern service Sys {
+    @target(os: "linux", os: "macos") priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    @target(os: "linux", os: "macos") priv fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux", os: "macos") priv fn dlclose(handle: u64) -> i32 = "dlclose";
+    @target(os: "linux", os: "macos") priv fn strdup(s: std.ffi.CStr) -> u64 = "strdup";
+    @target(os: "windows") priv fn load_library(name: std.ffi.CStr, file: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    @target(os: "windows") priv fn proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    @target(os: "windows") priv fn free_library(module: u64) -> i32 = "FreeLibrary";
+    @target(os: "windows") priv fn win_strdup(s: std.ffi.CStr) -> u64 = "_strdup";
+    priv fn free(p: u64) = "free";
+    @indirect priv fn platform_count(fp: u64, n: u32, out: u64, mut count: u32) -> i32;
+    @indirect priv fn platforms(fp: u64, n: u32, @ptr mut out: [u64], mut count: u32) -> i32;
+    @indirect priv fn device_count(fp: u64, platform: u64, kind: u64, n: u32, out: u64, mut count: u32) -> i32;
+    @indirect priv fn devices(fp: u64, platform: u64, kind: u64, n: u32, @ptr mut out: [u64], mut count: u32) -> i32;
+    @indirect priv fn info_u32(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u32], mut actual: u64) -> i32;
+    @indirect priv fn info_u64(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u64], mut actual: u64) -> i32;
+    @indirect priv fn info_size(fp: u64, device: u64, param: u32, size: u64, out: u64, mut actual: u64) -> i32;
+    @indirect priv fn info_bytes(fp: u64, device: u64, param: u32, size: u64, @ptr mut out: [u8], mut actual: u64) -> i32;
+    @indirect priv fn log_size(fp: u64, program: u64, device: u64, param: u32, size: u64, out: u64, mut actual: u64) -> i32;
+    @indirect priv fn log_bytes(fp: u64, program: u64, device: u64, param: u32, size: u64, @ptr mut out: [u8], mut actual: u64) -> i32;
+    @indirect priv fn create_context(fp: u64, properties: u64, n: u32, @ptr devices: [u64], notify: u64, user: u64, mut err: i32) -> u64;
+    @indirect priv fn release(fp: u64, handle: u64) -> i32;
+    @indirect priv fn create_queue(fp: u64, context: u64, device: u64, properties: u64, mut err: i32) -> u64;
+    @indirect priv fn create_program(fp: u64, context: u64, n: u32, @ptr strings: [u64], @ptr lengths: [u64], mut err: i32) -> u64;
+    @indirect priv fn build_program(fp: u64, program: u64, n: u32, @ptr devices: [u64], options: std.ffi.CStr, notify: u64, user: u64) -> i32;
+    @indirect priv fn create_kernel(fp: u64, program: u64, name: std.ffi.CStr, mut err: i32) -> u64;
+    @indirect priv fn create_buffer_empty(fp: u64, context: u64, flags: u64, size: u64, host: u64, mut err: i32) -> u64;
+    @indirect priv fn enqueue_range(fp: u64, queue: u64, kernel: u64, dims: u32, offset: u64, @ptr global: [u64], @ptr local: [u64], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn finish(fp: u64, queue: u64) -> i32;
+    @indirect priv fn create_buffer_f32(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [f32], mut err: i32) -> u64;
+    @indirect priv fn write_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [f32], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn read_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [f32], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn create_buffer_u32(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [u32], mut err: i32) -> u64;
+    @indirect priv fn write_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [u32], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn read_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u32], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn create_buffer_u8(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [u8], mut err: i32) -> u64;
+    @indirect priv fn write_u8(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [u8], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn read_u8(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u8], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn create_buffer_plane(fp: u64, context: u64, flags: u64, size: u64, @ptr host: [[f32; 4]], mut err: i32) -> u64;
+    @indirect priv fn write_plane(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr data: [[f32; 4]], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn read_plane(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [[f32; 4]], waits: u32, wait_list: u64, event: u64) -> i32;
+    @indirect priv fn set_arg_mem(fp: u64, kernel: u64, index: u32, size: u64, mut value: u64) -> i32;
+    @indirect priv fn set_arg_i32(fp: u64, kernel: u64, index: u32, size: u64, mut value: i32) -> i32;
+    @indirect priv fn set_arg_u32(fp: u64, kernel: u64, index: u32, size: u64, mut value: u32) -> i32;
+    @indirect priv fn set_arg_f32(fp: u64, kernel: u64, index: u32, size: u64, mut value: f32) -> i32;
+}
+
+/// The entry points, in the order of `symbol_names`.
+@derive(Copy)
+pub struct Api {
+    pub platform_ids: u64
+    pub device_ids: u64
+    pub device_info: u64
+    pub create_context: u64
+    pub release_context: u64
+    pub release_queue: u64
+    pub release_program: u64
+    pub create_queue: u64
+    pub create_buffer: u64
+    pub release_mem: u64
+    pub write_buffer: u64
+    pub read_buffer: u64
+    pub create_program: u64
+    pub build_program: u64
+    pub build_info: u64
+    pub create_kernel: u64
+    pub release_kernel: u64
+    pub set_kernel_arg: u64
+    pub enqueue_range: u64
+    pub finish: u64
+}
+
+/// The C names of the fields of `Api`.
+pub fn symbol_name(i: u64) -> str {
+    let names: [str; 20] = ["clGetPlatformIDs", "clGetDeviceIDs", "clGetDeviceInfo", "clCreateContext", "clReleaseContext", "clReleaseCommandQueue", "clReleaseProgram", "clCreateCommandQueue", "clCreateBuffer", "clReleaseMemObject", "clEnqueueWriteBuffer", "clEnqueueReadBuffer", "clCreateProgramWithSource", "clBuildProgram", "clGetProgramBuildInfo", "clCreateKernel", "clReleaseKernel", "clSetKernelArg", "clEnqueueNDRangeKernel", "clFinish"]
+    names[i].clone()
+}
+
+/// The number of entry points.
+pub const SYMBOLS: u64 = 20
+
+/// A table from `SYMBOLS` addresses in `symbol_name` order. A test can pass stand-ins.
+pub fn Api.of(p: [u64]) -> Api {
+    Api {
+        platform_ids: p[0],
+        device_ids: p[1],
+        device_info: p[2],
+        create_context: p[3],
+        release_context: p[4],
+        release_queue: p[5],
+        release_program: p[6],
+        create_queue: p[7],
+        create_buffer: p[8],
+        release_mem: p[9],
+        write_buffer: p[10],
+        read_buffer: p[11],
+        create_program: p[12],
+        build_program: p[13],
+        build_info: p[14],
+        create_kernel: p[15],
+        release_kernel: p[16],
+        set_kernel_arg: p[17],
+        enqueue_range: p[18],
+        finish: p[19],
+    }
+}
+
+/// Opens a system library, zero if it cannot be. On Windows only System32 is searched.
+pub fn open(name: std.ffi.CStr) -> u64 needs { Sys } {
+    if std.os.target() is .Windows { return Sys.load_library(name, 0, 0x800) }
+    Sys.dlopen(name, 2)
+}
+
+/// The address of `name` in an open library, zero if it has no such symbol.
+pub fn symbol(library: u64, name: std.ffi.CStr) -> u64 needs { Sys } {
+    if std.os.target() is .Windows { return Sys.proc_address(library, name) }
+    Sys.dlsym(library, name)
+}
+
+/// Releases an open library, false if the system refused.
+pub fn close(library: u64) -> bool needs { Sys } {
+    if std.os.target() is .Windows { return Sys.free_library(library) != 0 }
+    Sys.dlclose(library) == 0
+}
+
+/// Resolves the entry points in `symbol_name` order; a missing one is zero.
+pub fn resolve(library: u64) -> Vec<u64> needs { Sys } {
+    let p: Vec<u64> = []
+    p.push(symbol(library, std.ffi.cstr_static("clGetPlatformIDs")))
+    p.push(symbol(library, std.ffi.cstr_static("clGetDeviceIDs")))
+    p.push(symbol(library, std.ffi.cstr_static("clGetDeviceInfo")))
+    p.push(symbol(library, std.ffi.cstr_static("clCreateContext")))
+    p.push(symbol(library, std.ffi.cstr_static("clReleaseContext")))
+    p.push(symbol(library, std.ffi.cstr_static("clReleaseCommandQueue")))
+    p.push(symbol(library, std.ffi.cstr_static("clReleaseProgram")))
+    p.push(symbol(library, std.ffi.cstr_static("clCreateCommandQueue")))
+    p.push(symbol(library, std.ffi.cstr_static("clCreateBuffer")))
+    p.push(symbol(library, std.ffi.cstr_static("clReleaseMemObject")))
+    p.push(symbol(library, std.ffi.cstr_static("clEnqueueWriteBuffer")))
+    p.push(symbol(library, std.ffi.cstr_static("clEnqueueReadBuffer")))
+    p.push(symbol(library, std.ffi.cstr_static("clCreateProgramWithSource")))
+    p.push(symbol(library, std.ffi.cstr_static("clBuildProgram")))
+    p.push(symbol(library, std.ffi.cstr_static("clGetProgramBuildInfo")))
+    p.push(symbol(library, std.ffi.cstr_static("clCreateKernel")))
+    p.push(symbol(library, std.ffi.cstr_static("clReleaseKernel")))
+    p.push(symbol(library, std.ffi.cstr_static("clSetKernelArg")))
+    p.push(symbol(library, std.ffi.cstr_static("clEnqueueNDRangeKernel")))
+    p.push(symbol(library, std.ffi.cstr_static("clFinish")))
+    p
+}
+
+/// `clGetPlatformIDs` for the count alone.
+pub fn platform_count(api: Api, mut count: u32) -> i32 needs { Sys } {
+    Sys.platform_count(api.platform_ids, 0, 0, mut count)
+}
+
+/// `clGetPlatformIDs` into `out`.
+pub fn platforms(api: Api, mut out: [u64], mut count: u32) -> i32 needs { Sys } {
+    Sys.platforms(api.platform_ids, out.len().to_u32(), mut out, mut count)
+}
+
+/// `clGetDeviceIDs` for the count alone.
+pub fn device_count(api: Api, platform: u64, kind: u64, mut count: u32) -> i32 needs { Sys } {
+    Sys.device_count(api.device_ids, platform, kind, 0, 0, mut count)
+}
+
+/// `clGetDeviceIDs` into `out`.
+pub fn devices(api: Api, platform: u64, kind: u64, mut out: [u64], mut count: u32) -> i32 needs { Sys } {
+    Sys.devices(api.device_ids, platform, kind, out.len().to_u32(), mut out, mut count)
+}
+
+/// `clGetDeviceInfo` for 32-bit values.
+pub fn device_u32(api: Api, device: u64, param: u32, mut out: [u32], mut actual: u64) -> i32 needs { Sys } {
+    Sys.info_u32(api.device_info, device, param, out.len() * 4, mut out, mut actual)
+}
+
+/// `clGetDeviceInfo` for 64-bit values, `size_t` among them.
+pub fn device_u64(api: Api, device: u64, param: u32, mut out: [u64], mut actual: u64) -> i32 needs { Sys } {
+    Sys.info_u64(api.device_info, device, param, out.len() * 8, mut out, mut actual)
+}
+
+/// `clGetDeviceInfo` for the size of a value alone.
+pub fn device_size(api: Api, device: u64, param: u32, mut actual: u64) -> i32 needs { Sys } {
+    Sys.info_size(api.device_info, device, param, 0, 0, mut actual)
+}
+
+/// `clGetDeviceInfo` for bytes.
+pub fn device_bytes(api: Api, device: u64, param: u32, mut out: [u8], mut actual: u64) -> i32 needs { Sys } {
+    Sys.info_bytes(api.device_info, device, param, out.len(), mut out, mut actual)
+}
+
+/// `clGetProgramBuildInfo` for the size of a value alone.
+pub fn build_size(api: Api, program: u64, device: u64, param: u32, mut actual: u64) -> i32 needs { Sys } {
+    Sys.log_size(api.build_info, program, device, param, 0, 0, mut actual)
+}
+
+/// `clGetProgramBuildInfo` for bytes.
+pub fn build_bytes(api: Api, program: u64, device: u64, param: u32, mut out: [u8], mut actual: u64) -> i32 needs { Sys } {
+    Sys.log_bytes(api.build_info, program, device, param, out.len(), mut out, mut actual)
+}
+
+/// `clCreateContext` for one device, without properties or a callback.
+pub fn create_context(api: Api, device: u64, mut err: i32) -> u64 needs { Sys } {
+    let ids: [u64; 1] = [device]
+    Sys.create_context(api.create_context, 0, 1, ids, 0, 0, mut err)
+}
+
+/// Any of the `clRelease*` calls: `release` is the entry point of the handle's kind.
+pub fn release(release: u64, handle: u64) -> i32 needs { Sys } { Sys.release(release, handle) }
+
+/// `clCreateCommandQueue`, in order.
+pub fn create_queue(api: Api, context: u64, device: u64, mut err: i32) -> u64 needs { Sys } {
+    Sys.create_queue(api.create_queue, context, device, 0, mut err)
+}
+
+/// `clCreateProgramWithSource` for one source text of `length` bytes.
+pub fn create_program(api: Api, context: u64, source: std.ffi.CStr, length: u64, mut err: i32) -> u64 needs { Sys } {
+    let copy = if std.os.target() is .Windows { Sys.win_strdup(source) } else { Sys.strdup(source) }
+    let strings: [u64; 1] = [copy]
+    let lengths: [u64; 1] = [length]
+    let program = Sys.create_program(api.create_program, context, 1, strings, lengths, mut err)
+    Sys.free(copy)
+    program
+}
+
+/// `clBuildProgram` for one device, blocking.
+pub fn build_program(api: Api, program: u64, device: u64, options: std.ffi.CStr) -> i32 needs { Sys } {
+    let ids: [u64; 1] = [device]
+    Sys.build_program(api.build_program, program, 1, ids, options, 0, 0)
+}
+
+/// `clCreateKernel`.
+pub fn create_kernel(api: Api, program: u64, name: std.ffi.CStr, mut err: i32) -> u64 needs { Sys } {
+    Sys.create_kernel(api.create_kernel, program, name, mut err)
+}
+
+/// `clCreateBuffer` without a host pointer.
+pub fn create_buffer_empty(api: Api, context: u64, flags: u64, size: u64, mut err: i32) -> u64 needs { Sys } {
+    Sys.create_buffer_empty(api.create_buffer, context, flags, size, 0, mut err)
+}
+
+/// `clEnqueueNDRangeKernel` with as many dimensions as `global` and `local` have, without events.
+pub fn enqueue(api: Api, queue: u64, kernel: u64, global: [u64], local: [u64]) -> i32 needs { Sys } {
+    let dims = std.num.min(global.len(), local.len()).to_u32()
+    Sys.enqueue_range(api.enqueue_range, queue, kernel, dims, 0, global, local, 0, 0, 0)
+}
+
+/// `clFinish`.
+pub fn finish(api: Api, queue: u64) -> i32 needs { Sys } { Sys.finish(api.finish, queue) }
+
+/// `clCreateBuffer` over a copy of `host`, which must not be empty. `flags` must include
+/// `CL_MEM_COPY_HOST_PTR` and not `CL_MEM_USE_HOST_PTR`.
+pub fn create_buffer_f32(api: Api, context: u64, flags: u64, host: [f32], mut err: i32) -> u64 needs { Sys } {
+    Sys.create_buffer_f32(api.create_buffer, context, flags, host.len() * 4, host, mut err)
+}
+
+/// A blocking `clEnqueueWriteBuffer` of all of `data` at the start of the buffer.
+pub fn write_f32(api: Api, queue: u64, buffer: u64, data: [f32]) -> i32 needs { Sys } {
+    Sys.write_f32(api.write_buffer, queue, buffer, 1, 0, data.len() * 4, data, 0, 0, 0)
+}
+
+/// A blocking `clEnqueueReadBuffer` that fills `out` from the start of the buffer.
+pub fn read_f32(api: Api, queue: u64, buffer: u64, mut out: [f32]) -> i32 needs { Sys } {
+    Sys.read_f32(api.read_buffer, queue, buffer, 1, 0, out.len() * 4, mut out, 0, 0, 0)
+}
+
+/// `clCreateBuffer` over a copy of `host`, which must not be empty. `flags` must include
+/// `CL_MEM_COPY_HOST_PTR` and not `CL_MEM_USE_HOST_PTR`.
+pub fn create_buffer_u32(api: Api, context: u64, flags: u64, host: [u32], mut err: i32) -> u64 needs { Sys } {
+    Sys.create_buffer_u32(api.create_buffer, context, flags, host.len() * 4, host, mut err)
+}
+
+/// A blocking `clEnqueueWriteBuffer` of all of `data` at the start of the buffer.
+pub fn write_u32(api: Api, queue: u64, buffer: u64, data: [u32]) -> i32 needs { Sys } {
+    Sys.write_u32(api.write_buffer, queue, buffer, 1, 0, data.len() * 4, data, 0, 0, 0)
+}
+
+/// A blocking `clEnqueueReadBuffer` that fills `out` from the start of the buffer.
+pub fn read_u32(api: Api, queue: u64, buffer: u64, mut out: [u32]) -> i32 needs { Sys } {
+    Sys.read_u32(api.read_buffer, queue, buffer, 1, 0, out.len() * 4, mut out, 0, 0, 0)
+}
+
+/// `clCreateBuffer` over a copy of `host`, which must not be empty. `flags` must include
+/// `CL_MEM_COPY_HOST_PTR` and not `CL_MEM_USE_HOST_PTR`.
+pub fn create_buffer_u8(api: Api, context: u64, flags: u64, host: [u8], mut err: i32) -> u64 needs { Sys } {
+    Sys.create_buffer_u8(api.create_buffer, context, flags, host.len() * 1, host, mut err)
+}
+
+/// A blocking `clEnqueueWriteBuffer` of all of `data` at the start of the buffer.
+pub fn write_u8(api: Api, queue: u64, buffer: u64, data: [u8]) -> i32 needs { Sys } {
+    Sys.write_u8(api.write_buffer, queue, buffer, 1, 0, data.len() * 1, data, 0, 0, 0)
+}
+
+/// A blocking `clEnqueueReadBuffer` that fills `out` from the start of the buffer.
+pub fn read_u8(api: Api, queue: u64, buffer: u64, mut out: [u8]) -> i32 needs { Sys } {
+    Sys.read_u8(api.read_buffer, queue, buffer, 1, 0, out.len() * 1, mut out, 0, 0, 0)
+}
+
+/// `clCreateBuffer` over a copy of `host`, which must not be empty. `flags` must include
+/// `CL_MEM_COPY_HOST_PTR` and not `CL_MEM_USE_HOST_PTR`.
+pub fn create_buffer_plane(api: Api, context: u64, flags: u64, host: [[f32; 4]], mut err: i32) -> u64 needs { Sys } {
+    Sys.create_buffer_plane(api.create_buffer, context, flags, host.len() * 16, host, mut err)
+}
+
+/// A blocking `clEnqueueWriteBuffer` of all of `data` at the start of the buffer.
+pub fn write_plane(api: Api, queue: u64, buffer: u64, data: [[f32; 4]]) -> i32 needs { Sys } {
+    Sys.write_plane(api.write_buffer, queue, buffer, 1, 0, data.len() * 16, data, 0, 0, 0)
+}
+
+/// A blocking `clEnqueueReadBuffer` that fills `out` from the start of the buffer.
+pub fn read_plane(api: Api, queue: u64, buffer: u64, mut out: [[f32; 4]]) -> i32 needs { Sys } {
+    Sys.read_plane(api.read_buffer, queue, buffer, 1, 0, out.len() * 16, mut out, 0, 0, 0)
+}
+
+/// `clSetKernelArg` with one `u64` buffer handle.
+pub fn set_arg_mem(api: Api, kernel: u64, index: u32, value: u64) -> i32 needs { Sys } {
+    let held = value
+    Sys.set_arg_mem(api.set_kernel_arg, kernel, index, 8, mut held)
+}
+
+/// `clSetKernelArg` with one `i32`.
+pub fn set_arg_i32(api: Api, kernel: u64, index: u32, value: i32) -> i32 needs { Sys } {
+    let held = value
+    Sys.set_arg_i32(api.set_kernel_arg, kernel, index, 4, mut held)
+}
+
+/// `clSetKernelArg` with one `u32`.
+pub fn set_arg_u32(api: Api, kernel: u64, index: u32, value: u32) -> i32 needs { Sys } {
+    let held = value
+    Sys.set_arg_u32(api.set_kernel_arg, kernel, index, 4, mut held)
+}
+
+/// `clSetKernelArg` with one `f32`.
+pub fn set_arg_f32(api: Api, kernel: u64, index: u32, value: f32) -> i32 needs { Sys } {
+    let held = value
+    Sys.set_arg_f32(api.set_kernel_arg, kernel, index, 4, mut held)
+}

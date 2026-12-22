@@ -1,0 +1,2 @@
+/// Sight and its OpenCL bindings, a separate package because only it declares C symbols.
+Workspace { members: [".", "pkg/opencl"] }

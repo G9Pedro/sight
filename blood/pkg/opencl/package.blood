@@ -1,0 +1,13 @@
+/// The OpenCL 1.2 C API, resolved at run time: nothing links against OpenCL, and a machine without
+/// it just has no device.
+Package {
+    name: "opencl"
+    ffi: Ffi {
+        symbols: [
+            "dlopen", "dlsym", "dlclose", "strdup", "free",
+            "LoadLibraryExA", "GetProcAddress", "FreeLibrary", "_strdup",
+            "@indirect",
+        ]
+        linux: Link { libs: ["dl"] }
+    }
+}
