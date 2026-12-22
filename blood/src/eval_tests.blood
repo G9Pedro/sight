@@ -1,0 +1,365 @@
+namespace sight.eval
+
+// The case files and every report below were printed by oracle/eval.rs from the Rust release.
+
+priv fn eval_input_scene() -> str { r#####"{"name":"scene","views":{"a":{"size":[1600,1200]},"b":{"size":[1600,1200]}},"points":{"G0":{"a":[434.787,713.904],"b":[879.219,901.099]},"G1":{"a":[1090.328,807.565],"b":[1109.523,565.150]},"G2":{"a":[1090.313,564.927],"b":[757.914,491.896]},"G3":{"a":[612.644,516.188],"b":[399.565,723.264]},"G4":{"a":[731.249,783.878],"b":[1063.181,703.833]},"G5":{"a":[846.497,526.800],"b":[586.536,577.618]},"G6":{"a":[676.901,598.277],"b":[681.500,696.720]},"G7":{"a":[937.101,667.218],"b":[898.145,581.925]},"T0":{"a":[399.287,534.250],"b":[889.681,663.203]},"T1":{"a":[1122.745,612.746],"b":[1132.389,400.224]},"T2":{"a":[1112.511,413.325],"b":[755.234,346.125]}},"bars":[{"a":"G0","b":"G1","length":8},{"a":"G0","b":"T0","length":2.5}],"level":{"ground":["G0","G1","G2","G3","G4","G5","G6","G7"]},"vertical":[["G0","T0"],["G1","T1"],["G2","T2"]],"measures":[{"name":"width","kind":"distance","a":"G1","b":"G2"},{"name":"tall","kind":"rise","a":"G2","b":"T2"}],"checks":[{"measure":"width","kind":"distance","truth":6},{"measure":"tall","truth":2.5,"truthSigmaM":0.05},{"measure":"nothing","truth":1}]}"##### }
+priv fn eval_input_map() -> str { r#####"{"views":{"a":{"size":[1600,1200]}},"points":{"G0":{"a":[434.787,713.904]},"G1":{"a":[1090.328,807.565]},"G2":{"a":[1090.313,564.927]},"G3":{"a":[612.644,516.188]},"G4":{"a":[731.249,783.878]},"G5":{"a":[846.497,526.800]},"G6":{"a":[676.901,598.277]},"G7":{"a":[937.101,667.218]},"T0":{"a":[399.287,534.250]},"T1":{"a":[1122.745,612.746]},"T2":{"a":[1112.511,413.325]}},"bars":[{"a":"G0","b":"G1","length":8},{"a":"G0","b":"T0","length":2.5}],"level":{"ground":["G0","G1","G2","G3","G4","G5","G6","G7"]},"vertical":[["G0","T0"],["G1","T1"],["G2","T2"]],"control":[{"point":"G0","lngLat":[-97.620041584,30.219973051],"sigma":0.05},{"point":"G1","lngLat":[-97.619958416,30.219973051],"sigma":0.05},{"point":"G2","lngLat":[-97.619958416,30.220026949],"sigma":0.05},{"point":"G3","lngLat":[-97.620041584,30.220026949],"sigma":0.05}],"checks":[{"name":"post","kind":"position","image":[731.249,783.878],"lngLat":[-97.620000000,30.219968559],"truthSigmaM":0.1},{"kind":"position","image":[846.497,526.800],"truthLngLat":[-97.620000000,30.220031441],"z":0},{"kind":"position","measure":"blank","image":[676.901,598.277]},{"name":"span","kind":"distance","a":[676.901,598.277],"b":[937.101,667.218],"truth":4.123105625617661},{"name":"edge","kind":"short","a":[434.787,713.904],"b":[1090.328,807.565],"truth":8,"z":0},{"name":"pole","kind":"height","base":[434.787,713.904],"top":[399.287,534.250],"truth":2.5},{"name":"disc","kind":"diameter","rim":[[910.016,625.422],[903.264,603.797],[873.591,589.133],[834.058,584.420],[796.321,591.777],[774.112,609.880],[777.604,631.256],[806.156,649.277],[850.022,654.343],[891.003,644.717]],"truth":2}]}"##### }
+priv fn eval_input_points() -> str { r#####"{"points":{"size":[1600,1200],"mapSigmaM":0.1,"points":[{"name":"G0","image":[434.787,713.904],"lngLat":[-97.620041584,30.219973051]},{"name":"G1","image":[1090.328,807.565],"lngLat":[-97.619958416,30.219973051]},{"name":"G2","image":[1090.313,564.927],"lngLat":[-97.619958416,30.220026949]},{"name":"G3","image":[612.644,516.188],"lngLat":[-97.620041584,30.220026949]},{"name":"G6","image":[676.901,598.277],"lngLat":[-97.620020792,30.220004492]},{"name":"G7","image":[937.101,667.218],"lngLat":[-97.619979208,30.219995508]}],"knowns":[{"name":"post","base":[434.787,713.904],"top":[399.287,534.250],"height":2.5}]},"checks":[{"kind":"position","image":[731.249,783.878],"lngLat":[0,0]},{"kind":"distance","a":[676.901,598.277],"b":[937.101,667.218],"truth":5},{"kind":"height","base":[1090.328,807.565],"top":[1122.745,612.746]}]}"##### }
+priv fn eval_input_unsolved() -> str { r#####"{"views":{"a":{"size":[100,100]}},"points":{},"checks":[{"measure":"x","truth":1}]}"##### }
+priv fn eval_input_kind() -> str { r#####"{"views":{},"checks":[{"kind":"volume"}]}"##### }
+priv fn eval_input_image() -> str { r#####"{"views":{},"checks":[{"kind":"position","name":"p"}]}"##### }
+priv fn eval_input_uncontrolled() -> str { r#####"{"views":{},"checks":[{"kind":"position","image":[1,2]}]}"##### }
+priv fn eval_input_rim() -> str { r#####"{"views":{},"checks":[{"kind":"diameter"}]}"##### }
+priv fn eval_input_top() -> str { r#####"{"views":{},"checks":[{"kind":"height","base":[1,2]}]}"##### }
+priv fn eval_input_pointless() -> str { r#####"{"points":[1]}"##### }
+
+priv fn eval_write_inputs() needs { std.sys.Fs } fails { sight.Error } {
+    eval_write("/scene", eval_input_scene())?
+    eval_write("/map", eval_input_map())?
+    eval_write("/points", eval_input_points())?
+    eval_write("/unsolved", eval_input_unsolved())?
+    eval_write("/kind", eval_input_kind())?
+    eval_write("/image", eval_input_image())?
+    eval_write("/uncontrolled", eval_input_uncontrolled())?
+    eval_write("/rim", eval_input_rim())?
+    eval_write("/top", eval_input_top())?
+    eval_write("/pointless", eval_input_pointless())?
+}
+
+priv fn eval_write(path: str, text: str) needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    try {
+        std.sys.Fs.write(path, bytes.into_vec())?
+    } catch {
+        e => fail sight.invalid("cannot write $path"),
+    }
+}
+
+/// Numbers within a millionth, everything else equal, and no timing.
+priv fn eval_close(got: sight.json.Value, want: sight.json.Value) -> bool {
+    match want {
+        .Object(w) => {
+            let .Object(g) = got else { return false }
+            let seen: u64 = 0
+            for i in 0..g.len() { if g.key_at(i) != "ms" { seen += 1 } }
+            if seen != w.len() { return false }
+            for i in 0..w.len() {
+                let .Some(x) = got.get(w.key_at(i)) else { return false }
+                if !eval_close(x.to_owned(), w.value_at(i).to_owned()) { return false }
+            }
+            true
+        },
+        .Array(w) => {
+            let .Some(g) = got.as_array() else { return false }
+            if g.len() != w.len() { return false }
+            for i in 0..w.len() { if !eval_close(g[i].clone(), w[i].clone()) { return false } }
+            true
+        },
+        _ => match want.as_f64() {
+            .Some(w) => match got.as_f64() {
+                .Some(g) => (g - w).abs() <= 1e-6 * std.f64.max(1.0, w.abs()),
+                .None => false,
+            },
+            .None => eval_text(got) == eval_text(want),
+        },
+    }
+}
+
+priv fn eval_text(v: sight.json.Value) -> str {
+    try { sight.json.to_string(v)? } catch { e => "unprintable" }
+}
+
+priv fn eval_shown(report: Option<sight.json.Value>, why: str, want: str) -> bool fails { sight.Error } {
+    if want.starts_with("error: ") {
+        return why == want.replace("error: ", "")
+    }
+    let .Some(got) = report else { return false }
+    eval_close(got, sight.json.from_str(want)?)
+}
+
+
+test "case scene: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/scene", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"{"name":"scene","fit":{"chi2":0.225,"dof":18,"varianceFactor":1.0},"views":[{"name":"a","points":11,"rmsPx":0.119,"tiltDeg":60.692,"tiltErrorDeg":0.319,"azimuthDeg":93.5,"rangeM":14.567,"hfovDeg":72.131},{"name":"b","points":11,"rmsPx":0.134,"tiltDeg":62.571,"tiltErrorDeg":0.266,"azimuthDeg":19.2,"rangeM":10.409,"hfovDeg":71.708}],"checks":[{"measure":"width","kind":"distance","truth":6.0,"value":5.99,"miss":-0.01,"errorM":0.1,"z":-0.1},{"measure":"tall","kind":"length","truth":2.5,"value":2.496,"miss":-0.004,"errorM":0.041,"z":-0.062},{"measure":"nothing","kind":"length","error":"not measured"}],"warnings":[]}"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case map: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/map", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"{"name":"/map","fit":{"chi2":0.408,"dof":26,"varianceFactor":1.0},"views":[{"name":"a","points":20,"rmsPx":0.031,"tiltDeg":60.656,"tiltErrorDeg":0.385,"azimuthDeg":102.987,"rangeM":15.853,"hfovDeg":72.199}],"checks":[{"measure":"post","kind":"position","truth":null,"value":null,"miss":0.007,"errorM":0.078,"z":0.056},{"measure":"check1","kind":"position","truth":null,"value":null,"miss":0.008,"errorM":0.119,"z":0.064},{"measure":"blank","kind":"position","truth":null,"value":null,"miss":null,"errorM":0.091,"z":null},{"measure":"span","kind":"distance","truth":4.123105625617661,"value":4.125,"miss":0.002,"errorM":0.056,"z":0.034},{"measure":"edge","kind":"short","truth":8.0,"value":8.003,"miss":0.003,"errorM":0.073,"z":0.041},{"measure":"pole","kind":"height","truth":2.5,"value":2.498,"miss":-0.002,"errorM":0.034,"z":-0.059},{"measure":"disc","kind":"diameter","truth":2.0,"value":2.001,"miss":0.001,"errorM":0.026,"z":0.039}],"warnings":[]}"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case points: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/points", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"{"name":"/points","fit":{"chi2":0.122,"dof":15,"varianceFactor":1.0},"views":[{"name":"a","points":13,"rmsPx":0.004,"tiltDeg":60.668,"tiltErrorDeg":0.848,"azimuthDeg":103.001,"rangeM":14.595,"hfovDeg":72.064}],"checks":[{"measure":"check0","kind":"position","truth":null,"value":null,"miss":9974584.109,"errorM":0.141,"z":70546292.516},{"measure":"check1","kind":"distance","truth":5.0,"value":4.126,"miss":-0.874,"errorM":0.069,"z":-12.69},{"measure":"check2","kind":"height","truth":null,"value":2.5,"miss":null,"errorM":0.06,"z":null}],"warnings":["\"G0\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G1\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G2\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G3\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G6\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G7\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","UNCONSTRAINED POINTS (z pulled to datum): G0, G1, G2, G3, G6, G7 appear in one view with no level/vertical/plane height constraint and drift toward z = 0. Pick them in a second view or bind them to a level/vertical/plane","TILT NOT FIXED: one view, and nothing says how steeply the camera looks down, so a length along the view can be off by tens of percent. Add one: a level circle picked round more than half (`sight circle`); a known rectangle (`sight rect`); a rectangle with both sides as bars and a right angle (`sight right`); a vertical pair of known height next to a level bar; the horizon (`sight horizon`); or `--tilt D --tilt-sigma S` on the view. `sight next` ranks them","BAR ALONG THE VIEW: bar \"post\" is in view \"a\" alone and runs along it: every 0.1 m its ends differ in height changes it by 0.10 m (4.2%), and every length scaled from it. Pick both ends at one height (tyres on the ground, both ends of a roof), put each end in a level group with its z, or take the scale from an object across the view"]}"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case unsolved: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/unsolved", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"{"name":"/unsolved","error":"no points or circles to fit","checks":[{"measure":"x","kind":"length","error":"not solved"}]}"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case kind: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/kind", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: check0: unknown check kind "volume""#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case image: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/image", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: p: image"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case uncontrolled: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/uncontrolled", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: position checks need map control"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case rim: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/rim", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: check0: rim"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case top: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/top", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: check0: top"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "case pointless: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(case("/pointless", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: /pointless: point 0: give image [x, y]"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "points: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(points_case("/points", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"{"ok":true,"checks":[{"kind":"position","lngLat":[-97.62000001039598,30.219968612863976],"errorM":0.141},{"kind":"distance","value":4.126,"errorM":0.069},{"kind":"height","value":2.5,"errorM":0.06}],"fit":{"chi2":0.122,"dof":15,"varianceFactor":1.0},"views":[{"name":"a","points":13,"rmsPx":0.004,"tiltDeg":60.668,"tiltErrorDeg":0.848,"azimuthDeg":103.001,"rangeM":14.595,"hfovDeg":72.064}],"rejected":null,"warnings":["\"G0\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G1\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G2\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G3\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G6\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","\"G7\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured","UNCONSTRAINED POINTS (z pulled to datum): G0, G1, G2, G3, G6, G7 appear in one view with no level/vertical/plane height constraint and drift toward z = 0. Pick them in a second view or bind them to a level/vertical/plane","TILT NOT FIXED: one view, and nothing says how steeply the camera looks down, so a length along the view can be off by tens of percent. Add one: a level circle picked round more than half (`sight circle`); a known rectangle (`sight rect`); a rectangle with both sides as bars and a right angle (`sight right`); a vertical pair of known height next to a level bar; the horizon (`sight horizon`); or `--tilt D --tilt-sigma S` on the view. `sight next` ranks them","BAR ALONG THE VIEW: bar \"post\" is in view \"a\" alone and runs along it: every 0.1 m its ends differ in height changes it by 0.10 m (4.2%), and every length scaled from it. Pick both ends at one height (tyres on the ground, both ends of a roof), put each end in a level group with its z, or take the scale from an object across the view"]}"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "points pointless: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(points_case("/pointless", priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: /pointless: give "points": a valid points object"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "run: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(run(["/scene", "/map", "/unsolved"], priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"{"ok":true,"summary":{"checks":8,"failed":3,"medianMissM":0.004,"worstMissM":0.01,"rmsZ":0.06,"within1Sigma":1.0,"within2Sigma":1.0},"cases":[{"name":"scene","fit":{"chi2":0.225,"dof":18,"varianceFactor":1.0},"views":[{"name":"a","points":11,"rmsPx":0.119,"tiltDeg":60.692,"tiltErrorDeg":0.319,"azimuthDeg":93.5,"rangeM":14.567,"hfovDeg":72.131},{"name":"b","points":11,"rmsPx":0.134,"tiltDeg":62.571,"tiltErrorDeg":0.266,"azimuthDeg":19.2,"rangeM":10.409,"hfovDeg":71.708}],"checks":[{"measure":"width","kind":"distance","truth":6.0,"value":5.99,"miss":-0.01,"errorM":0.1,"z":-0.1},{"measure":"tall","kind":"length","truth":2.5,"value":2.496,"miss":-0.004,"errorM":0.041,"z":-0.062},{"measure":"nothing","kind":"length","error":"not measured"}],"warnings":[]},{"name":"/map","fit":{"chi2":0.408,"dof":26,"varianceFactor":1.0},"views":[{"name":"a","points":20,"rmsPx":0.031,"tiltDeg":60.656,"tiltErrorDeg":0.385,"azimuthDeg":102.987,"rangeM":15.853,"hfovDeg":72.199}],"checks":[{"measure":"post","kind":"position","truth":null,"value":null,"miss":0.007,"errorM":0.078,"z":0.056},{"measure":"check1","kind":"position","truth":null,"value":null,"miss":0.008,"errorM":0.119,"z":0.064},{"measure":"blank","kind":"position","truth":null,"value":null,"miss":null,"errorM":0.091,"z":null},{"measure":"span","kind":"distance","truth":4.123105625617661,"value":4.125,"miss":0.002,"errorM":0.056,"z":0.034},{"measure":"edge","kind":"short","truth":8.0,"value":8.003,"miss":0.003,"errorM":0.073,"z":0.041},{"measure":"pole","kind":"height","truth":2.5,"value":2.498,"miss":-0.002,"errorM":0.034,"z":-0.059},{"measure":"disc","kind":"diameter","truth":2.0,"value":2.001,"miss":0.001,"errorM":0.026,"z":0.039}],"warnings":[]},{"name":"/unsolved","error":"no points or circles to fit","checks":[{"measure":"x","kind":"length","error":"not solved"}]}]}"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "run unsolved: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(run(["/unsolved"], priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"{"ok":true,"summary":{"checks":0,"failed":1,"medianMissM":null,"worstMissM":0.0,"rmsZ":-0.0,"within1Sigma":0.0,"within2Sigma":0.0},"cases":[{"name":"/unsolved","error":"no points or circles to fit","checks":[{"measure":"x","kind":"length","error":"not solved"}]}]}"#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}
+
+test "run empty: the report Rust gives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        try {
+            eval_write_inputs()?
+            let priors = sight.priors.Priors.builtin()?
+            let report: Option<sight.json.Value> = .None
+            let why = ""
+            try {
+                report = .Some(run([], priors)?)
+            } catch {
+                e => why = e.message(),
+            }
+            assert eval_shown(report, why, r#####"error: sight eval <case.json>..."#####)?
+        } catch {
+            e => assert false,
+        }
+    }
+}

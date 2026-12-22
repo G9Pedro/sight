@@ -1,0 +1,436 @@
+/// Scores solves against ground truth (`sight eval`, `sight eval-points`).
+namespace sight.eval
+
+/// One expected answer of a case.
+pub struct Check {
+    pub name: str,
+    pub kind: str,
+    pub truth: f64,
+    pub truth_xy: Option<[f64; 2]>,
+    pub truth_sigma: f64,
+}
+
+priv fn median(mut v: Vec<f64>) -> f64 {
+    if v.len() == 0 { return std.f64.NAN }
+    v.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let n = v.len()
+    if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+}
+
+priv fn r3(x: f64) -> sight.json.Value {
+    if x.is_finite() { sight.json.Encode.encode((x * 1000.0).round() / 1000.0) } else { .Null }
+}
+
+priv fn r3_of(x: Option<f64>) -> sight.json.Value {
+    match x {
+        .Some(v) => r3(v),
+        .None => .Null,
+    }
+}
+
+priv fn field(v: sight.json.Value, key: str) -> sight.json.Value {
+    match v.get(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn text_of(v: sight.json.Value, key: str) -> Option<str> {
+    let x = field(v, key)
+    match x.as_str() {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn number_of(v: sight.json.Value, key: str) -> Option<f64> { field(v, key).as_f64() }
+
+priv fn list_of(v: sight.json.Value, key: str) -> Vec<sight.json.Value> {
+    let x = field(v, key)
+    let out: Vec<sight.json.Value> = []
+    if x.as_array() is .Some(a) {
+        for i in 0..a.len() { out.push(a[i].clone()) }
+    }
+    out
+}
+
+priv fn pair_of(v: sight.json.Value) -> Option<[f64; 2]> {
+    let .Some(a) = v.as_array() else { return .None }
+    if a.len() < 2 { return .None }
+    let .Some(x) = a[0].as_f64() else { return .None }
+    let .Some(y) = a[1].as_f64() else { return .None }
+    .Some([x, y])
+}
+
+priv fn required_pair(ch: sight.json.Value, key: str, name: str) -> [f64; 2] fails { sight.Error } {
+    let .Some(q) = pair_of(field(ch, key)) else { fail sight.invalid("$name: $key") }
+    q
+}
+
+priv fn pick(mut sc: sight.scene.Scene, n: str, q: [f64; 2]) {
+    let marks: std.OrderedMap<str, sight.json.Value> = std.OrderedMap.new()
+    marks.insert("a", sight.json.Encode.encode(q))
+    sc.points.insert(n.clone(), move marks)
+}
+
+priv fn on_level(mut sc: sight.scene.Scene, group: str, z: f64, pts: [str]) {
+    let level: sight.scene.LevelSpec = match sc.level.get_view(group.clone()) {
+        .Some(l) => l.to_owned(),
+        .None => .Full { points: [], sigma: .None, z: .Some(z), z_sigma: .Some(0.05) },
+    }
+    for p in pts { level.push_point(p.clone()) }
+    sc.level.insert(group.clone(), move level)
+}
+
+priv fn measure(move name: Option<str>, kind: str, a: str, move b: Option<str>) -> sight.scene.MeasureSpec {
+    sight.scene.MeasureSpec { name, kind: kind.clone(), a: a.clone(), b, c: .None, truth: .None }
+}
+
+/// Adds to the scene what each check measures, and returns what it expects.
+pub fn map_checks(mut sc: sight.scene.Scene, raw: [sight.json.Value]) -> Vec<Check> fails { sight.Error } {
+    let origin: Option<[f64; 2]> = sc.geo_origin
+    if origin is .None {
+        let lng: f64 = -0.0
+        let lat: f64 = -0.0
+        let n: u64 = 0
+        for k in 0..sc.control.len() {
+            if sc.control[k].lng_lat is .Some(q) {
+                lng += q[0]
+                lat += q[1]
+                n += 1
+            }
+        }
+        if n > 0 { origin = .Some([lng / n.to_f64(), lat / n.to_f64()]) }
+    }
+    sc.geo_origin = origin
+    let out: Vec<Check> = []
+    for i in 0..raw.len() {
+        let ch = raw[i]
+        let kind: str = text_of(ch, "kind") ?? ""
+        let name: str = match text_of(ch, "name") {
+            .Some(s) => s.clone(),
+            .None => text_of(ch, "measure") ?? "check$i",
+        }
+        let id = "chk$i"
+        let ts = number_of(ch, "truthSigmaM") ?? 0.0
+        if kind == "position" {
+            let q = required_pair(ch, "image", name)?
+            pick(mut sc, id, q)
+            on_level(mut sc, "ground", number_of(ch, "z") ?? 0.0, [id.clone()])
+            sc.measures.push(measure(.Some("$name#x"), "x", id, .None))
+            sc.measures.push(measure(.Some("$name#y"), "y", id, .None))
+            let .Some(o) = origin else { fail sight.invalid("position checks need map control") }
+            let given: Option<[f64; 2]> = match pair_of(field(ch, "lngLat")) {
+                .Some(ll) => .Some(ll),
+                .None => pair_of(field(ch, "truthLngLat")),
+            }
+            let t: [f64; 2] = match given {
+                .Some(ll) => sight.problem.enu(o, ll),
+                .None => [std.f64.NAN, std.f64.NAN],
+            }
+            out.push(Check { name: move name, kind: move kind, truth: 0.0, truth_xy: .Some(t), truth_sigma: ts })
+        } else if kind == "distance" || kind == "short" || kind == "length" {
+            let a = required_pair(ch, "a", name)?
+            let b = required_pair(ch, "b", name)?
+            let na = "$id.a"
+            let nb = "$id.b"
+            pick(mut sc, na, a)
+            pick(mut sc, nb, b)
+            on_level(mut sc, id, number_of(ch, "z") ?? 0.0, [na.clone(), nb.clone()])
+            sc.measures.push(measure(.Some(name.clone()), "distance", na, .Some(nb.clone())))
+            let truth = number_of(ch, "truth") ?? std.f64.NAN
+            out.push(Check { name: move name, kind: move kind, truth, truth_xy: .None, truth_sigma: ts })
+        } else if kind == "height" {
+            let a = required_pair(ch, "base", name)?
+            let b = required_pair(ch, "top", name)?
+            let na = "$id.base"
+            let nb = "$id.top"
+            pick(mut sc, na, a)
+            pick(mut sc, nb, b)
+            on_level(mut sc, "ground", number_of(ch, "baseZ") ?? 0.0, [na.clone()])
+            sc.vertical.push(.Pair([na.clone(), nb.clone()]))
+            sc.measures.push(measure(.Some(name.clone()), "rise", na, .Some(nb.clone())))
+            let truth = number_of(ch, "truth") ?? std.f64.NAN
+            out.push(Check { name: move name, kind: move kind, truth, truth_xy: .None, truth_sigma: ts })
+        } else if kind == "diameter" {
+            let listed = field(ch, "rim")
+            let .Some(items) = listed.as_array() else { fail sight.invalid("$name: rim") }
+            let rim: Vec<[f64; 2]> = []
+            for j in 0..items.len() {
+                if pair_of(items[j]) is .Some(q) { rim.push(q) }
+            }
+            let views: std.OrderedMap<str, Vec<[f64; 2]>> = std.OrderedMap.new()
+            views.insert("a", move rim)
+            sc.circles.insert(id.clone(), sight.scene.CircleSpec { rim: move views, diameter: .None, sigma: .None, orientation: .None })
+            on_level(mut sc, id, number_of(ch, "z") ?? 0.0, ["$id.center"])
+            sc.measures.push(measure(.Some(name.clone()), "diameter", id, .None))
+            let truth = number_of(ch, "truth") ?? std.f64.NAN
+            out.push(Check { name: move name, kind: move kind, truth, truth_xy: .None, truth_sigma: ts })
+        } else {
+            fail sight.invalid("$name: unknown check kind \"$kind\"")
+        }
+    }
+    out
+}
+
+priv fn read_case(f: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(f)? } catch { e => fail sight.invalid("$f: ${sight.codec.os_text(e)}") }
+    let text: str = try { std.text.from_utf8_slice(bytes[..])? } catch { _ => fail sight.invalid("$f: stream did not contain valid UTF-8") }
+    try { sight.json.parse(text)? } catch { e => fail sight.invalid("$f: ${e.message()}") }
+}
+
+priv fn solve_report(sc: sight.scene.Scene, scene_path: str, priors: sight.priors.Priors) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let sizes = sight.cli.sizes(sc, scene_path)?
+    let found = sight.connect.validate_scene_correspondences(sc)
+    let issues: Vec<str> = []
+    for i in 0..found.issues.len() { issues.push(found.issues[i].message.clone()) }
+    let report = sight.solve.report(sc, sizes, priors, issues[..], false)?
+    report.json.clone()
+}
+
+/// The first measure of a report called `name`.
+priv fn named(list: [sight.json.Value], name: str) -> Option<sight.json.Value> {
+    for i in 0..list.len() {
+        if text_of(list[i], "name") is .Some(n) && n == name { return .Some(list[i].clone()) }
+    }
+    .None
+}
+
+/// The value and error of a measure that has a value.
+priv fn solved(list: [sight.json.Value], name: str) -> Option<(f64, f64)> {
+    let .Some(x) = named(list, name) else { return .None }
+    let .Some(value) = number_of(x, "value") else { return .None }
+    .Some((value, number_of(x, "errorM") ?? std.f64.NAN))
+}
+
+priv fn failed_case(name: str, error: str, checks: [Check]) -> sight.json.Value {
+    let list: Vec<sight.json.Value> = []
+    for i in 0..checks.len() {
+        let m = sight.json.Map.new()
+        m.put("measure", checks[i].name.clone())
+        m.put("kind", checks[i].kind.clone())
+        m.put("error", "not solved")
+        list.push(.Object(move m))
+    }
+    let m = sight.json.Map.new()
+    m.put("name", name.clone())
+    m.put("error", error.clone())
+    m.set("checks", .Array(move list))
+    .Object(move m)
+}
+
+priv fn check_row(c: Check, list: [sight.json.Value]) -> sight.json.Value {
+    let miss: f64 = 0.0
+    let error: f64 = 0.0
+    let value: Option<f64> = .None
+    let measured = false
+    match c.truth_xy {
+        .Some(t) => {
+            let x = solved(list, "${c.name}#x")
+            let y = solved(list, "${c.name}#y")
+            if x is .Some((xv, ex)) && y is .Some((yv, ey)) {
+                miss = (xv - t[0]).hypot(yv - t[1])
+                error = ex.hypot(ey)
+                measured = true
+            }
+        },
+        .None => {
+            if solved(list, c.name) is .Some((v, e)) {
+                miss = v - c.truth
+                error = e
+                value = .Some(v)
+                measured = true
+            }
+        },
+    }
+    let m = sight.json.Map.new()
+    m.put("measure", c.name.clone())
+    m.put("kind", c.kind.clone())
+    if !measured {
+        m.put("error", "not measured")
+        return .Object(move m)
+    }
+    let z = miss / (error * error + c.truth_sigma * c.truth_sigma).sqrt()
+    let truth: sight.json.Value = if c.truth_xy is .Some(_) { .Null } else { sight.json.Encode.encode(c.truth) }
+    m.set("truth", move truth)
+    let shown: sight.json.Value = r3_of(value)
+    m.set("value", move shown)
+    m.set("miss", r3(miss))
+    m.set("errorM", r3(error))
+    m.set("z", r3(z))
+    .Object(move m)
+}
+
+/// Solves one case file and compares it with its truth.
+pub fn case(f: str, priors: sight.priors.Priors) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let raw = read_case(f)?
+    let name: str = text_of(raw, "name") ?? f.clone()
+    let rc = list_of(raw, "checks")
+    let sc = sight.cli.load(f)?
+    let points = field(raw, "points")
+    let points_file = sight.points.is_points_file(if points.is_object() { points } else { raw })
+    let unnamed = false
+    for i in 0..rc.len() {
+        if rc[i].get("measure").is_none() { unnamed = true }
+    }
+    let checks: Vec<Check> = []
+    if points_file || unnamed {
+        checks = map_checks(mut sc, rc[..])?
+    } else {
+        for i in 0..rc.len() {
+            let c = rc[i]
+            checks.push(Check {
+                name: text_of(c, "measure") ?? "",
+                kind: text_of(c, "kind") ?? "length",
+                truth: number_of(c, "truth") ?? std.f64.NAN,
+                truth_xy: .None,
+                truth_sigma: number_of(c, "truthSigmaM") ?? 0.0,
+            })
+        }
+    }
+    let t = std.sys.Clock.now()
+    let (snapped, _) = sight.snap.auto(sc, f)
+    let report: Option<sight.json.Value> = .None
+    let why = ""
+    try {
+        report = .Some(solve_report(snapped, f, priors)?)
+    } catch {
+        e => why = e.message(),
+    }
+    let ms = (std.sys.Clock.now() - t).to_f64() / 1e6
+    let .Some(rep) = report else { return failed_case(name, why, checks[..]) }
+    let list = list_of(rep, "measures")
+    let rows: Vec<sight.json.Value> = []
+    for i in 0..checks.len() { rows.push(check_row(checks[i], list[..])) }
+    let m = sight.json.Map.new()
+    m.put("name", name.clone())
+    m.set("ms", r3(ms))
+    m.set("fit", field(rep, "fit"))
+    m.set("views", field(rep, "views"))
+    m.set("checks", .Array(move rows))
+    m.set("warnings", field(rep, "warnings"))
+    .Object(move m)
+}
+
+priv fn without_truth(c: sight.json.Value) -> sight.json.Value {
+    match c {
+        .Object(m) => {
+            let kept = sight.json.Map.new()
+            for i in 0..m.len() {
+                let key = m.key_at(i)
+                if key != "truth" && key != "truthLngLat" { kept.set(key.to_owned(), m.value_at(i).to_owned()) }
+            }
+            .Object(move kept)
+        },
+        _ => c.clone(),
+    }
+}
+
+/// Solves the points of a case without its truth, to report the answers alone.
+pub fn points_case(f: str, priors: sight.priors.Priors) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let raw = read_case(f)?
+    let pf = field(raw, "points")
+    if !pf.is_object() { fail sight.invalid("$f: give \"points\": a valid points object") }
+    let sc = sight.points.to_scene(pf)?
+    let given = list_of(raw, "checks")
+    let rc: Vec<sight.json.Value> = []
+    for i in 0..given.len() { rc.push(without_truth(given[i])) }
+    let checks = map_checks(mut sc, rc[..])?
+    let t = std.sys.Clock.now()
+    let rep = solve_report(sc, f, priors)?
+    let ms = (std.sys.Clock.now() - t).to_f64() / 1e6
+    let list = list_of(rep, "measures")
+    let origin: Option<[f64; 2]> = sc.geo_origin
+    let out: Vec<sight.json.Value> = []
+    for i in 0..checks.len() {
+        let c = checks[i]
+        let m = sight.json.Map.new()
+        m.put("kind", c.kind.clone())
+        if c.truth_xy is .Some(_) {
+            let x = named(list[..], "${c.name}#x")
+            let y = named(list[..], "${c.name}#y")
+            let placed = false
+            if x is .Some(a) && y is .Some(b) && origin is .Some(o) {
+                if number_of(a, "value") is .Some(xv) && number_of(b, "value") is .Some(yv) {
+                    let ex = number_of(a, "errorM") ?? std.f64.NAN
+                    let ey = number_of(b, "errorM") ?? std.f64.NAN
+                    m.put("lngLat", sight.problem.lnglat(o, [xv, yv]))
+                    m.set("errorM", r3(ex.hypot(ey)))
+                    placed = true
+                }
+            }
+            if !placed {
+                m.set("value", .Null)
+                m.set("errorM", .Null)
+            }
+        } else {
+            let value: Option<f64> = .None
+            let error: Option<f64> = .None
+            if named(list[..], c.name) is .Some(x) {
+                value = number_of(x, "value")
+                error = number_of(x, "errorM")
+            }
+            m.set("value", r3_of(value))
+            m.set("errorM", r3_of(error))
+        }
+        out.push(.Object(move m))
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.set("checks", .Array(move out))
+    m.set("ms", r3(ms))
+    m.set("fit", field(rep, "fit"))
+    m.set("views", field(rep, "views"))
+    m.set("rejected", field(rep, "rejected"))
+    m.set("warnings", field(rep, "warnings"))
+    .Object(move m)
+}
+
+/// Runs every case file and summarises how far the answers are from the truth.
+pub fn run(files: [str], priors: sight.priors.Priors) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    if files.len() == 0 { fail sight.invalid("sight eval <case.json>...") }
+    let cases: Vec<sight.json.Value> = []
+    let misses: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let failed: u64 = 0
+    for i in 0..files.len() {
+        let c = case(files[i], priors)?
+        let rows = list_of(c, "checks")
+        for k in 0..rows.len() {
+            match number_of(rows[k], "miss") {
+                .Some(m) => {
+                    misses.push(m.abs())
+                    if number_of(rows[k], "z") is .Some(z) { zs.push(z) }
+                },
+                .None => failed += 1,
+            }
+        }
+        cases.push(move c)
+    }
+    let n = misses.len()
+    let worst: f64 = 0.0
+    for m in misses {
+        if m > worst { worst = m }
+    }
+    let count = std.num.max(zs.len(), 1).to_f64()
+    let squares: f64 = -0.0
+    let within: [u64; 2] = [0, 0]
+    for z in zs {
+        squares += z * z
+        if z.abs() <= 1.0 { within[0] += 1 }
+        if z.abs() <= 2.0 { within[1] += 1 }
+    }
+    let summary = sight.json.Map.new()
+    summary.put("checks", n)
+    summary.put("failed", failed)
+    summary.set("medianMissM", r3(median(mut misses)))
+    summary.set("worstMissM", r3(worst))
+    summary.set("rmsZ", r3((squares / count).sqrt()))
+    summary.set("within1Sigma", r3(within[0].to_f64() / count))
+    summary.set("within2Sigma", r3(within[1].to_f64() / count))
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.set("summary", .Object(move summary))
+    m.set("cases", .Array(move cases))
+    .Object(move m)
+}
