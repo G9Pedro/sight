@@ -1,0 +1,90 @@
+/// Resolve vertex offsets once before parallel, seek-based decoding.
+namespace sight.tiles
+
+@derive(Copy)
+pub struct Field {
+    off: u64,
+    ty: sight.ply.Scalar,
+}
+
+pub fn Field.value(f: Field, rec: [u8]) -> f64 { f.ty.read(rec, f.off) }
+
+priv fn saturate_u8(v: f64) -> u8 {
+    if v != v { return 0 }
+    std.f64.clamp(v, 0.0, 255.0).to_u8()
+}
+
+pub fn Field.color(f: Field, rec: [u8]) -> u8 {
+    match f.ty {
+        .U8 | .I8 => rec[f.off],
+        .U16 | .I16 => rec[f.off + 1],
+        .F32 | .F64 => saturate_u8((f.value(rec) * 255.0).round()),
+        .I32 | .U32 => saturate_u8(f.value(rec)),
+    }
+}
+
+/// Where the channels of a vertex sit in a binary little-endian PLY file.
+pub struct PlyLayout {
+    pub vertices: u64,
+    pub data_offset: u64,
+    pub stride: u64,
+    pub xyz: [Field; 3],
+    pub normal: Option<[Field; 3]>,
+    pub rgb: Option<[Field; 3]>,
+}
+
+pub fn PlyLayout.has_normals(p: PlyLayout) -> bool { p.normal.is_some() }
+pub fn PlyLayout.has_colors(p: PlyLayout) -> bool { p.rgb.is_some() }
+
+priv fn fields(e: sight.ply.Element, at: [u64; 3]) -> [Field; 3] {
+    [
+        Field { off: e.props[at[0]].offset, ty: e.props[at[0]].kind },
+        Field { off: e.props[at[1]].offset, ty: e.props[at[1]].kind },
+        Field { off: e.props[at[2]].offset, ty: e.props[at[2]].kind },
+    ]
+}
+
+priv fn layout_of(header: sight.ply.Header, have: u64) -> PlyLayout fails { sight.Error } {
+    if header.format != "binary_little_endian" {
+        fail sight.invalid("PLY format ${header.format} is not supported: write it as binary_little_endian")
+    }
+    let offset = header.body_start
+    for i in 0..header.vi { offset = header.elements[i].end_offset(offset)? }
+    let vertex: view sight.ply.Element = header.elements[header.vi]
+    let .Some(stride) = vertex.stride() else { fail sight.invalid("variable vertex size") }
+    let need = vertex.end_offset(offset)?
+    if have < need {
+        fail sight.invalid("truncated: ${vertex.count} vertices need $need bytes, the file has $have")
+    }
+    let normal: Option<[Field; 3]> = match header.nrm {
+        .Some(at) => .Some(fields(vertex, at)),
+        .None => .None,
+    }
+    let rgb: Option<[Field; 3]> = match header.rgb {
+        .Some(at) => .Some(fields(vertex, at)),
+        .None => .None,
+    }
+    PlyLayout { vertices: vertex.count, data_offset: offset, stride, xyz: fields(vertex, header.xyz), normal, rgb }
+}
+
+priv fn header_prefix(path: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let have = std.sys.Fs.size(fd)?
+    (std.sys.Fs.read_exact_at(fd, 0, std.num.min(have, sight.ply.HEADER_LIMIT))?, have)
+}
+
+priv fn prefixed(path: str, e: sight.Error) -> sight.Error { sight.invalid("$path: ${e.message()}") }
+
+/// The layout of the vertex records of the PLY file at `path`.
+pub fn read_ply_layout(path: str) -> PlyLayout needs { std.sys.Fs } fails { sight.Error } {
+    let (data, have) = try { header_prefix(path)? } catch {
+        e => fail io_failure(path, e),
+    }
+    try {
+        let header = sight.ply.Header.read(data)?
+        layout_of(header, have)?
+    } catch {
+        e => fail prefixed(path, e),
+    }
+}

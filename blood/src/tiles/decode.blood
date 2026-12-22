@@ -1,0 +1,244 @@
+/// Read a tileset manifest and decode quantized node payloads.
+namespace sight.tiles
+
+pub struct TileNode {
+    pub level: u32,
+    pub cell: [u32; 3],
+    pub points: u64,
+    pub file: u64,
+    pub offset: u64,
+    pub byte_length: u64,
+    pub spacing: f64,
+    pub child_mask: u8,
+    pub first_child: u64,
+    pub parent: Option<u64>,
+}
+
+pub struct PayloadFile {
+    pub name: str,
+    pub bytes: u64,
+}
+
+pub struct Tileset {
+    pub dir: str,
+    pub json: sight.json.Value,
+    pub cube: Cube,
+    pub points: u64,
+    pub bytes_per_point: u64,
+    pub has_normals: bool,
+    pub files: Vec<PayloadFile>,
+    pub nodes: Vec<TileNode>,
+}
+
+pub struct DecodedNode {
+    pub xyz: Vec<[f32; 3]>,
+    pub rgb: Vec<[u8; 3]>,
+    pub normal: Vec<[f32; 3]>,
+}
+
+priv fn missing(path: str, what: str) -> sight.Error { sight.invalid("$path: missing or invalid $what") }
+priv fn bad_format(path: str, what: str) -> sight.Error { sight.format("$path: missing or invalid $what") }
+
+priv fn member(v: sight.json.Value, outer: str, k: str) -> Option<view sight.json.Value> from { v } {
+    let .Some(o) = v.get(outer) else { return .None }
+    o.get(k)
+}
+
+priv fn triple(v: view sight.json.Value) -> Option<[f64; 3]> {
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let .Some(x) = v.at(i) else { return .None }
+        let .Some(n) = x.as_f64() else { return .None }
+        out[i] = n
+    }
+    .Some(out)
+}
+
+priv fn read_cube(json: sight.json.Value, path: str) -> Cube fails { sight.Error } {
+    let min: Option<[f64; 3]> = match member(json, "cube", "min") {
+        .Some(v) => triple(v),
+        .None => .None,
+    }
+    let .Some(min) = min else { fail missing(path, "cube.min") }
+    let size: Option<f64> = match member(json, "cube", "size") {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+    let .Some(size) = size else { fail missing(path, "cube.size") }
+    Cube { min, size }
+}
+
+priv fn read_files(json: sight.json.Value, path: str) -> Vec<PayloadFile> fails { sight.Error } {
+    let .Some(list) = json.get("files") else { fail missing(path, "files") }
+    let .Some(items) = list.as_array() else { fail missing(path, "files") }
+    let files: Vec<PayloadFile> = []
+    for i in 0..items.len() {
+        let f: view sight.json.Value = items[i]
+        let .Some(name) = f.get("name") else { continue }
+        let .Some(name) = name.as_str() else { continue }
+        let .Some(bytes) = f.get("bytes") else { continue }
+        let .Some(bytes) = bytes.as_u64() else { continue }
+        files.push(PayloadFile { name: name.to_owned(), bytes })
+    }
+    files
+}
+
+priv fn column(json: sight.json.Value, k: str, path: str) -> Vec<u64> fails { sight.Error } {
+    let .Some(v) = member(json, "nodes", k) else { fail missing(path, k) }
+    let .Some(items) = v.as_array() else { fail missing(path, k) }
+    let out: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let .Some(n) = items[i].as_u64() else { fail bad_format(path, k) }
+        out.push(n)
+    }
+    out
+}
+
+priv fn spacings(json: sight.json.Value, path: str) -> Vec<f64> fails { sight.Error } {
+    let .Some(v) = member(json, "nodes", "spacing") else { fail missing(path, "spacing") }
+    let .Some(items) = v.as_array() else { fail missing(path, "spacing") }
+    let out: Vec<f64> = []
+    for i in 0..items.len() {
+        if items[i].as_f64() is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+priv fn read_nodes(json: sight.json.Value, bytes_per_point: u64, path: str) -> Vec<TileNode> fails { sight.Error } {
+    let mask = column(json, "childMask", path)?
+    let points = column(json, "points", path)?
+    let file = column(json, "file", path)?
+    let offset = column(json, "offset", path)?
+    let spacing = spacings(json, path)?
+    let n = mask.len()
+    let count: Option<u64> = match member(json, "nodes", "count") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    let counted = match count {
+        .Some(c) => c == n,
+        .None => false,
+    }
+    if spacing.len() != n || points.len() != n || file.len() != n || offset.len() != n || !counted || n == 0 {
+        fail bad_format(path, "nodes")
+    }
+    let nodes: Vec<TileNode> = Vec.with_capacity(n)
+    for i in 0..n {
+        nodes.push(TileNode {
+            level: 0,
+            cell: [0; 3],
+            points: points[i],
+            file: file[i],
+            offset: offset[i],
+            byte_length: points[i] * bytes_per_point,
+            spacing: spacing[i],
+            child_mask: (mask[i] & 255).to_u8(),
+            first_child: 0,
+            parent: .None,
+        })
+    }
+    link(mut nodes, path)?
+    nodes
+}
+
+/// Gives every node its level, cell and parent from the breadth-first child masks.
+priv fn link(mut nodes: Vec<TileNode>, path: str) fails { sight.Error } {
+    let n = nodes.len()
+    let next: u64 = 1
+    for i in 0..n {
+        nodes[i].first_child = next
+        let level = nodes[i].level
+        let cell = nodes[i].cell
+        for c in 0..8u32 {
+            if (nodes[i].child_mask.to_u32() >> c) & 1 == 0 { continue }
+            if next >= n { fail missing(path, "nodes.childMask") }
+            nodes[next].level = level + 1
+            nodes[next].cell = child_cell(cell, c)
+            nodes[next].parent = .Some(i)
+            next += 1
+        }
+    }
+    if next != n { fail bad_format(path, "nodes.childMask") }
+}
+
+priv fn is_tileset(json: sight.json.Value) -> bool {
+    let format = match json.get("format") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s == FORMAT_NAME,
+            .None => false,
+        },
+        .None => false,
+    }
+    let version = match json.get("version") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n == FORMAT_VERSION,
+            .None => false,
+        },
+        .None => false,
+    }
+    format && version
+}
+
+pub fn read_tileset(dir: str) -> Tileset needs { std.sys.Fs } fails { sight.Error } {
+    let path = std.path.join(dir, TILESET_FILE)
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        e => fail io_failure(path, e),
+    }
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        _ => { fail sight.invalid("$path: stream did not contain valid UTF-8") },
+    }
+    let json = try { sight.json.parse(text)? } catch {
+        e => fail json_failure(path, e),
+    }
+    if !is_tileset(json) { fail sight.format("$path: not a $FORMAT_NAME version $FORMAT_VERSION tile set") }
+    let cube = read_cube(json, path)?
+    let bpp: Option<u64> = match member(json, "encoding", "bytesPerPoint") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    let .Some(bytes_per_point) = bpp else { fail missing(path, "encoding.bytesPerPoint") }
+    let has_normals = match member(json, "encoding", "normal") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s == "oct16",
+            .None => false,
+        },
+        .None => false,
+    }
+    let files = read_files(json, path)?
+    let nodes = read_nodes(json, bytes_per_point, path)?
+    let total: Option<u64> = match json.get("points") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    let .Some(points) = total else { fail missing(path, "points") }
+    Tileset { dir: dir.clone(), json: move json, cube, points, bytes_per_point, has_normals, files: move files, nodes: move nodes }
+}
+
+priv fn node_bytes(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { sight.Error } {
+    try { read_exact(path, at, len)? } catch {
+        e => fail sight.invalid(io_message(path, e)),
+    }
+}
+
+priv fn json_failure(path: str, e: sight.Error) -> sight.Error { sight.invalid("$path: ${e.message()}") }
+
+pub fn decode_node(ts: Tileset, index: u64) -> DecodedNode needs { std.sys.Fs } fails { sight.Error } {
+    let node: view TileNode = ts.nodes[index]
+    let path = std.path.join(ts.dir, ts.files[node.file].name)
+    let data = node_bytes(path, node.offset, node.byte_length)?
+    let buf: [u8] = data
+    let n = node.points
+    let c = ts.cube.node(node.level, node.cell)
+    let out = DecodedNode { xyz: [], rgb: [], normal: [] }
+    for i in 0..n {
+        let xyz: [f32; 3] = [0.0; 3]
+        for a in 0..3u64 {
+            let q = std.bytes.load_u16_le(buf, i * 6 + a * 2).to_f64()
+            xyz[a] = (c.min[a] + q / 65535.0 * c.size).to_f32()
+        }
+        out.xyz.push(xyz)
+        out.rgb.push([buf[n * 6 + i * 3], buf[n * 6 + i * 3 + 1], buf[n * 6 + i * 3 + 2]])
+        if ts.has_normals { out.normal.push(decode_normal([buf[n * 9 + i * 2], buf[n * 9 + i * 2 + 1]])) }
+    }
+    out
+}

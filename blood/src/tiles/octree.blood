@@ -1,0 +1,194 @@
+/// Partition the point lattice and choose deterministic representatives at each level.
+namespace sight.tiles
+
+/// A node while its subtree is being built; `oct` is its octant in the parent.
+pub struct BuildNode {
+    oct: u8,
+    points: Vec<Pt>,
+    children: Vec<BuildNode>,
+}
+
+@derive(Copy)
+pub struct BuildCtx {
+    cube: Cube,
+    node_points: u64,
+    grid_bits: u32,
+}
+
+pub fn BuildCtx.max_inner_level(c: BuildCtx) -> u32 { COORD_BITS - c.grid_bits }
+
+/// Moves the points whose coordinate on `axis` has bit `s` set to the back; returns their start.
+priv fn partition_by(mut pts: [Pt], cube: Cube, axis: u64, s: u32) -> u64 {
+    let i: u64 = 0
+    let j = pts.len()
+    while i < j {
+        if (cube.coordinate(pts[i], axis) >> s) & 1 == 1 {
+            j -= 1
+            let t = pts[i]
+            pts[i] = pts[j]
+            pts[j] = t
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn partition_octants(mut pts: [Pt], cube: Cube, level: u32) -> [u64; 9] {
+    let s = COORD_BITS - 1 - level
+    let b: [u64; 9] = [0; 9]
+    b[8] = pts.len()
+    b[4] = partition_by(mut pts, cube, 2, s)
+    for h in [0u64, 4] {
+        b[h + 2] = b[h] + partition_by(mut pts[b[h]..b[h + 4]], cube, 1, s)
+        for q in [h, h + 2] {
+            b[q + 1] = b[q] + partition_by(mut pts[b[q]..b[q + 2]], cube, 0, s)
+        }
+    }
+    b
+}
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let h = x
+    h = h ^ (h >> 33)
+    h = h * 0xff51afd7ed558ccd
+    h = h ^ (h >> 33)
+    h = h * 0xc4ceb9fe1a85ec53
+    h ^ (h >> 33)
+}
+
+/// The sampling lattice of one inner node: a slot per cell, keyed by distance to its centre.
+@derive(Copy)
+priv struct Lattice {
+    cube: Cube,
+    shift: u32,
+    half: u32,
+}
+
+priv fn Lattice.slot(g: Lattice, l: [u32; 3]) -> u64 {
+    let mask = (1u32 << g.half) - 1
+    (((l[0] >> g.shift) & mask) | (((l[1] >> g.shift) & mask) << g.half) | (((l[2] >> g.shift) & mask) << (2 * g.half)))
+        .to_u64()
+}
+
+priv fn Lattice.distance(g: Lattice, l: [u32; 3]) -> u64 {
+    let d: u64 = 0
+    for coordinate in l {
+        let f: u32 = if g.shift >= 8 {
+            (coordinate >> (g.shift - 8)) & 255
+        } else {
+            (coordinate << (8 - g.shift)) & 255
+        }
+        let e = 2 * f.to_i64() - 255
+        d += (e * e).to_u64()
+    }
+    d
+}
+
+/// The point of each child closest to its cell centre, among all children.
+priv fn pick_winners(g: Lattice, children: [BuildNode]) -> Vec<Vec<u32>> {
+    let slots: Vec<u64> = Vec.filled(1u64 << (3 * g.half), std.u64.MAX)
+    let winners: Vec<Vec<u32>> = []
+    for child in children {
+        for j in 0..child.points.len() {
+            let l = g.cube.lattice(child.points[j])
+            let key = (g.distance(l) << 32) | j
+            let s = g.slot(l)
+            if key < slots[s] { slots[s] = key }
+        }
+        let w: Vec<u32> = []
+        for j in 0..child.points.len() {
+            let s = g.slot(g.cube.lattice(child.points[j]))
+            if (slots[s] & 0xffff_ffff) == j && slots[s] != std.u64.MAX {
+                w.push(j.to_u32())
+                slots[s] = std.u64.MAX
+            }
+        }
+        winners.push(move w)
+    }
+    winners
+}
+
+priv fn cell_hash(g: Lattice, level: u32, p: Pt) -> u64 {
+    let l = g.cube.lattice(p)
+    let cell = (l[0] >> g.shift).to_u64()
+        | ((l[1] >> g.shift).to_u64() << 21)
+        | ((l[2] >> g.shift).to_u64() << 42)
+    mix(cell ^ (level.to_u64() << 58))
+}
+
+/// Keeps the `budget` winners with the smallest cell hashes.
+priv fn thin(g: Lattice, level: u32, budget: u64, children: [BuildNode], mut winners: Vec<Vec<u32>>) {
+    let hashes: Vec<u64> = []
+    for c in 0..children.len() {
+        for j in winners[c] { hashes.push(cell_hash(g, level, children[c].points[j.to_u64()])) }
+    }
+    hashes.sort_unstable_by(|a: u64, b: u64| a.cmp(b))
+    let cut = hashes[budget]
+    for c in 0..children.len() {
+        let kept: Vec<u32> = []
+        for j in winners[c] {
+            if cell_hash(g, level, children[c].points[j.to_u64()]) < cut { kept.push(j) }
+        }
+        winners[c] = move kept
+    }
+}
+
+/// Moves the points at the ascending indices `w` out of `child`, keeping the order of both halves.
+priv fn take_winners(mut child: BuildNode, w: [u32], mut parent: Vec<Pt>) {
+    let next: u64 = 0
+    let rest: Vec<Pt> = Vec.with_capacity(child.points.len() - w.len())
+    for j in 0..child.points.len() {
+        if next < w.len() && w[next].to_u64() == j {
+            parent.push(child.points[j])
+            next += 1
+        } else {
+            rest.push(child.points[j])
+        }
+    }
+    child.points = move rest
+}
+
+pub fn sample_children(ctx: BuildCtx, level: u32, mut children: [BuildNode]) -> Vec<Pt> {
+    let g = Lattice { cube: ctx.cube, shift: COORD_BITS - level - ctx.grid_bits, half: ctx.grid_bits - 1 }
+    let winners = pick_winners(g, children)
+    let total: u64 = 0
+    for w in winners { total += w.len() }
+    if total > ctx.node_points {
+        thin(g, level, ctx.node_points, children, mut winners)
+        total = ctx.node_points
+    }
+    let parent: Vec<Pt> = Vec.with_capacity(total)
+    for c in 0..children.len() {
+        if winners[c].len() == 0 { continue }
+        take_winners(mut children[c], winners[c], mut parent)
+    }
+    parent
+}
+
+priv fn copy_points(pts: [Pt]) -> Vec<Pt> {
+    let out: Vec<Pt> = Vec.with_capacity(pts.len())
+    for p in pts { out.push(p) }
+    out
+}
+
+pub fn build_subtree(ctx: BuildCtx, mut pts: [Pt], level: u32, oct: u8) -> BuildNode {
+    if pts.len() <= ctx.node_points || level >= ctx.max_inner_level() {
+        return BuildNode { oct, points: copy_points(pts), children: [] }
+    }
+    let b = partition_octants(mut pts, ctx.cube, level)
+    let children: Vec<BuildNode> = []
+    for c in 0..8u64 {
+        if b[c + 1] == b[c] { continue }
+        children.push(build_subtree(ctx, mut pts[b[c]..b[c + 1]], level + 1, c.to_u8()))
+    }
+    let points = sample_children(ctx, level, mut children)
+    let kept: Vec<BuildNode> = []
+    children.reverse()
+    loop {
+        let .Some(child) = children.try_pop() else { break }
+        if child.points.len() != 0 || child.children.len() != 0 { kept.push(move child) }
+    }
+    BuildNode { oct, points, children: move kept }
+}

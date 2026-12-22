@@ -1,0 +1,484 @@
+namespace sight.tiles
+
+priv const DIR: str = "/tmp/sight-tiles-oracle"
+
+priv const EXPECTED: str = r##"
+input 4666525972242614360
+normals ok=true tileset="/tmp/sight-tiles-oracle/normals/tileset.json" lod="additive" points=60000 droppedNonFinite=0 nodes=156 levels=10 chunks=23 normals=true files=4 inputBytes=1620233 outputBytes=666500 hierarchyBytes=6500
+normals data-000.bin 183810 56164390707900129
+normals data-001.bin 178640 15292844833412487595
+normals data-002.bin 111958 13385373078259515113
+normals tileset.json 6500 12875650185920608652
+normals top.bin 185592 1307411993416423139
+normals shape 18045984145576094816 decoded 14801126021072433095
+plain ok=true tileset="/tmp/sight-tiles-oracle/plain/tileset.json" lod="additive" points=60000 droppedNonFinite=0 nodes=2702 levels=11 chunks=236 normals=false files=2 inputBytes=1620233 outputBytes=633577 hierarchyBytes=93577
+plain data-000.bin 417780 8044108243682100057
+plain tileset.json 93577 5373739012546038620
+plain top.bin 122220 16088724483268429530
+plain shape 17415830555847750478 decoded 2670595552579456109
+whole ok=true tileset="/tmp/sight-tiles-oracle/whole/tileset.json" lod="additive" points=60000 droppedNonFinite=0 nodes=242 levels=10 chunks=1 normals=true files=2 inputBytes=1620233 outputBytes=669693 hierarchyBytes=9693
+whole data-000.bin 649000 46564070343207838
+whole tileset.json 9693 6699299118110741842
+whole top.bin 11000 2357627747411506834
+whole shape 14794713593261714094 decoded 4228592344167961831
+odd ok=true tileset="/tmp/sight-tiles-oracle/odd/tileset.json" lod="additive" points=2 droppedNonFinite=1 nodes=1 levels=1 chunks=1 normals=false files=1 inputBytes=372 outputBytes=678 hierarchyBytes=660
+odd tileset.json 660 2800712698103489633
+odd top.bin 18 12633715567838548462
+odd shape 7933086553406902596 decoded 17384958309302105627
+same ok=true tileset="/tmp/sight-tiles-oracle/same/tileset.json" lod="additive" points=300 droppedNonFinite=0 nodes=17 levels=17 chunks=1 normals=true files=2 inputBytes=8331 outputBytes=4665 hierarchyBytes=1365
+same data-000.bin 3289 12189213661072059165
+same tileset.json 1365 14548830635155924522
+same top.bin 11 7723550202618801313
+same shape 1636038258941225011 decoded 2880417626999711722
+wide ok=true tileset="/tmp/sight-tiles-oracle/wide/tileset.json" lod="additive" points=5000 droppedNonFinite=0 nodes=73 levels=3 chunks=8 normals=true files=3 inputBytes=210238 outputBytes=58219 hierarchyBytes=3219
+wide data-000.bin 17534 9971497285562411038
+wide data-001.bin 11066 12987812221255423834
+wide tileset.json 3219 12982878756227979006
+wide top.bin 26400 11921123137448239626
+wide shape 9683985152401820952 decoded 14068716459238074142
+hinted ok=true tileset="/tmp/sight-tiles-oracle/hinted/tileset.json" lod="additive" points=5000 droppedNonFinite=0 nodes=1 levels=1 chunks=1 normals=false files=1 inputBytes=210238 outputBytes=45755 hierarchyBytes=755
+hinted tileset.json 755 16962477421552354550
+hinted top.bin 45000 7924878945616035518
+hinted shape 11149974042280947145 decoded 5154171140371102323
+normal 0 0 0 0 0 0
+normal 1 255 128 1065353216 0 0
+normal 2 128 1 0 3212836864 0
+normal 3 255 255 0 0 3212836864
+normal 4 213 33 1054539715 3205478360 3207945165
+normal 5 0 0 0 0 0
+normal 6 0 0 0 0 0
+normal 7 107 160 3196128854 1053075490 1063477864
+invalid_input --grid must be a power of two from 16 to 256
+invalid_input --grid must be a power of two from 16 to 256
+invalid_input --node-points must be at least 64
+invalid_input /tmp/sight-tiles-oracle/absent.ply: No such file or directory (os error 2)
+invalid_input /tmp/sight-tiles-oracle/ascii.ply: PLY format ascii is not supported: write it as binary_little_endian
+invalid_input /tmp/sight-tiles-oracle/short.ply: truncated: 2 vertices need 139 bytes, the file has 128
+invalid_input /tmp/sight-tiles-oracle/nan.ply: no finite points
+invalid_input /tmp/sight-tiles-oracle/junk.ply: not a PLY file
+tmp false
+invalid_input /tmp/sight-tiles-oracle/absent/tileset.json: No such file or directory (os error 2)
+invalid_format /tmp/sight-tiles-oracle/broken/tileset.json: not a sight-tiles version 1 tile set
+invalid_format /tmp/sight-tiles-oracle/broken/tileset.json: not a sight-tiles version 1 tile set
+invalid_input /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid cube.min
+invalid_input /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid cube.size
+invalid_input /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid encoding.bytesPerPoint
+invalid_input /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid files
+invalid_format /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid childMask
+invalid_input /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid nodes.childMask
+invalid_format /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid nodes
+invalid_input /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid offset
+accepted
+invalid_format /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid nodes
+invalid_input /tmp/sight-tiles-oracle/broken/tileset.json: missing or invalid points
+invalid_input sight tile: give --input <cloud.ply>
+invalid_input sight tile: give --out <dir>
+invalid_input --grid "-4" is not a count
+true 100 64 7 3145728 1024 i r.json
+"##
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn differences(actual: [str], expected: str) -> str {
+    let want = std.text.split(std.text.trim(expected), "\n")
+    let out: str = ""
+    for i in 0..std.num.max(want.len(), actual.len()) {
+        let a: str = if i < actual.len() { actual[i].clone() } else { "" }
+        let w: str = if i < want.len() { want[i].clone() } else { "" }
+        if a != w { out.push("want $w\ngot  $a\n") }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Rng { state: u64 }
+
+@overflow(wrap)
+priv fn step(s: u64) -> u64 { s * 6364136223846793005 + 1442695040888963407 }
+
+priv fn Rng.next(mut r: Rng) -> f32 {
+    r.state = step(r.state)
+    (r.state >> 40).to_f32() / 16_777_216.0
+}
+
+/// The oracle's cloud: arithmetic only, so both sides write the same bytes.
+priv fn cloud(n: u64) -> Vec<sight.auto_types.DensePoint> {
+    let r = Rng { state: 7 }
+    let out: Vec<sight.auto_types.DensePoint> = []
+    for i in 0..n {
+        let u = r.next() * 8.0 - 4.0
+        let v = r.next() * 6.0 - 3.0
+        let kind = i % 5
+        let xyz: [f32; 3] = if kind < 2 {
+            [u, u * u * 0.1 - v * 0.2, v]
+        } else if kind < 4 {
+            [u * 0.5, v, u * v * 0.05 + 1.0]
+        } else {
+            let a = 2.0 + r.next() * 0.05
+            let b = 1.0 + r.next() * 0.05
+            let c = -1.0 + r.next() * 0.05
+            [a, b, c]
+        }
+        let nx = r.next() * 2.0 - 1.0
+        let ny = r.next() * 2.0 - 1.0
+        let nz = r.next() * 2.0 - 1.0
+        out.push(sight.auto_types.DensePoint {
+            xyz,
+            normal: [nx, ny, nz],
+            rgb: [(i & 255).to_u8(), ((i >> 8) & 255).to_u8(), ((i >> 16) & 255).to_u8()],
+            sigma_m: 0.0,
+        })
+    }
+    out
+}
+
+priv fn at(name: str) -> str { std.path.join(DIR, name) }
+
+priv fn opts(input: str, out: str, node: u64, grid: u32, chunk: u64, file: u64, memory: u64, normals: bool) -> TileOptions {
+    let o = TileOptions.new(at(input), at(out))
+    o.node_points = node
+    o.grid = grid
+    o.chunk_points = chunk
+    o.max_file_bytes = file
+    o.memory_mb = memory
+    o.normals = normals
+    o
+}
+
+priv fn report_line(name: str, s: sight.json.Value) -> str fails { sight.Error } {
+    let line: str = name.clone()
+    for k in ["ok", "tileset", "lod", "points", "droppedNonFinite", "nodes", "levels", "chunks", "normals", "files",
+        "inputBytes", "outputBytes", "hierarchyBytes"] {
+        let .Some(v) = s.get(k) else { fail sight.invalid("report lacks $k") }
+        line.push(" $k=${v.compact()?}")
+    }
+    line
+}
+
+priv fn push_u64(mut b: Vec<u8>, v: u64) {
+    for i in 0..8u32 { b.push(((v >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn push_f32(mut b: Vec<u8>, v: f32) {
+    let bits = v.to_bits()
+    for i in 0..4u32 { b.push(((bits >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn shape_line(name: str, dir: str) -> str needs { std.sys.Fs } fails { sight.Error } {
+    let ts = read_tileset(dir)?
+    let shape: Vec<u8> = []
+    let decoded: Vec<u8> = []
+    for i in 0..ts.nodes.len() {
+        let n: view TileNode = ts.nodes[i]
+        let parent: u64 = match n.parent {
+            .Some(p) => p,
+            .None => std.u64.MAX,
+        }
+        for v in [n.level.to_u64(), n.cell[0].to_u64(), n.cell[1].to_u64(), n.cell[2].to_u64(), n.points, n.file,
+            n.offset, n.byte_length, n.spacing.to_bits(), n.child_mask.to_u64(), n.first_child, parent] {
+            push_u64(mut shape, v)
+        }
+        let d = decode_node(ts, i)?
+        for p in d.xyz {
+            for c in p { push_f32(mut decoded, c) }
+        }
+        for c in d.rgb {
+            for x in c { decoded.push(x) }
+        }
+        for p in d.normal {
+            for c in p { push_f32(mut decoded, c) }
+        }
+    }
+    "$name shape ${fnv(shape)} decoded ${fnv(decoded)}"
+}
+
+priv fn run(name: str, o: TileOptions, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let s = tile(o)?
+    out.push(report_line(name, s)?)
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(o.out) catch { _ => { fail sight.invalid("cannot list ${o.out}") } }
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for f in names {
+        let b = std.sys.Fs.read(std.path.join(o.out, f)) catch { _ => { fail sight.invalid("cannot read $f") } }
+        out.push("$name $f ${b.len()} ${fnv(b)}")
+    }
+    out.push(shape_line(name, o.out)?)
+}
+
+priv fn put(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.write(path, bytes) catch { _ => () }
+}
+
+priv fn owned(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { out.push(c) }
+    out
+}
+
+priv fn extend(mut b: Vec<u8>, s: [u8]) {
+    for c in s { b.push(c) }
+}
+
+priv fn push_f64(mut b: Vec<u8>, v: f64) { push_u64(mut b, v.to_bits()) }
+
+priv fn odd_ply() -> Vec<u8> {
+    let bytes = owned("ply\nformat binary_little_endian 1.0\ncomment made by hand\nelement vertex 3\nproperty uchar red\nproperty double x\nproperty float confidence\nproperty double y\nproperty uchar green\nproperty double z\nproperty uchar blue\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n")
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000)
+    let src: [[f64; 3]; 3] = [[1.0, 2.0, 3.0], [-4.0, 5.5, 6.25], [nan, 0.0, 0.0]]
+    for i in 0..3u64 {
+        bytes.push(10 + i.to_u8())
+        push_f64(mut bytes, src[i][0])
+        push_f32(mut bytes, 0.5)
+        push_f64(mut bytes, src[i][1])
+        bytes.push(20 + i.to_u8())
+        push_f64(mut bytes, src[i][2])
+        bytes.push(30 + i.to_u8())
+    }
+    bytes
+}
+
+/// Double coordinates far from the origin, 16-bit colours and float normals.
+priv fn wide_ply(n: u64) -> Vec<u8> {
+    let bytes = owned("ply\nformat binary_little_endian 1.0\nelement vertex $n\nproperty double x\nproperty double y\nproperty double z\nproperty ushort red\nproperty ushort green\nproperty ushort blue\nproperty float nx\nproperty float ny\nproperty float nz\nend_header\n")
+    let r = Rng { state: 11 }
+    for i in 0..n {
+        for _ in 0..3 { push_f64(mut bytes, 100000.0 + r.next().to_f64() * 25.0) }
+        for a in 0..3u64 {
+            let c = (i * (a + 1) * 257) & 65535
+            bytes.push((c & 255).to_u8())
+            bytes.push((c >> 8).to_u8())
+        }
+        for _ in 0..3 { push_f32(mut bytes, r.next() * 2.0 - 1.0) }
+    }
+    bytes
+}
+
+priv fn save_cloud(name: str, points: [sight.auto_types.DensePoint]) needs { std.sys.Fs } fails { sight.Error } {
+    sight.auto_types.write_ply(at(name), points, [])?
+}
+
+priv fn refusal_of(o: TileOptions) -> str needs { std.sys.Fs, std.sys.Clock, sight.Par } {
+    try {
+        let _ = tile(o)?
+        "accepted".clone()
+    } catch {
+        e => "${e.code()} ${e.message()}",
+    }
+}
+
+priv fn refusal_read(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = read_tileset(dir)?
+        "accepted".clone()
+    } catch {
+        e => "${e.code()} ${e.message()}",
+    }
+}
+
+priv fn refusal_args(pairs: [(str, str)]) -> str {
+    try {
+        let _ = parse_args(flags(pairs))?
+        "accepted".clone()
+    } catch {
+        e => "${e.code()} ${e.message()}",
+    }
+}
+
+priv fn flags(pairs: [(str, str)]) -> std.OrderedMap<str, Option<str>> {
+    let m: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    for p in pairs { m.insert(p.0.clone(), .Some(p.1.clone())) }
+    m
+}
+
+priv fn written(mut out: Vec<str>) needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    std.sys.Fs.make_dir_all(DIR) catch { _ => () }
+    save_cloud("cloud.ply", cloud(60_000))?
+    let input = std.sys.Fs.read(at("cloud.ply")) catch { _ => { fail sight.invalid("no input") } }
+    out.push("input ${fnv(input)}")
+    run("normals", opts("cloud.ply", "normals", 1500, 32, 9000, 200_000, 1, true), mut out)?
+    run("plain", opts("cloud.ply", "plain", 64, 16, 500, 1 << 28, 1024, false), mut out)?
+    run("whole", opts("cloud.ply", "whole", 1000, 128, 10_000_000, 1, 1024, true), mut out)?
+    put(at("odd.ply"), odd_ply())
+    put(at("result.json"), owned(r##"{"frame":"local","up":[0,0,1],"view":{"focus":[1,2,3],"radius":4.5,"up":null},"scene":{"radius":9,"units":"m"},"cameras":[]}"##))
+    run("odd", opts("odd.ply", "odd", 1500, 32, 9000, 200_000, 1, true), mut out)?
+    let same: Vec<sight.auto_types.DensePoint> = []
+    for _ in 0..300 {
+        same.push(sight.auto_types.DensePoint { xyz: [1.25, -2.0, 3.5], normal: [0.0, 0.0, -1.0], rgb: [1, 2, 3], sigma_m: 0.0 })
+    }
+    save_cloud("same.ply", same)?
+    run("same", opts("same.ply", "same", 64, 256, 100, 1000, 0, true), mut out)?
+    put(at("wide-dense.ply"), wide_ply(5000))
+    put(at("wide-result.json"), owned("not json"))
+    put(at("wide-dense.result.json"), owned(r##"{"geometry":{"transform":[1,0.5,-2e-7],"scale":1.5},"viewer":{"center":[0,0,0]}}"##))
+    std.sys.Fs.remove(at("result.json")) catch { _ => () }
+    run("wide", opts("wide-dense.ply", "wide", 300, 64, 700, 20_000, 1, true), mut out)?
+    let o = opts("wide-dense.ply", "hinted", 6000, 64, 700, 20_000, 1, false)
+    o.result = .Some(at("wide-dense.result.json"))
+    run("hinted", o, mut out)?
+}
+
+priv fn normals(mut out: Vec<str>) {
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    let cases: [[f32; 3]; 8] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0],
+        [0.3, -0.4, -0.5], [1e-13, 0.0, 0.0], [nan, 1.0, 1.0], [-2.0, 3.0, 7.0]]
+    for i in 0..8u64 {
+        let e = encode_normal(cases[i])
+        let d = decode_normal(e)
+        out.push("normal $i ${e[0]} ${e[1]} ${d[0].to_bits()} ${d[1].to_bits()} ${d[2].to_bits()}")
+    }
+}
+
+priv fn good() -> TileOptions { opts("cloud.ply", "refused", 1500, 32, 9000, 200_000, 1, false) }
+
+priv fn cloud_file(format: str, payload: [u8]) -> Vec<u8> {
+    let b = owned("ply\nformat $format 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n")
+    extend(mut b, payload)
+    b
+}
+
+priv fn refusals(mut out: Vec<str>) needs { std.sys.Fs, std.sys.Clock, sight.Par } {
+    let o = good()
+    o.grid = 48
+    out.push(refusal_of(o))
+    o.grid = 8
+    out.push(refusal_of(o))
+    let o = good()
+    o.node_points = 63
+    out.push(refusal_of(o))
+    let o = good()
+    o.input = at("absent.ply")
+    out.push(refusal_of(o))
+    let nans: Vec<u8> = []
+    for _ in 0..6 { push_f32(mut nans, std.f32.from_bits(0x7fc0_0000)) }
+    put(at("ascii.ply"), cloud_file("ascii", std.bytes.of_str("0 0 0\n")))
+    put(at("short.ply"), cloud_file("binary_little_endian", Vec.filled(13, 0u8)))
+    put(at("nan.ply"), cloud_file("binary_little_endian", nans))
+    put(at("junk.ply"), owned("not a ply\n"))
+    for name in ["ascii.ply", "short.ply", "nan.ply", "junk.ply"] {
+        let o = good()
+        o.input = at(name)
+        out.push(refusal_of(o))
+    }
+    let left: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(at("refused"), "tiling.tmp"))
+    let present = match left {
+        .Some(_) => true,
+        .None => false,
+    }
+    out.push("tmp $present")
+}
+
+priv fn broken_manifests(mut out: Vec<str>) needs { std.sys.Fs } fails { sight.Error } {
+    out.push(refusal_read(at("absent")))
+    std.sys.Fs.make_dir_all(at("broken")) catch { _ => () }
+    let whole = std.sys.Fs.read_text(std.path.join(at("odd"), "tileset.json")) catch { _ => { fail sight.invalid("no manifest") } }
+    let edits: [(str, str)] = [
+        ("sight-tiles", "other"),
+        ("\"version\":1", "\"version\":2"),
+        ("\"cube\":{\"min\"", "\"cube\":{\"mine\""),
+        ("\"size\":", "\"sizes\":"),
+        ("\"bytesPerPoint\"", "\"bytes\""),
+        ("\"files\":[", "\"file\":["),
+        ("\"childMask\":[", "\"childMask\":[-1,"),
+        ("\"childMask\":[0]", "\"childMask\":[1]"),
+        ("\"childMask\":[0]", "\"childMask\":[0,0]"),
+        ("\"offset\":", "\"offsets\":"),
+        ("\"spacing\":[", "\"spacing\":[null,"),
+        ("\"count\":1", "\"count\":2"),
+        ("\"points\":2,\"bounds\"", "\"point\":2,\"bounds\""),
+    ]
+    for edit in edits {
+        put(std.path.join(at("broken"), "tileset.json"), owned(whole.replace(edit.0, edit.1)))
+        out.push(refusal_read(at("broken")))
+    }
+}
+
+priv fn arguments(mut out: Vec<str>) fails { sight.Error } {
+    out.push(refusal_args([("out", "o")]))
+    out.push(refusal_args([("input", "i")]))
+    out.push(refusal_args([("input", "i"), ("out", "o"), ("grid", "-4")]))
+    let m = flags([("input", "i"), ("out", "o"), ("node-points", "100"), ("grid", "4294967360"), ("chunk-points", "+7"),
+        ("max-file-mb", "3"), ("result", "r.json")])
+    m.insert("normals".clone(), .None)
+    m.insert("memory-mb".clone(), .None)
+    let o = parse_args(m)?
+    let result = match o.result {
+        .Some(r) => r.clone(),
+        .None => "",
+    }
+    out.push("${o.normals} ${o.node_points} ${o.grid} ${o.chunk_points} ${o.max_file_bytes} ${o.memory_mb} ${o.input} $result")
+}
+
+test "tile writes, decodes and refuses as the Rust release does" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let out: Vec<str> = []
+        written(mut out)?
+        normals(mut out)
+        refusals(mut out)
+        broken_manifests(mut out)?
+        arguments(mut out)?
+        assert differences(out, EXPECTED) == ""
+    }
+}
+
+priv fn shape_of(dir: str) -> str needs { std.sys.Fs } fails { sight.Error } {
+    let ts = read_tileset(dir)?
+    let out: str = ""
+    for i in 0..ts.nodes.len() {
+        let n: view TileNode = ts.nodes[i]
+        out.push("${n.level} ${n.cell[0]} ${n.cell[1]} ${n.cell[2]} ${n.points} ${n.child_mask};")
+    }
+    out
+}
+
+priv fn chunk_count(o: TileOptions) -> u64 needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
+    let s = tile(o)?
+    let .Some(v) = s.get("chunks") else { fail sight.invalid("no chunk count") }
+    let .Some(n) = v.as_u64() else { fail sight.invalid("chunk count is not a number") }
+    n
+}
+
+test "chunking does not change the tree" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        std.sys.Fs.make_dir_all(DIR) catch { _ => () }
+        save_cloud("cloud.ply", cloud(50_000))?
+        assert chunk_count(opts("cloud.ply", "a", 1500, 32, 9000, 200_000, 1, false))? > 1
+        assert chunk_count(opts("cloud.ply", "b", 1500, 32, 10_000_000, 200_000, 1024, false))? == 1
+        assert shape_of(at("a"))? == shape_of(at("b"))?
+    }
+}
+
+test "normal codec round trips" {
+    let zero = encode_normal([0.0, 0.0, 0.0])
+    assert zero[0] == 0 && zero[1] == 0
+    let none = decode_normal(zero)
+    assert none[0] == 0.0 && none[1] == 0.0 && none[2] == 0.0
+    let r = Rng { state: 3 }
+    let axes: [[f32; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+    let worst: f32 = 0.0
+    for i in 0..20_000u64 {
+        let a = r.next() * 2.0 - 1.0
+        let b = r.next() * 2.0 - 1.0
+        let c = r.next() * 2.0 - 1.0
+        let n: [f32; 3] = if i < 6 { axes[i] } else { [a, b, c] }
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        if len < 0.1 { continue }
+        let e = encode_normal(n)
+        assert e[0] >= 1 && e[1] >= 1
+        let d = decode_normal(e)
+        let dot = (d[0] * n[0] + d[1] * n[1] + d[2] * n[2]) / len
+        let angle = std.f64.acos(std.f64.clamp(dot.to_f64(), -1.0, 1.0)).to_f32()
+        if angle > worst { worst = angle }
+    }
+    assert worst < 0.02
+}
+
+test "process peak memory is positive and monotone" {
+    let before = std.perf.peak_rss_bytes() ?? 0
+    assert before > 0
+    assert (std.perf.peak_rss_bytes() ?? 0) >= before
+}
