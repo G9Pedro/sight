@@ -2,7 +2,7 @@
 namespace sight.scene
 
 /// A clicked pixel on an edge, sharper across the edge than along it.
-@derive(Copy, sight.json.Encode, sight.json.Decode)
+@derive(Copy, sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct EdgePick {
     pub xy: [f64; 2],
     pub normal: [f64; 2],
@@ -16,7 +16,7 @@ pub fn EdgePick.from_fit(pick: [f64; 2], midpoint: [f64; 2], normal: [f64; 2], s
     EdgePick { xy, normal, sigma_normal_px }
 }
 
-@derive(Default, sight.json.Encode, sight.json.Decode)
+@derive(Default, sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct ViewSpec {
     @sight.json.Encode(optional: true, omit: true) pub frame: Option<str>,
     @sight.json.Encode(optional: true, omit: true) pub size: Option<[f64; 2]>,
@@ -88,6 +88,10 @@ impl sight.json.Encode for LevelSpec {
     }
 }
 
+impl sight.json.Write for LevelSpec {
+    fn write(x: Self, mut w: sight.json.Writer) { sight.json.Write.write(sight.json.Encode.encode(x), mut w) }
+}
+
 impl sight.json.Decode for LevelSpec {
     fn decode(v: sight.json.Value) -> Self fails { sight.Error } {
         if v.is_array() {
@@ -130,6 +134,10 @@ impl sight.json.Encode for VerticalSpec {
     }
 }
 
+impl sight.json.Write for VerticalSpec {
+    fn write(x: Self, mut w: sight.json.Writer) { sight.json.Write.write(sight.json.Encode.encode(x), mut w) }
+}
+
 impl sight.json.Decode for VerticalSpec {
     fn decode(v: sight.json.Value) -> Self fails { sight.Error } {
         if v.is_array() {
@@ -143,7 +151,7 @@ impl sight.json.Decode for VerticalSpec {
     }
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct CircleSpec {
     pub rim: std.OrderedMap<str, Vec<[f64; 2]>>,
     @sight.json.Encode(optional: true, omit: true) pub diameter: Option<sight.json.Value>,
@@ -151,7 +159,7 @@ pub struct CircleSpec {
     @sight.json.Encode(optional: true, omit: true) pub orientation: Option<str>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct RectSpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub points: [str; 4],
@@ -161,14 +169,14 @@ pub struct RectSpec {
     @sight.json.Encode(optional: true, omit: true) pub sigma: Option<f64>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct CoplanarSpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub points: Vec<str>,
     @sight.json.Encode(optional: true, omit: true) pub sigma: Option<f64>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct BarSpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub a: str,
@@ -177,7 +185,7 @@ pub struct BarSpec {
     @sight.json.Encode(optional: true, omit: true) pub sigma: Option<f64>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct PlaneSpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub through: str,
@@ -186,7 +194,7 @@ pub struct PlaneSpec {
     @sight.json.Encode(optional: true, omit: true) pub sigma: Option<f64>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct PairSpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub a: [str; 2],
@@ -194,7 +202,7 @@ pub struct PairSpec {
     @sight.json.Encode(optional: true, omit: true) pub sigma: Option<f64>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct ControlSpec {
     pub point: str,
     @sight.json.Encode(optional: true, omit: true) pub xy: Option<[f64; 2]>,
@@ -206,7 +214,7 @@ pub struct ControlSpec {
     @sight.json.Encode(optional: true, omit: true) pub source: Option<str>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct ShadowSpec {
     pub top: str,
     pub tip: str,
@@ -215,7 +223,7 @@ pub struct ShadowSpec {
     @sight.json.Encode(optional: true, omit: true) pub group: Option<str>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct CurveSpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub kind: str,
@@ -224,7 +232,7 @@ pub struct CurveSpec {
     @sight.json.Encode(optional: true, omit: true) pub sigma: Option<f64>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct BaySpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub points: Vec<str>,
@@ -233,7 +241,7 @@ pub struct BaySpec {
     @sight.json.Encode(optional: true, omit: true) pub sigma: Option<f64>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct CylinderSpec {
     pub limbs: std.OrderedMap<str, [[[f64; 2]; 2]; 2]>,
     @sight.json.Encode(optional: true, omit: true) pub diameter: Option<sight.json.Value>,
@@ -241,7 +249,7 @@ pub struct CylinderSpec {
     @sight.json.Encode(key: "axisPoint", alias: "axis_point", optional: true, omit: true) pub axis_point: Option<str>,
 }
 
-@derive(sight.json.Encode, sight.json.Decode)
+@derive(sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct MeasureSpec {
     @sight.json.Encode(optional: true, omit: true) pub name: Option<str>,
     pub kind: str,
@@ -262,7 +270,7 @@ pub fn MeasureSpec.label(m: MeasureSpec) -> str {
     }
 }
 
-@derive(Default, sight.json.Encode, sight.json.Decode)
+@derive(Default, sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct Scene {
     @sight.json.Encode(optional: true, omit: true) pub version: Option<u32>,
     @sight.json.Encode(optional: true, omit: true) pub site: Option<str>,
@@ -305,6 +313,11 @@ pub fn Scene.click(sc: Scene) -> f64 { sc.click_px ?? 1.5 }
 /// The pixel of point `name` in `view`, when it was marked there.
 pub fn Scene.point_pixel(sc: Scene, name: str, view_name: str) -> Option<[f64; 2]> {
     let .Some(marks) = sc.points.get_view(name) else { return .None }
+    pixel_of(marks, view_name)
+}
+
+/// The pixel among a point's `marks` in `view_name`.
+pub fn pixel_of(marks: std.OrderedMap<str, sight.json.Value>, view_name: str) -> Option<[f64; 2]> {
     let .Some(v) = marks.get_view(view_name) else { return .None }
     if v.is_object() {
         let pick: Option<EdgePick> = (try decode_pick(v)).ok()
@@ -332,7 +345,7 @@ pub fn Scene.has_ref(sc: Scene, n: str) -> bool {
     }
 }
 
-@derive(Default, sight.json.Encode, sight.json.Decode)
+@derive(Default, sight.json.Encode, sight.json.Write, sight.json.Decode)
 pub struct MeasureState {
     pub value: f64,
     @sight.json.Encode(key: "errorM") pub error_m: f64,
@@ -340,7 +353,7 @@ pub struct MeasureState {
 }
 
 /// What the last solve left behind.
-@derive(Default, sight.json.Encode)
+@derive(Default, sight.json.Encode, sight.json.Write)
 pub struct State {
     pub solves: u64,
     @sight.json.Encode(optional: true) pub cameras: std.OrderedMap<str, sight.geom.Camera>,
@@ -352,6 +365,10 @@ pub struct State {
     @sight.json.Encode(optional: true) pub measures: std.OrderedMap<str, MeasureState>,
     @sight.json.Encode(omit: true) pub geo: Option<sight.json.Value>,
     @sight.json.Encode(optional: true) pub journal: Vec<str>,
+}
+
+impl sight.json.Write for sight.geom.Camera {
+    fn write(x: Self, mut w: sight.json.Writer) { sight.json.Write.write(sight.json.Encode.encode(x), mut w) }
 }
 
 // Written out because `solves` is a `u64` and the shared `u64` reader names `usize` in its error.

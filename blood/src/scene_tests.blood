@@ -44,6 +44,13 @@ fn good_scenes() -> Vec<str> {
     v
 }
 
+test "a scene is written as its value would be" {
+    for text in good_scenes() {
+        let sc: Scene = sight.json.from_str(text)?
+        assert sight.json.write_pretty(sc)? == sight.json.to_string_pretty(sc)?
+    }
+}
+
 fn bad_scenes() -> Vec<str> {
     let v: Vec<str> = []
     v.push(r#"[]"#)

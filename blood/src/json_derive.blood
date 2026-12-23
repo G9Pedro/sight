@@ -82,6 +82,32 @@ pub fn derive_encode(s: std.meta.Schema) -> std.meta.DerivePlan {
     } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }
 
+/// A record's members in turn, as [[derive_encode]] lays them out.
+@budget(max_steps: 4000000)
+pub fn derive_write(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let x = std.meta.param(mut b, 0)
+        let w = std.meta.param(mut b, 1)
+        let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+            fail std.meta.Refused { field: "", reason: "Write expects a record" }
+        }
+        let open = std.meta.declared_use(s, "sight.json.Writer.open")?
+        let close = std.meta.declared_use(s, "sight.json.Writer.close")?
+        let member = std.meta.declared_use(s, "sight.json.member")?
+        let filled = std.meta.declared_use(s, "sight.json.filled_member")?
+        let steps: Vec<std.meta.Expr> = [quote { $open(mut $w, '{') }]
+        for f in fields {
+            if std.meta.attr_bool(f.attrs, "skip")? { continue }
+            let key = wire_key(f.attrs, f.name)?
+            let put = if std.meta.attr_bool(f.attrs, "omit")? { filled } else { member }
+            steps.push(quote { $put::<$(f.ty)>(mut $w, $key, $x.$(f.name)) })
+        }
+        steps.push(quote { $close(mut $w, '}') })
+        std.meta.emit_one(b, "write", .Default, std.meta.block_stmts(mut b, steps))
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
 @budget(max_steps: 4000000)
 pub fn derive_decode(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {

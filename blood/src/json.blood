@@ -243,24 +243,23 @@ priv fn stop(p: Parser, msg: str) -> sight.Error { sight.json_error("$msg at byt
     p.i += 1
     true
 }
-priv fn space(s: [u8], mut p: Parser) {
-    while p.i < s.len() {
-        let c = s[p.i]
-        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return }
-        p.i += 1
-    }
-}
+@inline priv fn space(s: [u8], mut p: Parser) { p.i = std.json.skip_ws(s, p.i) }
 
 pub fn parse_bytes(b: [u8]) -> Value fails { sight.Error } {
     if !b.is_valid_utf8() { fail sight.json_error("invalid utf-8 sequence") }
+    parse_valid(b)?
+}
+
+pub fn parse(s: str) -> Value fails { sight.Error } { parse_valid(s)? }
+
+/// `b` is UTF-8.
+priv fn parse_valid(b: [u8]) -> Value fails { sight.Error } {
     let p = Parser { i: 0 }
     let v = value(b, mut p, 0)?
     space(b, mut p)
     if p.i != b.len() { fail stop(p, "trailing input") }
     v
 }
-
-pub fn parse(s: str) -> Value fails { sight.Error } { parse_bytes(s)? }
 
 priv fn value(s: [u8], mut p: Parser, d: u64) -> Value fails { sight.Error } {
     space(s, mut p)
@@ -288,8 +287,8 @@ priv fn value(s: [u8], mut p: Parser, d: u64) -> Value fails { sight.Error } {
     if c == '[' {
         p.i += 1
         space(s, mut p)
-        let a: Vec<Value> = []
-        if eat(s, mut p, ']') { return .Array(move a) }
+        if eat(s, mut p, ']') { return .Array([]) }
+        let a: Vec<Value> = Vec.with_capacity(2)
         while true {
             a.push(value(s, mut p, d + 1)?)
             space(s, mut p)
@@ -312,9 +311,9 @@ priv fn word(s: [u8], mut p: Parser, w: [u8]) -> bool {
     true
 }
 
-priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-priv fn digits(s: [u8], mut p: Parser) fails { sight.Error } {
+@inline priv fn digits(s: [u8], mut p: Parser) fails { sight.Error } {
     if !digit(peek(s, p)) { fail stop(p, "expected digit") }
     while digit(peek(s, p)) { p.i += 1 }
 }
@@ -335,7 +334,8 @@ priv fn number(s: [u8], mut p: Parser) -> Value fails { sight.Error } {
         if neg {
             if (try std.num.parse_i64_bytes(text)).ok() is .Some(x) { return .Signed(x) }
         } else {
-            if (try std.text.parse_u64(std.text.from_utf8_lossy(text))).ok() is .Some(x) { return .Unsigned(x) }
+            let at = 0u64
+            if (try std.bytes.parse_u64(text, 10, mut at)).ok() is .Some(x) { return .Unsigned(x) }
         }
     }
     match (try std.num.parse_f64_bytes(text)).ok() {
@@ -365,12 +365,11 @@ priv fn hex(s: [u8], mut p: Parser) -> u32 fails { sight.Error } {
 
 priv fn string(s: [u8], mut p: Parser) -> str fails { sight.Error } {
     if !eat(s, mut p, '"') { fail stop(p, "expected string") }
-    let out: str = ""
+    // The document is valid UTF-8 and runs end at ASCII bytes.
+    let first = p.i
+    p.i = std.json.find_escape(s, first)
+    let out = std.text.from_utf8_lossy(s[first..p.i])
     while true {
-        let start = p.i
-        while p.i < s.len() && s[p.i] >= ' ' && s[p.i] != '"' && s[p.i] != '\\' { p.i += 1 }
-        // The document is valid UTF-8 and runs end at ASCII bytes.
-        if p.i > start { out.push(std.text.from_utf8_lossy(s[start..p.i])) }
         if eat(s, mut p, '"') { return out }
         if !eat(s, mut p, '\\') { fail stop(p, "control character or unterminated string") }
         let c = peek(s, p)
@@ -402,96 +401,88 @@ priv fn string(s: [u8], mut p: Parser) -> str fails { sight.Error } {
         } else {
             fail stop(p, "invalid escape")
         }
+        let start = p.i
+        p.i = std.json.find_escape(s, start)
+        if p.i > start { out.push(std.text.from_utf8_lossy(s[start..p.i])) }
     }
     out
 }
 
-priv fn quote(s: str, mut w: std.bytes.Bytes) {
-    let b: [u8] = s
-    w.push_byte('"')
-    let from: u64 = 0
-    for i in 0..b.len() {
-        let c = b[i]
-        if c >= ' ' && c != '"' && c != '\\' { continue }
-        w.push_bytes(b[from..i])
-        from = i + 1
-        w.push_byte('\\')
-        if c == '"' || c == '\\' {
-            w.push_byte(c)
-        } else if c == '\n' {
-            w.push_byte('n')
-        } else if c == '\r' {
-            w.push_byte('r')
-        } else if c == '\t' {
-            w.push_byte('t')
-        } else if c == 8 {
-            w.push_byte('b')
-        } else if c == 12 {
-            w.push_byte('f')
-        } else {
-            let h: [u8; 16] = b"0123456789abcdef"
-            w.push_str("u00")
-            w.push_byte(h[(c >> 4).to_u64()])
-            w.push_byte(h[(c & 15).to_u64()])
+/// JSON text under construction, compact or indented two spaces a level.
+pub struct Writer {
+    out: std.bytes.Bytes
+    pretty: bool
+    depth: u64
+    too_deep: bool
+}
+
+@inline priv fn Writer.is_open(w: Writer) -> bool {
+    let text: [u8] = w.out
+    let last = text[text.len() - 1]
+    last == '{' || last == '['
+}
+@inline priv fn Writer.indent(mut w: Writer) {
+    w.out.push_byte('\n')
+    w.out.resize(w.out.len() + 2 * w.depth, ' ')
+}
+/// Starts an object or array with its bracket `c`.
+@inline pub fn Writer.open(mut w: Writer, c: u8) {
+    w.out.push_byte(c)
+    w.depth += 1
+}
+@inline pub fn Writer.close(mut w: Writer, c: u8) {
+    w.depth -= 1
+    if w.pretty && !w.is_open() { w.indent() }
+    w.out.push_byte(c)
+}
+/// Moves to the next item of the open array. Text ends in an opening bracket only right after it.
+@inline pub fn Writer.next(mut w: Writer) {
+    if !w.is_open() { w.out.push_byte(',') }
+    if w.pretty { w.indent() }
+    if w.depth >= DEPTH { w.too_deep = true }
+}
+/// Moves to the member `k` of the open object.
+@inline pub fn Writer.key(mut w: Writer, k: str) {
+    w.next()
+    std.json.push_str(mut w.out, k)
+    w.out.push_str(if w.pretty { ": " } else { ":" })
+}
+
+impl Write for Value {
+    fn write(x: Self, mut w: Writer) {
+        match x {
+            .Null => w.out.push_str("null"),
+            .Bool(b) => w.out.push_str(if b { "true" } else { "false" }),
+            .String(s) => std.json.push_str(mut w.out, s),
+            .Unsigned(n) => w.out.push_u64(n),
+            .Signed(n) => w.out.push_i64(n),
+            .Float(n) => w.out.push_str(if n.is_finite() { sight.fmt.debug(n) } else { "null" }),
+            .Array(a) => write_slice(a, mut w),
+            .Object(m) => {
+                w.open('{')
+                for i in 0..m.len() {
+                    w.key(m.key_at(i))
+                    if w.too_deep { break }
+                    Write.write(m.value_at(i), mut w)
+                }
+                w.close('}')
+            },
         }
     }
-    w.push_bytes(b[from..])
-    w.push_byte('"')
 }
 
-priv fn indent(mut w: std.bytes.Bytes, n: u64) {
-    w.push_byte('\n')
-    for _ in 0..n { w.push_byte(' ') }
+priv fn render<T: Write>(x: T, pretty: bool) -> str fails { sight.Error } {
+    let w = Writer { out: std.bytes.Bytes.with_capacity(256), pretty, depth: 0, too_deep: false }
+    Write.write(x, mut w)
+    if w.too_deep { fail sight.json_error("JSON nesting limit exceeded") }
+    let Writer { out, .. } = move w
+    out.into_str_lossy()
 }
 
-/// Appends `v`; answers false past the nesting limit.
-priv fn write(v: Value, mut w: std.bytes.Bytes, pretty: bool, d: u64) -> bool {
-    if d >= DEPTH { return false }
-    match v {
-        .Null => w.push_str("null"),
-        .Bool(b) => w.push_str(if b { "true" } else { "false" }),
-        .String(s) => quote(s, mut w),
-        .Unsigned(x) => w.push_u64(x),
-        .Signed(x) => w.push_str("$x"),
-        .Float(x) => w.push_str(if x.is_finite() { sight.fmt.debug(x) } else { "null" }),
-        .Array(a) => {
-            w.push_byte('[')
-            for i in 0..a.len() {
-                if i > 0 { w.push_byte(',') }
-                if pretty { indent(mut w, 2 * d + 2) }
-                if !write(a[i], mut w, pretty, d + 1) { return false }
-            }
-            if pretty && a.len() > 0 { indent(mut w, 2 * d) }
-            w.push_byte(']')
-        },
-        .Object(m) => {
-            w.push_byte('{')
-            for i in 0..m.len() {
-                if i > 0 { w.push_byte(',') }
-                if pretty { indent(mut w, 2 * d + 2) }
-                quote(m.key_at(i), mut w)
-                w.push_str(if pretty { ": " } else { ":" })
-                if !write(m.value_at(i), mut w, pretty, d + 1) { return false }
-            }
-            if pretty && m.len() > 0 { indent(mut w, 2 * d) }
-            w.push_byte('}')
-        },
-    }
-    true
-}
-
-priv fn render(v: Value, pretty: bool) -> std.bytes.Bytes fails { sight.Error } {
-    let w = std.bytes.Bytes.new()
-    if !write(v, mut w, pretty, 0) { fail sight.json_error("JSON nesting limit exceeded") }
-    w
-}
-
-pub fn Value.compact(v: Value) -> str fails { sight.Error } {
-    std.text.from_utf8_lossy(render(v, false)?)
-}
-pub fn Value.pretty(v: Value) -> str fails { sight.Error } {
-    std.text.from_utf8_lossy(render(v, true)?)
-}
+pub fn Value.compact(v: Value) -> str fails { sight.Error } { render(v, false)? }
+pub fn Value.pretty(v: Value) -> str fails { sight.Error } { render(v, true)? }
+/// The text of `Encode.encode(x).pretty()`, without the tree between.
+pub fn write_pretty<T: Write>(x: T) -> str fails { sight.Error } { render(x, true)? }
 pub fn to_string<T: Encode>(x: T) -> str fails { sight.Error } { Encode.encode(x).compact()? }
 pub fn to_string_pretty<T: Encode>(x: T) -> str fails { sight.Error } { Encode.encode(x).pretty()? }
 pub fn from_str<T: Decode>(s: str) -> T fails { sight.Error } { Decode.decode(parse(s)?)? }

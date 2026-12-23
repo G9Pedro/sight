@@ -11,6 +11,53 @@ pub trait Encode {
 pub trait Decode {
     fn decode(v: Value) -> Self from {} fails { sight.Error };
 }
+/// The text of what [[Encode]] answers, written without building the [[Value]]: for documents
+/// large enough to notice.
+@deriver(derive_write, attr_owner: Encode, uses: [member, filled_member, Writer.open, Writer.close])
+pub trait Write {
+    fn write(x: Self, mut w: Writer);
+}
+pub fn member<T: Write>(mut w: Writer, k: str, v: T) {
+    w.key(k)
+    Write.write(v, mut w)
+}
+pub fn filled_member<T: Write + Filled>(mut w: Writer, k: str, v: T) { if Filled.filled(v) { member(mut w, k, v) } }
+pub fn write_slice<T: Write>(xs: [T], mut w: Writer) {
+    w.open('[')
+    for x in xs {
+        w.next()
+        if w.too_deep { break }
+        Write.write(x, mut w)
+    }
+    w.close(']')
+}
+impl Write for str { fn write(x: Self, mut w: Writer) { std.json.push_str(mut w.out, x) } }
+impl Write for bool { fn write(x: Self, mut w: Writer) { Write.write(Encode.encode(x), mut w) } }
+impl Write for u32 { fn write(x: Self, mut w: Writer) { Write.write(Encode.encode(x), mut w) } }
+impl Write for u64 { fn write(x: Self, mut w: Writer) { Write.write(Encode.encode(x), mut w) } }
+impl Write for f64 { fn write(x: Self, mut w: Writer) { Write.write(Encode.encode(x), mut w) } }
+impl<T: Write> Write for Option<T> {
+    fn write(x: Self, mut w: Writer) {
+        match x { .Some(v) => Write.write(v, mut w), .None => w.out.push_str("null") }
+    }
+}
+impl<T: Write> Write for Vec<T> { fn write(x: Self, mut w: Writer) { write_slice(x, mut w) } }
+impl<T: Write> Write for [T; 2] { fn write(x: Self, mut w: Writer) { write_slice(x, mut w) } }
+impl<T: Write> Write for [T; 3] { fn write(x: Self, mut w: Writer) { write_slice(x, mut w) } }
+impl<T: Write> Write for [T; 4] { fn write(x: Self, mut w: Writer) { write_slice(x, mut w) } }
+impl<T: Write> Write for [T; 9] { fn write(x: Self, mut w: Writer) { write_slice(x, mut w) } }
+impl<V: Write> Write for std.OrderedMap<str, V> {
+    fn write(x: Self, mut w: Writer) {
+        w.open('{')
+        for i in 0..x.len() {
+            let .Some(k) = x.key_view_at(i) else { break }
+            let .Some(v) = x.value_view_at(i) else { break }
+            member<V>(mut w, k, v)
+        }
+        w.close('}')
+    }
+}
+
 /// Whether a member can be left out of the output.
 pub trait Filled { fn filled(x: Self) -> bool; }
 impl<T> Filled for Option<T> { fn filled(x: Self) -> bool { x.is_some() } }

@@ -105,7 +105,7 @@ test "a scale conflict keeps its witness through context" {
 @derive(Copy, Eq, Encode, Decode)
 pub enum Kind { ArbitraryScale, @Encode(key: "loc") Local }
 
-@derive(Eq, Encode, Decode)
+@derive(Eq, Encode, Write, Decode)
 @Encode(strict: true)
 pub struct Sample {
     @Encode(key: "hfov_deg") hfov: f64,
@@ -114,12 +114,15 @@ pub struct Sample {
     kind: Kind,
     @Encode(skip: true) scratch: u64,
 }
+impl Write for Kind { fn write(x: Self, mut w: Writer) { Write.write(Encode.encode(x), mut w) } }
 
 test "a record declares its wire form once" {
     let s = Sample { hfov: 60.0, note: .None, points: [], kind: .Local, scratch: 9 }
     assert to_string(s)? == "{\"hfov_deg\":60.0,\"kind\":\"loc\"}"
+    assert write_pretty(s)? == to_string_pretty(s)?
     let full: Sample = from_str("{\"kind\":\"arbitrary_scale\",\"xs\":[[1,2]],\"note\":\"n\",\"hfov_deg\":1}")?
     assert full == Sample { hfov: 1.0, note: .Some("n"), points: [[1.0, 2.0]], kind: .ArbitraryScale, scratch: 0 }
+    assert write_pretty(full)? == to_string_pretty(full)?
     for bad in ["{\"kind\":\"loc\"}", "{\"hfov_deg\":1,\"kind\":\"x\"}", "{\"hfov_deg\":1,\"kind\":\"loc\",\"z\":1}", "{\"hfov_deg\":1,\"kind\":\"loc\",\"xs\":[],\"points\":[]}"] {
         assert (try from_str<Sample>(bad)).ok().is_none()
     }

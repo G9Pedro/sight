@@ -37,7 +37,7 @@ pub fn save_png(img: Img, path: str) needs { std.sys.Fs } fails { sight.Error } 
         }
     }
     let bytes = sight.codec.encode_png(img.px, img.w, img.h, 3)?
-    try { sight.cli.write_file(path, bytes[0..bytes.len()])? } catch {
+    try { sight.files.write(path, bytes[0..bytes.len()])? } catch {
         e => { fail sight.invalid("$path: ${sight.codec.os_text(e)}") },
     }
 }

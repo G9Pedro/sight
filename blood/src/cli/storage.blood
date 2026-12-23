@@ -65,6 +65,29 @@ pub fn load(path: str) -> sight.scene.Scene needs { std.sys.Fs } fails { sight.E
     scene
 }
 
+/// Whether `text` is plainly a scene without a wrapper. Anything unusual says no, and is left to
+/// [[parse_document]], which has the last word on what is accepted.
+priv fn is_bare_scene(text: str) -> bool {
+    // Containers this deep hold values that `sight.json` refuses.
+    let options = std.json.ParseOptions { max_depth: sight.json.DEPTH - 1, surrogates: .Reject }
+    let doc = try { std.json.Doc.parse_with(sight.priors.strip_bom(text), options)? } catch { _ => return false }
+    let root = doc.root()
+    root.get("views").is_some() && !holds_object(root, "scene") && !holds_object(root, "bundle") && in_range(root)
+}
+priv fn holds_object(root: std.json.DocNode, key: str) -> bool {
+    match root.get(key) { .Some(v) => v.is_object(), .None => false }
+}
+/// Whether every number fits an `f64`.
+priv fn in_range(v: std.json.DocNode) -> bool {
+    if v.is_number() { return v.as_f64().is_some() }
+    let items = v.elems()
+    while items.next(v) is .Some(x) { if !in_range(x) { return false } }
+    let members = v.fields()
+    while members.next(v) is .Some(m) { if !in_range(m.value) { return false } }
+    true
+}
+
+/// What `path` holds, or none when a scene can simply replace it.
 priv fn existing_document(path: str) -> Option<sight.json.Value> needs { std.sys.Fs } fails { sight.Error } {
     let text: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -73,6 +96,7 @@ priv fn existing_document(path: str) -> Option<sight.json.Value> needs { std.sys
         std.Malformed { .. } => fail sight.Error.Io { path: .Some(path.clone()), text: "stream did not contain valid UTF-8" },
     }
     let .Some(t) = text else { return .None }
+    if is_bare_scene(t) { return .None }
     .Some(parse_document(path, t)?)
 }
 
@@ -87,36 +111,30 @@ pub fn save(path: str, sc: sight.scene.Scene) -> () needs { std.sys.Fs } fails {
     if old is .Some(doc) && is_points_document(doc) {
         fail sight.invalid("$path is a points file, which sight reads but does not rewrite: make a scene of it once with `sight import $path scene.json`, then work on scene.json")
     }
-    let encoded = sight.json.Encode.encode(sc)
-    let document: sight.json.Value = match move old {
-        .Some(w) => {
-            let wrapper = move w
-            match payload_key(wrapper) {
-                .Some(key) => {
-                    wrapper.set(key, move encoded)
-                    wrapper
-                },
-                .None => encoded,
-            }
-        },
-        .None => encoded,
-    }
     let text = try {
-        document.pretty()?
+        match move old {
+            .Some(w) => {
+                let wrapper = move w
+                match payload_key(wrapper) {
+                    .Some(key) => {
+                        wrapper.put(key, sc)
+                        wrapper.pretty()?
+                    },
+                    .None => sight.json.write_pretty(sc)?,
+                }
+            },
+            .None => sight.json.write_pretty(sc)?,
+        }
     } catch {
         e => fail sight.Error.Json { path: .Some(path.clone()), text: e.message() },
     }
     make_parent(path)?
-    try { write_file(path, std.bytes.of_str(text))? } catch { e => fail io_failure(path, e.kind) }
+    try { sight.files.write(path, text)? } catch { e => fail io_failure(path, e.kind) }
 }
 
-/// Writes a file as Rust's `std::fs::write` does: in place, mode 0666 under the umask, not synced.
-/// `std.sys.Fs.write` replaces the file atomically instead, which leaves it mode 0600 and waits for
-/// the disk twice, tens of milliseconds a file.
+/// `sight.files.write`, by the name its callers outside the command line still use.
 pub fn write_file(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 438)?
-    defer { try { std.sys.Fs.close(fd)? } catch { _ => () } }
-    std.sys.Fs.write_all(fd, bytes)?
+    sight.files.write(path, bytes)?
 }
 
 /// The directory part of `path`, empty for a bare file name.
