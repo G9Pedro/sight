@@ -42,7 +42,12 @@ const SOLVED: str = r#"{"sun":{"elevationDeg":42.5,"azimuthDeg":210.0},"circles"
 
 priv fn svg_lines() -> Vec<str> needs { std.sys.Fs } fails { sight.Error } {
     try { std.sys.Fs.make_dir_all(DIR)? } catch { _ => () }
-    sight.image.save_png(gradient(), "$DIR/frame.png")?
+    // The light sheets embed this file.
+    let frame = "$DIR/frame.png"
+    sight.image.save_png(gradient(), frame)?
+    let bytes = try { std.sys.Fs.read(frame)? } catch { _ => fail sight.invalid("no frame.png") }
+    let rust = sight.codec.rust_png(bytes, 3)?
+    try { std.sys.Fs.write(frame, rust)? } catch { _ => fail sight.invalid("no frame.png") }
     let solved = sight.json.parse(SOLVED)?
     let base = BlueprintOpts.default()
     let light = BlueprintOpts { theme: .Light, embed_image: true, vec_scale: 12.0, grid_step_px: .None }

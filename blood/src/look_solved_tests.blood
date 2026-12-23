@@ -70,7 +70,7 @@ priv fn viz_write(path: str, text: str) needs { std.sys.Fs } fails { sight.Error
 
 priv fn viz_hash(path: str) -> u64 needs { std.sys.Fs } fails { sight.Error } {
     let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail sight.invalid("cannot read $path") }
-    fnv(bytes)
+    if path.ends_with(".png") { fnv(sight.codec.rust_png(bytes, 3)?) } else { fnv(bytes) }
 }
 
 /// The solver's wall time is the one thing that differs from run to run.

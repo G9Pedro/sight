@@ -1,4 +1,6 @@
-/// RFC 1950/1951. The image layout supplies the exact output size.
+/// Inflating a zlib stream of a known size. `std.compress` does the work; when it refuses a
+/// stream, the plain decoder here goes over it again to say what is wrong in Rust's words, or to
+/// accept the rare stream only Rust takes (matches beyond the window its header declares).
 namespace sight.codec
 
 priv const LENGTH: [u64; 29] = [
@@ -16,23 +18,6 @@ priv fn distance(i: u64) -> (u64, u64) {
     if i < 4 { return (i + 1, 0) }
     let bits = i / 2 - 1
     (1 + ((2 + i % 2) << bits), bits)
-}
-
-priv fn adler32(data: [u8]) -> u32 {
-    let a: u32 = 1
-    let b: u32 = 0
-    let at: u64 = 0
-    while at < data.len() {
-        let end = std.num.min(at + 5552, data.len())
-        for x in data[at..end] {
-            a = a.wrapping_add(x.to_u32())
-            b = b.wrapping_add(a)
-        }
-        a %= 65521
-        b %= 65521
-        at = end
-    }
-    (b << 16) | a
 }
 
 /// A position, in bits, within the compressed data.
@@ -144,6 +129,10 @@ priv fn dynamic_tables(s: [u8], mut c: Cursor) -> Tables fails { sight.Error } {
 
 /// Inflates a zlib stream that must hold exactly `size` bytes.
 priv fn inflate(s: [u8], size: u64) -> Vec<u8> fails { sight.Error } {
+    try { std.compress.deflate.inflate_into_exact(s, size, std.u64.MAX)? } catch { _ => inflate_slowly(s, size)? }
+}
+
+priv fn inflate_slowly(s: [u8], size: u64) -> Vec<u8> fails { sight.Error } {
     if s.len() < 6
         || s[0] & 15 != 8
         || s[0] > 120
@@ -158,7 +147,7 @@ priv fn inflate(s: [u8], size: u64) -> Vec<u8> fails { sight.Error } {
     let out: Vec<u8> = []
     let used = Cursor { pos: 0 }
     let _ = out.write_spare_u8(room) { mut w => blocks(body, size, mut used, mut w)? }
-    let sum = adler32(out)
+    let sum = std.compress.deflate.adler32(out)
     if (used.pos + 7) / 8 != body.len()
         || out.len() != size
         || sum != std.bytes.load_u32_be(s, s.len() - 4)
@@ -198,10 +187,9 @@ priv fn stored(s: [u8], size: u64, mut c: Cursor, mut out: std.bytes.SpareWriter
 
 priv fn compressed(s: [u8], size: u64, mut c: Cursor, t: Tables, mut out: std.bytes.SpareWriter) fails { sight.Error } {
     loop {
-        // While eight input bytes and the longest match remain, nothing can run past either end.
-        if c.pos / 8 + 8 <= s.len() && size - out.total_len() >= 261 {
-            fast(s, size, mut c, t, mut out)?
-        }
+        // Rust's fast loop, which runs while eight input bytes and the longest match remain,
+        // names a missing distance code differently.
+        let fast = c.pos / 8 + 8 <= s.len() && size - out.total_len() >= 261
         let x = t.lit.symbol(s, mut c)?
         if x < 256 && out.total_len() < size {
             out.push(x.to_u8())
@@ -210,6 +198,7 @@ priv fn compressed(s: [u8], size: u64, mut c: Cursor, t: Tables, mut out: std.by
         } else if x >= 257 && x <= 285 {
             let i = x - 257
             let n = LENGTH[i] + c.read(s, length_extra(i))?
+            if fast && t.dist.look(c.peek(s)) == 0 { fail bad("invalid DEFLATE distance") }
             let j = t.dist.symbol(s, mut c)?
             if j > 29 { fail bad("invalid DEFLATE distance") }
             let (base, bits) = distance(j)
@@ -220,107 +209,4 @@ priv fn compressed(s: [u8], size: u64, mut c: Cursor, t: Tables, mut out: std.by
             fail bad("invalid DEFLATE literal or output size")
         }
     }
-}
-
-/// Decodes literals and matches from a 64-bit window, stopping before anything unusual.
-priv fn fast(s: [u8], size: u64, mut c: Cursor, t: Tables, mut out: std.bytes.SpareWriter) fails { sight.Error } {
-    let pos = c.pos
-    while pos / 8 + 8 <= s.len() && size - out.total_len() >= 261 {
-        // At least 57 bits: a whole length/distance pair uses at most 15 + 5 + 15 + 13.
-        let window = std.bytes.load_u64_le(s, pos / 8) >> (pos % 8)
-        let code = t.lit.look(window)
-        if code != 0 && code < 4096 {
-            out.push((code >> 4).to_u8())
-            pos += code & 15
-            continue
-        }
-        let sym = code >> 4
-        if sym < 257 || sym > 285 { break }
-        let i = sym - 257
-        let used = code & 15
-        let extra = length_extra(i)
-        window >>= used
-        let n = LENGTH[i] + (window & ((1 << extra) - 1))
-        window >>= extra
-        let dcode = t.dist.look(window)
-        if dcode == 0 || dcode >> 4 > 29 { fail bad("invalid DEFLATE distance") }
-        let (base, bits) = distance(dcode >> 4)
-        let d = base + ((window >> (dcode & 15)) & ((1 << bits) - 1))
-        pos += used + extra + (dcode & 15) + bits
-        if d > out.total_len() { fail bad("invalid DEFLATE match") }
-        out.copy_within(d, n)
-    }
-    c.pos = pos
-}
-
-priv struct BitWriter { data: Vec<u8>, bits: u64, n: u64 }
-
-priv fn BitWriter.put(mut w: BitWriter, x: u64, n: u64) {
-    w.bits |= x << w.n
-    w.n += n
-    while w.n >= 8 {
-        w.data.push(w.bits.to_u8())
-        w.n -= 8
-        w.bits >>= 8
-    }
-}
-/// Huffman codes go in most significant bit first.
-priv fn BitWriter.code(mut w: BitWriter, x: u64, n: u64) { w.put(x.reverse_bits() >> (64 - n), n) }
-/// A literal or length symbol in the fixed code.
-priv fn BitWriter.lit(mut w: BitWriter, x: u64) {
-    if x <= 143 {
-        w.code(x + 48, 8)
-    } else if x <= 255 {
-        w.code(x + 256, 9)
-    } else if x <= 279 {
-        w.code(x - 256, 7)
-    } else {
-        w.code(x - 88, 8)
-    }
-}
-
-/// A zlib stream of fixed-code blocks. One hash probe per literal keeps the time linear even on
-/// repetitive masks.
-priv fn deflate(s: [u8]) -> Vec<u8> {
-    let w = BitWriter { data: [120u8, 1u8], bits: 0, n: 0 }
-    w.put(3, 3)
-    let prev: Vec<u64> = Vec.filled(65536, std.u64.MAX)
-    let i: u64 = 0
-    while i < s.len() {
-        if i + 3 <= s.len() {
-            let three = s[i].to_u32() | (s[i + 1].to_u32() << 8) | (s[i + 2].to_u32() << 16)
-            let key = (three.wrapping_mul(2654435761) >> 16).to_u64()
-            let p = prev[key]
-            prev[key] = i
-            if p < i && i - p <= 32768 {
-                let limit = std.num.min(s.len() - i, 258)
-                let n: u64 = 0
-                while n < limit && s[p + n] == s[i + n] { n += 1 }
-                if n >= 3 {
-                    let k: u64 = 28
-                    while LENGTH[k] > n { k -= 1 }
-                    w.lit(k + 257)
-                    w.put(n - LENGTH[k], length_extra(k))
-                    let d = i - p
-                    let j = d - 1
-                    if d > 4 {
-                        let l = 63 - (d - 1).leading_zeros()
-                        j = 2 * l + (((d - 1) >> (l - 1)) & 1)
-                    }
-                    let (base, bits) = distance(j)
-                    w.code(j, 5)
-                    w.put(d - base, bits)
-                    i += n
-                    continue
-                }
-            }
-        }
-        w.lit(s[i].to_u64())
-        i += 1
-    }
-    w.lit(256)
-    w.put(0, 7)
-    let sum = adler32(s)
-    for k in 0..4u64 { w.data.push((sum >> (24 - 8 * k).to_u32()).to_u8()) }
-    w.data.clone()
 }

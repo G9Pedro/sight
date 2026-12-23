@@ -40,7 +40,7 @@ const KINDS_SCENE: str = r#"{"version":1,"site":"pad <alpha> & \"west\"","views"
 
 priv fn shot(res: sight.json.Value) -> str needs { std.sys.Fs } fails { sight.Error } {
     let bytes = try { std.sys.Fs.read("$DIR/look.png")? } catch { _ => fail sight.invalid("no look.png") }
-    "${fnv(bytes)} ${res.compact()?}"
+    "${fnv(sight.codec.rust_png(bytes, 3)?)} ${res.compact()?}"
 }
 
 priv fn look_lines() -> Vec<str> needs { sight.Par, std.sys.Fs } fails { sight.Error } {

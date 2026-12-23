@@ -1,0 +1,107 @@
+/// The Rust release's PNG encoder. Ours packs with `std.compress`, so its files differ byte for
+/// byte; encoding the pixels they decode to again this way gives Rust's file, whose digests the
+/// oracles print.
+namespace sight.codec
+
+/// The file Rust writes for the 8-bit gray (`ch` 1) or RGB (3) picture in `png`. Fails when ours
+/// is of another kind or more than 5% larger.
+pub fn rust_png(png: [u8], ch: u64) -> Vec<u8> fails { sight.Error } {
+    let (img, _) = decode(png, false)?
+    if png[24] != 8 || png[25].to_u64() != ch - 1 { fail bad("PNG of another kind than Rust's") }
+    let px: Vec<u8> = []
+    for i in 0..img.w * img.h {
+        for k in 0..ch { px.push(img.px[3 * i + k]) }
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(PNG_SIGNATURE)
+    let header: Vec<u8> = []
+    push_long(mut header, img.w)
+    push_long(mut header, img.h)
+    header.push(8)
+    header.push((ch - 1).to_u8())
+    for _ in 0..3 { header.push(0) }
+    chunk(mut out, "IHDR", header)
+    let stride = img.w * ch
+    let data: Vec<u8> = []
+    for y in 0..img.h {
+        let row = px[y * stride..(y + 1) * stride]
+        data.push(1)
+        data.push_bytes(row[..ch])
+        for i in ch..stride { data.push(row[i].wrapping_sub(row[i - ch])) }
+    }
+    chunk(mut out, "IDAT", rust_deflate(data))
+    chunk(mut out, "IEND", [])
+    if png.len() * 100 > out.len() * 105 { fail bad("PNG more than 5% larger than Rust's") }
+    out
+}
+
+priv struct BitWriter { data: Vec<u8>, bits: u64, n: u64 }
+
+priv fn BitWriter.put(mut w: BitWriter, x: u64, n: u64) {
+    w.bits |= x << w.n
+    w.n += n
+    while w.n >= 8 {
+        w.data.push(w.bits.to_u8())
+        w.n -= 8
+        w.bits >>= 8
+    }
+}
+/// Huffman codes go in most significant bit first.
+priv fn BitWriter.code(mut w: BitWriter, x: u64, n: u64) { w.put(x.reverse_bits() >> (64 - n), n) }
+/// A literal or length symbol in the fixed code.
+priv fn BitWriter.lit(mut w: BitWriter, x: u64) {
+    if x <= 143 {
+        w.code(x + 48, 8)
+    } else if x <= 255 {
+        w.code(x + 256, 9)
+    } else if x <= 279 {
+        w.code(x - 256, 7)
+    } else {
+        w.code(x - 88, 8)
+    }
+}
+
+/// Rust's zlib stream of fixed-code blocks.
+priv fn rust_deflate(s: [u8]) -> Vec<u8> {
+    let w = BitWriter { data: [120u8, 1u8], bits: 0, n: 0 }
+    w.put(3, 3)
+    let prev: Vec<u64> = Vec.filled(65536, std.u64.MAX)
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 3 <= s.len() {
+            let three = s[i].to_u32() | (s[i + 1].to_u32() << 8) | (s[i + 2].to_u32() << 16)
+            let key = (three.wrapping_mul(2654435761) >> 16).to_u64()
+            let p = prev[key]
+            prev[key] = i
+            if p < i && i - p <= 32768 {
+                let limit = std.num.min(s.len() - i, 258)
+                let n: u64 = 0
+                while n < limit && s[p + n] == s[i + n] { n += 1 }
+                if n >= 3 {
+                    let k: u64 = 28
+                    while LENGTH[k] > n { k -= 1 }
+                    w.lit(k + 257)
+                    w.put(n - LENGTH[k], length_extra(k))
+                    let d = i - p
+                    let j = d - 1
+                    if d > 4 {
+                        let l = 63 - (d - 1).leading_zeros()
+                        j = 2 * l + (((d - 1) >> (l - 1)) & 1)
+                    }
+                    let (base, bits) = distance(j)
+                    w.code(j, 5)
+                    w.put(d - base, bits)
+                    i += n
+                    continue
+                }
+            }
+        }
+        w.lit(s[i].to_u64())
+        i += 1
+    }
+    w.lit(256)
+    w.put(0, 7)
+    let sum = std.compress.deflate.adler32(s)
+    for k in 0..4u64 { w.data.push((sum >> (24 - 8 * k).to_u32()).to_u8()) }
+    w.data.clone()
+}

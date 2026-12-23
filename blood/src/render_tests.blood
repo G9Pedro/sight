@@ -63,8 +63,9 @@ priv fn flag_map(text: str) -> std.OrderedMap<str, Option<str>> {
     flags
 }
 
-priv fn file_hash(path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path)?
+/// Size and hash of the file Rust would write for the same pixels.
+priv fn file_hash(path: str) -> (u64, u64) needs { std.sys.Fs } fails { sight.Error, std.sys.IoError } {
+    let bytes = sight.codec.rust_png(std.sys.Fs.read(path)?, 3)?
     let h: u64 = 14695981039346656037
     for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
     (bytes.len(), h)

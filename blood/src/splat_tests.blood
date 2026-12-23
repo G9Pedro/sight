@@ -330,7 +330,10 @@ priv fn job(mut out: Vec<str>, name: str, input: str, frames: str, max: u64, ste
         out.push("run $name $answer\"seconds\":null}")
         for f in ["splats.ply", "splat-hero.png", "splat-eval.png"] {
             let read: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(dir, f))
-            if read is .Some(b) { out.push("file $name/$f ${fnv(b[..])}") }
+            if read is .Some(b) {
+                let rust = if f.ends_with(".png") { sight.codec.rust_png(b, 3)? } else { b.clone() }
+                out.push("file $name/$f ${fnv(rust[..])}")
+            }
         }
     } catch {
         e => out.push("run $name error ${e.message().replace(DIR, "")}"),
