@@ -156,17 +156,88 @@ priv fn transform_point(rot: [f64; 9], trans: [f64; 3], p: [f64; 3]) -> [f64; 3]
     [r[0] + trans[0], r[1] + trans[1], r[2] + trans[2]]
 }
 
-/// The value at quantile `q` of the `total_cmp` order.
-priv fn percentile_of(sorted: Vec<f64>, q: f64) -> f64 {
-    if sorted.len() == 0 { return 0.0 }
-    sorted[((sorted.len() - 1).to_f64() * q).round().to_u64()]
+/// The range of one axis, and its values at the quantiles 0.015 and 0.985.
+@derive(Copy)
+priv struct Extent {
+    min: f64,
+    max: f64,
+    lo: f64,
+    hi: f64,
 }
 
-priv fn axis_values(points: Vec<sight.auto_types.DensePoint>, k: u64) -> Vec<f64> {
-    let out: Vec<f64> = Vec.with_capacity(points.len())
-    for p in points { out.push(p.xyz[k].to_f64()) }
-    out.sort_by_key(|v| sight.video.total_key(v))
-    out
+/// An integer that orders floats as `total_cmp` does, and the way back.
+priv fn order_key(x: f32) -> u32 {
+    let bits = x.to_bits()
+    if bits >> 31 == 0 { bits | 0x8000_0000 } else { ~bits }
+}
+
+priv fn key_value(key: u32) -> f64 {
+    std.f32.from_bits(if key >> 31 == 1 { key ^ 0x8000_0000 } else { ~key }).to_f64()
+}
+
+/// Counts the leading 16 bits of every key, so that only the bucket a rank falls in needs sorting.
+priv fn extent_of(points: [sight.auto_types.DensePoint], k: u64) -> Extent {
+    let e = Extent { min: std.f64.INFINITY, max: -std.f64.INFINITY, lo: 0.0, hi: 0.0 }
+    let keys: Vec<u32> = Vec.with_capacity(points.len())
+    let count: Vec<u64> = Vec.filled(65536, 0u64)
+    for p in points {
+        let v = p.xyz[k].to_f64()
+        if v < e.min { e.min = v }
+        if v > e.max { e.max = v }
+        let key = order_key(p.xyz[k])
+        keys.push(key)
+        count[(key >> 16).to_u64()] += 1
+    }
+    e.lo = ranked(keys, count, 0.015)
+    e.hi = ranked(keys, count, 0.985)
+    e
+}
+
+/// The value at quantile `q` of the sorted keys.
+priv fn ranked(keys: [u32], count: [u64], q: f64) -> f64 {
+    if keys.len() == 0 { return 0.0 }
+    let rank = ((keys.len() - 1).to_f64() * q).round().to_u64()
+    let bucket: u64 = 0
+    while rank >= count[bucket] {
+        rank -= count[bucket]
+        bucket += 1
+    }
+    let same: Vec<u32> = Vec.with_capacity(count[bucket])
+    for key in keys { if (key >> 16).to_u64() == bucket { same.push(key) } }
+    std.slice.sort_u32(mut same)
+    key_value(same[rank])
+}
+
+priv fn is_finite(p: sight.auto_types.DensePoint) -> bool {
+    p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite()
+}
+
+priv fn all_finite(points: [sight.auto_types.DensePoint]) -> bool {
+    for p in points { if !is_finite(p) { return false } }
+    true
+}
+
+priv fn any_normal(points: [sight.auto_types.DensePoint]) -> bool {
+    for p in points { if has_normal(p) { return true } }
+    false
+}
+
+priv fn has_normal(p: sight.auto_types.DensePoint) -> bool {
+    let nl = sight.geom.norm([p.normal[0].to_f64(), p.normal[1].to_f64(), p.normal[2].to_f64()])
+    nl > 1e-4 && nl.is_finite()
+}
+
+/// The point and its unit normal after the turn; a point without a usable normal gets zeros.
+priv fn upright(p: sight.auto_types.DensePoint, rot: [f64; 9], trans: [f64; 3]) -> sight.auto_types.DensePoint {
+    let q = transform_point(rot, trans, [p.xyz[0].to_f64(), p.xyz[1].to_f64(), p.xyz[2].to_f64()])
+    let raw: [f64; 3] = [p.normal[0].to_f64(), p.normal[1].to_f64(), p.normal[2].to_f64()]
+    let nl = sight.geom.norm(raw)
+    let normal: [f32; 3] = [0.0f32; 3]
+    if nl > 1e-4 && nl.is_finite() {
+        let n = sight.geom.mv3(rot, [raw[0] / nl, raw[1] / nl, raw[2] / nl])
+        normal = [n[0].to_f32(), n[1].to_f32(), n[2].to_f32()]
+    }
+    sight.auto_types.DensePoint { xyz: [q[0].to_f32(), q[1].to_f32(), q[2].to_f32()], normal, rgb: p.rgb, sigma_m: p.sigma_m }
 }
 
 pub fn load_render_scene(input: str, title: Option<str>) -> RenderScene needs { std.sys.Fs, sight.Par } fails { sight.Error } {
@@ -207,44 +278,25 @@ pub fn render_scene(files: SceneFiles, input: str, title: Option<str>) -> Render
         units = u.clone()
     }
 
-    let has_normals = false
-    let points: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(cloud.points.len())
-    for p in cloud.points {
-        if !(p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite()) { continue }
-        let q = transform_point(rot, trans, [p.xyz[0].to_f64(), p.xyz[1].to_f64(), p.xyz[2].to_f64()])
-        let raw: [f64; 3] = [p.normal[0].to_f64(), p.normal[1].to_f64(), p.normal[2].to_f64()]
-        let nl = sight.geom.norm(raw)
-        let normal: [f32; 3] = [0.0f32; 3]
-        if nl > 1e-4 && nl.is_finite() {
-            has_normals = true
-            let n = sight.geom.mv3(rot, [raw[0] / nl, raw[1] / nl, raw[2] / nl])
-            normal = [n[0].to_f32(), n[1].to_f32(), n[2].to_f32()]
-        }
-        points.push(sight.auto_types.DensePoint {
-            xyz: [q[0].to_f32(), q[1].to_f32(), q[2].to_f32()],
-            normal,
-            rgb: p.rgb,
-            sigma_m: p.sigma_m,
-        })
-    }
+    let points = std.mem.take(mut cloud.points)
+    if !all_finite(points) { points.retain(|p| is_finite(p)) }
+    let has_normals = any_normal(points)
+    sight.scheduler.chunks_mut<sight.auto_types.DensePoint>(mut points, 1 << 14, |_: u64, mut chunk: [sight.auto_types.DensePoint]| {
+        for i in 0..chunk.len() { chunk[i] = upright(chunk[i], rot, trans) }
+    })
     if points.len() == 0 { fail sight.invalid("${files.ply_path}: no finite points") }
 
     // Percentiles frame the picture; the full range goes into the header.
     let bmin: [f64; 3] = [std.f64.INFINITY; 3]
     let bmax: [f64; 3] = [-std.f64.INFINITY; 3]
-    for p in points {
-        for k in 0..3u64 {
-            let v = p.xyz[k].to_f64()
-            if v < bmin[k] { bmin[k] = v }
-            if v > bmax[k] { bmax[k] = v }
-        }
-    }
     let p_lo: [f64; 3] = [0.0; 3]
     let p_hi: [f64; 3] = [0.0; 3]
+    let extents = sight.scheduler.map<Extent>(3, |k: u64| extent_of(points, k))
     for k in 0..3u64 {
-        let values = axis_values(points, k)
-        p_lo[k] = percentile_of(values, 0.015)
-        p_hi[k] = percentile_of(values, 0.985)
+        bmin[k] = extents[k].min
+        bmax[k] = extents[k].max
+        p_lo[k] = extents[k].lo
+        p_hi[k] = extents[k].hi
     }
     let given: Option<([f64; 3], f64)> = .None
     if files.result_json is .Some(v) && v.get("scene") is .Some(sc) {
@@ -267,9 +319,8 @@ pub fn render_scene(files: SceneFiles, input: str, title: Option<str>) -> Render
     let cameras: Vec<LoadedCamera> = []
     if files.result_json is .Some(v) && v.get("cameras") is .Some(list) && list.as_array() is .Some(arr) {
         for i in 0..arr.len() {
-            let c = arr[i].clone()
-            let .Some(raw) = field_v3(c, "center") else { continue }
-            cameras.push(loaded_camera(c, rot, trans, focus, transform_point(rot, trans, raw)))
+            let .Some(raw) = field_v3(arr[i], "center") else { continue }
+            cameras.push(loaded_camera(arr[i], rot, trans, focus, transform_point(rot, trans, raw)))
         }
     }
 
@@ -364,8 +415,7 @@ priv fn add_primitive(mut cad: Vec<CadOverlay>, pr: sight.json.Value, rot: [f64;
         let .Some(corners) = outer.as_array() else { return }
         let points: Vec<[f64; 3]> = []
         for i in 0..corners.len() {
-            let corner = corners[i].clone()
-            if read_v3(corner) is .Some(q) { points.push(transform_point(rot, trans, q)) }
+            if read_v3(corners[i]) is .Some(q) { points.push(transform_point(rot, trans, q)) }
         }
         if points.len() < 3 { return }
         let col: [u8; 3] = [74, 222, 128]

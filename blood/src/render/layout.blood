@@ -7,13 +7,22 @@ priv fn put_pixel(mut img: sight.image.Img, at: u64, c: [u8; 3]) {
     img.px[3 * at + 2] = c[2]
 }
 
+@inline
+priv fn fill_row(mut row: [u8], c: [u8; 3]) {
+    for x in 0..row.len() / 3 {
+        row[3 * x] = c[0]
+        row[3 * x + 1] = c[1]
+        row[3 * x + 2] = c[2]
+    }
+}
+
 pub fn blit(mut dst: sight.image.Img, src: sight.image.Img, ox: u64, oy: u64) {
     for y in 0..src.h {
         if oy + y >= dst.h { break }
-        let copy = std.num.min(src.w, if dst.w > ox { dst.w - ox } else { 0 })
+        let n = 3 * std.num.min(src.w, if dst.w > ox { dst.w - ox } else { 0 })
         let to = ((oy + y) * dst.w + ox) * 3
         let from = y * src.w * 3
-        for i in 0..copy * 3 { dst.px[to + i] = src.px[from + i] }
+        let _ = std.slice.copy_from(mut dst.px[to..to + n], src.px[from..from + n])
     }
 }
 

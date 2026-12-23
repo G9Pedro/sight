@@ -8,6 +8,15 @@ pub struct PanelLayers {
     pub show_grid: bool,
 }
 
+/// The nearest splat on a pixel and the point it belongs to.
+@derive(Copy)
+priv struct Hit {
+    z: f32,
+    point: u32,
+}
+
+priv const NO_POINT: u32 = 0xffff_ffff
+
 priv struct Stroke {
     col: [u8; 3],
     thick: bool,
@@ -144,7 +153,7 @@ priv fn shade_point(p: sight.auto_types.DensePoint, mode: ColorMode, y_lo: f64, 
     }
 }
 
-priv fn draw_3d_seg(mut img: sight.image.Img, zbuf: Vec<f32>, cam: CamView, a: [f64; 3], b: [f64; 3], stroke: Stroke) {
+priv fn draw_3d_seg(mut img: sight.image.Img, zbuf: [Hit], cam: CamView, a: [f64; 3], b: [f64; 3], stroke: Stroke) {
     let .Some(p) = project(cam, a) else { return }
     let .Some(q) = project(cam, b) else { return }
     let (x0, y0, z0) = p
@@ -167,7 +176,7 @@ priv fn draw_3d_seg(mut img: sight.image.Img, zbuf: Vec<f32>, cam: CamView, a: [
         let y = saturated((y0 + (y1 - y0) * t).round())
         let z = (z0 + (z1 - z0) * t).to_f32()
         if x < 0 || y < 0 || x >= w || y >= h { continue }
-        let zb = zbuf[y.to_u64() * img.w + x.to_u64()]
+        let zb = zbuf[y.to_u64() * img.w + x.to_u64()].z
         let visible = !zb.is_finite() || z <= zb + 0.03f32 * std.f32.max(z.abs(), 0.05f32)
         let alpha: f64 = if visible { 0.92 } else { 0.25 }
         if stroke.thick {
@@ -195,7 +204,7 @@ priv fn circle_point(center: [f64; 3], u: [f64; 3], v: [f64; 3], radius: f64, s:
     sight.geom.add(sight.geom.add(center, u, radius * a.cos()), v, radius * a.sin())
 }
 
-priv fn draw_overlay(mut img: sight.image.Img, zbuf: Vec<f32>, cam: CamView, item: CadOverlay) {
+priv fn draw_overlay(mut img: sight.image.Img, zbuf: [Hit], cam: CamView, item: CadOverlay) {
     match item {
         .Box { center, axes, size, color } => {
             let hx = 0.5 * size[0]
@@ -261,16 +270,63 @@ priv fn draw_overlay(mut img: sight.image.Img, zbuf: Vec<f32>, cam: CamView, ite
     }
 }
 
+/// A pixel of the splat disc relative to its centre.
+@derive(Copy)
+priv struct Spot {
+    dx: i64,
+    dy: i64,
+    /// `dy` rows and `dx` pixels, as an index offset.
+    step: i64,
+    /// The slight centre bias that keeps the foreground sharp while filling gaps.
+    bias: f32,
+}
+
+priv fn splat_disc(splat: i64, w: i64) -> Vec<Spot> {
+    let r2 = splat * splat + if splat >= 2 { 1 } else { 0 }
+    let out: Vec<Spot> = []
+    for dy in -splat..splat + 1 {
+        for dx in -splat..splat + 1 {
+            let d2 = dx * dx + dy * dy
+            if d2 <= r2 { out.push(Spot { dx, dy, step: dy * w + dx, bias: 0.0005f32 * d2.to_f32() }) }
+        }
+    }
+    out
+}
+
+/// Which point each pixel shows. The first of equally near points wins.
+priv fn nearest_points(points: [sight.auto_types.DensePoint], cam: CamView, splat: i64) -> Vec<Hit> {
+    let hits: Vec<Hit> = Vec.filled(cam.w * cam.h, Hit { z: std.f32.INFINITY, point: NO_POINT })
+    let w = cam.w.to_i64()
+    let h = cam.h.to_i64()
+    let disc = splat_disc(splat, w)
+    for i in 0..points.len() {
+        let xyz = points[i].xyz
+        let .Some(at) = project(cam, [xyz[0].to_f64(), xyz[1].to_f64(), xyz[2].to_f64()]) else { continue }
+        let ix = saturated(at.0.round())
+        let iy = saturated(at.1.round())
+        if ix < -splat || iy < -splat || ix >= w + splat || iy >= h + splat { continue }
+        let zf = at.2.to_f32()
+        let center = iy * w + ix
+        let inside = ix >= splat && iy >= splat && ix < w - splat && iy < h - splat
+        for s in disc {
+            if !inside && (ix + s.dx < 0 || iy + s.dy < 0 || ix + s.dx >= w || iy + s.dy >= h) { continue }
+            let idx = (center + s.step).to_u64()
+            let z = zf + s.bias
+            if z < hits[idx].z { hits[idx] = Hit { z, point: i.to_u32() } }
+        }
+    }
+    hits
+}
+
 /// One view of the scene with its overlays and label, and the fraction of pixels a point covers.
 pub fn draw_panel(scene: RenderScene, cam: CamView, mode: ColorMode, layers: PanelLayers, label: str) -> (sight.image.Img, f64) {
     let img = sight.image.Img.new(cam.w, cam.h, [11, 15, 23])
-    let zbuf: Vec<f32> = Vec.filled(cam.w * cam.h, std.f32.INFINITY)
 
     // Gradient backdrop.
     for y in 0..cam.h {
         let f = y.to_f64() / std.num.max(cam.h, 1).to_f64()
         let c: [u8; 3] = [byte(10.0 + 7.0 * f), byte(14.0 + 9.0 * f), byte(22.0 + 13.0 * f)]
-        for x in 0..cam.w { put_pixel(mut img, y * cam.w + x, c) }
+        fill_row(mut img.px[3 * y * cam.w..3 * (y + 1) * cam.w], c)
     }
 
     // Ground grid, behind the geometry.
@@ -285,8 +341,8 @@ pub fn draw_panel(scene: RenderScene, cam: CamView, mode: ColorMode, layers: Pan
             let col: [u8; 3] = if i == 0 { [42, 56, 78] } else { [28, 38, 54] }
             let x = gx0 + i.to_f64() * step
             let z = gz0 + i.to_f64() * step
-            draw_3d_seg(mut img, zbuf, cam, [x, gy, gz0 - span], [x, gy, gz0 + span], Stroke { col, thick: false, depth_test: false })
-            draw_3d_seg(mut img, zbuf, cam, [gx0 - span, gy, z], [gx0 + span, gy, z], Stroke { col, thick: false, depth_test: false })
+            draw_3d_seg(mut img, [], cam, [x, gy, gz0 - span], [x, gy, gz0 + span], Stroke { col, thick: false, depth_test: false })
+            draw_3d_seg(mut img, [], cam, [gx0 - span, gy, z], [gx0 + span, gy, z], Stroke { col, thick: false, depth_test: false })
         }
     }
 
@@ -303,45 +359,22 @@ pub fn draw_panel(scene: RenderScene, cam: CamView, mode: ColorMode, layers: Pan
     let y_span = std.f64.max(scene.bmax[1] - scene.bmin[1], 1e-4)
     let w = cam.w.to_i64()
     let h = cam.h.to_i64()
-    let r2 = splat * splat + if splat >= 2 { 1 } else { 0 }
+    let zbuf = nearest_points(scene.points, cam, splat)
 
-    for p in scene.points {
-        let pos: [f64; 3] = [p.xyz[0].to_f64(), p.xyz[1].to_f64(), p.xyz[2].to_f64()]
-        let .Some(at) = project(cam, pos) else { continue }
-        let ix = saturated(at.0.round())
-        let iy = saturated(at.1.round())
-        if ix < -splat || iy < -splat || ix >= w + splat || iy >= h + splat { continue }
-        let zf = at.2.to_f32()
-        let col = shade_point(p, mode, y_lo, y_span, cam.forward)
-        if splat == 0 {
-            let idx = iy.to_u64() * cam.w + ix.to_u64()
-            if zf < zbuf[idx] {
-                zbuf[idx] = zf
-                put_pixel(mut img, idx, col)
-            }
-        } else {
-            for dy in -splat..splat + 1 {
-                let yy = iy + dy
-                if yy < 0 || yy >= h { continue }
-                let row = yy.to_u64() * cam.w
-                for dx in -splat..splat + 1 {
-                    if dx * dx + dy * dy > r2 { continue }
-                    let xx = ix + dx
-                    if xx < 0 || xx >= w { continue }
-                    let idx = row + xx.to_u64()
-                    // The slight centre bias keeps the foreground sharp while filling gaps.
-                    let biased = zf + 0.0005f32 * (dx * dx + dy * dy).to_f32()
-                    if biased < zbuf[idx] {
-                        zbuf[idx] = biased
-                        put_pixel(mut img, idx, col)
-                    }
-                }
-            }
-        }
-    }
-
+    // Only the points that show are shaded, and a run of pixels of one point only once.
     let covered: u64 = 0
-    for z in zbuf { if z.is_finite() { covered += 1 } }
+    let last = NO_POINT
+    let col: [u8; 3] = [0; 3]
+    for i in 0..zbuf.len() {
+        let hit = zbuf[i]
+        if hit.point == NO_POINT { continue }
+        if hit.z.is_finite() { covered += 1 }
+        if hit.point != last {
+            last = hit.point
+            col = shade_point(scene.points[last.to_u64()], mode, y_lo, y_span, cam.forward)
+        }
+        put_pixel(mut img, i, col)
+    }
     let coverage = covered.to_f64() / std.num.max(cam.w * cam.h, 1).to_f64()
 
     if layers.show_cad {
