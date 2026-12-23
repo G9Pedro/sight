@@ -1,0 +1,384 @@
+/// Requests and answers in the generated part were printed by `oracle/guide.rs` against the Rust
+/// release; the rest ports the tests of `src/guide.rs`.
+namespace sight.guide
+
+priv fn gd_fixture() -> Design {
+    let base = sight.geom.Camera.look_at([1.0, -7.0, 4.0], [0.0, 0.0, 1.0], 850.0, 640.0, 480.0)
+    base.k1 = 0.08
+    let world: [[f64; 3]; 8] = [
+        [-2.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-2.0, 1.0, 0.0],
+        [-2.0, -1.0, 2.0],
+        [1.0, -1.0, 2.0],
+        [0.2, 1.4, 1.2],
+        [-1.2, 0.5, 2.3],
+    ]
+    let cov = sight.linalg.Mat.zeros(24)
+    for j in 0..cov.n { cov.set(j, j, 1e-4) }
+    let points: Vec<Landmark> = []
+    for i in 0..8 {
+        let cross: [f64; 3] = if i == 0 { [1e-4, 0.0, 0.0] } else { [0.0, 0.0, 0.0] }
+        points.push(Landmark { name: "p$i", world: world[i], cross_cov: cross, required: true })
+    }
+    Design { base, size: [1280.0, 960.0], step: 0.65, click: 0.5, points: move points, cov: move cov }
+}
+
+/// The camera after a small change to translation (0..3), rotation (3..6), `ln f` (6) or `k1` (7), and
+/// the point after one to its coordinates (8..11), seen.
+priv fn gd_observed(d: Design, j: u64, delta: f64) -> [f64; 2] {
+    let cam = d.base
+    let p: [f64; 3] = d.points[0].world
+    if j < 3 {
+        let t: [f64; 3] = cam.t
+        t[j] += delta
+        cam.t = t
+    } else if j < 6 {
+        let axis: [f64; 3] = [0.0, 0.0, 0.0]
+        axis[j - 3] = delta
+        let dr = sight.geom.rodrigues(axis)
+        cam.r = sight.geom.mul3(dr, cam.r)
+        cam.t = sight.geom.mv3(dr, cam.t)
+    } else if j == 6 {
+        cam.f *= delta.exp()
+    } else if j == 7 {
+        cam.k1 += delta
+    } else {
+        p[j - 8] += delta
+    }
+    let (xy, _depth) = cam.project(p)
+    xy
+}
+
+test "guide jacobians match distorted finite differences" {
+    let d = gd_fixture()
+    let seen = project(d.base, 0, d.points[0].world)
+    assert seen is .Some(_)
+    let .Some(sighting) = seen else { return }
+    for j in 0..11 {
+        let above = gd_observed(d, j, 1e-6)
+        let below = gd_observed(d, j, -1e-6)
+        for k in 0..2 {
+            let numeric = (above[k] - below[k]) / 2e-6
+            let r = sighting.rows[k]
+            let analytic = if j < 8 { r.nuisance[j] } else { r.world[j - 8] }
+            assert (numeric - analytic).abs() < 1e-5
+        }
+    }
+}
+
+test "guide marginal gain matches joint refit and beats repeat" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let d = gd_fixture()
+        let found = Design.optimize(d)
+        assert found is .Some(_)
+        let .Some(plan) = found else { return }
+        let repeat = plan.repeat ?? 1e300
+        assert plan.best.gain > repeat
+        let cam = Design.pose(d, plan.q)
+        assert sight.geom.norm(sight.geom.sub(cam.center(), d.base.center())) <= d.step + 1e-10
+        let turned: [f64; 3] = [plan.q[3], plan.q[4], plan.q[5]]
+        assert sight.geom.dot(turned, turned) <= 1.0 + 1e-10
+        let n = d.cov.n
+        let h = sight.linalg.Mat.zeros(n + 8)
+        for i in 0..n { h.set(i, i, 1.0 / d.cov.at(i, i)) }
+        for i in 0..d.points.len() {
+            let seen = project(cam, i, d.points[i].world)
+            assert seen is .Some(_)
+            let .Some(sighting) = seen else { return }
+            for r in 0..2 {
+                let jac: Vec<f64> = Vec.filled(n + 8, 0.0)
+                for k in 0..3 { jac[3 * i + k] = sighting.rows[r].world[k] }
+                for k in 0..8 { jac[n + k] = sighting.rows[r].nuisance[k] }
+                for j in 0..jac.len() {
+                    for k in 0..jac.len() { h.add(j, k, jac[j] * jac[k] / (d.click * d.click)) }
+                }
+            }
+        }
+        let g: Vec<f64> = Vec.filled(n + 8, 0.0)
+        g[0] = 1.0
+        let factor = sight.linalg.cholesky(h)
+        assert factor is .Some(_)
+        let .Some(l) = factor else { return }
+        let posterior = sight.linalg.chol_solve(l, g)[0]
+        assert (d.cov.at(0, 0) - plan.best.gain - posterior).abs() < 1e-12
+    }
+}
+
+test "guide invisible required and singular cameras fail closed" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let d = gd_fixture()
+        d.points[0].world = d.base.center()
+        assert Design.score(d, [0.0; 6]) is .None
+        for i in 0..d.points.len() { d.points[i].world = [0.0, 0.0, 0.0] }
+        assert Design.optimize(d) is .None
+        d.points.truncate(0)
+        assert Design.optimize(d) is .None
+    }
+}
+
+/// The scene the last Rust test builds, with and without its rectangle.
+priv fn gd_scene(rects: str) -> sight.json.Value fails { sight.Error } {
+    let d = gd_fixture()
+    let scene = sight.json.parse("{\"views\":{},\"points\":{},\"clickPx\":0.5,\"rects\":$rects,\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]}")?
+    let ids: [str; 3] = ["a", "b", "c"]
+    let eyes: [[f64; 3]; 3] = [[1.0, -7.0, 4.0], [7.0, -3.0, 5.0], [-5.0, -5.0, 3.0]]
+    let cams: Vec<sight.geom.Camera> = []
+    let views = sight.json.Map.new()
+    for i in 0..3 {
+        let cam = sight.geom.Camera.look_at(eyes[i], [0.0, 0.0, 1.0], 850.0, 640.0, 480.0)
+        let view_map = sight.json.Map.new()
+        view_map.put("size", d.size)
+        view_map.put("fovDeg", cam.hfov_deg(d.size[0]))
+        view_map.put("tiltDeg", cam.tilt_from_nadir_deg())
+        views.set(ids[i], .Object(move view_map))
+        cams.push(cam)
+    }
+    let points = sight.json.Map.new()
+    for k in 0..d.points.len() {
+        let picks = sight.json.Map.new()
+        for i in 0..3 {
+            let (xy, _depth) = cams[i].project(d.points[k].world)
+            picks.put(ids[i], xy)
+        }
+        points.set(d.points[k].name, .Object(move picks))
+    }
+    scene.set("views", .Object(move views))
+    scene.set("points", .Object(move points))
+    scene
+}
+
+priv fn gd_listed(out: sight.json.Value, name: str) -> bool {
+    let .Some(found) = out.get("reticle") else { return false }
+    let .Some(reticle) = found.as_array() else { return false }
+    for i in 0..reticle.len() {
+        if reticle[i].get("point") is .Some(p) && p.as_str() is .Some(s) && s.to_owned() == name { return true }
+    }
+    false
+}
+
+priv fn gd_number(out: sight.json.Value, key: str) -> f64 {
+    let .Some(v) = out.get(key) else { return -1.0 }
+    v.as_f64() ?? -1.0
+}
+
+priv fn gd_refit() -> bool needs { sight.Par } fails { sight.Error } {
+    let request = sight.json.parse("{\"required\":[\"p0\",\"p1\"]}")?
+    request.set("scene", gd_scene("[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3.0,\"height\":2.0,\"orientation\":\"horizontal\",\"sigma\":0.002}]")?)
+    let out = run(request)?
+    let now = gd_number(out, "now2SigmaM")
+    let predicted = gd_number(out, "predicted2SigmaM")
+    predicted > 0.0 && predicted < now && gd_listed(out, "p0") && gd_listed(out, "p1") && gd_listed(out, "p4") && gd_listed(out, "p6")
+}
+
+test "guide refits metric scene and refuses missing scale" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let refit = try { gd_refit()? } catch { _ => false }
+        assert refit
+        let said = try {
+            let request = sight.json.parse("{}")?
+            request.set("scene", gd_scene("[]")?)
+            let _out = run(request)?
+            ""
+        } catch { e => e.message() }
+        assert said.contains("scale")
+    }
+}
+
+/// Numbers within 1e-7 of the Rust ones (the solver goes through the math library), all else equal.
+priv fn gd_near(got: sight.json.Value, want: sight.json.Value) -> bool {
+    match want {
+        .Float(w) => {
+            let .Some(g) = got.as_f64() else { return false }
+            (g - w).abs() <= 1e-7 * std.f64.max(w.abs(), 1.0)
+        }
+        .Array(items) => {
+            let .Some(others) = got.as_array() else { return false }
+            if others.len() != items.len() { return false }
+            for i in 0..items.len() { if !gd_near(others[i], items[i]) { return false } }
+            true
+        }
+        .Object(map) => {
+            let .Some(other) = got.as_object() else { return false }
+            if other.len() != map.len() { return false }
+            for i in 0..map.len() {
+                if other.key_at(i) != map.key_at(i) || !gd_near(other.value_at(i), map.value_at(i)) { return false }
+            }
+            true
+        }
+        _ => try { got.compact()? == want.compact()? } catch { _ => false },
+    }
+}
+
+/// Whether the answer to `input` is the release's `want`. A failed comparison shows the answer.
+priv fn gd_matches(input: str, want: str) -> bool needs { sight.Par } fails { sight.Error } {
+    let got: str = try { run(sight.json.parse(input)?)?.compact()? } catch { e => "error: ${e.message()}" }
+    let same = if want.starts_with("error: ") {
+        got == want
+    } else {
+        !got.starts_with("error: ") && gd_near(sight.json.parse(got)?, sight.json.parse(want)?)
+    }
+    if !same { fail sight.invalid(got) }
+    true
+}
+
+priv fn gd_check(input: str, want: str) needs { sight.Par } {
+    let said = try { let _ok = gd_matches(input, want)?; "" } catch { e => e.message() }
+    assert said == ""
+}
+
+const GD_IN_1: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_1: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.01547730441825349,\"repeat2SigmaM\":0.01571271638045061,\"moveCameraM\":[-0.49969318557945225,-0.013624468923480074,0.011004277895993177],\"rotateCameraDeg\":[11.993328356723158,9.753833234066397,-0.7053161912623003],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[0.26296018311944774,-0.9639444228448787,0.04078102205732607,-0.04947658120261464,-0.05568587812516845,-0.9972217160140115,0.96353723851561,0.26021189950438955,-0.062335843220653636],\"t\":[-1.139383818599246,2.6587642367480675,5.009517135081736],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[455.0411615466173,609.5063214272905]},{\"point\":\"p4\",\"xy\":[455.93102345256136,595.5968370485585]},{\"point\":\"p1\",\"xy\":[708.6899809549586,774.0254554135971]},{\"point\":\"p0\",\"xy\":[446.67273660926844,931.1312215435664]},{\"point\":\"p5\",\"xy\":[719.3217882109731,547.6317477521462]},{\"point\":\"p7\",\"xy\":[400.1946956854799,511.8741293581558]},{\"point\":\"p2\",\"xy\":[538.8325742956072,720.8445497106443]},{\"point\":\"p3\",\"xy\":[258.66230745421115,827.4428072002563]}],\"instruction\":\"50.0 cm left, 1.4 cm up, 1.1 cm forward, tilt up 12.0°, pan right 9.8°, roll counterclockwise 0.7°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release base" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_1, GD_OUT_1) }
+}
+
+const GD_IN_2: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]}}"
+const GD_OUT_2: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.015477304418253221,\"repeat2SigmaM\":0.01571271638045061,\"moveCameraM\":[-0.49969318557944603,-0.013624468923958829,0.011004277895678335],\"rotateCameraDeg\":[11.993328356734375,9.753833234058039,-0.705316191253188],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[0.2629601831195597,-0.9639444228448565,0.04078102205712994,-0.049476581202489545,-0.05568587812493925,-0.9972217160140305,0.9635372385155859,0.26021189950452106,-0.06233584322047794],\"t\":[-1.13938381859817,2.6587642367497235,5.0095171350816],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[455.0411615467474,609.506321427532]},{\"point\":\"p4\",\"xy\":[455.93102345268846,595.596837048835]},{\"point\":\"p5\",\"xy\":[719.3217882110862,547.6317477523471]},{\"point\":\"p7\",\"xy\":[400.19469568559987,511.87412935842417]},{\"point\":\"p2\",\"xy\":[538.8325742957528,720.8445497108733]},{\"point\":\"p3\",\"xy\":[258.66230745438173,827.4428072005505]},{\"point\":\"p1\",\"xy\":[708.6899809551178,774.0254554138124]},{\"point\":\"p0\",\"xy\":[446.67273660944574,931.1312215438595]}],\"instruction\":\"50.0 cm left, 1.4 cm up, 1.1 cm forward, tilt up 12.0°, pan right 9.8°, roll counterclockwise 0.7°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release defaults" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_2, GD_OUT_2) }
+}
+
+const GD_IN_3: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"a\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_3: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"a\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.0140592171443816,\"repeat2SigmaM\":0.014427630826727132,\"moveCameraM\":[0.49689327404524813,0.024001135375695655,0.05020975711225345],\"rotateCameraDeg\":[2.9550383428259934,2.331665788293684,0.11269142610549923],\"camera\":{\"f\":850.0000038194366,\"cx\":640.0,\"cy\":480.0,\"r\":[0.9687537674962867,-0.24767891387297203,0.01308791749879496,-0.0728852306306179,-0.3347231094950438,-0.9394935780120535,0.237073577434669,0.9091840273523693,-0.3423164081513683],\"t\":[-2.9118631656553386,1.5537425151352173,7.187658911123616],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[595.6010744933143,452.6933008707904]},{\"point\":\"p4\",\"xy\":[262.81648493920613,437.48780049498026]},{\"point\":\"p1\",\"xy\":[648.8420147111966,688.6595934330805]},{\"point\":\"p0\",\"xy\":[295.64814183123286,663.7428793060103]},{\"point\":\"p5\",\"xy\":[653.3881756991733,455.06561552196956]},{\"point\":\"p7\",\"xy\":[427.5902603937701,361.45183365911174]},{\"point\":\"p2\",\"xy\":[666.925220012745,578.5353131213049]},{\"point\":\"p3\",\"xy\":[386.0979452416174,562.1347571333581]}],\"instruction\":\"49.7 cm right, 2.4 cm down, 5.0 cm forward, tilt up 3.0°, pan right 2.3°, roll clockwise 0.1°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release froma" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_3, GD_OUT_3) }
+}
+
+const GD_IN_4: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.05,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_4: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.015540266559661382,\"repeat2SigmaM\":0.01571271638045061,\"moveCameraM\":[-0.04999977033474314,-0.00012859357790873333,8.018830751019462e-5],\"rotateCameraDeg\":[12.277029962392064,5.122606115777327,-0.3442589097214259],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[0.33793057781469527,-0.9409402057804257,0.020843553528994307,-0.049701047611305615,-0.03995645152798839,-0.9979645724411415,0.9398578245905946,0.3362067981572969,-0.06026822071916263],\"t\":[-1.1468954233076367,2.677628085002934,5.044425536784781],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[479.7017388834546,612.4372696692831]},{\"point\":\"p4\",\"xy\":[449.21035299704863,597.6801684810536]},{\"point\":\"p1\",\"xy\":[730.521571617951,778.6780875286361]},{\"point\":\"p0\",\"xy\":[446.7448720413629,931.1879179886485]},{\"point\":\"p5\",\"xy\":[736.9408266892078,548.677569266705]},{\"point\":\"p7\",\"xy\":[412.62791689211207,515.9496195964791]},{\"point\":\"p2\",\"xy\":[566.0927792188645,723.4921369390644]},{\"point\":\"p3\",\"xy\":[280.1396075731498,825.0743703889793]}],\"instruction\":\"5.0 cm left, tilt up 12.3°, pan right 5.1°, roll counterclockwise 0.3°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release tiny" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_4, GD_OUT_4) }
+}
+
+const GD_IN_5: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":4,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_5: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.013371692274493058,\"repeat2SigmaM\":0.01571271638045061,\"moveCameraM\":[-3.457491705473039,1.0850943064619731,1.6936119545719266],\"rotateCameraDeg\":[-5.34306973070184,29.492989469939946,1.270896525634168],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[-0.06570959377863694,-0.9884931046224052,0.13624841797028306,-0.3377073732529441,-0.10645547506633977,-0.93521172034946,0.9389547269895622,-0.10746447758379679,-0.3268262638185591],\"t\":[0.47857401006051936,0.005337755292303459,4.758300963697947],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[514.7081549335536,203.410984639478]},{\"point\":\"p4\",\"xy\":[795.5334695927493,93.77378802869487]},{\"point\":\"p1\",\"xy\":[789.4170333354382,385.58083822300785]},{\"point\":\"p0\",\"xy\":[725.4901589120132,480.9535109274211]},{\"point\":\"p5\",\"xy\":[837.4263333313274,144.78617203661435]},{\"point\":\"p7\",\"xy\":[571.5916928117272,28.877873077379093]},{\"point\":\"p2\",\"xy\":[578.1191416097593,344.60426690213353]},{\"point\":\"p3\",\"xy\":[407.9358222928038,410.0842731244144]}],\"instruction\":\"345.7 cm left, 108.5 cm down, 169.4 cm forward, tilt down 5.3°, pan right 29.5°, roll clockwise 1.3°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release far" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_5, GD_OUT_5) }
+}
+
+const GD_IN_6: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"],\"sizes\":{\"a\":[1280,960]}}"
+const GD_OUT_6: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.01547730441825349,\"repeat2SigmaM\":0.01571271638045061,\"moveCameraM\":[-0.49969318557945225,-0.013624468923480074,0.011004277895993177],\"rotateCameraDeg\":[11.993328356723158,9.753833234066397,-0.7053161912623003],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[0.26296018311944774,-0.9639444228448787,0.04078102205732607,-0.04947658120261464,-0.05568587812516845,-0.9972217160140115,0.96353723851561,0.26021189950438955,-0.062335843220653636],\"t\":[-1.139383818599246,2.6587642367480675,5.009517135081736],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[455.0411615466173,609.5063214272905]},{\"point\":\"p4\",\"xy\":[455.93102345256136,595.5968370485585]},{\"point\":\"p1\",\"xy\":[708.6899809549586,774.0254554135971]},{\"point\":\"p0\",\"xy\":[446.67273660926844,931.1312215435664]},{\"point\":\"p5\",\"xy\":[719.3217882109731,547.6317477521462]},{\"point\":\"p7\",\"xy\":[400.1946956854799,511.8741293581558]},{\"point\":\"p2\",\"xy\":[538.8325742956072,720.8445497106443]},{\"point\":\"p3\",\"xy\":[258.66230745421115,827.4428072002563]}],\"instruction\":\"50.0 cm left, 1.4 cm up, 1.1 cm forward, tilt up 12.0°, pan right 9.8°, roll counterclockwise 0.7°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release sized" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_6, GD_OUT_6) }
+}
+
+const GD_IN_7: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[]}"
+const GD_OUT_7: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.015477304418253221,\"repeat2SigmaM\":0.01571271638045061,\"moveCameraM\":[-0.49969318557944603,-0.013624468923958829,0.011004277895678335],\"rotateCameraDeg\":[11.993328356734375,9.753833234058039,-0.705316191253188],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[0.2629601831195597,-0.9639444228448565,0.04078102205712994,-0.049476581202489545,-0.05568587812493925,-0.9972217160140305,0.9635372385155859,0.26021189950452106,-0.06233584322047794],\"t\":[-1.13938381859817,2.6587642367497235,5.0095171350816],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[455.0411615467474,609.506321427532]},{\"point\":\"p4\",\"xy\":[455.93102345268846,595.596837048835]},{\"point\":\"p5\",\"xy\":[719.3217882110862,547.6317477523471]},{\"point\":\"p7\",\"xy\":[400.19469568559987,511.87412935842417]},{\"point\":\"p2\",\"xy\":[538.8325742957528,720.8445497108733]},{\"point\":\"p3\",\"xy\":[258.66230745438173,827.4428072005505]},{\"point\":\"p1\",\"xy\":[708.6899809551178,774.0254554138124]},{\"point\":\"p0\",\"xy\":[446.67273660944574,931.1312215438595]}],\"instruction\":\"50.0 cm left, 1.4 cm up, 1.1 cm forward, tilt up 12.0°, pan right 9.8°, roll counterclockwise 0.7°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release norequired" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_7, GD_OUT_7) }
+}
+
+const GD_IN_8: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\",\"p2\",\"p3\",\"p4\",\"p5\",\"p6\",\"p7\"]}"
+const GD_OUT_8: str = "{\"ok\":true,\"measure\":\"diagonal\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.015933362307034512,\"predicted2SigmaM\":0.015477304418253221,\"repeat2SigmaM\":0.01571271638045061,\"moveCameraM\":[-0.49969318557944603,-0.013624468923958829,0.011004277895678335],\"rotateCameraDeg\":[11.993328356734375,9.753833234058039,-0.705316191253188],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[0.2629601831195597,-0.9639444228448565,0.04078102205712994,-0.049476581202489545,-0.05568587812493925,-0.9972217160140305,0.9635372385155859,0.26021189950452106,-0.06233584322047794],\"t\":[-1.13938381859817,2.6587642367497235,5.0095171350816],\"k1\":0.0},\"reticle\":[{\"point\":\"p6\",\"xy\":[455.0411615467474,609.506321427532]},{\"point\":\"p4\",\"xy\":[455.93102345268846,595.596837048835]},{\"point\":\"p5\",\"xy\":[719.3217882110862,547.6317477523471]},{\"point\":\"p7\",\"xy\":[400.19469568559987,511.87412935842417]},{\"point\":\"p2\",\"xy\":[538.8325742957528,720.8445497108733]},{\"point\":\"p3\",\"xy\":[258.66230745438173,827.4428072005505]},{\"point\":\"p1\",\"xy\":[708.6899809551178,774.0254554138124]},{\"point\":\"p0\",\"xy\":[446.67273660944574,931.1312215438595]}],\"instruction\":\"50.0 cm left, 1.4 cm up, 1.1 cm forward, tilt up 12.0°, pan right 9.8°, roll counterclockwise 0.7°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release allrequired" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_8, GD_OUT_8) }
+}
+
+const GD_IN_9: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"},{\"name\":\"edge\",\"kind\":\"distance\",\"a\":\"p1\",\"b\":\"p5\"}]},\"from\":\"c\",\"measure\":\"edge\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_9: str = "{\"ok\":true,\"measure\":\"edge\",\"from\":\"c\",\"size\":[1280.0,960.0],\"now2SigmaM\":0.010246820808304127,\"predicted2SigmaM\":0.007779983625932357,\"repeat2SigmaM\":0.008684624454494836,\"moveCameraM\":[-0.04491128243333059,0.018078173495153567,0.49765063684604355],\"rotateCameraDeg\":[2.05146692852304,-23.027188973307524,1.1394458849081603],\"camera\":{\"f\":849.999993702711,\"cx\":640.0,\"cy\":480.0,\"r\":[0.7241001309725276,-0.6794702283182465,-0.1183182536835217,-0.23104921915371132,-0.07734001901362472,-0.9698632789148337,0.649842487572203,0.7296154674128845,-0.2129929835883082],\"t\":[1.3983710527045883,1.6947861593958191,4.873386916535103],\"k1\":0.0},\"reticle\":[{\"point\":\"p5\",\"xy\":[1241.5785273323586,354.4862555254349]},{\"point\":\"p1\",\"xy\":[1232.3052616223486,640.8509089620873]},{\"point\":\"p0\",\"xy\":[883.8992442730238,775.5989847483951]},{\"point\":\"p4\",\"xy\":[862.0340300306494,433.18629105435195]},{\"point\":\"p7\",\"xy\":[820.0363968246743,350.84825766018184]},{\"point\":\"p6\",\"xy\":[902.249800155995,451.63540264888843]},{\"point\":\"p2\",\"xy\":[1008.8493253757983,569.7531073441138]},{\"point\":\"p3\",\"xy\":[719.3843782423196,656.4992786357552]}],\"instruction\":\"4.5 cm left, 1.8 cm down, 49.8 cm forward, tilt up 2.1°, pan left 23.0°, roll clockwise 1.1°, align landmarks with the reticle and recapture\",\"note\":\"Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.\"}"
+
+test "guide matches release edge" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_9, GD_OUT_9) }
+}
+
+const GD_IN_10: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_10: str = "error: maxStepM must be 1e-6 to 1e5 metres and clickPx must be positive"
+
+test "guide matches release zerostep" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_10, GD_OUT_10) }
+}
+
+const GD_IN_11: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":1000000.0,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_11: str = "error: maxStepM must be 1e-6 to 1e5 metres and clickPx must be positive"
+
+test "guide matches release hugestep" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_11, GD_OUT_11) }
+}
+
+const GD_IN_12: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_12: str = "error: maxStepM must be 1e-6 to 1e5 metres and clickPx must be positive"
+
+test "guide matches release zeroclick" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_12, GD_OUT_12) }
+}
+
+const GD_IN_13: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"nope\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_13: str = "error: guide needs a named metric measure in scene.measures"
+
+test "guide matches release unknownmeasure" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_13, GD_OUT_13) }
+}
+
+const GD_IN_14: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_14: str = "error: guide needs a named metric measure in scene.measures"
+
+test "guide matches release nomeasures" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_14, GD_OUT_14) }
+}
+
+const GD_IN_15: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"},{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_15: str = "error: ambiguous measure label"
+
+test "guide matches release ambiguous" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_15, GD_OUT_15) }
+}
+
+const GD_IN_16: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"z\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_16: str = "error: unknown source view"
+
+test "guide matches release unknownview" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_16, GD_OUT_16) }
+}
+
+const GD_IN_17: str = "{\"scene\":{\"views\":{\"a\":{\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_17: str = "error: missing size for a"
+
+test "guide matches release nosize" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_17, GD_OUT_17) }
+}
+
+const GD_IN_18: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"],\"sizes\":{\"a\":[640,480]}}"
+const GD_OUT_18: str = "error: invalid or conflicting size for a"
+
+test "guide matches release conflictingsize" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_18, GD_OUT_18) }
+}
+
+const GD_IN_19: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"nope\"]}"
+const GD_OUT_19: str = "error: required points must be picked landmarks (24 maximum including target)"
+
+test "guide matches release unknownrequired" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_19, GD_OUT_19) }
+}
+
+const GD_IN_20: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"angle\",\"points\":[\"p0\",\"p1\",\"p5\"]}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_20: str = "error: scene: measures: [0]: missing field `a`"
+
+test "guide matches release angle" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_20, GD_OUT_20) }
+}
+
+const GD_IN_21: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"]}"
+const GD_OUT_21: str = "error: nothing gives the scale: `sight bar <scene> A B <meters|object.dim>` between two picked points (sight priors lists objects of published size), `sight rect`, a circle or cylinder with --diameter, a bay pitch, or two map control points"
+
+test "guide matches release unanchored" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_21, GD_OUT_21) }
+}
+
+const GD_IN_22: str = "{\"scene\":{\"views\":{\"a\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":67.010232,\"k1\":0},\"b\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":62.290389,\"k1\":0},\"c\":{\"size\":[1280,960],\"fovDeg\":73.955193,\"tiltDeg\":74.206831,\"k1\":0}},\"points\":{\"p0\":{\"a\":[397.016752,617.079472],\"b\":[499.759279,497.556703],\"c\":[532.274889,714.552493]},\"p1\":{\"a\":[742.592927,644.729691],\"b\":[583.522968,640.85038],\"c\":[797.740341,587.328708]},\"p2\":{\"a\":[748.627805,536.568542],\"b\":[769.744534,591.610468],\"c\":[640,534.640069]},\"p3\":{\"a\":[470.938416,518.940669],\"b\":[650.106416,468.25153],\"c\":[380.192379,621.421356]},\"p4\":{\"a\":[368.430488,397.504209],\"b\":[485.908344,339.453485],\"c\":[520.628931,415.02262]},\"p5\":{\"a\":[755.417043,414.887251],\"b\":[575.992697,446.51686],\"c\":[809.874214,364.415238]},\"p6\":{\"a\":[678.019732,411.410642],\"b\":[771.383412,446.51686],\"c\":[553.959814,429.262793]},\"p7\":{\"a\":[518.020784,320.99557],\"c\":[483.247594,334.445243]}},\"clickPx\":0.5,\"rects\":[{\"points\":[\"p0\",\"p1\",\"p2\",\"p3\"],\"width\":3,\"height\":2,\"orientation\":\"horizontal\",\"sigma\":0.002}],\"vertical\":[[\"p0\",\"p4\"],[\"p1\",\"p5\"]],\"measures\":[{\"name\":\"diagonal\",\"kind\":\"distance\",\"a\":\"p4\",\"b\":\"p6\"}]},\"from\":\"c\",\"measure\":\"diagonal\",\"maxStepM\":0.5,\"required\":[\"p0\",\"p1\"],\"nope\":1}"
+const GD_OUT_22: str = "error: unknown field `nope`"
+
+test "guide matches release unknownkey" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } { gd_check(GD_IN_22, GD_OUT_22) }
+}
+

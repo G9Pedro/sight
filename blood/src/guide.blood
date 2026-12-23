@@ -1,0 +1,471 @@
+/// Continuous next-view design. Condition on a fitted scene, never on a perfectly known future pose.
+/// Work in observation space to keep each trial independent of the number of parameters in the
+/// original bundle.
+namespace sight.guide
+
+priv const LIMIT: u64 = 24
+priv const TURN: f64 = 30.0 / sight.geom.RAD
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+pub struct Request {
+    scene: sight.scene.Scene,
+    @sight.json.Encode(optional: true) sizes: std.OrderedMap<str, [f64; 2]>,
+    @sight.json.Encode(optional: true) measure: Option<str>,
+    @sight.json.Encode(key: "from", optional: true) source_view: Option<str>,
+    @sight.json.Encode(key: "maxStepM", optional: true) max_step_m: Option<f64>,
+    @sight.json.Encode(optional: true) required: Vec<str>,
+}
+
+priv struct Landmark {
+    name: str,
+    world: [f64; 3],
+    cross_cov: [f64; 3],
+    required: bool,
+}
+
+priv struct Design {
+    base: sight.geom.Camera,
+    size: [f64; 2],
+    step: f64,
+    click: f64,
+    points: Vec<Landmark>,
+    cov: sight.linalg.Mat,
+}
+
+/// One pixel axis of one landmark: its derivative by the point and by the future camera.
+@derive(Copy)
+priv struct Row {
+    point: u64,
+    world: [f64; 3],
+    nuisance: [f64; 8],
+}
+
+priv struct Sighting {
+    xy: [f64; 2],
+    rows: [Row; 2],
+}
+
+fn project(cam: sight.geom.Camera, point: u64, x: [f64; 3]) -> Option<Sighting> {
+    let .Some(prediction) = cam.linearize_visible(x, 1e-6) else { return .None }
+    let rotation = sight.geom.left_rotation(prediction.camera, prediction.position)
+    .Some(Sighting { xy: prediction.pixel, rows: [row(prediction, rotation[0], point, 0), row(prediction, rotation[1], point, 1)] })
+}
+
+priv fn row(prediction: sight.geom.ProjectedPoint, r: [f64; 3], point: u64, k: u64) -> Row {
+    let t = prediction.camera[k]
+    Row {
+        point,
+        world: prediction.world[k],
+        nuisance: [t[0], t[1], t[2], r[0], r[1], r[2], prediction.log_focal[k], prediction.radial[k]],
+    }
+}
+
+priv fn inner(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = -0.0
+    for i in 0..std.num.min(a.len(), b.len()) { sum += a[i] * b[i] }
+    sum
+}
+
+/// `v` replaced by `L^-1 v`.
+priv fn whiten(l: sight.linalg.Mat, mut v: Vec<f64>) {
+    for i in 0..l.n {
+        v[i] = (v[i] - inner(l.a[i * l.n..i * l.n + i], v[0..i])) / l.at(i, i)
+    }
+}
+
+/// With `S = J C J' + R`, `y = J C g` and `B` the future camera Jacobian, the variance reduction is
+/// `min_b || L^-1 (y - B b) ||^2`, `LL' = S`. The whitened columns are orthogonalized twice to avoid
+/// squaring their condition number. A singular resection is refused instead of inventing a pose prior.
+priv fn reduction(s: sight.linalg.Mat, move y: Vec<f64>, move b: Vec<Vec<f64>>) -> Option<f64> needs { sight.Par } {
+    let .Some(l) = sight.linalg.cholesky(s) else { return .None }
+    for c in 0..b.len() { whiten(l, mut b[c]) }
+    whiten(l, mut y)
+    for k in 0..b.len() {
+        let v = b[k].clone()
+        let initial = inner(v, v)
+        for _ in 0..2 {
+            for q in 0..k {
+                let t = inner(b[q], v)
+                for i in 0..v.len() { v[i] -= t * b[q][i] }
+            }
+        }
+        let len = inner(v, v).sqrt()
+        if !len.is_finite() || len <= 1e-7 * initial.sqrt() { return .None }
+        for i in 0..v.len() { v[i] /= len }
+        let t = inner(v, y)
+        for i in 0..y.len() { y[i] -= t * v[i] }
+        b[k] = move v
+    }
+    let gain = inner(y, y)
+    if gain.is_finite() { .Some(gain) } else { .None }
+}
+
+/// Independent unit balls for physical displacement and axis-angle in the source camera frame. Positive
+/// rotation describes the camera, not the world.
+priv fn bounded(step: [f64; 6]) -> [f64; 6] {
+    let q: [f64; 6] = step
+    for g in 0..2 {
+        let at = 3 * g
+        let scale = std.f64.max(inner(q[at..at + 3], q[at..at + 3]).sqrt(), 1.0)
+        for i in 0..3 { q[at + i] /= scale }
+    }
+    q
+}
+
+priv struct Seen {
+    point: u64,
+    xy: [f64; 2],
+}
+
+priv struct Trial {
+    gain: f64,
+    visible: Vec<Seen>,
+}
+
+fn Design.pose(d: Design, q: [f64; 6]) -> sight.geom.Camera {
+    let dr = sight.geom.rodrigues([-q[3] * TURN, -q[4] * TURN, -q[5] * TURN])
+    let cam = d.base
+    cam.r = sight.geom.mul3(dr, d.base.r)
+    cam.t = sight.geom.mv3(dr, sight.geom.add(d.base.t, [q[0], q[1], q[2]], -d.step))
+    cam
+}
+
+priv fn Design.framed(d: Design, xy: [f64; 2]) -> bool {
+    let u = xy[0] / d.size[0]
+    let v = xy[1] / d.size[1]
+    u >= 0.03 && u <= 0.97 && v >= 0.03 && v <= 0.97
+}
+
+fn Design.score(d: Design, q: [f64; 6]) -> Option<Trial> needs { sight.Par } {
+    let cam = d.pose(q)
+    let visible: Vec<Seen> = []
+    let rows: Vec<Row> = []
+    for i in 0..d.points.len() {
+        let hit = project(cam, i, d.points[i].world)
+        if hit is .Some(sighting) && d.framed(sighting.xy) {
+            visible.push(Seen { point: i, xy: sighting.xy })
+            rows.push(sighting.rows[0])
+            rows.push(sighting.rows[1])
+        } else if d.points[i].required {
+            return .None
+        }
+    }
+    if visible.len() < 5 { return .None }
+    let n = rows.len()
+    let s = sight.linalg.Mat.zeros(n)
+    let y: Vec<f64> = Vec.with_capacity(n)
+    let b: Vec<Vec<f64>> = []
+    for _ in 0..8 { b.push(Vec.with_capacity(n)) }
+    for i in 0..n {
+        let a = rows[i]
+        y.push(sight.geom.dot(a.world, d.points[a.point].cross_cov))
+        for c in 0..8 { b[c].push(a.nuisance[c]) }
+        for j in 0..=i {
+            let r = rows[j]
+            let v = if i == j { d.click * d.click } else { 0.0 }
+            for k in 0..3 {
+                let start = (a.point * 3 + k) * d.cov.n + r.point * 3
+                v += a.world[k] * inner(d.cov.a[start..start + 3], r.world)
+            }
+            s.set(i, j, v)
+            s.set(j, i, v)
+        }
+    }
+    let .Some(gain) = reduction(s, move y, move b) else { return .None }
+    .Some(Trial { gain, visible: move visible })
+}
+
+priv fn Design.gain_or(d: Design, q: [f64; 6], fallback: f64) -> f64 needs { sight.Par } {
+    match d.score(q) {
+        .Some(s) => s.gain,
+        .None => fallback,
+    }
+}
+
+priv struct Plan {
+    q: [f64; 6],
+    best: Trial,
+    /// The gain of staying where the source view is.
+    repeat: Option<f64>,
+}
+
+fn Design.optimize(d: Design) -> Option<Plan> needs { sight.Par } {
+    if d.points.len() < 5 { return .None }
+    let q: [f64; 6] = [0.0; 6]
+    let best = d.score(q)
+    let repeat: Option<f64> = match best { .Some(s) => .Some(s.gain), .None => .None }
+    // Deterministic multi-start search also crosses visibility boundaries.
+    let distances: Vec<f64> = []
+    for i in 0..d.points.len() { distances.push(sight.geom.norm(sight.geom.sub(d.points[i].world, d.base.center()))) }
+    distances.sort_by(|a, b| sight.linalg.total_order(a, b))
+    let turn = d.step.atan2(distances[distances.len() / 2]) / TURN
+    let scales: [f64; 4] = [-1.0, -0.5, 0.5, 1.0]
+    for axis in 0..3 {
+        for n in 0..4 {
+            let seed: [f64; 6] = [0.0; 6]
+            seed[axis] = scales[n]
+            seed[3] = seed[1] * turn
+            seed[4] = -seed[0] * turn
+            let seed = bounded(seed)
+            if d.score(seed) is .Some(next) {
+                let better = match best { .Some(old) => next.gain > old.gain, .None => true }
+                if better {
+                    best = .Some(next.clone())
+                    q = seed
+                }
+            }
+        }
+    }
+    let .Some(found) = best else { return .None }
+    let best = found.clone()
+    let radius = 0.4
+    for _ in 0..12 {
+        // Differentiate the marginal variance, including re-estimation of the future pose and
+        // intrinsics. Backtrack at frame edges.
+        let gradient: [f64; 6] = [0.0; 6]
+        for k in 0..6 {
+            let above: [f64; 6] = q
+            above[k] += 1e-4
+            let below: [f64; 6] = q
+            below[k] += -1e-4
+            gradient[k] = (d.gain_or(bounded(above), best.gain) - d.gain_or(bounded(below), best.gain)) / 2e-4
+        }
+        let length = inner(gradient, gradient).sqrt()
+        if length <= 1e-12 * best.gain || !length.is_finite() { break }
+        loop {
+            let p: [f64; 6] = q
+            for k in 0..6 { p[k] = q[k] + gradient[k] * radius / length }
+            let p = bounded(p)
+            if d.score(p) is .Some(s) && s.gain > best.gain * (1.0 + 1e-9) {
+                best = s.clone()
+                q = p
+                break
+            }
+            radius *= 0.5
+            if radius < 1e-4 { return .Some(Plan { q, best: move best, repeat }) }
+        }
+    }
+    .Some(Plan { q, best: move best, repeat })
+}
+
+pub fn run(input: sight.json.Value) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let request: Request = sight.json.Decode.decode(input)?
+    solve_request(move request)?
+}
+
+/// Every view's size, from the request or the scene, which must agree.
+priv fn check_sizes(scene: sight.scene.Scene, mut sizes: std.OrderedMap<str, [f64; 2]>) fails { sight.Error } {
+    for i in 0..scene.views.len() {
+        let .Some(name) = scene.views.key_view_at(i) else { break }
+        let .Some(v) = scene.views.value_view_at(i) else { break }
+        let given: Option<[f64; 2]> = match sizes.get_view(name) { .Some(s) => .Some([s[0], s[1]]), .None => v.size }
+        let .Some(size) = given else { fail sight.invalid("missing size for $name") }
+        let conflicting = match v.size { .Some(s) => s[0] != size[0] || s[1] != size[1], .None => false }
+        if size[0] < 1.0 || size[1] < 1.0 || conflicting { fail sight.invalid("invalid or conflicting size for $name") }
+        sizes.insert(name.to_owned(), size)
+    }
+}
+
+/// The index of the measure to improve: the one called `name`, else the first.
+priv fn target_of(scene: sight.scene.Scene, name: Option<str>) -> u64 fails { sight.Error } {
+    let found: Option<u64> = .None
+    for i in 0..scene.measures.len() {
+        let wanted = match name { .Some(n) => scene.measures[i].label() == n, .None => true }
+        if wanted {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(target) = found else { fail sight.invalid("guide needs a named metric measure in scene.measures") }
+    let label = scene.measures[target].label()
+    let same: u64 = 0
+    for i in 0..scene.measures.len() { if scene.measures[i].label() == label { same += 1 } }
+    if same != 1 { fail sight.invalid("ambiguous measure label") }
+    target
+}
+
+priv fn source_index(scene: sight.scene.Scene, name: Option<str>) -> u64 fails { sight.Error } {
+    let .Some(wanted) = name else {
+        if scene.views.len() == 0 { fail sight.invalid("no source view") }
+        return scene.views.len() - 1
+    }
+    for i in 0..scene.views.len() {
+        let .Some(n) = scene.views.key_view_at(i) else { break }
+        if n.to_owned() == wanted { return i }
+    }
+    fail sight.invalid("unknown source view")
+}
+
+priv fn verified(fit: sight.solve.Fit, scov: sight.linalg.SchurCov) -> bool {
+    let full_rank = match scov.rank_diag { .Some(d) => d.rank == d.dim, .None => false }
+    fit.dof > 0 && fit.vf.is_finite() && scov.ridge == 0.0 && scov.degenerate_blocks.is_empty() && full_rank
+}
+
+/// The covariance of a landmark with the target, from `u = C g`.
+priv fn cross_cov(fit: sight.solve.Fit, u: [f64], i: u64) -> [f64; 3] {
+    let at = fit.prob.xo + 3 * i
+    [u[at], u[at + 1], u[at + 2]]
+}
+
+/// The landmarks the next view can be designed around: picked points, the required ones first, then the
+/// most correlated with the target, at most [[LIMIT]].
+priv fn landmarks(
+    scene: sight.scene.Scene,
+    fit: sight.solve.Fit,
+    u: [f64],
+    required: [str],
+) -> Vec<u64> fails { sight.Error } {
+    let ids: Vec<u64> = []
+    for i in 0..fit.c.n() {
+        if scene.points.get_view(fit.c.refs[i]).is_none() { continue }
+        let seen = false
+        for v in 0..fit.c.seen.len() { if fit.c.seen[v].get_view(i).is_some() { seen = true } }
+        if seen { ids.push(i) }
+    }
+    let needed: Vec<bool> = Vec.filled(fit.c.n(), false)
+    for i in 0..fit.c.n() {
+        for r in 0..required.len() { if required[r] == fit.c.refs[i] { needed[i] = true } }
+    }
+    let missing = false
+    for r in 0..required.len() {
+        let found = false
+        for k in 0..ids.len() { if required[r] == fit.c.refs[ids[k]] { found = true } }
+        if !found { missing = true }
+    }
+    let count: u64 = 0
+    for k in 0..ids.len() { if needed[ids[k]] { count += 1 } }
+    if missing || count > LIMIT {
+        fail sight.invalid("required points must be picked landmarks (24 maximum including target)")
+    }
+    let weight: Vec<f64> = []
+    for i in 0..fit.c.n() {
+        weight.push(if scene.points.get_view(fit.c.refs[i]).is_some() { sight.geom.norm(cross_cov(fit, u, i)) } else { 0.0 })
+    }
+    ids.sort_by(|a, b| {
+        if needed[a] != needed[b] {
+            if needed[a] { .Less } else { .Greater }
+        } else {
+            sight.linalg.total_order(weight[b], weight[a])
+        }
+    })
+    ids.truncate(LIMIT)
+    ids
+}
+
+/// The joint covariance of the chosen landmarks.
+priv fn landmark_covariance(
+    fit: sight.solve.Fit,
+    scov: sight.linalg.SchurCov,
+    ids: [u64],
+    n_params: u64,
+) -> sight.linalg.Mat {
+    let cov = sight.linalg.Mat.zeros(ids.len() * 3)
+    let e: Vec<f64> = Vec.filled(n_params, 0.0)
+    for j in 0..cov.n {
+        let ix = fit.prob.xo + 3 * ids[j / 3] + j % 3
+        e[ix] = 1.0
+        let col = scov.mul_vec(e)
+        e[ix] = 0.0
+        for i in 0..cov.n { cov.set(i, j, col[fit.prob.xo + 3 * ids[i / 3] + i % 3]) }
+    }
+    cov
+}
+
+priv fn interval(gain: f64, var: f64, widen: f64, vf: f64) -> f64 { 2.0 * widen * ((var - gain) * vf).sqrt() }
+
+priv fn turn_text(mut actions: Vec<str>, d: f64, pos: str, neg: str) {
+    if d.abs() >= 0.05 { actions.push("${if d > 0.0 { pos } else { neg }} ${sight.fmt.fixed(d.abs(), 1)}°") }
+}
+
+priv fn move_text(mut actions: Vec<str>, d: f64, pos: str, neg: str) {
+    if d.abs() >= 0.0005 { actions.push("${sight.fmt.fixed(d.abs() * 100.0, 1)} cm ${if d > 0.0 { pos } else { neg }}") }
+}
+
+pub fn solve_request(move request: Request) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let Request { scene, sizes, measure, source_view, max_step_m, required } = move request
+    let step = max_step_m ?? 0.5
+    if !(step >= 1e-6 && step <= 1e5) || !(scene.click() > 0.0) {
+        fail sight.invalid("maxStepM must be 1e-6 to 1e5 metres and clickPx must be positive")
+    }
+    check_sizes(scene, mut sizes)?
+    let target = target_of(scene, measure)?
+    let v = source_index(scene, source_view)?
+    let priors = sight.priors.Priors.builtin()?
+    let fit = sight.solve.fit(scene, sizes, priors, false, scene.state.clone())?
+    let .Some(scov) = fit.scov else { fail sight.invalid("no scene covariance") }
+    if !verified(fit, scov) {
+        fail sight.invalid("guide requires overdetermined geometry and a verified full-rank fit without regularization")
+    }
+    let q = fit.quantity(scene.measures[target])?
+    if q.unit() != "m" { fail sight.invalid("guide requires a metric target") }
+    let widen = q.widening()
+    let g = fit.measurement_gradient(scene.measures[target])?
+    let u = scov.mul_vec(g)
+    let var = inner(g, u)
+    if !var.is_finite() || var <= 0.0 { fail sight.invalid("target has no finite positive variance") }
+    let a: view str = scene.measures[target].a
+    if scene.points.get_view(a).is_some() { required.push(a.to_owned()) }
+    if scene.measures[target].b is .Some(b) && scene.points.get_view(b).is_some() { required.push(b.clone()) }
+    let ids = landmarks(scene, fit, u, required)?
+    let needed: Vec<bool> = []
+    for k in 0..ids.len() { needed.push(required.contains(fit.c.refs[ids[k]])) }
+    let points: Vec<Landmark> = []
+    for k in 0..ids.len() {
+        let i = ids[k]
+        points.push(Landmark {
+            name: fit.c.refs[i].clone(),
+            world: fit.at(i),
+            cross_cov: cross_cov(fit, u, i),
+            required: needed[k],
+        })
+    }
+    let cov = landmark_covariance(fit, scov, ids, g.len())
+    let design = Design { base: fit.cam(v), size: fit.c.sizes[v], step, click: fit.c.click, points: move points, cov: move cov }
+    let .Some(plan) = design.optimize() else {
+        fail sight.invalid("no feasible view: include all required points and at least five well-spread landmarks with varied depths")
+    }
+    let gain = plan.best.gain
+    if gain <= 1e-12 * var || gain >= var { fail sight.invalid("no numerically reliable variance reduction") }
+    if !interval(0.0, var, widen, fit.vf).is_finite() { fail sight.invalid("unbounded metric uncertainty") }
+    let reticle: Vec<sight.json.Value> = []
+    for k in 0..plan.best.visible.len() {
+        let seen = sight.json.Map.new()
+        seen.put("point", design.points[plan.best.visible[k].point].name)
+        seen.put("xy", plan.best.visible[k].xy)
+        reticle.push(.Object(move seen))
+    }
+    let movement: [f64; 3] = [plan.q[0] * step, plan.q[1] * step, plan.q[2] * step]
+    let rotation: [f64; 3] = [
+        plan.q[3] * TURN * sight.geom.RAD,
+        plan.q[4] * TURN * sight.geom.RAD,
+        plan.q[5] * TURN * sight.geom.RAD,
+    ]
+    let actions: Vec<str> = []
+    move_text(mut actions, movement[0], "right", "left")
+    move_text(mut actions, movement[1], "down", "up")
+    move_text(mut actions, movement[2], "forward", "back")
+    turn_text(mut actions, rotation[0], "tilt up", "tilt down")
+    turn_text(mut actions, rotation[1], "pan right", "pan left")
+    turn_text(mut actions, rotation[2], "roll clockwise", "roll counterclockwise")
+    actions.push("align landmarks with the reticle and recapture")
+    let repeat: Option<f64> = match plan.repeat {
+        .Some(r) => if r < var { .Some(interval(r, var, widen, fit.vf)) } else { .None },
+        .None => .None,
+    }
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("measure", scene.measures[target].label())
+    out.put("from", fit.c.views[v])
+    out.put("size", design.size)
+    out.put("now2SigmaM", interval(0.0, var, widen, fit.vf))
+    out.put("predicted2SigmaM", interval(gain, var, widen, fit.vf))
+    out.put("repeat2SigmaM", repeat)
+    out.put("moveCameraM", movement)
+    out.put("rotateCameraDeg", rotation)
+    out.put("camera", design.pose(plan.q))
+    out.put("reticle", reticle)
+    out.put("instruction", std.text.join(actions, ", "))
+    out.put("note", "Local linear prediction under independent picks, unknown pose, focal length and k1. Check visibility and access manually. Refit with real observations before making a decision.")
+    .Object(move out)
+}
