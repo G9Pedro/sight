@@ -155,13 +155,22 @@ priv fn apply_h(t: [f64; 9], p: [f64; 2]) -> [f64; 2] {
     [(t[0] * p[0] + t[1] * p[1] + t[2]) / w, (t[3] * p[0] + t[4] * p[1] + t[5]) / w]
 }
 
-/// The one-dimensional null space of the rows by Gauss-Jordan, or `None` when it is larger.
-priv fn nullspace_rows(move m: Vec<[f64; 9]>) -> Option<[f64; 9]> {
-    let nr = m.len()
+/// `row - f pivot`.
+@inline
+priv fn eliminated(row: [f64; 9], f: f64, pivot: [f64; 9]) -> [f64; 9] {
+    let out = row
+    for k in 0..9 { out[k] = row[k] - f * pivot[k] }
+    out
+}
+
+/// The one-dimensional null space of eight rows by Gauss-Jordan, or `None` when it is larger.
+priv fn nullspace_rows(rows: [[f64; 9]; 8]) -> Option<[f64; 9]> {
+    let m = rows
+    let nr: u64 = 8
     let scale: f64 = 0.0
     for i in 0..nr { for c in 0..9 { scale = std.f64.max(scale, m[i][c].abs()) } }
     scale = std.f64.max(scale, 1e-300)
-    let pivot_col: Vec<u64> = Vec.filled(nr, 9)
+    let pivot_col: [u64; 8] = [8; 8]
     let is_pivot: [bool; 9] = [false; 9]
     let r: u64 = 0
     for c in 0..9 {
@@ -177,12 +186,8 @@ priv fn nullspace_rows(move m: Vec<[f64; 9]>) -> Option<[f64; 9]> {
         m[r] = pivot_row
         for i in 0..nr {
             if i == r { continue }
-            let row = m[i]
-            let f = row[c]
-            if f != 0.0 {
-                for k in 0..9 { row[k] = row[k] - f * pivot_row[k] }
-                m[i] = row
-            }
+            let f = m[i][c]
+            if f != 0.0 { m[i] = eliminated(m[i], f, pivot_row) }
         }
         pivot_col[r] = c
         is_pivot[c] = true
@@ -203,32 +208,36 @@ priv fn nullspace_rows(move m: Vec<[f64; 9]>) -> Option<[f64; 9]> {
     .Some(x)
 }
 
+/// The row of `b^T F a = 0` for one correspondence under the two normalizers.
+@inline
+priv fn incidence(t1: [f64; 9], t2: [f64; 9], p1: [f64; 2], p2: [f64; 2]) -> [f64; 9] {
+    let a = apply_h(t1, p1)
+    let b = apply_h(t2, p2)
+    [b[0] * a[0], b[0] * a[1], b[0], b[1] * a[0], b[1] * a[1], b[1], a[0], a[1], 1.0]
+}
+
 /// The normalized eight-point fit of `b^T F a = 0`; with `essential`, on the essential manifold.
 pub fn eight_point(p1: [[f64; 2]], p2: [[f64; 2]], essential: bool) -> Option<[f64; 9]> {
     let n = p1.len()
     if n < 8 || p2.len() != n { return .None }
     let t1 = normalizer(p1)
     let t2 = normalizer(p2)
-    let rows: Vec<[f64; 9]> = Vec.with_capacity(n)
-    for i in 0..n {
-        let a = apply_h(t1, p1[i])
-        let b = apply_h(t2, p2[i])
-        rows.push([b[0] * a[0], b[0] * a[1], b[0], b[1] * a[0], b[1] * a[1], b[1], a[0], a[1], 1.0])
-    }
     let f: [f64; 9] = [0.0; 9]
     if n == 8 {
-        match nullspace_rows(move rows) {
+        let rows: [[f64; 9]; 8] = [[0.0; 9]; 8]
+        for i in 0..8 { rows[i] = incidence(t1, t2, p1[i], p2[i]) }
+        match nullspace_rows(rows) {
             .Some(x) => { f = x },
             .None => { return .None },
         }
     } else {
-        let ata: Vec<Vec<f64>> = Vec.with_capacity(9)
-        for _ in 0..9 { ata.push(Vec.filled(9, 0.0)) }
+        let sums: [[f64; 9]; 9] = [[0.0; 9]; 9]
         for k in 0..n {
-            let r = rows[k]
-            for i in 0..9 { for j in i..9 { ata[i][j] += r[i] * r[j] } }
+            let r = incidence(t1, t2, p1[k], p2[k])
+            for i in 0..9 { for j in 0..9 { sums[i][j] += r[i] * r[j] } }
         }
-        sight.linalg.mirror_upper(mut ata)
+        let ata: Vec<Vec<f64>> = Vec.with_capacity(9)
+        for i in 0..9 { ata.push(Vec.from_fn(9, |j| sums[i][j])) }
         let (_, vecs) = sight.linalg.sym_eig(ata)
         for i in 0..9 { f[i] = vecs[0][i] }
     }
@@ -258,25 +267,82 @@ pub fn sampson2(f: [f64; 9], a: [f64; 2], b: [f64; 2]) -> f64 {
 
 pub struct RansacOut { pub model: [f64; 9], pub inliers: Vec<bool>, pub count: u64 }
 
-priv fn msac_score(f: [f64; 9], p1: [[f64; 2]], p2: [[f64; 2]], thr2: f64) -> (f64, u64) {
-    let s: f64 = 0.0
-    let c: u64 = 0
-    for i in 0..std.num.min(p1.len(), p2.len()) {
-        let e = sampson2(f, p1[i], p2[i])
-        if e < thr2 {
-            s += e
-            c += 1
-        } else {
-            s += thr2
-        }
-    }
-    (s, c)
+/// Correspondences by coordinate, padded to a multiple of four with points no model fits.
+priv struct Pairs { ax: Vec<f64>, ay: Vec<f64>, bx: Vec<f64>, by: Vec<f64>, len: u64 }
+
+priv fn Pairs.of(p1: [[f64; 2]], p2: [[f64; 2]]) -> Pairs {
+    let n = std.num.min(p1.len(), p2.len())
+    Pairs { ax: lane_column(p1, n, 0), ay: lane_column(p1, n, 1), bx: lane_column(p2, n, 0), by: lane_column(p2, n, 1), len: n }
 }
 
-priv fn inlier_mask(f: [f64; 9], p1: [[f64; 2]], p2: [[f64; 2]], thr2: f64) -> Vec<bool> {
-    let n = std.num.min(p1.len(), p2.len())
-    let mask: Vec<bool> = Vec.with_capacity(n)
-    for i in 0..n { mask.push(sampson2(f, p1[i], p2[i]) < thr2) }
+priv fn lane_column(p: [[f64; 2]], n: u64, k: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n + 3)
+    for i in 0..n { out.push(p[i][k]) }
+    while out.len() % 4 != 0 { out.push(std.f64.NAN) }
+    out
+}
+
+/// Numerator and denominator of `sampson2` for the four pairs from `at`; NaN where a pair has none.
+@inline
+priv fn sampson_ratio(f: [f64; 9], p: Pairs, at: u64) -> (simd<f64, 4>, simd<f64, 4>) {
+    let ax = std.simd.f64x4.load_slice(p.ax[0..], at)
+    let ay = std.simd.f64x4.load_slice(p.ay[0..], at)
+    let bx = std.simd.f64x4.load_slice(p.bx[0..], at)
+    let by = std.simd.f64x4.load_slice(p.by[0..], at)
+    let fa0 = std.simd.f64x4.splat(f[0]) * ax + std.simd.f64x4.splat(f[1]) * ay + std.simd.f64x4.splat(f[2])
+    let fa1 = std.simd.f64x4.splat(f[3]) * ax + std.simd.f64x4.splat(f[4]) * ay + std.simd.f64x4.splat(f[5])
+    let fa2 = std.simd.f64x4.splat(f[6]) * ax + std.simd.f64x4.splat(f[7]) * ay + std.simd.f64x4.splat(f[8])
+    let fb0 = std.simd.f64x4.splat(f[0]) * bx + std.simd.f64x4.splat(f[3]) * by + std.simd.f64x4.splat(f[6])
+    let fb1 = std.simd.f64x4.splat(f[1]) * bx + std.simd.f64x4.splat(f[4]) * by + std.simd.f64x4.splat(f[7])
+    let num = bx * fa0 + by * fa1 + fa2
+    (num * num, fa0 * fa0 + fa1 * fa1 + fb0 * fb0 + fb1 * fb1)
+}
+
+@inline
+priv fn sampson_quotient(num2: simd<f64, 4>, den: simd<f64, 4>) -> simd<f64, 4> {
+    std.simd.f64x4.select(
+        den <= std.simd.f64x4.splat(1e-300), std.simd.f64x4.splat(std.f64.INFINITY), num2 / den,
+    )
+}
+
+/// The truncated error of a model and its inliers, or `None` once the error reaches `limit`: it
+/// never falls again, so most of the poor models stop after a few points.
+priv fn msac_score(f: [f64; 9], p: Pairs, thr2: f64, limit: f64) -> Option<(f64, u64)> {
+    let bound = std.simd.f64x4.splat(thr2)
+    // Past this bound no rounding of the quotient can bring a pair back under `thr2`.
+    let beyond = std.simd.f64x4.splat(thr2 * 1.000001)
+    let s: f64 = 0.0
+    let c: u64 = 0
+    let i: u64 = 0
+    while i < p.len {
+        let (num2, den) = sampson_ratio(f, p, i)
+        if std.simd.boolx4.all(num2 > beyond * den) {
+            for _ in 0..4 { s += thr2 }
+            if !(s < limit) { return .None }
+            i += 4
+            continue
+        }
+        let e = sampson_quotient(num2, den)
+        let near = e < bound
+        let add = std.simd.f64x4.to_array(std.simd.f64x4.select(near, e, bound))
+        for k in 0..std.num.min(p.len - i, 4) { s += add[k] }
+        c += near.bitmask().to_u64().popcount()
+        if !(s < limit) { return .None }
+        i += 4
+    }
+    .Some((s, c))
+}
+
+priv fn inlier_mask(f: [f64; 9], p: Pairs, thr2: f64) -> Vec<bool> {
+    let bound = std.simd.f64x4.splat(thr2)
+    let mask: Vec<bool> = Vec.with_capacity(p.len + 3)
+    let i: u64 = 0
+    while i < p.len {
+        let (num2, den) = sampson_ratio(f, p, i)
+        let near = (sampson_quotient(num2, den) < bound).bitmask().to_u64()
+        for k in 0..std.num.min(p.len - i, 4) { mask.push((near >> k) & 1 == 1) }
+        i += 4
+    }
     mask
 }
 
@@ -315,36 +381,34 @@ pub fn ransac_epipolar(
     if n < 8 { return .None }
     let thr2 = thr * thr
     let rng = sight.geom.Rng.new(seed)
+    let pairs = Pairs.of(p1, p2)
     let found = false
     let best: [f64; 9] = [0.0; 9]
-    let best_score: f64 = 0.0
+    let best_score: f64 = std.f64.INFINITY
     let needed = max_iters
     let sample: Vec<u64> = Vec.with_capacity(8)
-    let s1: Vec<[f64; 2]> = Vec.with_capacity(8)
-    let s2: Vec<[f64; 2]> = Vec.with_capacity(8)
+    let s1: [[f64; 2]; 8] = [[0.0; 2]; 8]
+    let s2: [[f64; 2]; 8] = [[0.0; 2]; 8]
     let it: u64 = 0
     while it < std.num.min(std.num.max(needed, 30), max_iters) {
         it += 1
         sample_distinct(mut rng, n, 8, mut sample)
-        s1.clear()
-        s2.clear()
-        for j in 0..sample.len() {
-            s1.push(p1[sample[j]])
-            s2.push(p2[sample[j]])
+        for j in 0..8 {
+            s1[j] = p1[sample[j]]
+            s2[j] = p2[sample[j]]
         }
         let f: [f64; 9] = [0.0; 9]
         match eight_point(s1, s2, essential) {
             .Some(x) => { f = x },
             .None => { continue },
         }
-        let (score, count) = msac_score(f, p1, p2, thr2)
-        if found && !(score < best_score) { continue }
+        let .Some((score, count)) = msac_score(f, pairs, thr2, best_score) else { continue }
         let cur = f
         let cur_score = score
         let cur_count = count
         if count >= 12 {
             for _ in 0..3 {
-                let mask = inlier_mask(cur, p1, p2, thr2)
+                let mask = inlier_mask(cur, pairs, thr2)
                 let i1: Vec<[f64; 2]> = Vec.with_capacity(n)
                 let i2: Vec<[f64; 2]> = Vec.with_capacity(n)
                 for i in 0..n {
@@ -358,14 +422,10 @@ pub fn ransac_epipolar(
                     .Some(x) => { g = x },
                     .None => { break },
                 }
-                let (sc, c) = msac_score(g, p1, p2, thr2)
-                if sc < cur_score {
-                    cur = g
-                    cur_score = sc
-                    cur_count = c
-                } else {
-                    break
-                }
+                let .Some((sc, c)) = msac_score(g, pairs, thr2, cur_score) else { break }
+                cur = g
+                cur_score = sc
+                cur_count = c
             }
         }
         needed = ransac_iters(cur_count.to_f64() / n.to_f64(), 8, 0.9995, max_iters)
@@ -374,7 +434,7 @@ pub fn ransac_epipolar(
         best_score = cur_score
     }
     if !found { return .None }
-    let inliers = inlier_mask(best, p1, p2, thr2)
+    let inliers = inlier_mask(best, pairs, thr2)
     let count: u64 = 0
     for i in 0..inliers.len() { if inliers[i] { count += 1 } }
     .Some(RansacOut { model: best, inliers: move inliers, count })
