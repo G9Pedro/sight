@@ -22,5 +22,5 @@ scp -q oracle/codec_inputs.py oracle/codec_bench.py oracle/codec_bench.blood.in 
   cp $R/scratch/codec_bench.blood.in src/codec_bench.blood
   sed -i "s/entry: \"sight.main\"/entry: \"sight.codecbench.main\"/" package.blood
   blood build --release -o $R/scratch/codec-bench-blood >/dev/null
-  python3 -I $R/scratch/codec_bench.py $R/oracle/target/release/examples/oracle_codec_bench \
+  flock $R/bench.lock python3 -I $R/scratch/codec_bench.py $R/oracle/target/release/examples/oracle_codec_bench \
     $R/scratch/codec-bench-blood $M '"${args[*]-}" codec_bench.sh "$@"
