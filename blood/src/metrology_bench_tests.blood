@@ -1,0 +1,606 @@
+/// The port of `tests/metrology_bench.rs`: measurement accuracy against known truth.
+namespace sight.metrology_bench
+
+const TURN: f64 = 6.283185307179586
+
+priv struct Seen { name: str, cam: sight.geom.Camera }
+priv struct Mark { name: str, at: [f64; 3] }
+
+priv fn focal(width: f64, fov_deg: f64) -> f64 { width / 2.0 / (fov_deg / 2.0 * std.f64.PI / 180.0).tan() }
+
+priv fn hd_view(name: str, eye: [f64; 3], target: [f64; 3], fov_deg: f64) -> Seen {
+    Seen { name: name.clone(), cam: sight.geom.Camera.look_at(eye, target, focal(1920.0, fov_deg), 960.0, 540.0) }
+}
+
+priv fn synthetic_views() -> Vec<Seen> {
+    let target: [f64; 3] = [3.5, 2.0, 1.5]
+    [
+        hd_view("ground_a", [-5.0, -7.5, 2.2], target, 52.0),
+        hd_view("video_b", [11.5, -5.5, 5.8], target, 46.0),
+        hd_view("oblique_c", [12.5, 9.5, 7.2], target, 58.0),
+        hd_view("aerial_d", [1.0, -2.5, 16.5], target, 64.0),
+    ]
+}
+
+priv fn mark(name: str, x: f64, y: f64, z: f64) -> Mark { Mark { name: name.clone(), at: [x, y, z] } }
+
+priv fn pixel(cam: sight.geom.Camera, x: [f64; 3]) -> [f64; 2] {
+    let (q, _) = cam.project(x)
+    q
+}
+
+priv fn num(x: f64) -> str { sight.fmt.debug(x) }
+priv fn pair(q: [f64; 2]) -> str { "[${num(q[0])},${num(q[1])}]" }
+priv fn joined(parts: [str]) -> str { std.text.join(parts.to_vec(), ",") }
+
+/// A scene's `views` or `points` entry list, as text.
+priv fn view_entry(s: Seen, fov_sigma: f64, more: str) -> str {
+    "\"${s.name}\":{\"size\":[1920,1080],\"fovDeg\":${num(s.cam.hfov_deg(1920.0))},\"fovSigmaDeg\":${num(fov_sigma)}$more}"
+}
+
+priv fn parsed(text: str) -> sight.scene.Scene fails { sight.Error } { sight.json.from_str(text)? }
+
+priv fn sizes_of(views: [Seen], size: [f64; 2]) -> std.OrderedMap<str, [f64; 2]> {
+    let m: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    for i in 0..views.len() { m.insert(views[i].name.clone(), size) }
+    m
+}
+
+priv fn rim(cam: sight.geom.Camera, at: |f64, f64| -> [f64; 3]) -> str {
+    let out: Vec<str> = []
+    for k in 0..10u64 {
+        let (s, c) = (k.to_f64() / 10.0 * TURN).sin_cos()
+        out.push(pair(pixel(cam, at(c, s))))
+    }
+    joined(out)
+}
+
+priv fn upper_median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| sight.linalg.total_order(a, b))
+    v[v.len() / 2]
+}
+
+/// One of every constraint the solver knows but shadows, curves, bays and cylinders.
+priv fn everything(views: [Seen], marks: [Mark]) -> str {
+    let a = views[0].cam
+    let vs: Vec<str> = [
+        view_entry(views[0], 2.0, ",\"tiltDeg\":${num(a.tilt_from_nadir_deg())},\"tiltSigmaDeg\":1.5,\"k1\":\"auto\",\"horizon\":[[200,460],[1600,462]]"),
+        view_entry(views[1], 2.0, ""),
+        view_entry(views[2], 2.0, ",\"lens\":\"ground_a\""),
+    ]
+    let ps: Vec<str> = []
+    for m in marks {
+        let picks: Vec<str> = []
+        for v in 0..3 { picks.push("\"${views[v].name}\":${pair(pixel(views[v].cam, m.at))}") }
+        ps.push("\"${m.name}\":{${joined(picks)},\"sigmaPx\":0.5}")
+    }
+    let tank = rim(a, |c, s| -> [f64; 3] { [3.0 + 1.1 * c, 6.0 + 1.1 * s, 0.5] })
+    let wheel = rim(a, |c, s| -> [f64; 3] { [7.0 + 0.4 * c, 1.0, 0.5 + 0.4 * s] })
+    let rest = r#""level":{"ground":{"points":["c0","c1","c2","c3"],"sigma":0.02,"z":0.0,"zSigma":0.05}},
+"vertical":[["c0","c4"]],
+"bars":[{"name":"len","a":"c0","b":"c1","length":"container-20.length","sigma":0.01}],
+"rects":[{"name":"box_base","points":["c0","c1","c2","c3"],"width":6.058,"height":2.438,"orientation":"horizontal","sigma":0.01},
+{"name":"box_front","points":["c0","c1","c5","c4"],"width":6.058,"height":2.591,"orientation":"vertical","sigma":0.01}],
+"coplanar":[{"name":"roof","points":["s0","s1","s2","s3"],"sigma":0.02}],
+"rightAngles":[["c1","c0","c3"]],"rightAngles3d":[["c1","c0","c4"]],
+"planes":[{"name":"wall","through":"w0","along":["w0","w1"],"points":["w2"],"sigma":0.02}],
+"parallel":[{"name":"par","a":["c0","c1"],"b":["c3","c2"],"sigma":1.0}],
+"equal":[{"name":"eq","a":["c0","c4"],"b":["c1","c5"],"sigma":0.02}],
+"datums":{"map":0.5},
+"control":[{"point":"c0","xy":[0,0],"datum":"map","z":0.0,"sigma":0.2,"zSigma":0.2}]"#
+    let head = "{\"version\":1,\"clickPx\":0.5,\"robust\":\"none\",\"views\":{${joined(vs)}},\"points\":{${joined(ps)}},"
+    let circles = "\"circles\":{\"tank\":{\"rim\":{\"ground_a\":[$tank]},\"diameter\":2.2,\"sigma\":0.02},\"wheel\":{\"rim\":{\"ground_a\":[$wheel]},\"diameter\":0.8,\"sigma\":0.01,\"orientation\":\"vertical\"}},"
+    "$head$circles$rest}"
+}
+
+priv fn largest_jacobian_error() -> f64 fails { sight.Error } {
+    let views = synthetic_views().slice(0, 3)
+    let marks: Vec<Mark> = [
+        mark("c0", 0.0, 0.0, 0.0), mark("c1", 6.058, 0.0, 0.0), mark("c2", 6.058, 2.438, 0.0),
+        mark("c3", 0.0, 2.438, 0.0), mark("c4", 0.0, 0.0, 2.591), mark("c5", 6.058, 0.0, 2.591),
+        mark("w0", 1.0, 4.5, 0.0), mark("w1", 5.0, 4.5, 0.0), mark("w2", 3.0, 4.5, 2.8),
+        mark("s0", 1.0, 1.0, 3.0), mark("s1", 4.0, 1.0, 3.5), mark("s2", 4.0, 4.0, 4.2), mark("s3", 1.0, 4.0, 3.7),
+        mark("ind0", 2.5, 1.5, 1.2), mark("ind1", 4.8, 3.1, 2.1),
+    ]
+    let sc = parsed(everything(views, marks))?
+    let c = sight.problem.Compiled.new(sc, sizes_of(views, [1920.0, 1080.0]), sight.priors.Priors.builtin()?)?
+    let x: Vec<[f64; 3]> = Vec.filled(c.n(), [0.0; 3])
+    marks.push(mark("tank.center", 3.0, 6.0, 0.5))
+    marks.push(mark("wheel.center", 7.0, 1.0, 0.5))
+    for m in marks { if c.ref_index.lookup(m.name) is .Some(i) { x[i] = m.at } else { fail sight.invalid(m.name) } }
+    let cams: Vec<sight.geom.Camera> = []
+    for v in views { cams.push(v.cam) }
+    let st = sight.problem.Start {
+        wps: [], x: move x, radii: [1.1, 0.4], orphans: [], loose: [], notes: [], ranges: .None, cams: .Some(move cams),
+    }
+    let prob = sight.problem.Problem.build(c, st, .None)
+    let p = prob.start.clone()
+    let rng = sight.geom.Rng.new(2026)
+    for i in 0..p.len() { p[i] += (if i < prob.xo && i % 7 < 3 { 0.03 } else { 0.005 }) * rng.gauss() }
+    let (rows, _, _) = prob.linearize_sparse(c, p, true)
+    let at_p = prob.residuals(c, p)
+    if rows.len() != at_p.len() { return std.f64.INFINITY }
+    for i in 0..rows.len() { if !((rows[i].res - at_p[i]).abs() < 1e-8) { return std.f64.INFINITY } }
+    let worst = 0.0
+    for k in 0..prob.p {
+        let h = 1e-6 * std.f64.max(p[k].abs(), 1.0)
+        let q = p.clone()
+        q[k] = p[k] + h
+        let ra = prob.residuals(c, q)
+        q[k] = p[k] - h
+        let rb = prob.residuals(c, q)
+        for i in 0..rows.len() {
+            let numeric = (ra[i] - rb[i]) / (2.0 * h)
+            let analytic = 0.0
+            for e in rows[i].entries { if e.0 == k { analytic += e.1 } }
+            let scale = std.f64.max(std.f64.max(numeric.abs(), analytic.abs()), 1.0)
+            let rel = (numeric - analytic).abs() / scale
+            if !(rel <= worst) { worst = rel }
+        }
+    }
+    worst
+}
+
+test "analytic Jacobians match central differences for every constraint" {
+    let worst = largest_jacobian_error()?
+    assert worst < 1e-5
+}
+
+priv struct Span { name: str, a: str, b: str, truth: f64 }
+
+priv fn span(name: str, a: str, b: str, truth: f64) -> Span {
+    Span { name: name.clone(), a: a.clone(), b: b.clone(), truth }
+}
+
+priv struct Coverage { miss: Vec<f64>, z: Vec<f64> }
+
+priv fn measured(json: sight.json.Value, i: u64, key: str) -> f64 {
+    let .Some(v) = json.pointer("/measures/$i/$key") else { return std.f64.NAN }
+    v.as_f64() ?? std.f64.NAN
+}
+
+/// 24 noisy surveys of known objects: how far each measure is off, also in its own errors.
+priv fn survey() -> Coverage needs { sight.Par } fails { sight.Error } {
+    let priors = sight.priors.Priors.builtin()?
+    let views = synthetic_views()
+    let marks: Vec<Mark> = [
+        mark("k0", 0.0, 0.0, 0.0), mark("k1", 6.058, 0.0, 0.0), mark("k2", 6.058, 2.438, 0.0),
+        mark("k3", 0.0, 2.438, 0.0), mark("k4", 0.0, 0.0, 2.591), mark("k5", 6.058, 0.0, 2.591),
+        mark("b0", 1.2, 5.2, 0.0), mark("b1", 9.650, 5.2, 0.0), mark("b2", 9.650, 5.2, 4.320), mark("b3", 1.2, 5.2, 4.320),
+        mark("t0", 4.2, -2.1, 0.0), mark("t1", 4.2, -2.1, 3.150),
+        mark("tie1", 3.0, 3.6, 1.4), mark("tie2", 7.8, 1.2, 1.8), mark("tie3", 2.1, -1.5, 2.2), mark("tie4", 8.5, 3.8, 0.9),
+    ]
+    let spans: Vec<Span> = [
+        span("building_span", "b0", "b1", 8.450), span("building_rise", "b1", "b2", 4.320),
+        span("truss_diag", "b0", "b2", 8.45f64.hypot(4.320)), span("mast_height", "t0", "t1", 3.150),
+    ]
+    let ms: Vec<str> = []
+    for s in spans {
+        let kind = if s.name.contains("rise") || s.name.contains("height") { "rise" } else { "distance" }
+        ms.push("{\"name\":\"${s.name}\",\"kind\":\"$kind\",\"a\":\"${s.a}\",\"b\":\"${s.b}\",\"truth\":${num(s.truth)}}")
+    }
+    let vs: Vec<str> = []
+    for v in views { vs.push(view_entry(v, 1.2, "")) }
+    let sizes = sizes_of(views, [1920.0, 1080.0])
+    let rng = sight.geom.Rng.new(777)
+    let done = Coverage { miss: [], z: [] }
+    for _ in 0..24 {
+        let ps: Vec<str> = []
+        for m in marks {
+            let picks: Vec<str> = []
+            for v in 0..4u64 {
+                if m.name.starts_with("k") && v >= 2 || m.name.starts_with("b") && v == 0 { continue }
+                let q = pixel(views[v].cam, m.at)
+                q[0] += 0.35 * rng.gauss()
+                q[1] += 0.35 * rng.gauss()
+                picks.push("\"${views[v].name}\":${pair(q)}")
+            }
+            ps.push("\"${m.name}\":{${joined(picks)},\"sigmaPx\":0.35}")
+        }
+        let len = num(6.058 + 0.004 * rng.gauss())
+        let wid = num(2.438 + 0.004 * rng.gauss())
+        let hgt = num(2.591 + 0.004 * rng.gauss())
+        let head = "{\"version\":1,\"clickPx\":0.35,\"snap\":false,\"robust\":\"huber\",\"views\":{${joined(vs)}},\"points\":{${joined(ps)}},"
+        let rects = "\"rects\":[{\"name\":\"container_base\",\"points\":[\"k0\",\"k1\",\"k2\",\"k3\"],\"width\":$len,\"height\":$wid,\"orientation\":\"horizontal\",\"sigma\":0.005},{\"name\":\"container_side\",\"points\":[\"k0\",\"k1\",\"k5\",\"k4\"],\"width\":$len,\"height\":$hgt,\"orientation\":\"vertical\",\"sigma\":0.005}],"
+        let rest = "\"level\":{\"ground\":[\"k0\",\"k1\",\"k2\",\"k3\",\"b0\",\"b1\",\"t0\"]},\"vertical\":[[\"b1\",\"b2\"],[\"t0\",\"t1\"]],\"measures\":[${joined(ms)}]}"
+        let rep = sight.solve.report(parsed("$head$rects$rest")?, sizes, priors, [], false)?
+        for i in 0..spans.len() {
+            let miss = (measured(rep.json, i, "value") - spans[i].truth).abs()
+            done.miss.push(miss)
+            done.z.push(miss / std.f64.max(measured(rep.json, i, "errorM"), 1e-6))
+        }
+    }
+    done
+}
+
+test "known objects calibrate measures to under an inch with honest errors" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let done = survey()?
+        let n = done.miss.len()
+        assert n == 96
+        let within_one: u64 = 0
+        let within_two: u64 = 0
+        let squares = 0.0
+        for z in done.z {
+            assert z.is_finite()
+            if z <= 1.0 { within_one += 1 }
+            if z <= 2.0 { within_two += 1 }
+            squares += z * z
+        }
+        assert upper_median(mut done.miss) * 1000.0 < 10.0
+        assert done.miss[n * 9 / 10] * 1000.0 < 20.0
+        let c1 = within_one.to_f64() / n.to_f64()
+        let rms = (squares / n.to_f64()).sqrt()
+        assert c1 >= 0.45 && c1 <= 0.92
+        assert within_two.to_f64() / n.to_f64() >= 0.85
+        assert rms >= 0.55 && rms <= 1.55
+    }
+}
+
+/// Eight views of 126 points with one tie pick in 47 far off, to measure one span.
+priv fn check_large_bundle() needs { sight.Par } fails { sight.Error } {
+    let views: Vec<Seen> = []
+    for i in 0..8u64 {
+        let az = i.to_f64() * TURN / 8.0 + 0.2
+        let elev = (if i % 2 == 0 { 22.0 } else { 42.0 }) * (std.f64.PI / 180.0)
+        let eye: [f64; 3] = [3.0 + 14.0 * elev.cos() * az.cos(), 2.0 + 14.0 * elev.cos() * az.sin(), 1.5 + 14.0 * elev.sin()]
+        views.push(hd_view("v$i", eye, [3.0, 2.0, 1.5], 54.0))
+    }
+    let rng = sight.geom.Rng.new(404)
+    let marks: Vec<Mark> = [
+        mark("a0", 0.0, 0.0, 0.0), mark("a1", 3.693, 0.0, 0.0), mark("a2", 3.693, 2.029, 0.0), mark("a3", 0.0, 2.029, 0.0),
+        mark("m0", 1.0, 4.5, 0.0), mark("m1", 6.250, 4.5, 2.400),
+    ]
+    for k in 0..120 {
+        let x = rng.range(-1.5, 7.5)
+        let y = rng.range(-1.5, 5.5)
+        let z = rng.range(0.0, 3.8)
+        marks.push(mark("tie$k", x, y, z))
+    }
+    let picked: u64 = 0
+    let ps: Vec<str> = []
+    for m in marks {
+        let tie = m.name.starts_with("tie")
+        let picks: Vec<str> = []
+        for v in 0..8u64 {
+            if tie && (v + m.name.len()) % 3 == 0 { continue }
+            let (q, depth) = views[v].cam.project(m.at)
+            if depth <= 0.0 { continue }
+            q[0] += 0.4 * rng.gauss()
+            q[1] += 0.4 * rng.gauss()
+            if tie && picked % 47 == 5 {
+                q[0] += 42.0
+                q[1] -= 31.0
+            }
+            picked += 1
+            picks.push("\"${views[v].name}\":${pair(q)}")
+        }
+        ps.push("\"${m.name}\":{${joined(picks)},\"sigmaPx\":0.4}")
+    }
+    let vs: Vec<str> = []
+    for v in views { vs.push(view_entry(v, 1.5, "")) }
+    let truth = sight.geom.norm([5.25, 0.0, 2.4])
+    let head = "{\"version\":1,\"clickPx\":0.4,\"snap\":false,\"robust\":\"auto\",\"views\":{${joined(vs)}},\"points\":{${joined(ps)}},"
+    let rest = r#""rects":[{"name":"pickup_footprint","points":["a0","a1","a2","a3"],"width":"pickup-f150-supercrew-55.wheelbase","height":"pickup-f150-supercrew-55.width","orientation":"horizontal","sigma":0.008}],
+"level":{"ground":["a0","a1","a2","a3","m0"]},"#
+    let sc = parsed("$head$rest\"measures\":[{\"name\":\"span\",\"kind\":\"distance\",\"a\":\"m0\",\"b\":\"m1\",\"truth\":${num(truth)}}]}")?
+    let sizes = sizes_of(views, [1920.0, 1080.0])
+    let priors = sight.priors.Priors.builtin()?
+    let rep = sight.solve.report(sc, sizes, priors, [], false)?
+    assert (measured(rep.json, 0, "value") - truth).abs() * 1000.0 < 15.0
+    assert measured(rep.json, 0, "errorM") < 0.025
+    let why = sight.solve.explain(sc, sizes, priors, [], .None)?
+    let .Some(ready) = why.pointer("/explain/0/subInchReady") else { assert false; return }
+    assert ready.as_bool() == .Some(true)
+}
+
+test "a large bundle sets outliers aside and measures to under an inch" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        assert (try { check_large_bundle()? }) is .Ok(_)
+    }
+}
+
+/// Two rows of nine points seen twice; `below(i)` and `above(i)` name the point whose pixel in
+/// the second view point `i` of a row gets.
+priv fn rows_scene(above: [u64; 9], below: [u64; 9]) -> sight.scene.Scene fails { sight.Error } {
+    let views = synthetic_views()
+    let ps: Vec<str> = []
+    for row in 0..2 {
+        for i in 0..9u64 {
+            let z = if row == 0 { 3.0 } else { 0.0 }
+            let from = if row == 0 { above[i] } else { below[i] }
+            let a = pixel(views[0].cam, [i.to_f64() * 1.1, 0.0, z])
+            let b = pixel(views[1].cam, [from.to_f64() * 1.1, 0.0, z])
+            let name = if row == 0 { "P${i + 1}" } else { "D${i + 1}" }
+            ps.push("\"$name\":{\"a\":${pair(a)},\"b\":${pair(b)}}")
+        }
+    }
+    parsed("{\"views\":{\"a\":{\"size\":[1920,1080]},\"b\":{\"size\":[1920,1080]}},\"points\":{${joined(ps)}}}")?
+}
+
+priv fn raises(v: sight.connect.ValidationReport, kinds: [str]) -> bool {
+    for i in 0..v.issues.len() { for k in kinds { if v.issues[i].kind == k { return true } } }
+    false
+}
+
+test "correspondence checks catch a reversed row and a swapped pair" {
+    let straight: [u64; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert sight.connect.validate_scene_correspondences(rows_scene(straight, straight)?).ok
+    let reversed = sight.connect.validate_scene_correspondences(rows_scene(straight, [8, 7, 6, 5, 4, 3, 2, 1, 0])?)
+    assert !reversed.ok && raises(reversed, ["mirror_order_inversion"])
+    let swapped = sight.connect.validate_scene_correspondences(rows_scene([0, 6, 2, 3, 4, 5, 1, 7, 8], straight)?)
+    assert !swapped.ok && raises(swapped, ["swapped_tie_pair", "epipolar_outlier"])
+}
+
+priv fn random_color(mut rng: sight.geom.Rng, lo: f64, hi: f64) -> [u8; 3] {
+    let r = rng.range(lo, hi).to_u8()
+    let g = rng.range(lo, hi).to_u8()
+    let b = rng.range(lo, hi).to_u8()
+    [r, g, b]
+}
+
+priv fn textured_facade() -> sight.image.Img {
+    let img = sight.image.Img.new(640, 480, [118, 122, 128])
+    let rng = sight.geom.Rng.new(31415)
+    for _ in 0..260 {
+        let x0 = rng.range(16.0, 604.0).to_i64()
+        let y0 = rng.range(16.0, 444.0).to_i64()
+        let bw = rng.range(8.0, 48.0).to_i64()
+        let bh = rng.range(8.0, 48.0).to_i64()
+        let c = random_color(mut rng, 20.0, 240.0)
+        for y in y0..y0 + bh { for x in x0..x0 + bw { img.set(x, y, c) } }
+    }
+    for _ in 0..90 {
+        let cx = rng.range(30.0, 610.0)
+        let cy = rng.range(30.0, 450.0)
+        let rad = rng.range(5.0, 18.0)
+        let c = random_color(mut rng, 15.0, 245.0)
+        let r = rad.ceil().to_i64()
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if (dx * dx + dy * dy).to_f64() <= rad * rad { img.set(cx.to_i64() + dx, cy.to_i64() + dy, c) }
+            }
+        }
+    }
+    img
+}
+
+/// Where the ray of a pixel meets `z = 0`, if ahead of the camera.
+priv fn on_ground(cam: sight.geom.Camera, p: [f64; 2]) -> Option<[f64; 3]> {
+    let ray = cam.ray(p)
+    let o = cam.center()
+    if ray[2].abs() <= 1e-6 { return .None }
+    let t = -o[2] / ray[2]
+    if t <= 0.0 { return .None }
+    .Some([o[0] + t * ray[0], o[1] + t * ray[1], 0.0])
+}
+
+test "wide matching connects views 55 degrees apart" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let img_a = textured_facade()
+        let cam_a = sight.geom.Camera.look_at([0.0, 0.0, 10.0], [0.0; 3], 700.0, 320.0, 240.0)
+        let cam_b = sight.geom.Camera.look_at([7.2, -4.5, 6.2], [0.0; 3], 620.0, 320.0, 240.0)
+        let roll = sight.geom.rodrigues([0.0, 0.0, 0.28])
+        cam_b.r = sight.geom.mul3(roll, cam_b.r)
+        cam_b.t = sight.geom.mv3(roll, cam_b.t)
+        let img_b = sight.image.Img.new(640, 480, [30, 30, 30])
+        for y in 0..480i64 {
+            for x in 0..640i64 {
+                let .Some(p) = on_ground(cam_b, [x.to_f64(), y.to_f64()]) else { continue }
+                let (q, z) = cam_a.project(p)
+                if z > 0.0 && q[0] >= 1.0 && q[1] >= 1.0 && q[0] < 638.0 && q[1] < 478.0 {
+                    img_b.set(x, y, img_a.sample_bicubic(q[0], q[1]))
+                }
+            }
+        }
+        let res = sight.connect.match_images_wide(img_a, img_b, true, 24)
+        assert res.ties.len() >= 10
+        let errs: Vec<f64> = []
+        for tie in res.ties {
+            let .Some(p) = on_ground(cam_a, tie.0) else { assert false; return }
+            let q = pixel(cam_b, p)
+            errs.push((tie.1[0] - q[0]).hypot(tie.1[1] - q[1]))
+        }
+        assert upper_median(mut errs) < 1.8
+        if res.h is .Some(h) {
+            let .Some(to) = sight.connect.apply_homography(h, [320.0, 240.0]) else { assert false; return }
+            let q = pixel(cam_b, [0.0; 3])
+            assert (to[0] - q[0]).hypot(to[1] - q[1]) < 3.0
+        }
+    }
+}
+
+/// A square grey picture, `ss` by `ss` samples a pixel: `lo` plus `gain` where `inside`, and noise.
+priv fn sampled(
+    mut rng: sight.geom.Rng, size: u64, ss: u64, lo: f64, gain: f64, noise: f64, inside: |f64, f64| -> bool,
+) -> sight.image.Img {
+    let img = sight.image.Img.new(size, size, [0, 0, 0])
+    let n = ss.to_f64()
+    for y in 0..size {
+        for x in 0..size {
+            let hits: u64 = 0
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let px = x.to_f64() - 0.5 + (sx.to_f64() + 0.5) / n
+                    let py = y.to_f64() - 0.5 + (sy.to_f64() + 0.5) / n
+                    if inside(px, py) { hits += 1 }
+                }
+            }
+            let f = hits.to_f64() / (ss * ss).to_f64()
+            let v = std.num.clamp((lo + gain * f + noise * rng.gauss()).round(), 0.0, 255.0).to_u8()
+            img.set(x.to_i64(), y.to_i64(), [v, v, v])
+        }
+    }
+    img
+}
+
+priv fn near(mut rng: sight.geom.Rng, p: [f64; 2], by: f64) -> [f64; 2] {
+    let x = p[0] + rng.range(-by, by)
+    let y = p[1] + rng.range(-by, by)
+    [x, y]
+}
+
+priv fn apart(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+priv fn radians(deg: f64) -> f64 { deg * (std.f64.PI / 180.0) }
+
+priv fn check_saddles(mut rng: sight.geom.Rng) {
+    let errs: Vec<f64> = []
+    for _ in 0..36 {
+        let apex = near(mut rng, [32.0, 32.0], 2.0)
+        let a1 = rng.range(0.0, std.f64.PI)
+        let a2 = a1 + rng.range(radians(50.0), radians(130.0))
+        let (s1, c1) = a1.sin_cos()
+        let (s2, c2) = a2.sin_cos()
+        let img = sampled(mut rng, 64, 8, 45.0, 160.0, 2.5, |x, y| {
+            (c1 * (x - apex[0]) + s1 * (y - apex[1])) * (c2 * (x - apex[0]) + s2 * (y - apex[1])) > 0.0
+        })
+        let sn = sight.snap.snap_point(img, near(mut rng, apex, 2.5), 6.0)
+        if sn.corner { errs.push(apart(sn.to, apex)) }
+    }
+    assert errs.len() >= 34 && upper_median(mut errs) < 0.08
+}
+
+priv fn check_chamfered_corners(mut rng: sight.geom.Rng) {
+    let errs: Vec<f64> = []
+    for _ in 0..36 {
+        let apex = near(mut rng, [40.0, 40.0], 2.0)
+        let a1 = rng.range(0.0, TURN)
+        let open = rng.range(radians(60.0), radians(120.0))
+        let img = sampled(mut rng, 80, 8, 50.0, 160.0, 2.0, |x, y| {
+            let turn = ((y - apex[1]).atan2(x - apex[0]) - a1) % TURN
+            (x - apex[0]).hypot(y - apex[1]) < 3.5 || (if turn < 0.0 { turn + TURN } else { turn }) < open
+        })
+        let sn = sight.snap.snap_edge_intersect(img, near(mut rng, apex, 2.0), 10.0)
+        if sn.corner { errs.push(apart(sn.to, apex)) }
+    }
+    assert errs.len() >= 33 && upper_median(mut errs) < 0.09
+}
+
+priv fn check_rims(mut rng: sight.geom.Rng) fails { sight.Error } {
+    let errs: Vec<f64> = []
+    for _ in 0..16 {
+        let c = near(mut rng, [80.0, 80.0], 4.0)
+        let a = rng.range(36.0, 52.0)
+        let b = rng.range(18.0, 32.0)
+        let (sr, cr) = rng.range(0.0, std.f64.PI).sin_cos()
+        let img = sampled(mut rng, 160, 6, 45.0, 170.0, 2.0, |x, y| {
+            let u = ((x - c[0]) * cr + (y - c[1]) * sr) / a
+            let v = (-(x - c[0]) * sr + (y - c[1]) * cr) / b
+            u * u + v * v <= 1.0
+        })
+        let rough: Vec<[f64; 2]> = []
+        for k in 0..16u64 {
+            let (st, ct) = (k.to_f64() / 16.0 * TURN).sin_cos()
+            rough.push(near(mut rng, [c[0] + a * ct * cr - b * st * sr, c[1] + a * ct * sr + b * st * cr], 2.2))
+        }
+        let e = sight.snap.snap_rim(img, rough, 6.0)?.ellipse
+        errs.push(std.f64.max(apart(e.center, c), std.f64.max((e.a - a).abs(), (e.b - b).abs())))
+    }
+    assert upper_median(mut errs) < 0.15
+}
+
+test "saddles, chamfered corners and rims snap to a tenth of a pixel" {
+    let rng = sight.geom.Rng.new(909)
+    check_saddles(mut rng)
+    check_chamfered_corners(mut rng)
+    check_rims(mut rng)?
+}
+
+/// A checkered wall on `y = 0` over a checkered floor on `z = 0`.
+priv fn yard(cam: sight.geom.Camera) -> sight.image.Img {
+    let im = sight.image.Img.new(640, 480, [40, 50, 65])
+    let o = cam.center()
+    for y in 0..480i64 {
+        for x in 0..640i64 {
+            let d = cam.ray([x.to_f64(), y.to_f64()])
+            if d[1].abs() > 1e-6 {
+                let t = (0.0 - o[1]) / d[1]
+                let wx = o[0] + t * d[0]
+                let wz = o[2] + t * d[2]
+                if t > 0.0 && wx >= 0.0 && wx <= 4.0 && wz >= 0.0 && wz <= 2.5 {
+                    let light = ((wx * 4.0).floor().to_i64() + (wz * 4.0).floor().to_i64()) % 2 == 0
+                    img_put(mut im, x, y, light, [220, 215, 200], [55, 65, 80])
+                    continue
+                }
+            }
+            if d[2] < -1e-6 {
+                let t = (0.0 - o[2]) / d[2]
+                if t > 0.0 && t < 30.0 {
+                    let light = (((o[0] + t * d[0]) * 2.0).floor().to_i64() + ((o[1] + t * d[1]) * 2.0).floor().to_i64()) % 2 == 0
+                    img_put(mut im, x, y, light, [140, 145, 140], [105, 110, 108])
+                }
+            }
+        }
+    }
+    im
+}
+
+priv fn img_put(mut im: sight.image.Img, x: i64, y: i64, light: bool, a: [u8; 3], b: [u8; 3]) {
+    im.set(x, y, if light { a } else { b })
+}
+
+/// True when `said` names a picture that was written.
+priv fn drew(said: sight.json.Value) -> bool needs { std.sys.Fs } {
+    let path = ""
+    if said.get("image") is .Some(v) && v.as_str() is .Some(p) { path = p.to_owned() }
+    path != "" && (try { std.sys.Fs.exists(path)? } catch { _ => false })
+}
+
+priv fn check_pictures() needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let priors = sight.priors.Priors.builtin()?
+    assert priors.objects.len() >= 70
+    assert (priors.length(.String("36in"))?.meters - 0.9144).abs() < 1e-6
+    assert (priors.length(.String("1200mm"))?.meters - 1.2).abs() < 1e-6
+    assert (priors.length(.String("pickup-f150-supercrew-55.wheelbase"))?.meters - 3.693).abs() < 1e-6
+    let cam_a = sight.geom.Camera.look_at([-2.0, -5.0, 2.2], [2.0, 0.5, 1.2], 650.0, 320.0, 240.0)
+    let cam_b = sight.geom.Camera.look_at([5.5, -4.5, 2.8], [2.0, 0.5, 1.2], 650.0, 320.0, 240.0)
+    try { std.sys.Fs.make_dir_all("/metrology")? } catch { _ => () }
+    sight.image.save_png(yard(cam_a), "/metrology/a.png")?
+    sight.image.save_png(yard(cam_b), "/metrology/b.png")?
+    let scene_path = "/metrology/scene.json"
+    let marks: Vec<Mark> = [
+        mark("p0", 0.0, 0.0, 0.0), mark("p1", 4.0, 0.0, 0.0), mark("p2", 4.0, 0.0, 2.5), mark("p3", 0.0, 0.0, 2.5),
+        mark("g0", 0.0, -2.0, 0.0), mark("g1", 4.0, -2.0, 0.0), mark("mid", 2.0, 0.0, 1.25),
+    ]
+    let ps: Vec<str> = []
+    for m in marks {
+        let b = if m.name == "mid" { "" } else { ",\"b\":${pair(pixel(cam_b, m.at))}" }
+        ps.push("\"${m.name}\":{\"a\":${pair(pixel(cam_a, m.at))}$b,\"sigmaPx\":0.5}")
+    }
+    let fov = num(cam_a.hfov_deg(640.0))
+    let head = "{\"version\":1,\"clickPx\":0.5,\"snap\":false,\"views\":{\"a\":{\"frame\":\"a.png\",\"size\":[640,480],\"fovDeg\":$fov,\"fovSigmaDeg\":1.0},\"b\":{\"frame\":\"b.png\",\"size\":[640,480],\"fovDeg\":$fov,\"fovSigmaDeg\":1.0}},\"points\":{${joined(ps)}},"
+    let rest = r#""rects":[{"name":"facade","points":["p0","p1","p2","p3"],"width":4.0,"height":2.5,"orientation":"vertical","sigma":0.005}],
+"level":{"ground":["p0","p1","g0","g1"]},
+"planes":[{"name":"wall","through":"p0","along":["p0","p1"],"points":["p2","p3","mid"],"sigma":0.01}],"#
+    let sc = parsed("$head$rest\"measures\":[{\"name\":\"diag\",\"kind\":\"distance\",\"a\":\"p0\",\"b\":\"p2\",\"truth\":${num(4.0f64.hypot(2.5))}}]}")?
+    let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    sizes.insert("a", [640.0, 480.0])
+    sizes.insert("b", [640.0, 480.0])
+    let rep = sight.solve.report(sc, sizes, priors, [], false)?
+    sc.state = .Some(rep.state.clone())
+
+    assert drew(sight.look.look(sc, scene_path, "a", .None, .None, .None)?)
+    let targets: Vec<(str, [f64; 2])> = [("p0", pixel(cam_a, [0.0; 3])), ("p2", pixel(cam_a, [4.0, 0.0, 2.5]))]
+    assert drew(sight.look.look_plate(sc, scene_path, "a", targets, 24.0, .None)?)
+    let ov = sight.look.overlay(sc, scene_path, "a", priors, .None, .Some(10.0))?
+    assert drew(ov)
+    let .Some(rms) = ov.get("rmsPx") else { assert false; return }
+    assert (rms.as_f64() ?? 1.0) < 0.5
+    assert drew(sight.look.rectify(sc, scene_path, "a", "facade", priors, .Some(120.0), .Some(0.3), "both", .None)?)
+    assert drew(sight.look.ortho(sc, scene_path, "a", priors, .None, .None, .Some(80.0), .Some(0.5), "both", .None)?)
+
+    let found = false
+    for p in sight.connect.predict_correspondences(sc, scene_path, .Some("b"))? {
+        if p.point == "mid" {
+            found = true
+            assert apart(p.at, pixel(cam_b, [2.0, 0.0, 1.25])) < 1.0
+        }
+    }
+    assert found
+}
+
+test "look, overlay, rectify, ortho and predict work on a solved scene" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        assert (try { check_pictures()? }) is .Ok(_)
+    }
+}

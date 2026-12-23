@@ -1,0 +1,478 @@
+/// The port of `tests/precision_bench.rs`: accuracy on scenes whose truth is known.
+namespace sight.precision_bench
+
+priv struct Blob { x: f64, y: f64, s: f64, a: f64 }
+
+priv fn draw_blob(mut rng: sight.geom.Rng, x: (f64, f64), y: (f64, f64), s: (f64, f64), a: f64) -> Blob {
+    let cx = rng.range(x.0, x.1)
+    let cy = rng.range(y.0, y.1)
+    let size = rng.range(s.0, s.1)
+    let height = rng.range(-a, a)
+    Blob { x: cx, y: cy, s: size, a: height }
+}
+
+priv fn make_blobs(w: f64, h: f64, seed: u64) -> Vec<Blob> {
+    let rng = sight.geom.Rng.new(seed)
+    let out: Vec<Blob> = []
+    for _ in 0..320 { out.push(draw_blob(mut rng, (20.0, w - 20.0), (20.0, h - 20.0), (2.2, 6.5), 0.38)) }
+    out
+}
+
+priv fn blob_sum(base: f64, x: f64, y: f64, blobs: [Blob]) -> f64 {
+    let v = base
+    for i in 0..blobs.len() {
+        let b: view Blob = blobs[i]
+        let d2 = (x - b.x) * (x - b.x) + (y - b.y) * (y - b.y)
+        if d2 < 12.0 * b.s * b.s { v += b.a * (-d2 / (2.0 * b.s * b.s)).exp() }
+    }
+    v
+}
+
+priv fn scene_value(x: f64, y: f64, blobs: [Blob]) -> f64 {
+    let v = blob_sum(0.5, x, y, blobs)
+    if x >= 100.0 && x <= 280.0 && y >= 55.0 && y <= 205.0 {
+        let sx = ((x - 100.0) * std.f64.PI / 18.0).sin()
+        let sy = ((y - 55.0) * std.f64.PI / 18.0).sin()
+        let ex = ((x - 190.0) / 85.0) * ((x - 190.0) / 85.0)
+        let ey = ((y - 130.0) / 70.0) * ((y - 130.0) / 70.0)
+        let win = (-0.5 * (ex * ex + ey * ey)).exp()
+        v += 0.22 * win * (2.5 * sx).tanh() * (2.5 * sy).tanh()
+    }
+    std.num.clamp(v, 0.02, 0.98)
+}
+
+priv fn flat_descs(kps: [sight.auto_types.Keypoint]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(kps.len() * 128)
+    for i in 0..kps.len() { for d in kps[i].descriptor { out.push(d) } }
+    out
+}
+
+priv fn upper_median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| sight.linalg.total_order(a, b))
+    v[v.len() / 2]
+}
+
+test "keypoints are localized within a tenth of a pixel" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
+        let w: u64 = 360
+        let h: u64 = 260
+        let blobs = make_blobs(360.0, 260.0, 701)
+        let (sa, ca) = (8.5 * (std.f64.PI / 180.0)).sin_cos()
+        let sc = 1.07
+        let tx = 7.37
+        let ty = -5.63
+        let ga = sight.features.Gray.new(w, h)
+        let gb = sight.features.Gray.new(w, h)
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x.to_f64()
+                let fy = y.to_f64()
+                ga.v[y * w + x] = scene_value(fx, fy, blobs).to_f32()
+                let dx = (fx - 180.0 - tx) / sc
+                let dy = (fy - 130.0 - ty) / sc
+                let raw = scene_value(180.0 + ca * dx + sa * dy, 130.0 - sa * dx + ca * dy, blobs)
+                gb.v[y * w + x] = std.num.clamp(raw * 0.88 + 0.06, 0.0, 1.0).to_f32()
+            }
+        }
+        let ka = sight.features.detect(ga, .None, 2000)
+        let kb = sight.features.detect(gb, .None, 2000)
+        let matches = sight.features.mutual_ratio_matches(flat_descs(ka), flat_descs(kb), 0.78)
+        assert matches.len() >= 80
+        let errs: Vec<f64> = []
+        let inliers: u64 = 0
+        for m in matches {
+            let dx = ka[m[0].to_u64()].x.to_f64() - 180.0
+            let dy = ka[m[0].to_u64()].y.to_f64() - 130.0
+            let px = 180.0 + sc * (ca * dx - sa * dy) + tx
+            let py = 130.0 + sc * (sa * dx + ca * dy) + ty
+            let e = (px - kb[m[1].to_u64()].x.to_f64()).hypot(py - kb[m[1].to_u64()].y.to_f64())
+            if e < 1.0 { inliers += 1 }
+            errs.push(e)
+        }
+        assert inliers * 10 >= errs.len() * 9
+        assert upper_median(mut errs) < 0.10
+    }
+}
+
+/// A 1200x800 frame whose only texture is a 260x220 region, shifted by `(sx, sy)`, and its mask.
+priv fn roi_frame(sx: f64, sy: f64, blobs: [Blob]) -> (sight.features.Gray, sight.auto_types.MaskImage) {
+    let w: u64 = 1200
+    let h: u64 = 800
+    let gray = sight.features.Gray.new(w, h)
+    let fg: Vec<u8> = Vec.filled(w * h, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let lx = x.to_f64() - sx - 640.0
+            let ly = y.to_f64() - sy - 320.0
+            let val = 0.5
+            if lx >= -18.0 && ly >= -18.0 && lx < 278.0 && ly < 238.0 {
+                val = blob_sum(0.5, x.to_f64() - sx, y.to_f64() - sy, blobs)
+            }
+            gray.v[y * w + x] = std.num.clamp(val, 0.05, 0.95).to_f32()
+            if lx >= 0.0 && ly >= 0.0 && lx < 260.0 && ly < 220.0 { fg[y * w + x] = 1 }
+        }
+    }
+    (move gray, sight.auto_types.MaskImage { width: 1200, height: 800, foreground: move fg })
+}
+
+test "a masked region yields keypoints in full image coordinates" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
+        let rng = sight.geom.Rng.new(711)
+        let blobs: Vec<Blob> = []
+        for _ in 0..180 { blobs.push(draw_blob(mut rng, (655.0, 885.0), (335.0, 525.0), (2.2, 5.5), 0.35)) }
+        let dx = 4.35
+        let dy = -3.72
+        let (ga, ma) = roi_frame(0.0, 0.0, blobs)
+        let (gb, mb) = roi_frame(dx, dy, blobs)
+        let ka = sight.features.detect(ga, .Some(move ma), 1500)
+        let kb = sight.features.detect(gb, .Some(move mb), 1500)
+        assert ka.len() >= 60
+        for i in 0..ka.len() {
+            assert ka[i].x >= 628.0f32 && ka[i].x <= 912.0f32 && ka[i].y >= 308.0f32 && ka[i].y <= 552.0f32
+        }
+        let matches = sight.features.mutual_ratio_matches(flat_descs(ka), flat_descs(kb), 0.78)
+        assert matches.len() >= 40
+        let errs: Vec<f64> = []
+        for m in matches {
+            let ex = ka[m[0].to_u64()].x.to_f64() + dx - kb[m[1].to_u64()].x.to_f64()
+            let ey = ka[m[0].to_u64()].y.to_f64() + dy - kb[m[1].to_u64()].y.to_f64()
+            errs.push(ex.hypot(ey))
+        }
+        assert upper_median(mut errs) < 0.10
+    }
+}
+
+@derive(Copy)
+priv struct View { r: [f64; 9], t: [f64; 3] }
+
+priv fn negated(v: [f64; 3]) -> [f64; 3] { [-v[0], -v[1], -v[2]] }
+
+priv fn view_at(eye: [f64; 3], target: [f64; 3]) -> View {
+    let fwd = sight.geom.unit(sight.geom.sub(target, eye))
+    let right = sight.geom.unit(sight.geom.cross(fwd, [0.0, 0.0, 1.0]))
+    let down = sight.geom.cross(fwd, right)
+    let r: [f64; 9] = [right[0], right[1], right[2], down[0], down[1], down[2], fwd[0], fwd[1], fwd[2]]
+    View { r, t: negated(sight.geom.mv3(r, eye)) }
+}
+
+priv fn jitter(mut rng: sight.geom.Rng, by: f64) -> [f64; 3] {
+    let a = rng.range(-by, by)
+    let b = rng.range(-by, by)
+    let c = rng.range(-by, by)
+    [a, b, c]
+}
+
+priv fn moved(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+/// `v` turned by up to `turn` and shifted by up to `shift` on each axis.
+priv fn nudged(mut rng: sight.geom.Rng, v: View, turn: f64, shift: f64) -> sight.ba.BaCamera {
+    let r = sight.geom.mul3(sight.geom.rodrigues(jitter(mut rng, turn)), v.r)
+    let t = moved(v.t, jitter(mut rng, shift))
+    sight.ba.BaCamera { r, t, lens: 0 }
+}
+
+priv fn noisy(mut rng: sight.geom.Rng, q: [f64; 2], noise: f64) -> [f64; 2] {
+    let x = q[0] + noise * rng.gauss()
+    let y = q[1] + noise * rng.gauss()
+    [x, y]
+}
+
+/// How far `a` turns from `b`, in degrees.
+priv fn turn_deg(a: [f64; 9], b: [f64; 9]) -> f64 {
+    let d = sight.geom.mul3(a, sight.geom.tr3(b))
+    std.num.clamp((d[0] + d[4] + d[8] - 1.0) * 0.5, -1.0, 1.0).acos() * (180.0 / std.f64.PI)
+}
+
+test "bundle adjustment recovers a lens with all eight parameters" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(801)
+        let true_aspect = 539.8 / 535.4
+        let true_p: [f64; 7] = [535.4, 316.2, 244.7, 0.18, -0.35, -0.004, 0.003]
+        let cams: Vec<View> = []
+        for i in 0..16u64 {
+            let n = i.to_f64()
+            let a = n * 0.22 - 1.5
+            let elev = 0.6 + 0.55 * (n * 0.9).sin()
+            let rad = 3.8 + 0.4 * (n * 0.6).cos()
+            let v = view_at([rad * a.cos(), rad * a.sin(), elev], [0.05 * (i % 3).to_f64(), -0.05, 0.0])
+            let r = sight.geom.mul3(sight.geom.rodrigues([0.0, 0.0, 0.25 * (n * 1.1).sin()]), v.r)
+            let c = sight.auto_types.camera_center_from_w2c(v.r, v.t)
+            cams.push(View { r, t: negated(sight.geom.mv3(r, c)) })
+        }
+        let points: Vec<[f64; 3]> = []
+        for _ in 0..650 {
+            let x = rng.range(-1.8, 1.8)
+            let y = rng.range(-1.8, 1.8)
+            let z = rng.range(-1.4, 1.4)
+            points.push([x, y, z])
+        }
+        let prob = sight.ba.BaProblem {}
+        prob.lenses.push(sight.ba.self_calibration_lens_with_diversity([600.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0], 640.0, 480.0, 16, 1.5))
+        prob.cameras.push(sight.ba.BaCamera { r: cams[0].r, t: cams[0].t, lens: 0 })
+        for i in 1..16 { prob.cameras.push(nudged(mut rng, cams[i], 0.015, 0.04)) }
+        for x in points {
+            let seen: Vec<sight.ba.BaObs> = []
+            for cam in 0..16 {
+                let .Some(q) = sight.ba.project_px_aspect(cams[cam].r, cams[cam].t, true_p, true_aspect, x) else { continue }
+                if q[0] >= 5.0 && q[1] >= 5.0 && q[0] < 635.0 && q[1] < 475.0 {
+                    let noise = if rng.next_f64() < 0.04 { 14.0 } else { 0.12 }
+                    seen.push(sight.ba.BaObs { cam, point: prob.points.len(), px: noisy(mut rng, q, noise) })
+                }
+            }
+            if seen.len() >= 3 {
+                for o in seen { prob.obs.push(o) }
+                prob.points.push(moved(x, jitter(mut rng, 0.04)))
+            }
+        }
+        sight.ba.fix_gauge(mut prob, 0)
+        let _ = sight.ba.solve_robust(mut prob, sight.ba.BaOptions { max_iters: 50, huber_px: 1.5, rel_tol: 1e-9 }, .Cauchy(1.5))
+        let errs = sight.ba.obs_errors(prob)
+        let kept: Vec<sight.ba.BaObs> = []
+        for i in 0..errs.len() { if errs[i] < 2.0 { kept.push(prob.obs[i]) } }
+        prob.obs = move kept
+        let fin = sight.ba.solve_robust(mut prob, sight.ba.BaOptions { max_iters: 50, huber_px: 0.8, rel_tol: 1e-10 }, .Huber(0.8))
+        let l = prob.lenses[0]
+        assert fin.final_rms_px < 0.22
+        assert (l.p[0] - 535.4).abs() < 1.2
+        assert (l.fy() - 539.8).abs() < 1.2
+        assert (l.aspect - true_aspect).abs() < 0.002
+        assert (l.p[1] - true_p[1]).abs() < 1.5
+        assert (l.p[2] - true_p[2]).abs() < 1.5
+        assert (l.p[3] - true_p[3]).abs() < 0.025
+        assert (l.p[4] - true_p[4]).abs() < 0.07
+        assert (l.p[5] - true_p[5]).abs() < 0.002
+        assert (l.p[6] - true_p[6]).abs() < 0.002
+    }
+}
+
+/// The bits of everything a solve on `lanes` threads changes.
+priv fn solved_bits(prob: sight.ba.BaProblem, lanes: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    provide { sight.scheduler.Lanes.Of(lanes) } {
+        let p = prob.clone()
+        let s = sight.ba.solve_robust(mut p, sight.ba.BaOptions { max_iters: 12, huber_px: 0.8, rel_tol: 1e-12 }, .Huber(0.8))
+        let bits: Vec<u64> = [s.final_cost.to_bits(), s.final_rms_px.to_bits()]
+        for x in p.points { for v in x { bits.push(v.to_bits()) } }
+        for c in p.cameras {
+            for v in c.r { bits.push(v.to_bits()) }
+            for v in c.t { bits.push(v.to_bits()) }
+        }
+        bits
+    }
+}
+
+test "bundle adjustment gives the same bits on any number of threads" {
+    let rng = sight.geom.Rng.new(877)
+    let lens: [f64; 7] = [520.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0]
+    let prob = sight.ba.BaProblem {}
+    prob.lenses.push(sight.ba.self_calibration_lens_with_diversity(lens, 640.0, 480.0, 10, 1.5))
+    for i in 0..10u64 {
+        let a = i.to_f64() * 0.2 - 0.9
+        let v = view_at([4.0 * a.sin(), -4.0 * a.cos(), 0.4 * a], [0.0; 3])
+        prob.cameras.push(sight.ba.BaCamera { r: v.r, t: v.t, lens: 0 })
+    }
+    for _ in 0..600 {
+        let x = jitter(mut rng, 1.0)
+        for cam in 0..10 {
+            let .Some(q) = sight.ba.project_px(prob.cameras[cam].r, prob.cameras[cam].t, lens, x) else { continue }
+            prob.obs.push(sight.ba.BaObs { cam, point: prob.points.len(), px: noisy(mut rng, q, 0.4) })
+        }
+        prob.points.push(moved(x, jitter(mut rng, 0.03)))
+    }
+    sight.ba.fix_gauge(mut prob, 0)
+    provide { std.tasks.PoolTasks } {
+        let single = solved_bits(prob, 1)
+        let counts: [u64; 5] = [2, 7, 8, 8, 8]
+        for lanes in counts { assert solved_bits(prob, lanes) == single }
+    }
+}
+
+test "rotation averaging recovers rotations around a loop" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(901)
+        let truth: Vec<[f64; 9]> = []
+        for i in 0..12u64 {
+            let a = i.to_f64() * (2.0 * std.f64.PI) / 12.0
+            truth.push(sight.geom.rodrigues([0.2 * a.sin(), a, 0.15 * a.cos()]))
+        }
+        let edges: Vec<(u64, u64, [f64; 9], f64)> = []
+        for i in 0..12u64 {
+            for step in 1..=2u64 {
+                let j = (i + step) % 12
+                let between = sight.geom.mul3(truth[j], sight.geom.tr3(truth[i]))
+                let noise: [f64; 3] = [0.6, -0.4, 0.3]
+                if i != 3 || step != 1 { for k in 0..3 { noise[k] = rng.gauss() * 0.0025 } }
+                edges.push((i, j, sight.geom.mul3(sight.geom.rodrigues(noise), between), 1.0))
+            }
+        }
+        let init: Vec<[f64; 9]> = [truth[0]]
+        for i in 1..12 { init.push(sight.geom.mul3(sight.geom.rodrigues(jitter(mut rng, 0.18)), truth[i])) }
+        let fixed: Vec<bool> = Vec.filled(12, false)
+        fixed[0] = true
+        let est = sight.sfm.average_rotations_so3(12, edges, init, fixed, 25)
+        let errs: Vec<f64> = []
+        for i in 0..12 { errs.push(turn_deg(est[i], truth[i])) }
+        assert upper_median(mut errs) < 0.4
+        assert errs[11] < 1.0
+    }
+}
+
+priv fn random_descriptor(mut rng: sight.geom.Rng) -> [f32; 128] {
+    let d: [f32; 128] = [0.0; 128]
+    let s: f32 = 0.0
+    for i in 0..128 {
+        d[i] = rng.range(0.0, 1.0).to_f32()
+        s += d[i] * d[i]
+    }
+    let inv: f32 = 1.0f32 / std.f32.max(s.sqrt(), 1e-6f32)
+    for i in 0..128 { d[i] *= inv }
+    d
+}
+
+test "two takes at a wide angle join without timestamps" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(951)
+        let l: [f64; 7] = [520.0, 319.5, 239.5, 0.0, 0.0, 0.0, 0.0]
+        let cams: Vec<View> = []
+        for i in 0..8u64 {
+            let a = -0.55 + 0.07 * i.to_f64()
+            cams.push(view_at([4.2 * a.sin(), -4.2 * a.cos(), 0.4 + 0.1 * i.to_f64()], [0.0; 3]))
+        }
+        for i in 0..8u64 {
+            let a = 0.45 + 0.07 * i.to_f64()
+            cams.push(view_at([4.4 * a.sin(), -4.4 * a.cos(), 0.9 - 0.08 * i.to_f64()], [0.0; 3]))
+        }
+        let points: Vec<[f64; 3]> = []
+        for _ in 0..320 {
+            let x = rng.range(-1.4, 1.4)
+            let y = rng.range(-1.0, 1.0)
+            let z = rng.range(-1.0, 1.2)
+            points.push([x, y, z])
+        }
+        let descs: Vec<[f32; 128]> = []
+        for _ in 0..320 { descs.push(random_descriptor(mut rng)) }
+        let frames: Vec<sight.auto_types.FrameEntry> = []
+        let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+        let feats: Vec<sight.auto_types.FeatureSet> = []
+        let kp_of: Vec<Vec<Option<u32>>> = []
+        for i in 0..16u64 {
+            let take: str = if i < 8 { "ep-a" } else { "ep-b" }
+            frames.push(sight.auto_types.FrameEntry {
+                id: "$take-$i", path: "synthetic/$take-$i.png", take: .Some(take.clone()), width: 640, height: 480,
+                sharpness: 1.0,
+            })
+            masks.push(.None)
+            let kps: Vec<sight.auto_types.Keypoint> = []
+            let map: Vec<Option<u32>> = Vec.filled(320, .None)
+            for p in 0..320 {
+                let .Some(q) = sight.ba.project_px(cams[i].r, cams[i].t, l, points[p]) else { continue }
+                if q[0] >= 4.0 && q[1] >= 4.0 && q[0] < 636.0 && q[1] < 476.0 {
+                    map[p] = .Some(kps.len().to_u32())
+                    let at = noisy(mut rng, q, 0.12)
+                    kps.push(sight.auto_types.Keypoint {
+                        x: at[0].to_f32(), y: at[1].to_f32(), scale: 2.0, angle: 0.0, response: 1.0, descriptor: descs[p],
+                    })
+                }
+            }
+            feats.push(sight.auto_types.FeatureSet { frame_idx: i, keypoints: move kps })
+            kp_of.push(move map)
+        }
+        let matches: Vec<sight.auto_types.MatchPair> = []
+        for i in 0..16u64 {
+            for j in i + 1..16u64 {
+                let bridge = i == 7 && j == 8 || i == 6 && j == 9
+                if (i < 8) != (j < 8) && !bridge { continue }
+                let corr: Vec<[u32; 2]> = []
+                for p in 0..320 {
+                    if bridge && corr.len() == 32 { break }
+                    let .Some(a) = kp_of[i][p] else { continue }
+                    let .Some(b) = kp_of[j][p] else { continue }
+                    corr.push([a, b])
+                }
+                if corr.len() >= 20 { matches.push(sight.auto_types.MatchPair { i, j, correspondences: move corr }) }
+            }
+        }
+        let packet = sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(), frames: move frames, masks: move masks,
+            intrinsics: .Some(sight.auto_types.Intrinsics { width: 640, height: 480, focal: 520.0, cx: 319.5, cy: 239.5, fixed: true }),
+        }
+        let run = try { sight.sfm.reconstruct_sparse(mut packet, feats, matches)? }
+        let .Ok(model) = move run else { assert false; return }
+        assert model.registered_count() == 16
+        assert model.mean_reproj_px < 0.35
+    }
+}
+
+/// The plane `y = 0`, textured with blobs and waves.
+priv fn wall(x: f64, z: f64, blobs: [Blob]) -> f32 {
+    let base = scene_value(180.0 + x * 110.0, 130.0 + z * 95.0, blobs)
+    let p1 = (x * 19.0).sin() * (z * 23.0).cos()
+    let p2 = (x * 31.0 + z * 13.0).cos() * (x * 11.0 - z * 29.0).sin()
+    std.num.clamp(0.55 * base + 0.22 + 0.14 * p1 + 0.12 * p2, 0.02, 0.98).to_f32()
+}
+
+priv fn median_turn(p: sight.ba.BaProblem, truth: [View]) -> f64 {
+    let errs: Vec<f64> = []
+    for i in 1..truth.len() { errs.push(turn_deg(p.cameras[i].r, truth[i].r)) }
+    upper_median(mut errs)
+}
+
+test "photometric polish improves noisy tracks and poses" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(977)
+        let w: u64 = 320
+        let h: u64 = 240
+        let lens: [f64; 7] = [360.0, 159.5, 119.5, 0.0, 0.0, 0.0, 0.0]
+        let blobs = make_blobs(360.0, 260.0, 991)
+        let cams: Vec<View> = []
+        let grays: Vec<Option<sight.features.Gray>> = []
+        for i in 0..8u64 {
+            let a = -0.35 + 0.10 * i.to_f64()
+            let el = 0.20 * (i.to_f64() * 0.9).sin()
+            let v = view_at([3.6 * a.sin(), -3.6 * a.cos(), 0.25 + el], [0.0; 3])
+            cams.push(v)
+            let rt = sight.geom.tr3(v.r)
+            let c = sight.auto_types.camera_center_from_w2c(v.r, v.t)
+            let g = sight.features.Gray.new(w, h)
+            for y in 0..h {
+                for x in 0..w {
+                    g.v[y * w + x] = 0.5
+                    let dir = sight.geom.mv3(rt, [(x.to_f64() - 159.5) / 360.0, (y.to_f64() - 119.5) / 360.0, 1.0])
+                    if dir[1].abs() <= 1e-6 { continue }
+                    let s = -c[1] / dir[1]
+                    if s > 0.1 { g.v[y * w + x] = wall(c[0] + s * dir[0], c[2] + s * dir[2], blobs) }
+                }
+            }
+            grays.push(.Some(move g))
+        }
+        let prob = sight.ba.BaProblem {}
+        prob.lenses.push(sight.ba.BaLens.fixed(lens))
+        prob.cameras.push(sight.ba.BaCamera { r: cams[0].r, t: cams[0].t, lens: 0 })
+        for i in 1..8 { prob.cameras.push(nudged(mut rng, cams[i], 0.008, 0.02)) }
+        for iy in 0..10u64 {
+            for ix in 0..12u64 {
+                let x = -0.88 + 0.16 * ix.to_f64() + rng.range(-0.02, 0.02)
+                let z = -0.68 + 0.15 * iy.to_f64() + rng.range(-0.02, 0.02)
+                let seen: Vec<sight.ba.BaObs> = []
+                for cam in 0..8 {
+                    let .Some(q) = sight.ba.project_px(cams[cam].r, cams[cam].t, lens, [x, 0.0, z]) else { continue }
+                    if q[0] >= 12.0 && q[1] >= 12.0 && q[0] < 308.0 && q[1] < 228.0 {
+                        seen.push(sight.ba.BaObs { cam, point: prob.points.len(), px: noisy(mut rng, q, 0.45) })
+                    }
+                }
+                if seen.len() >= 4 {
+                    for o in seen { prob.obs.push(o) }
+                    prob.points.push(moved([x, 0.0, z], jitter(mut rng, 0.02)))
+                }
+            }
+        }
+        sight.ba.fix_gauge(mut prob, 0)
+        let s1 = sight.ba.solve_robust(mut prob, sight.ba.BaOptions { max_iters: 40, huber_px: 1.5, rel_tol: 1e-9 }, .Huber(1.5))
+        let before = median_turn(prob, cams)
+        let (polished, _) = sight.ba.polish_problem_photometric(mut prob, grays)
+        let s2 = sight.ba.solve_robust(mut prob, sight.ba.BaOptions { max_iters: 40, huber_px: 0.6, rel_tol: 1e-10 }, .Huber(0.6))
+        let after = median_turn(prob, cams)
+        assert polished >= 200
+        assert s2.final_rms_px < 0.14 && s2.final_rms_px < 0.4 * s1.final_rms_px
+        assert after < 0.10 && after < before
+    }
+}
