@@ -365,3 +365,47 @@ priv fn unit_cube() -> () needs { std.sys.Fs, std.sys.Clock, sight.Par } fails {
     assert (try ask(["query", "a.ply", "slice", "n=0,0,0,1"], "")).ok() is .None
     assert (try ask(["query", "a.ply", "slice", "x=inf"], "")).ok() is .None
 }
+
+priv fn scattered(n: u64, cells: u64) -> Vec<[f32; 3]> {
+    let pts: Vec<[f32; 3]> = []
+    let state: u64 = 0x2545F4914F6CDD1D
+    for _ in 0..n {
+        let p: [f32; 3] = [0.0f32; 3]
+        for k in 0..3u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            p[k] = ((state >> 33) % cells).to_f32() * 0.37f32 - 1.9f32
+        }
+        pts.push(p)
+    }
+    pts
+}
+
+priv fn brute_nearest(pts: [[f32; 3]], q: [f32; 3], exclude: u64) -> f32 {
+    let best = std.f32.INFINITY
+    for i in 0..pts.len() {
+        if i == exclude { continue }
+        let dx = q[0] - pts[i][0]
+        let dy = q[1] - pts[i][1]
+        let dz = q[2] - pts[i][2]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best { best = d2 }
+    }
+    best
+}
+
+test "the tree finds the same nearest distance as looking at every point" {
+    for case in [(0u64, 5u64), (1, 5), (2, 1), (17, 3), (300, 4), (1000, 1000), (4000, 9)] {
+        let pts = scattered(case.0, case.1)
+        let tree = KdTree.build(pts)
+        let probes = scattered(64, 1013)
+        let guess: u64 = std.u64.MAX
+        for i in 0..probes.len() {
+            let (d2, pos) = tree.nearest_from(probes[i], .None, guess)
+            assert d2 == brute_nearest(pts, probes[i], std.u64.MAX)
+            guess = pos
+        }
+        for i in 0..std.num.min(pts.len(), 64) {
+            assert tree.nearest_from(pts[i], .Some(i), std.u64.MAX).0 == brute_nearest(pts, pts[i], i)
+        }
+    }
+}

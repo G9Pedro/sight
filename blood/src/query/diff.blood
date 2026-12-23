@@ -58,9 +58,30 @@ priv fn positions(points: Vec<sight.auto_types.DensePoint>) -> Vec<[f32; 3]> {
     out
 }
 
-/// The distance from every point of `from` to its nearest in `tree`.
-priv fn distances(tree: KdTree, from: Vec<[f32; 3]>) -> Vec<f64> needs { sight.Par } {
-    sight.scheduler.map<f64>(from.len(), |i| tree.nearest_sq(from[i], .None).1.to_f64().sqrt())
+/// Queries a lane takes at a time.
+const BLOCK: u64 = 2048
+
+/// The distance from every point of `from` to its nearest in `tree`. `order` is the tree built
+/// over `from`: walking it keeps consecutive queries close, so each answer bounds the next.
+priv fn distances(tree: KdTree, from: Vec<[f32; 3]>, order: KdTree) -> Vec<f64> needs { sight.Par } {
+    let n = from.len()
+    let blocks = (n + BLOCK - 1) / BLOCK
+    let found = sight.scheduler.map_dynamic<Vec<f64>>(blocks, 1, |b| {
+        let end = std.num.min((b + 1) * BLOCK, n)
+        let out: Vec<f64> = Vec.with_capacity(end - b * BLOCK)
+        let guess: u64 = std.u64.MAX
+        for i in b * BLOCK..end {
+            let (d2, pos) = tree.nearest_from(from[order.id_at(i)], .None, guess)
+            guess = pos
+            out.push(d2.to_f64().sqrt())
+        }
+        out
+    })
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    for b in 0..blocks {
+        for i in 0..found[b].len() { out[order.id_at(b * BLOCK + i)] = found[b][i] }
+    }
+    out
 }
 
 priv fn within(dists: Vec<f64>, limit: f64) -> f64 {
@@ -83,8 +104,8 @@ priv fn query_diff(
 
     let tree_r = KdTree.build(r_xyz)
     let tree_q = KdTree.build(q_xyz)
-    let acc = distances(tree_r, q_xyz)
-    let comp = distances(tree_q, r_xyz)
+    let acc = distances(tree_r, q_xyz, tree_q)
+    let comp = distances(tree_q, r_xyz, tree_r)
 
     let (acc_stats, p95) = dist_summary(acc)
     let (comp_stats, _) = dist_summary(comp)

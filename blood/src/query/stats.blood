@@ -105,7 +105,7 @@ priv fn compute_stats(ctx: CloudContext) -> sight.json.Value needs { sight.Par }
     let probes = (sample.len() + probe_step - 1) / probe_step
     let squares: Vec<f32> = sight.scheduler.map<f32>(probes, |i| {
         let j = i * probe_step
-        tree.nearest_sq(sample[j], .Some(j)).1
+        tree.nearest_from(sample[j], .Some(j), std.u64.MAX).0
     })
     let found: Vec<f64> = []
     for d2 in squares {

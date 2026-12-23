@@ -1,17 +1,27 @@
-/// Exact 3D nearest-neighbour search for spacing and cloud comparison.
+/// Exact 3D nearest-neighbour distances for spacing and cloud comparison.
+///
+/// Only distances leave this file. The pruning bound is summed the way a point's own distance is,
+/// and rounding keeps that order, so every search returns the true minimum of the `f32` distances
+/// whatever shape the tree has: the answers equal Rust's one-point-a-node tree.
 namespace sight.query
 
-priv struct KdNode {
-    pt: [f32; 3],
-    idx: u64,
-    axis: u64,
-    left: i64,
-    right: i64,
-}
+/// Points scanned in a row once a range is this short.
+const LEAF: u64 = 16
+/// Lanes of one scan step; the coordinate arrays are padded by this much.
+const LANES: u64 = 8
 
 pub struct KdTree {
-    priv nodes: Vec<KdNode>,
-    priv root: i64,
+    /// Coordinates in leaf order, so that a leaf is one run of memory.
+    priv xs: Vec<f32>,
+    priv ys: Vec<f32>,
+    priv zs: Vec<f32>,
+    /// The original index of each position.
+    priv ids: Vec<u64>,
+    /// The position of each original index.
+    priv at: Vec<u64>,
+    /// Heap-ordered inner nodes: the split axis and value of the range each one stands for.
+    priv axes: Vec<u8>,
+    priv splits: Vec<f32>,
 }
 
 /// An integer that orders like `f32::total_cmp`.
@@ -20,29 +30,31 @@ priv fn key32(x: f32) -> u32 {
     if (b >> 31) != 0 { ~b } else { b | 0x80000000u32 }
 }
 
-/// Puts the element of rank `mid` of `order[lo..hi]` at `mid`, smaller keys before it. Which of
-/// several equal keys lands where changes the tree's shape but no distance it reports.
-priv fn split_at_rank(mut order: [u64], keys: [u32], lo: u64, hi: u64, mid: u64) {
+/// A point on its way into the tree.
+@derive(Copy)
+priv struct Item { p: [f32; 3], id: u64 }
+
+/// Puts the item of rank `mid` of `items[lo..hi]` on `axis` at `mid`, smaller ones before it.
+priv fn split_at_rank(mut items: [Item], axis: u64, lo: u64, hi: u64, mid: u64) {
     let a = lo
     let b = hi
     while b - a > 1 {
-        let pivot = keys[order[a + (b - a) / 2]]
+        let pivot = key32(items[a + (b - a) / 2].p[axis])
         let less = a
         let at = a
         let more = b
         while at < more {
-            let k = keys[order[at]]
+            let item = items[at]
+            let k = key32(item.p[axis])
             if k < pivot {
-                let held = order[at]
-                order[at] = order[less]
-                order[less] = held
+                items[at] = items[less]
+                items[less] = item
                 less += 1
                 at += 1
             } else if k > pivot {
                 more -= 1
-                let held = order[at]
-                order[at] = order[more]
-                order[more] = held
+                items[at] = items[more]
+                items[more] = item
             } else {
                 at += 1
             }
@@ -57,72 +69,133 @@ priv fn split_at_rank(mut order: [u64], keys: [u32], lo: u64, hi: u64, mid: u64)
     }
 }
 
-priv fn build_range(
-    pts: [[f32; 3]], keys: [Vec<u32>; 3], mut order: [u64], lo: u64, hi: u64, depth: u64, mut nodes: Vec<KdNode>,
-) -> i64 {
-    if lo >= hi { return -1 }
-    let axis = depth % 3
+/// The axis along which `items[lo..hi]` reaches furthest.
+priv fn widest(items: [Item], lo: u64, hi: u64) -> u64 {
+    let low = items[lo].p
+    let high = items[lo].p
+    for i in lo + 1..hi {
+        let p = items[i].p
+        for k in 0..3u64 {
+            if p[k] < low[k] { low[k] = p[k] }
+            if p[k] > high[k] { high[k] = p[k] }
+        }
+    }
+    let x = high[0] - low[0]
+    let y = high[1] - low[1]
+    let z = high[2] - low[2]
+    if x >= y && x >= z { 0 } else if y >= z { 1 } else { 2 }
+}
+
+priv fn build_range(mut items: [Item], node: u64, lo: u64, hi: u64, mut axes: [u8], mut splits: [f32]) {
+    if hi - lo <= LEAF { return }
+    let axis = widest(items, lo, hi)
     let mid = lo + (hi - lo) / 2
-    split_at_rank(mut order, keys[axis], lo, hi, mid)
-    let idx = order[mid]
-    let my_id = nodes.len()
-    nodes.push(KdNode { pt: pts[idx], idx, axis, left: -1, right: -1 })
-    let left = build_range(pts, keys, mut order, lo, mid, depth + 1, mut nodes)
-    let right = build_range(pts, keys, mut order, mid + 1, hi, depth + 1, mut nodes)
-    nodes[my_id].left = left
-    nodes[my_id].right = right
-    my_id.to_i64()
+    split_at_rank(mut items, axis, lo, hi, mid)
+    axes[node] = axis.to_u8()
+    splits[node] = items[mid].p[axis]
+    build_range(mut items, node * 2, lo, mid, mut axes, mut splits)
+    build_range(mut items, node * 2 + 1, mid, hi, mut axes, mut splits)
 }
 
 pub fn KdTree.build(pts: [[f32; 3]]) -> KdTree {
-    let order: Vec<u64> = Vec.with_capacity(pts.len())
-    let keys: [Vec<u32>; 3] = [[], [], []]
-    for i in 0..pts.len() {
-        order.push(i)
-        for k in 0..3u64 { keys[k].push(key32(pts[i][k])) }
+    let n = pts.len()
+    let items: Vec<Item> = Vec.with_capacity(n)
+    for i in 0..n { items.push(Item { p: pts[i], id: i }) }
+    let nodes: u64 = 2
+    while nodes * LEAF < n * 2 { nodes *= 2 }
+    let axes: Vec<u8> = Vec.filled(nodes, 0u8)
+    let splits: Vec<f32> = Vec.filled(nodes, 0.0f32)
+    build_range(mut items[..], 1, 0, n, mut axes[..], mut splits[..])
+    let xs: Vec<f32> = Vec.with_capacity(n + LANES)
+    let ys: Vec<f32> = Vec.with_capacity(n + LANES)
+    let zs: Vec<f32> = Vec.with_capacity(n + LANES)
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    let at: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let item = items[i]
+        xs.push(item.p[0])
+        ys.push(item.p[1])
+        zs.push(item.p[2])
+        ids.push(item.id)
+        at[item.id] = i
     }
-    let nodes: Vec<KdNode> = Vec.with_capacity(pts.len())
-    let root = build_range(pts, keys, mut order, 0, pts.len(), 0, mut nodes)
-    KdTree { nodes, root }
+    for _ in 0..LANES {
+        xs.push(std.f32.INFINITY)
+        ys.push(std.f32.INFINITY)
+        zs.push(std.f32.INFINITY)
+    }
+    KdTree { xs, ys, zs, ids, at, axes, splits }
 }
 
-/// The index and squared distance of the point nearest `q`, ignoring point `exclude`.
-pub fn KdTree.nearest_sq(tree: KdTree, q: [f32; 3], exclude: Option<u64>) -> (u64, f32) {
-    let best_idx: u64 = 0
-    let best_d2: f32 = std.f32.INFINITY
-    if tree.root < 0 { return (best_idx, best_d2) }
-    let skip: u64 = std.u64.MAX
-    if exclude is .Some(i) { skip = i }
-    let stack: [i64; 96] = [0i64; 96]
-    let sp: u64 = 0
-    stack[sp] = tree.root
-    sp += 1
-    while sp > 0 {
-        sp -= 1
-        let nid = stack[sp]
-        if nid < 0 { continue }
-        let n = tree.nodes[nid.to_u64()]
-        if n.idx != skip {
-            let dx = q[0] - n.pt[0]
-            let dy = q[1] - n.pt[1]
-            let dz = q[2] - n.pt[2]
-            let d2 = dx * dx + dy * dy + dz * dz
-            if d2 < best_d2 {
-                best_d2 = d2
-                best_idx = n.idx
+/// The original index of the point the tree keeps at position `i`; neighbours in this order are
+/// neighbours in space, which is the cheap order to search for them in.
+pub fn KdTree.id_at(tree: KdTree, i: u64) -> u64 { tree.ids[i] }
+
+/// A search in progress: the closest distance so far and the position it was found at.
+@derive(Copy)
+priv struct Best { d2: f32, pos: u64 }
+
+priv fn squared(dx: f32, dy: f32, dz: f32) -> f32 { dx * dx + dy * dy + dz * dz }
+
+/// Scans whole steps from `lo` until `hi` is covered. A step may run into the next leaf, whose
+/// points are candidates too.
+priv fn scan(tree: KdTree, q: [f32; 3], lo: u64, hi: u64, skip: u64, mut best: Best) {
+    let qx = std.simd.f32x8.splat(q[0])
+    let qy = std.simd.f32x8.splat(q[1])
+    let qz = std.simd.f32x8.splat(q[2])
+    let i = lo
+    while i < hi {
+        let dx = qx - std.simd.f32x8.load_slice(tree.xs, i)
+        let dy = qy - std.simd.f32x8.load_slice(tree.ys, i)
+        let dz = qz - std.simd.f32x8.load_slice(tree.zs, i)
+        let d2 = dx * dx + dy * dy + dz * dz
+        if (d2 < std.simd.f32x8.splat(best.d2)).bitmask() != 0 {
+            let lanes = std.simd.f32x8.to_array(d2)
+            for k in 0..LANES {
+                if lanes[k] < best.d2 && i + k != skip { best = Best { d2: lanes[k], pos: i + k } }
             }
         }
-        let diff = q[n.axis] - n.pt[n.axis]
-        let near = if diff <= 0.0f32 { n.left } else { n.right }
-        let far = if diff <= 0.0f32 { n.right } else { n.left }
-        if far >= 0 && diff * diff < best_d2 && sp < 96 {
-            stack[sp] = far
-            sp += 1
+        i += LANES
+    }
+}
+
+/// `off` holds, per axis, the distance from `q` to the range along that axis, as far as the
+/// splits above say.
+priv fn search(tree: KdTree, q: [f32; 3], node: u64, lo: u64, hi: u64, off: [f32; 3], skip: u64, mut best: Best) {
+    if hi - lo <= LEAF {
+        scan(tree, q, lo, hi, skip, mut best)
+        return
+    }
+    let axis = tree.axes[node].to_u64()
+    let diff = q[axis] - tree.splits[node]
+    let mid = lo + (hi - lo) / 2
+    let far = off
+    far[axis] = diff
+    if diff <= 0.0f32 {
+        search(tree, q, node * 2, lo, mid, off, skip, mut best)
+        if squared(far[0], far[1], far[2]) < best.d2 {
+            search(tree, q, node * 2 + 1, mid, hi, far, skip, mut best)
         }
-        if near >= 0 && sp < 96 {
-            stack[sp] = near
-            sp += 1
+    } else {
+        search(tree, q, node * 2 + 1, mid, hi, off, skip, mut best)
+        if squared(far[0], far[1], far[2]) < best.d2 {
+            search(tree, q, node * 2, lo, mid, far, skip, mut best)
         }
     }
-    (best_idx, best_d2)
+}
+
+/// The squared distance from `q` to the nearest point, ignoring point `exclude`, and the
+/// position it sits at. `guess`, the position found for a nearby query, narrows the search from
+/// the start.
+pub fn KdTree.nearest_from(tree: KdTree, q: [f32; 3], exclude: Option<u64>, guess: u64) -> (f32, u64) {
+    let n = tree.ids.len()
+    let skip: u64 = std.u64.MAX
+    if exclude is .Some(i) && i < n { skip = tree.at[i] }
+    let best = Best { d2: std.f32.INFINITY, pos: 0 }
+    if guess < n && guess != skip {
+        let d2 = squared(q[0] - tree.xs[guess], q[1] - tree.ys[guess], q[2] - tree.zs[guess])
+        if d2 < best.d2 { best = Best { d2, pos: guess } }
+    }
+    if n > 0 { search(tree, q, 1, 0, n, [0.0f32; 3], skip, mut best) }
+    (best.d2, best.pos)
 }
