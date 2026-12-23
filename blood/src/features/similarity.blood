@@ -19,8 +19,11 @@ pub fn flat(kps: [sight.auto_types.Keypoint], n: u64) -> Vec<f32> {
 @inline
 priv fn dot_lanes(a: [f32], at: u64, b: [f32], bt: u64) -> simd<f32, 8> {
     let acc = std.simd.f32x8.splat(0.0f32)
-    for k in 0..16 {
-        acc = acc + std.simd.f32x8.load_slice(a, at + 8 * k) * std.simd.f32x8.load_slice(b, bt + 8 * k)
+    // The masks keep the index below 128, so no load needs a check of its own.
+    let x = a[at..at + 128]
+    let y = b[bt..bt + 128]
+    for k in 0..16u64 {
+        acc = acc + std.simd.f32x8.load_slice(x, 8 * (k & 15)) * std.simd.f32x8.load_slice(y, 8 * (k & 15))
     }
     acc
 }
@@ -57,70 +60,160 @@ priv fn update(mut rows: [RowBest], mut cols: [RowBest], i: u64, j: u64, s: f32)
     better(mut cols, j, i, s)
 }
 
-/// Every query against every target, four queries by two targets at a time. 32 targets occupy
-/// 16 KiB and stay hot while the query rows sweep past. Each row and column still visits its
-/// candidates in ascending order, which decides ties.
-priv fn match_blocks(a: [f32], b: [f32], mut rows: [RowBest], mut cols: [RowBest]) {
+/// Every query against every target. Each row and column visits its candidates in ascending
+/// order, which decides ties.
+priv fn match_all(a: [f32], b: [f32], mut rows: [RowBest], mut cols: [RowBest]) {
+    for i in 0..rows.len() {
+        for j in 0..cols.len() { update(mut rows, mut cols, i, j, pairwise(dot_lanes(a, i * 128, b, j * 128))) }
+    }
+}
+
+/// `match_all` for large tables: a sketch of 32 numbers bounds each product from above, and only
+/// the few pairs whose bound reaches a second best are multiplied out. The skipped pairs could
+/// not have changed anything, so the result has the same bits.
+priv fn match_sketched(a: [f32], b: [f32], mut rows: [RowBest], mut cols: [RowBest]) {
     let na = rows.len()
     let nb = cols.len()
-    let blocks = na / 4
+    let (qa, reach_a) = sketches(a, na)
+    let (qb, reach_b) = sketches(b, nb)
+    // Far above the rounding of the bound and of the product itself.
+    let margin = 1e-4 * reach_a * reach_b
+    if !margin.is_finite() {
+        match_all(a, b, mut rows, mut cols)
+        return
+    }
+    let panels = by_component(qb, nb)
+    // The second bests of the columns less the margin, padded to whole panels.
+    let floors: Vec<f32> = Vec.filled((nb + 31) / 32 * 32, std.f32.INFINITY)
+    for j in 0..nb { floors[j] = cols[j].s2 - margin }
+    // 64 queries stay in the first-level cache next to one panel.
     let start: u64 = 0
-    while start < nb {
-        let end = std.num.min(start + 32, nb)
-        for bi in 0..blocks {
-            let i = bi * 4
-            let j = start
-            while j < end {
-                // An odd tail reads its last target twice and keeps one result.
-                let next = if j + 1 < end { j + 1 } else { j }
-                let zero = std.simd.f32x8.splat(0.0f32)
-                let l0 = zero
-                let l1 = zero
-                let l2 = zero
-                let l3 = zero
-                let r0 = zero
-                let r1 = zero
-                let r2 = zero
-                let r3 = zero
-                // Fixed-length views let the loads in the inner loop skip their bounds checks.
-                let tx = b[j * 128..j * 128 + 128]
-                let ty = b[next * 128..next * 128 + 128]
-                let q = a[i * 128..i * 128 + 512]
-                for k in 0..16u64 {
-                    let at = 8 * (k & 15)
-                    let x = std.simd.f32x8.load_slice(tx, at)
-                    let y = std.simd.f32x8.load_slice(ty, at)
-                    let v0 = std.simd.f32x8.load_slice(q, at)
-                    let v1 = std.simd.f32x8.load_slice(q, 128 + at)
-                    let v2 = std.simd.f32x8.load_slice(q, 256 + at)
-                    let v3 = std.simd.f32x8.load_slice(q, 384 + at)
-                    l0 = v0 * x + l0
-                    r0 = v0 * y + r0
-                    l1 = v1 * x + l1
-                    r1 = v1 * y + r1
-                    l2 = v2 * x + l2
-                    r2 = v2 * y + r2
-                    l3 = v3 * x + l3
-                    r3 = v3 * y + r3
-                }
-                update(mut rows, mut cols, i, j, pairwise(l0))
-                update(mut rows, mut cols, i + 1, j, pairwise(l1))
-                update(mut rows, mut cols, i + 2, j, pairwise(l2))
-                update(mut rows, mut cols, i + 3, j, pairwise(l3))
-                if j + 1 < end {
-                    update(mut rows, mut cols, i, j + 1, pairwise(r0))
-                    update(mut rows, mut cols, i + 1, j + 1, pairwise(r1))
-                    update(mut rows, mut cols, i + 2, j + 1, pairwise(r2))
-                    update(mut rows, mut cols, i + 3, j + 1, pairwise(r3))
-                }
-                j += 2
+    while start < na {
+        let end = std.num.min(start + 64, na)
+        for p in 0..floors.len() / 32 {
+            let panel = panels[p * 1024..p * 1024 + 1024]
+            let i = start
+            while i < end {
+                // An odd tail reads its last query twice and keeps one result.
+                let next = std.num.min(i + 1, end - 1)
+                let (b0, b1) = panel_bounds(qa[i * 32..i * 32 + 32], qa[next * 32..next * 32 + 32], panel)
+                settle(a, b, i, p * 32, b0, margin, mut rows, mut cols, mut floors)
+                if next != i { settle(a, b, next, p * 32, b1, margin, mut rows, mut cols, mut floors) }
+                i += 2
             }
         }
-        start += 32
+        start = end
     }
-    for i in blocks * 4..na {
-        for j in 0..nb { update(mut rows, mut cols, i, j, pairwise(dot_lanes(a, i * 128, b, j * 128))) }
+}
+
+/// Multiplies out the pairs of query `i` and the 32 targets from `at` whose bound is high enough.
+@inline
+priv fn settle(
+    a: [f32], b: [f32], i: u64, at: u64, bounds: [simd<f32, 8>; 4], margin: f32,
+    mut rows: [RowBest], mut cols: [RowBest], mut floors: [f32],
+) {
+    for g in 0..4 {
+        let first = at + 8 * g
+        let floor = std.simd.f32x8.load_slice(floors, first)
+        let row = std.simd.f32x8.splat(rows[i].s2 - margin)
+        let open = (bounds[g] >= std.simd.f32x8.select(row < floor, row, floor)).bitmask().to_u64()
+        while open != 0 {
+            let j = first + open.trailing_zeros()
+            open = open & (open - 1)
+            if j >= cols.len() { break }
+            update(mut rows, mut cols, i, j, pairwise(dot_lanes(a, i * 128, b, j * 128)))
+            floors[j] = cols[j].s2 - margin
+        }
     }
+}
+
+/// The bounds of two queries on the 32 targets of a panel.
+@inline
+priv fn panel_bounds(q0: [f32], q1: [f32], panel: [f32]) -> ([simd<f32, 8>; 4], [simd<f32, 8>; 4]) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let l0 = zero
+    let l1 = zero
+    let l2 = zero
+    let l3 = zero
+    let r0 = zero
+    let r1 = zero
+    let r2 = zero
+    let r3 = zero
+    for k in 0..32u64 {
+        let at = 32 * (k & 31)
+        let x = std.simd.f32x8.splat(q0[k & 31])
+        let y = std.simd.f32x8.splat(q1[k & 31])
+        let t0 = std.simd.f32x8.load_slice(panel, at)
+        let t1 = std.simd.f32x8.load_slice(panel, at + 8)
+        let t2 = std.simd.f32x8.load_slice(panel, at + 16)
+        let t3 = std.simd.f32x8.load_slice(panel, at + 24)
+        l0 = std.simd.f32x8.fma(x, t0, l0)
+        l1 = std.simd.f32x8.fma(x, t1, l1)
+        l2 = std.simd.f32x8.fma(x, t2, l2)
+        l3 = std.simd.f32x8.fma(x, t3, l3)
+        r0 = std.simd.f32x8.fma(y, t0, r0)
+        r1 = std.simd.f32x8.fma(y, t1, r1)
+        r2 = std.simd.f32x8.fma(y, t2, r2)
+        r3 = std.simd.f32x8.fma(y, t3, r3)
+    }
+    ([l0, l1, l2, l3], [r0, r1, r2, r3])
+}
+
+/// The cosines with the most energy in gradient histograms, by row, column and orientation: a
+/// cosine transform over the 4 by 4 cells, a Fourier transform over the 8 orientations.
+const WAVES: [[u8; 3]; 31] = [
+    [0, 0, 0], [0, 0, 3], [0, 0, 1], [0, 1, 1], [0, 2, 1], [0, 0, 2], [0, 3, 1], [1, 0, 2],
+    [0, 0, 4], [0, 1, 2], [1, 1, 2], [2, 0, 2], [0, 1, 3], [0, 2, 0], [1, 0, 3], [1, 1, 1],
+    [1, 0, 1], [2, 0, 0], [1, 2, 1], [2, 1, 2], [0, 2, 3], [1, 2, 2], [0, 1, 0], [1, 0, 4],
+    [0, 1, 4], [0, 0, 7], [0, 0, 5], [3, 0, 2], [0, 2, 2], [1, 0, 0], [2, 0, 3],
+]
+
+/// Entry `x` of cosine `k` of an orthonormal basis of four.
+priv fn cosine4(k: u8, x: u64) -> f64 {
+    if k == 0 { return 0.5 }
+    (std.f64.PI * (x.to_f64() + 0.5) * k.to_f64() / 4.0).cos() * 0.5f64.sqrt()
+}
+
+/// Entry `x` of an orthonormal Fourier basis of eight: the mean, three pairs, the alternation.
+priv fn fourier8(k: u8, x: u64) -> f64 {
+    if k == 0 { return 0.125f64.sqrt() }
+    let turn = std.f64.PI * 2.0 * ((k + 1) / 2).to_f64() * x.to_f64() / 8.0
+    if k == 7 { return 0.125f64.sqrt() * turn.cos() }
+    0.5 * (if k % 2 == 1 { turn.cos() } else { turn.sin() })
+}
+
+/// The coordinates of `n` descriptors along `WAVES` and the length of what is left, 32 numbers
+/// each, and the largest descriptor length. Two such rows multiply to at least the product of
+/// their descriptors: exactly along the waves, by Cauchy and Schwarz over the rest.
+priv fn sketches(d: [f32], n: u64) -> (Vec<f32>, f32) {
+    let waves: Vec<f32> = Vec.with_capacity(31 * 128)
+    for w in WAVES {
+        for x in 0..128 { waves.push((cosine4(w[0], x / 32) * cosine4(w[1], x / 8 % 4) * fourier8(w[2], x % 8)).to_f32()) }
+    }
+    let out: Vec<f32> = Vec.with_capacity(n * 32)
+    let longest: f32 = 0.0
+    for i in 0..n {
+        let squares = pairwise(dot_lanes(d, i * 128, d, i * 128))
+        let left = squares
+        for k in 0..31 {
+            let c = pairwise(dot_lanes(waves[0..], k * 128, d, i * 128))
+            out.push(c)
+            left -= c * c
+        }
+        // Rounding must not make the rest too short.
+        out.push((std.f32.max(left, 0.0) + 1e-5 * squares).sqrt())
+        longest = if squares <= longest { longest } else { squares }
+    }
+    (out, longest.sqrt())
+}
+
+/// Sketches in panels of 32 targets, each component's 32 values together; absent targets are 0.
+priv fn by_component(q: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled((n + 31) / 32 * 1024, 0.0f32)
+    for j in 0..n {
+        for k in 0..32 { out[j / 32 * 1024 + k * 32 + j % 32] = q[j * 32 + k] }
+    }
+    out
 }
 
 /// The rows of a device table.
@@ -150,7 +243,11 @@ pub fn match_tables(a: [f32], b: [f32]) -> (Vec<RowBest>, Vec<RowBest>) needs { 
     let init = RowBest { s1: -2.0, s2: -2.0, j: 0 }
     let rows: Vec<RowBest> = Vec.filled(na, init)
     let cols: Vec<RowBest> = Vec.filled(nb, init)
-    match_blocks(a, b, mut rows, mut cols)
+    if na * nb < 16384 {
+        match_all(a, b, mut rows, mut cols)
+    } else {
+        match_sketched(a, b, mut rows, mut cols)
+    }
     (rows, cols)
 }
 
