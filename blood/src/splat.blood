@@ -191,6 +191,10 @@ priv struct Disc {
     color: [f32; 3],
 }
 
+/// A splat in front of the camera, with depth bits that sort as the depth does.
+@derive(Copy)
+priv struct Ahead { depth: u32, d: Disc }
+
 /// The processor's render: discs composited front to back over the backdrop.
 fn cpu_render_splats(
     pos_xyz: [f32], scales: [f32], opacities: [f32], colors: [f32], view: sight.gpu.SplatView,
@@ -199,39 +203,42 @@ fn cpu_render_splats(
     let t = view.t_w2c
     let w = view.w
     let h = view.h
-    let discs: Vec<Disc> = []
-    let order: Vec<u64> = []
-    for i in 0..scales.len() {
-        let x = pos_xyz[i * 3]
-        let y = pos_xyz[i * 3 + 1]
-        let z = pos_xyz[i * 3 + 2]
-        let cz = r[6] * x + r[7] * y + r[8] * z + t[2]
-        if cz <= 0.05 { continue }
-        let cx_v = r[0] * x + r[1] * y + r[2] * z + t[0]
-        let cy_v = r[3] * x + r[4] * y + r[5] * z + t[1]
-        let inv_z = 1.0 / cz
-        let sx = view.cx + view.fx * cx_v * inv_z
-        let sy = view.cy + view.fy * cy_v * inv_z
-        let rad = clamp32(exp32(scales[i]) * view.fx * inv_z, 0.75, 14.0)
-        if sx + rad * 2.5 < 0.0 || sy + rad * 2.5 < 0.0 || sx - rad * 2.5 >= w.to_f32() || sy - rad * 2.5 >= h.to_f32() {
-            continue
+    let ahead = sight.scheduler.map_spans<Ahead>(scales.len(), 4096, |span| {
+        let out: Vec<Ahead> = Vec.with_capacity(span.hi - span.lo)
+        for i in span.lo..span.hi {
+            let x = pos_xyz[i * 3]
+            let y = pos_xyz[i * 3 + 1]
+            let z = pos_xyz[i * 3 + 2]
+            let cz = r[6] * x + r[7] * y + r[8] * z + t[2]
+            if cz <= 0.05 { continue }
+            let cx_v = r[0] * x + r[1] * y + r[2] * z + t[0]
+            let cy_v = r[3] * x + r[4] * y + r[5] * z + t[1]
+            let inv_z = 1.0 / cz
+            let sx = view.cx + view.fx * cx_v * inv_z
+            let sy = view.cy + view.fy * cy_v * inv_z
+            let rad = clamp32(exp32(scales[i]) * view.fx * inv_z, 0.75, 14.0)
+            if sx + rad * 2.5 < 0.0 || sy + rad * 2.5 < 0.0 || sx - rad * 2.5 >= w.to_f32() || sy - rad * 2.5 >= h.to_f32() {
+                continue
+            }
+            let bits = cz.to_bits()
+            let d = Disc {
+                sx,
+                sy,
+                inv_r2: 1.0 / (rad * rad),
+                opacity: sigmoid(opacities[i]),
+                color: [sigmoid(colors[i * 3]), sigmoid(colors[i * 3 + 1]), sigmoid(colors[i * 3 + 2])],
+            }
+            out.push(Ahead { depth: if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }, d })
         }
-        let bits = cz.to_bits()
-        let key: u32 = if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }
-        order.push((key.to_u64() << 32) | discs.len())
-        discs.push(Disc {
-            sx,
-            sy,
-            inv_r2: 1.0 / (rad * rad),
-            opacity: sigmoid(opacities[i]),
-            color: [sigmoid(colors[i * 3]), sigmoid(colors[i * 3 + 1]), sigmoid(colors[i * 3 + 2])],
-        })
-    }
+        out
+    })
+    let order: Vec<u64> = Vec.with_capacity(ahead.len())
+    for i in 0..ahead.len() { order.push((ahead[i].depth.to_u64() << 32) | i) }
     depth_sort(mut order[..])
     // Front to back, the footprint of every disc on the screen.
     let drawn: Vec<Footprint> = Vec.with_capacity(order.len())
     for entry in order {
-        let d = discs[entry & 0xFFFF_FFFF]
+        let d = ahead[entry & 0xFFFF_FFFF].d
         let reach = whole(((1.0 / d.inv_r2).sqrt() * 2.2).ceil())
         let x0 = std.num.max(whole(d.sx.floor()) - reach, 0)
         let x1 = std.num.min(whole(d.sx.ceil()) + reach, w.to_i64() - 1)
@@ -260,33 +267,66 @@ priv struct Footprint {
     y1: u64,
 }
 
+/// Rows of color and of the light still passing, each `stride` wide. Eight values past the
+/// picture's edge let a row be drawn in whole vectors.
+struct Layers { r: Vec<f32>, g: Vec<f32>, b: Vec<f32>, through: Vec<f32>, stride: u64 }
+
 /// The rows from `top` that `band` holds: every disc over them, then the backdrop behind.
 priv fn draw_band(drawn: [Footprint], w: u64, top: u64, mut band: [[f32; 4]]) {
-    let bottom = top + band.len() / w
+    let rows = band.len() / w
+    let bottom = top + rows
+    let stride = w + 8
+    let l = Layers {
+        r: Vec.filled(rows * stride, 0.0f32),
+        g: Vec.filled(rows * stride, 0.0f32),
+        b: Vec.filled(rows * stride, 0.0f32),
+        through: Vec.filled(rows * stride, 1.0f32),
+        stride,
+    }
     for f in drawn {
         if f.y1 <= top || f.y0 >= bottom { continue }
         for py in std.num.max(f.y0, top)..std.num.min(f.y1, bottom) {
-            let start = (py - top) * w
-            draw_row(f.d, py.to_f32() + 0.5 - f.d.sy, f.x0, mut band[start + f.x0..start + f.x1])
+            draw_row(mut l, f.d, py.to_f32() + 0.5 - f.d.sy, (py - top) * stride, f.x0, f.x1)
         }
     }
-    for at in 0..band.len() {
-        let p = band[at]
-        band[at] = [p[0] + p[3] * 0.04, p[1] + p[3] * 0.06, p[2] + p[3] * 0.10, p[3]]
+    for y in 0..rows {
+        for x in 0..w {
+            let at = y * stride + x
+            let t = l.through[at]
+            band[y * w + x] = [l.r[at] + t * 0.04, l.g[at] + t * 0.06, l.b[at] + t * 0.10, t]
+        }
     }
 }
 
-/// Composites one row of a disc, `dy` below its middle, under what `row` already holds.
-priv fn draw_row(d: Disc, dy: f32, x0: u64, mut row: [[f32; 4]]) {
-    for i in 0..row.len() {
-        let p = row[i]
-        if p[3] < 0.005 { continue }
-        let dx = (x0 + i).to_f32() + 0.5 - d.sx
-        let fall = d.opacity * exp32(-0.5 * (dx * dx + dy * dy) * d.inv_r2)
-        let a: f32 = if fall < 0.99 { fall } else { 0.99 }
-        if a < 0.004 { continue }
-        let wgt = p[3] * a
-        row[i] = [p[0] + wgt * d.color[0], p[1] + wgt * d.color[1], p[2] + wgt * d.color[2], p[3] * (1.0 - a)]
+@inline
+priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Composites one row of a disc, `dy` below its middle, under what the row at `start` holds.
+priv fn draw_row(mut l: Layers, d: Disc, dy: f32, start: u64, x0: u64, x1: u64) {
+    let lanes = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let none = all8(0.0)
+    let x = x0
+    while x < x1 {
+        let at = start + x
+        let through = std.simd.f32x8.load_slice(l.through, at)
+        if std.simd.f32x8.reduce_max(through) < 0.005 {
+            x += 8
+            continue
+        }
+        let dx = all8(x.to_f32()) + lanes + all8(0.5) - all8(d.sx)
+        // A footprint reaches a few radii, so the exponent stays above -60.
+        let fall = all8(d.opacity) * exp_x8(all8(-0.5) * (dx * dx + all8(dy * dy)) * all8(d.inv_r2))
+        let a = std.simd.f32x8.select(fall < all8(0.99), fall, all8(0.99))
+        // Lanes that are opaque already, too faint or past the footprint keep their pixel.
+        a = std.simd.f32x8.select(through < all8(0.005), none, a)
+        a = std.simd.f32x8.select(a < all8(0.004), none, a)
+        if x1 - x < 8 { a = std.simd.f32x8.select(lanes < all8((x1 - x).to_f32()), a, none) }
+        let wgt = through * a
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(l.r, at) + wgt * all8(d.color[0]), mut l.r, at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(l.g, at) + wgt * all8(d.color[1]), mut l.g, at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(l.b, at) + wgt * all8(d.color[2]), mut l.b, at)
+        std.simd.f32x8.store_slice(through * (all8(1.0) - a), mut l.through, at)
+        x += 8
     }
 }
 
@@ -443,7 +483,7 @@ priv fn paste(mut canvas: sight.image.Img, im: sight.image.Img, ox: u64, top: u6
     for y in 0..im.h {
         let to = ((top + y) * canvas.w + ox) * 3
         let from = y * im.w * 3
-        for k in 0..im.w * 3 { canvas.px[to + k] = im.px[from + k] }
+        std.slice.copy_from(mut canvas.px[to..to + im.w * 3], im.px[from..from + im.w * 3])
     }
 }
 
@@ -501,6 +541,8 @@ pub fn run(args: SplatArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Cloc
     let pos_xyz: Vec<f32> = []
     let normals: Vec<[f32; 3]> = []
     let colors: Vec<f32> = []
+    let logits: Vec<f32> = Vec.with_capacity(256)
+    for level in 0..256u64 { logits.push(logit(level.to_f32() / 255.0)) }
     let bmin: [f64; 3] = [std.f64.INFINITY; 3]
     let bmax: [f64; 3] = [-std.f64.INFINITY; 3]
     let at: u64 = 0
@@ -513,7 +555,7 @@ pub fn run(args: SplatArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Cloc
             pos_xyz.push(p.xyz[k])
         }
         normals.push(p.normal)
-        for k in 0..3u64 { colors.push(logit(p.rgb[k].to_f32() / 255.0)) }
+        for k in 0..3u64 { colors.push(logits[p.rgb[k].to_u64()]) }
     }
     let n = normals.len()
 
