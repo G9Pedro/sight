@@ -92,7 +92,8 @@ pub struct Header {
 }
 
 /// Bytes of the Unicode white space character at `b[i]`, 0 when there is none.
-priv fn space_len(b: [u8], i: u64) -> u64 {
+@inline
+pub fn space_len(b: [u8], i: u64) -> u64 {
     let c = b[i]
     if c == ' ' || (c >= 9 && c <= 13) { return 1 }
     if c < 0xc2 { return 0 }

@@ -244,17 +244,28 @@ priv fn binary_body(
     }
 }
 
-/// The next line of `text` at `at` that holds a word, as its words; empty at the end.
-priv fn next_words(text: str, mut at: u64) -> Vec<str> {
-    let b: [u8] = text
-    while at < b.len() {
-        let end = at
-        while end < b.len() && b[end] != '\n' { end += 1 }
-        let words = sight.ply.words(text[at..end])
-        at = end + 1
-        if words.len() > 0 { return words }
+/// Reads the next line at `at` that holds a word into `values`, NaN for a word that is no number;
+/// leaves `values` empty at the end. `b` is UTF-8.
+priv fn next_values(b: [u8], mut at: u64, mut values: Vec<f64>) {
+    values.clear()
+    while at < b.len() && values.len() == 0 {
+        let start = at
+        let i = at
+        loop {
+            let space = if i < b.len() { sight.ply.space_len(b, i) } else { 1 }
+            if space == 0 {
+                i += 1
+                continue
+            }
+            if i > start {
+                values.push((try std.num.parse_f64_bytes(b[start..i])).ok().unwrap_or(std.f64.NAN))
+            }
+            if i >= b.len() || b[i] == '\n' { break }
+            i += space
+            start = i
+        }
+        at = i + 1
     }
-    []
 }
 
 priv fn ascii_body(
@@ -266,20 +277,15 @@ priv fn ascii_body(
     mut points: Vec<sight.auto_types.DensePoint>,
     mut faces: Vec<[u32; 3]>,
 ) fails { sight.Error } {
-    let text = try { std.text.from_utf8_slice(bytes[body_start..])? } catch {
-        _ => { fail ply_error("ASCII PLY body is not text") },
-    }
+    let body = bytes[body_start..]
+    try { std.bytes.validate_utf8(body)? } catch { _ => { fail ply_error("ASCII PLY body is not text") } }
     let at: u64 = 0
     let values: Vec<f64> = []
     for ei in 0..elements.len() {
         let el: view sight.ply.Element = elements[ei]
         for _ in 0..el.count {
-            let words = next_words(text, mut at)
-            if words.len() == 0 { fail truncated(el.name) }
-            values.clear()
-            for w in words {
-                values.push((try std.num.parse_f64(w)).ok().unwrap_or(std.f64.NAN))
-            }
+            next_values(body, mut at, mut values)
+            if values.len() == 0 { fail truncated(el.name) }
             if ei == vi {
                 if values.len() < el.props.len() { fail truncated(el.name) }
                 points.push(channels.point(values))
