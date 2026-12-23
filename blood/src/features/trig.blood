@@ -1,0 +1,92 @@
+/// Eight-lane `atan2f` and `expf` with the bits of glibc's, which the Rust release calls.
+namespace sight.features
+
+@inline
+priv fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// `atan2f(y, x)` per lane, for finite inputs whose `x` is not `-0.0`: glibc's `atanf` of the
+/// ratio, its four argument ranges chosen per lane, then its quadrant fix-up.
+@inline
+fn atan2_x8(y: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = f8(0.0)
+    let q = std.simd.f32x8.select(y == zero, zero, std.simd.f32x8.abs(y / x))
+    let over_a = q >= f8(0.4375)
+    let over_b = q >= f8(0.6875)
+    let over_c = q >= f8(1.1875)
+    let over_d = q >= f8(2.4375)
+    let num = std.simd.f32x8.select(over_a, q + q - f8(1.0), q)
+    let den = std.simd.f32x8.select(over_a, q + f8(2.0), f8(1.0))
+    let high = std.simd.f32x8.select(over_a, f8(0.46364760398864746), zero)
+    let low = std.simd.f32x8.select(over_a, f8(5.01215824399992e-9), zero)
+    num = std.simd.f32x8.select(over_b, q - f8(1.0), num)
+    den = std.simd.f32x8.select(over_b, q + f8(1.0), den)
+    high = std.simd.f32x8.select(over_b, f8(0.7853981256484985), high)
+    low = std.simd.f32x8.select(over_b, f8(3.774894707930798e-8), low)
+    num = std.simd.f32x8.select(over_c, q - f8(1.5), num)
+    den = std.simd.f32x8.select(over_c, q * f8(1.5) + f8(1.0), den)
+    high = std.simd.f32x8.select(over_c, f8(0.9827936887741089), high)
+    low = std.simd.f32x8.select(over_c, f8(3.447321716976148e-8), low)
+    num = std.simd.f32x8.select(over_d, f8(-1.0), num)
+    den = std.simd.f32x8.select(over_d, q, den)
+    high = std.simd.f32x8.select(over_d, f8(1.570796251296997), high)
+    low = std.simd.f32x8.select(over_d, f8(7.549789415861596e-8), low)
+    let r = num / den
+    let z = r * r
+    let w = z * z
+    let odd = ((((w * f8(0.016285819932818413) + f8(0.049768779426813126)) * w + f8(0.06661073118448257)) * w
+        + f8(0.09090887010097504)) * w + f8(0.1428571492433548)) * w + f8(0.3333333432674408)
+    let even = (((w * f8(-0.03653157129883766) - f8(0.05833570286631584)) * w - f8(0.07691875845193863)) * w
+        - f8(0.1111111044883728)) * w - f8(0.20000000298023224)
+    let poly = (odd * z + even * w) * r
+    // Without a table entry `high` and `low` are zero and this is `r - poly`.
+    let a = high - (poly - low - r)
+    // Past 2^25 glibc returns the rounded half turn.
+    a = std.simd.f32x8.select(q >= f8(33554432.0), f8(1.5707963705062866), a)
+    a = std.simd.f32x8.select(x < zero, f8(3.1415927410125732) - (a + f8(8.742277657347586e-8)), a)
+    std.simd.f32x8.select(y < zero, -a, a)
+}
+
+/// `2^(k/32)` for the integer in the low bits of `k`.
+@inline
+@overflow(wrap)
+priv fn exp_scale(k: u64) -> f64 { std.f64.from_bits(sight.splat.EXP_TABLE[k & 31] + (k << 47)) }
+
+@inline
+priv fn exp_x4(x: simd<f64, 4>) -> [f32; 4] {
+    // x * 32 / ln 2 = k + r, with k the nearest integer.
+    let z = std.simd.f64x4.splat(std.f64.from_bits(0x40471547652b82fe)) * x
+    let shift = std.simd.f64x4.splat(std.f64.from_bits(0x4338000000000000))
+    let kd = z + shift
+    let r = z - (kd - shift)
+    let k = std.simd.f64x4.to_array(kd)
+    let s = std.simd.f64x4.from_array([
+        exp_scale(k[0].to_bits()),
+        exp_scale(k[1].to_bits()),
+        exp_scale(k[2].to_bits()),
+        exp_scale(k[3].to_bits()),
+    ])
+    let high = std.simd.f64x4.splat(std.f64.from_bits(0x3ebc6af84b912394)) * r
+        + std.simd.f64x4.splat(std.f64.from_bits(0x3f2ebfce50fac4f3))
+    let low = std.simd.f64x4.splat(std.f64.from_bits(0x3f962e42ff0c52d6)) * r + std.simd.f64x4.splat(1.0)
+    let y = std.simd.f64x4.to_array((high * (r * r) + low) * s)
+    [y[0].to_f32(), y[1].to_f32(), y[2].to_f32(), y[3].to_f32()]
+}
+
+/// `expf` per lane for `-60 < x <= 0`.
+@inline
+fn exp_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.to_array(x)
+    let a = exp_x4(std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()]))
+    let b = exp_x4(std.simd.f64x4.from_array([v[4].to_f64(), v[5].to_f64(), v[6].to_f64(), v[7].to_f64()]))
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+/// `2^(z / 32)`, rounded as glibc's `powf(2, z / 32)` and `expf` round it.
+fn exp_turns(z: f64) -> f32 {
+    let shift = std.f64.from_bits(0x4338000000000000)
+    let kd = z + shift
+    let r = z - (kd - shift)
+    let high = std.f64.from_bits(0x3ebc6af84b912394) * r + std.f64.from_bits(0x3f2ebfce50fac4f3)
+    let low = std.f64.from_bits(0x3f962e42ff0c52d6) * r + 1.0
+    ((high * (r * r) + low) * exp_scale(kd.to_bits())).to_f32()
+}

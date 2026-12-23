@@ -1,41 +1,65 @@
 /// Dominant gradients and rotation-normalized 128-element descriptors.
 namespace sight.features
 
-/// Polar gradients computed once where many descriptor windows overlap. An empty plane computes
+/// Polar gradients computed once where many descriptor windows overlap. Empty planes compute
 /// them on demand with the same formula.
-pub struct Gradients { plane: Vec<[f32; 2]> }
+pub struct Gradients { mag: Vec<f32>, dir: Vec<f32> }
 
 pub fn Gradients.new(g: Gray, cache: bool) -> Gradients {
-    let plane: Vec<[f32; 2]> = []
-    if cache {
-        let zero: [f32; 2] = [0.0, 0.0]
-        plane = Vec.filled(g.v.len(), zero)
-        for y in 1..std.num.max(g.h.saturating_sub(1), 1) {
-            for x in 1..std.num.max(g.w.saturating_sub(1), 1) {
-                let i = y * g.w + x
-                plane[i] = gradient(g, i)
-            }
+    let f = Gradients { mag: [], dir: [] }
+    if !cache { return f }
+    let mag: Vec<f32> = Vec.filled(g.v.len(), 0.0f32)
+    let dir: Vec<f32> = Vec.filled(g.v.len(), 0.0f32)
+    for y in 1..std.num.max(g.h.saturating_sub(1), 1) {
+        let x: u64 = 1
+        while x + 1 < g.w {
+            let i = y * g.w + x
+            let (m, d) = f.at8(g, i)
+            store8(m, mut mag, i, g.w - 1 - x)
+            store8(d, mut dir, i, g.w - 1 - x)
+            x += 8
         }
     }
-    Gradients { plane }
+    Gradients { mag, dir }
 }
 
-/// Magnitude and direction of the central difference at pixel `i`.
+/// The eight samples from `at` on; zeros past the end.
 @inline
-priv fn gradient(g: Gray, i: u64) -> [f32; 2] {
-    let gx = g.v[i + 1] - g.v[i - 1]
-    let gy = g.v[i + g.w] - g.v[i - g.w]
-    [(gx * gx + gy * gy).sqrt(), std.f32.atan2(gy, gx)]
+priv fn load8(v: [f32], at: u64) -> simd<f32, 8> {
+    if at + 8 <= v.len() { std.simd.f32x8.load_slice(v, at) } else { load_tail(v, at) }
+}
+@cold
+priv fn load_tail(v: [f32], at: u64) -> simd<f32, 8> {
+    let a: [f32; 8] = [0.0f32; 8]
+    for i in at..v.len() { a[i - at] = v[i] }
+    std.simd.f32x8.from_array(a)
+}
+
+/// Writes the first `n` lanes.
+@inline
+priv fn store8(v: simd<f32, 8>, mut dst: [f32], at: u64, n: u64) {
+    if n >= 8 { return std.simd.f32x8.store_slice(v, mut dst, at) }
+    let a = std.simd.f32x8.to_array(v)
+    for i in 0..n { dst[at + i] = a[i] }
+}
+
+/// Magnitude and direction of the central differences at the eight pixels from `i` on.
+@inline
+priv fn Gradients.at8(f: Gradients, g: Gray, i: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    if !f.mag.is_empty() { return (load8(f.mag, i), load8(f.dir, i)) }
+    let gx = load8(g.v, i + 1) - load8(g.v, i - 1)
+    let gy = load8(g.v, i + g.w) - load8(g.v, i - g.w)
+    (std.simd.f32x8.sqrt(gx * gx + gy * gy), atan2_x8(gy, gx))
+}
+
+/// The pixels of a window row that have a gradient: from `c - rad` to `c + rad`, clipped.
+@inline
+priv fn window(c: i64, rad: i64, size: u64) -> (i64, i64) {
+    (std.num.max(c - rad, 1), std.num.min(c + rad, size.to_i64() - 2))
 }
 
 @inline
-priv fn Gradients.at(f: Gradients, g: Gray, x: i64, y: i64) -> [f32; 2] {
-    let i = y.to_u64() * g.w + x.to_u64()
-    if f.plane.is_empty() { gradient(g, i) } else { f.plane[i] }
-}
-
-@inline
-priv fn exp32(x: f32) -> f32 { std.f64.exp(x.to_f64()).to_f32() }
+priv fn ramp8() -> simd<f32, 8> { std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) }
 
 const BINS: u64 = 36
 
@@ -48,24 +72,25 @@ pub fn orientations(g: Gray, field: Gradients, x: f32, y: f32, sigma: f32) -> Ve
     let cy = y.round().to_i64()
     let fx = x - cx.to_f32()
     let fy = y - cy.to_f32()
-    let w = g.w.to_i64()
-    let h = g.h.to_i64()
-    let dy = -rad
-    while dy <= rad {
-        let dx = -rad
-        while dx <= rad {
-            let px = cx + dx
-            let py = cy + dy
-            let ox = dx.to_f32() - fx
-            let oy = dy.to_f32() - fy
-            dx += 1
-            if px < 1 || py < 1 || px >= w - 1 || py >= h - 1 { continue }
-            let polar = field.at(g, px, py)
-            let wgt = exp32(-(ox * ox + oy * oy) / (2.0 * sw * sw))
-            let b = ((polar[1] + std.f32.PI) / (2.0 * std.f32.PI) * 36.0).floor().to_i64()
-            hist[((b % 36 + 36) % 36).to_u64()] += wgt * polar[0]
+    let (x0, x1) = window(cx, rad, g.w)
+    let (y0, y1) = window(cy, rad, g.h)
+    let py = y0
+    while py <= y1 {
+        let oy = (py - cy).to_f32() - fy
+        let px = x0
+        while px <= x1 {
+            let ox = f8((px - cx).to_f32()) + ramp8() - f8(fx)
+            let (mag, dir) = field.at8(g, py.to_u64() * g.w + px.to_u64())
+            let wgt = exp_x8(-(ox * ox + f8(oy * oy)) / f8(2.0 * sw * sw))
+            let turn = std.simd.f32x8.to_array((dir + f8(std.f32.PI)) / f8(2.0 * std.f32.PI) * f8(36.0))
+            let part = std.simd.f32x8.to_array(wgt * mag)
+            for i in 0..std.num.min(x1 - px + 1, 8).to_u64() {
+                let b = turn[i].to_u32()
+                hist[if b < 36 { b.to_u64() } else { 0 }] += part[i]
+            }
+            px += 8
         }
-        dy += 1
+        py += 1
     }
     for _ in 0..2 {
         let h0 = hist
@@ -114,6 +139,30 @@ pub fn rootsift_desc(g: Gray, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 1
     describe(g, Gradients.new(g, false), x, y, sigma, angle)
 }
 
+/// Rounds down lanes below `2^22` in magnitude.
+@inline
+priv fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let near = v + f8(12582912.0) - f8(12582912.0)
+    std.simd.f32x8.select(near > v, near - f8(1.0), near)
+}
+
+/// The columns `lo..=hi` of a window row where `slope * ox + at` can lie within `reach`, with two
+/// pixels to spare; `ox` is the column less `c`.
+@inline
+priv fn covered(slope: f32, at: f32, reach: f32, c: f32, lo: i64, hi: i64) -> (i64, i64) {
+    if slope.abs() < 1e-3 { return (lo, hi) }
+    let a = (-reach - at) / slope
+    let b = (reach - at) / slope
+    (
+        std.num.max(lo, (std.f32.min(a, b) + c).floor().to_i64() - 2),
+        std.num.min(hi, (std.f32.max(a, b) + c).ceil().to_i64() + 2),
+    )
+}
+
+/// The bins of a window: 6 by 6 cells, a border around the 4 by 4 of the descriptor, of 8
+/// directions each.
+const CELL_BINS: u64 = 288
+
 /// `rootsift_desc` over gradients the caller keeps for many windows.
 pub fn describe(g: Gray, field: Gradients, x: f32, y: f32, sigma: f32, angle: f32) -> [f32; 128] {
     let hw = 3.0 * sigma
@@ -122,74 +171,91 @@ pub fn describe(g: Gray, field: Gradients, x: f32, y: f32, sigma: f32, angle: f3
         (hw * 1.4142135 * 5.0 * 0.5).round().to_i64(),
         (g.w * g.w + g.h * g.h).to_f32().sqrt().to_i64(),
     )
-    let ca = angle.to_f64().cos().to_f32()
-    let sa = angle.to_f64().sin().to_f32()
-    let hist: [f32; 360] = [0.0f32; 360]
-    let bins_per_rad = 8.0f32 / (2.0 * std.f32.PI)
-    let exp_scale: f32 = -1.0 / 8.0
+    let ca = sight.dense.cosf(angle)
+    let sa = sight.dense.sinf(angle)
+    let hist: [f32; 288] = [0.0f32; 288]
+    let turn = f8(2.0 * std.f32.PI)
+    let bins_per_rad = f8(8.0f32 / (2.0 * std.f32.PI))
     let cx = x.round().to_i64()
     let cy = y.round().to_i64()
     let fx = x - cx.to_f32()
     let fy = y - cy.to_f32()
-    let w = g.w.to_i64()
-    let h = g.h.to_i64()
-    let dy = -rad
-    while dy <= rad {
-        let oy = dy.to_f32() - fy
-        let py = cy + dy
-        let dx = -rad
-        while dx <= rad {
-            let ox = dx.to_f32() - fx
-            let px = cx + dx
-            dx += 1
-            let c_rot = (ca * ox + sa * oy) / hw
-            let r_rot = (-sa * ox + ca * oy) / hw
-            let rbin = r_rot + 2.0 - 0.5
-            let cbin = c_rot + 2.0 - 0.5
-            if rbin <= -1.0 || rbin >= 4.0 || cbin <= -1.0 || cbin >= 4.0 { continue }
-            if px < 1 || py < 1 || px >= w - 1 || py >= h - 1 { continue }
-            let polar = field.at(g, px, py)
-            let mag = polar[0] * exp32((c_rot * c_rot + r_rot * r_rot) * exp_scale)
-            let ori = polar[1] - angle
-            while ori < 0.0 { ori += 2.0 * std.f32.PI }
-            while ori >= 2.0 * std.f32.PI { ori -= 2.0 * std.f32.PI }
+    let (x0, x1) = window(cx, rad, g.w)
+    let (y0, y1) = window(cy, rad, g.h)
+    let py = y0
+    while py <= y1 {
+        let oy = (py - cy).to_f32() - fy
+        let row = py.to_u64() * g.w
+        let c_row = f8(sa * oy)
+        let r_row = f8(ca * oy)
+        let center = cx.to_f32() + fx
+        let (c0, c1) = covered(ca, sa * oy, 2.5 * hw, center, x0, x1)
+        let (lo, hi) = covered(-sa, ca * oy, 2.5 * hw, center, c0, c1)
+        let px = lo
+        py += 1
+        while px <= hi {
+            let ox = f8((px - cx).to_f32()) + ramp8() - f8(fx)
+            let at = row + px.to_u64()
+            let lanes = std.num.min(hi - px + 1, 8).to_u64()
+            px += 8
+            let c_rot = (f8(ca) * ox + c_row) / f8(hw)
+            let r_rot = (f8(-sa) * ox + r_row) / f8(hw)
+            let rbin = r_rot + f8(2.0) - f8(0.5)
+            let cbin = c_rot + f8(2.0) - f8(0.5)
+            let inside: simd<bool, 8> = (rbin > f8(-1.0)) & (rbin < f8(4.0)) & (cbin > f8(-1.0)) & (cbin < f8(4.0))
+            let left = inside.bitmask() & ((1u32 << lanes.to_u32()) - 1)
+            if left == 0 { continue }
+            let (raw, dir) = field.at8(g, at)
+            let mag = raw * exp_x8((c_rot * c_rot + r_rot * r_rot) * f8(-0.125))
+            let ori = dir - f8(angle)
+            while (ori < f8(0.0)).any() { ori = std.simd.f32x8.select(ori < f8(0.0), ori + turn, ori) }
+            while (ori >= turn).any() { ori = std.simd.f32x8.select(ori >= turn, ori - turn, ori) }
             let obin = ori * bins_per_rad
-            let r0 = rbin.floor()
-            let c0 = cbin.floor()
-            let o0 = obin.floor()
-            vote(mut hist, r0.to_i64(), c0.to_i64(), o0.to_i64(), rbin - r0, cbin - c0, obin - o0, mag)
+            let r0 = floor8(rbin)
+            let c0 = floor8(cbin)
+            let o0 = floor8(obin)
+            let dr = rbin - r0
+            let dc = cbin - c0
+            let dob = obin - o0
+            let upper = mag * (f8(1.0) - dr)
+            let lower = mag * dr
+            let corners: [simd<f32, 8>; 4] = [upper * (f8(1.0) - dc), upper * dc, lower * (f8(1.0) - dc), lower * dc]
+            let near: [[f32; 8]; 4] = [[0.0f32; 8]; 4]
+            let far: [[f32; 8]; 4] = [[0.0f32; 8]; 4]
+            for k in 0..4 {
+                near[k] = std.simd.f32x8.to_array(corners[k] * (f8(1.0) - dob))
+                far[k] = std.simd.f32x8.to_array(corners[k] * dob)
+            }
+            let cells = std.simd.f32x8.to_array((r0 * f8(6.0) + c0 + f8(7.0)) * f8(8.0))
+            let first = std.simd.f32x8.to_array(o0)
+            while left != 0 {
+                let i = left.trailing_zeros().to_u64()
+                left = left & (left - 1)
+                let cell = cells[i].to_u32().to_u64()
+                let o = first[i].to_u32().to_u64()
+                vote(mut hist, cell + (o & 7), near[0][i], near[1][i], near[2][i], near[3][i])
+                vote(mut hist, cell + ((o + 1) & 7), far[0][i], far[1][i], far[2][i], far[3][i])
+            }
         }
-        dy += 1
     }
     let d: [f32; 128] = [0.0f32; 128]
     for r in 0..4 {
         for c in 0..4 {
-            for o in 0..8 { d[(r * 4 + c) * 8 + o] = hist[((r + 1) * 6 + (c + 1)) * 10 + o] }
+            for o in 0..8 { d[(r * 4 + c) * 8 + o] = hist[((r + 1) * 6 + (c + 1)) * 8 + o] }
         }
     }
     normalize(mut d)
     d
 }
 
-/// Spreads one gradient over the eight histogram bins around it.
+/// Adds to one direction of four neighbouring cells.
 @inline
-priv fn vote(mut hist: [f32; 360], r0: i64, c0: i64, o0: i64, dr: f32, dc: f32, dob: f32, mag: f32) {
-    for a in 0..2 {
-        let ri = r0 + a.to_i64()
-        if ri < -1 || ri > 4 { continue }
-        let wr: f32 = if a == 0 { 1.0 - dr } else { dr }
-        for b in 0..2 {
-            let ci = c0 + b.to_i64()
-            if ci < -1 || ci > 4 { continue }
-            let wc: f32 = if b == 0 { 1.0 - dc } else { dc }
-            for e in 0..2 {
-                let oi = (((o0 + e.to_i64()) % 8 + 8) % 8).to_u64()
-                let wo: f32 = if e == 0 { 1.0 - dob } else { dob }
-                let idx = ((ri + 1).to_u64() * 6 + (ci + 1).to_u64()) * 10 + oi
-                hist[idx] += mag * wr * wc * wo
-            }
-        }
-    }
+priv fn vote(mut hist: [f32; 288], at: u64, a: f32, b: f32, c: f32, d: f32) {
+    if at >= CELL_BINS - 56 { return }
+    hist[at] += a
+    hist[at + 8] += b
+    hist[at + 48] += c
+    hist[at + 56] += d
 }
 
 priv fn norm128(d: [f32; 128]) -> f32 {
