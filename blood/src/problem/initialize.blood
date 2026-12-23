@@ -184,7 +184,7 @@ priv enum Score {
 
 /// The cost, scale and image offset of an orientation.
 @derive(Copy)
-priv struct Fit {
+struct Fit {
     cost: f64,
     s: f64,
     o: [f64; 2],
@@ -199,7 +199,7 @@ priv fn fit(score: Score, r: [f64; 9]) -> Option<Fit> {
     }
 }
 
-priv fn known_fit(
+fn known_fit(
     r0: [f64; 3],
     r1: [f64; 3],
     points: [[f64; 3]],
@@ -278,6 +278,72 @@ priv fn oriented(h: Hint, best_roll: f64, best_tilt: f64, x: [f64]) -> [f64; 9] 
     )
 }
 
+/// What [[known_fit]] sums for points that no orientation changes: each one from the mean point, its
+/// pixel from the mean pixel, and the sum of squares of those.
+struct Centred {
+    points: Vec<[f64; 3]>,
+    pixels: Vec<[f64; 2]>,
+    spread: f64,
+}
+
+fn centred(points: [[f64; 3]], pixels: [[f64; 2]], xm: [f64; 3], qm: [f64; 2]) -> Centred {
+    let c = Centred { points: Vec.with_capacity(points.len()), pixels: Vec.with_capacity(points.len()), spread: 0.0 }
+    for i in 0..points.len() {
+        let qq: [f64; 2] = [pixels[i][0] - qm[0], pixels[i][1] - qm[1]]
+        c.points.push(sight.geom.sub(points[i], xm))
+        c.pixels.push(qq)
+        c.spread += qq[0] * qq[0] + qq[1] * qq[1]
+    }
+    c
+}
+
+/// The first two rows of four rotations, a lane each.
+@inline
+priv fn lanes(r: [[f64; 9]; 4], k: u64) -> simd<f64, 4> { std.simd.f64x4.from_array([r[0][k], r[1][k], r[2][k], r[3][k]]) }
+
+/// [[known_fit]]'s cost for `base` turned by each of `turns`, whose number is a multiple of four:
+/// four go at a time. Every lane does the arithmetic of one call in the same order, so the costs are
+/// the same to the bit.
+fn known_costs(c: Centred, base: [f64; 9], turns: [[f64; 9]], mut costs: [Option<f64>]) {
+    let n = c.points.len()
+    for block in 0..turns.len() / 4 {
+        let at = 4 * block
+        let r: [[f64; 9]; 4] = [
+            sight.geom.mul3(base, turns[at]),
+            sight.geom.mul3(base, turns[at + 1]),
+            sight.geom.mul3(base, turns[at + 2]),
+            sight.geom.mul3(base, turns[at + 3]),
+        ]
+        let (a, b, d) = (lanes(r, 0), lanes(r, 1), lanes(r, 2))
+        let (e, f, g) = (lanes(r, 3), lanes(r, 4), lanes(r, 5))
+        let num = std.simd.f64x4.splat(0.0)
+        for i in 0..n {
+            let p = c.points[i]
+            let q = c.pixels[i]
+            let (x, y, z) = (std.simd.f64x4.splat(p[0]), std.simd.f64x4.splat(p[1]), std.simd.f64x4.splat(p[2]))
+            let u = a * x + b * y + d * z
+            let v = e * x + f * y + g * z
+            num = num + (std.simd.f64x4.splat(q[0]) * u + std.simd.f64x4.splat(q[1]) * v)
+        }
+        let kk = num / std.simd.f64x4.splat(c.spread)
+        let sum = std.simd.f64x4.splat(-0.0)
+        for i in 0..n {
+            let p = c.points[i]
+            let q = c.pixels[i]
+            let (x, y, z) = (std.simd.f64x4.splat(p[0]), std.simd.f64x4.splat(p[1]), std.simd.f64x4.splat(p[2]))
+            let du = kk * std.simd.f64x4.splat(q[0]) - (a * x + b * y + d * z)
+            let dv = kk * std.simd.f64x4.splat(q[1]) - (e * x + f * y + g * z)
+            sum = sum + (du * du + dv * dv)
+        }
+        let cost = std.simd.f64x4.sqrt(sum / std.simd.f64x4.splat(n.to_f64())) / kk
+        let scale = std.simd.f64x4.to_array(kk)
+        let found = std.simd.f64x4.to_array(cost)
+        for j in 0..4 {
+            costs[at + j] = if scale[j].is_nan() || scale[j] <= 0.0 { .None } else { .Some(found[j]) }
+        }
+    }
+}
+
 /// A grid over roll, tilt and azimuth, refined by Nelder-Mead.
 priv fn scan(h: Hint, score: Score) -> Option<Wp> {
     let tilts: Vec<f64> = []
@@ -291,17 +357,32 @@ priv fn scan(h: Hint, score: Score) -> Option<Wp> {
     let best_roll: f64 = 0.0
     let best_tilt: f64 = 0.0
     let best_azimuth: f64 = 0.0
+    let turns: Vec<[f64; 9]> = Vec.with_capacity(360)
+    for az in 0u64..360 { turns.push(sight.geom.rz(az.to_f64())) }
+    let costs: Vec<Option<f64>> = Vec.filled(360, .None)
+    let placed: Option<Centred> = match score {
+        .Known { points, pixels, xm, qm } => .Some(centred(points, pixels, xm, qm)),
+        .Shared { rays: _, pixels: _, bm: _, a0: _, da: _ } => .None,
+    }
     for roll in h.rolls {
         for tilt in tilts {
-            for az in 0u64..360 {
-                if fit(score, sight.geom.rot_of(roll, tilt, az.to_f64())) is .Some(f) {
-                    if !found || f.cost < cost {
-                        found = true
-                        cost = f.cost
-                        best_roll = roll
-                        best_tilt = tilt
-                        best_azimuth = az.to_f64()
+            let base = sight.geom.mul3(sight.geom.rz(roll), sight.geom.rtilt(tilt))
+            match placed {
+                .Some(c) => known_costs(c, base, turns, mut costs),
+                .None => for az in 0..turns.len() {
+                    costs[az] = match fit(score, sight.geom.mul3(base, turns[az])) {
+                        .Some(f) => .Some(f.cost),
+                        .None => .None,
                     }
+                },
+            }
+            for az in 0u64..360 {
+                if costs[az] is .Some(c) && (!found || c < cost) {
+                    found = true
+                    cost = c
+                    best_roll = roll
+                    best_tilt = tilt
+                    best_azimuth = az.to_f64()
                 }
             }
         }

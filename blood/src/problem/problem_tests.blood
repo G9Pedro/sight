@@ -644,6 +644,67 @@ fn refused() -> Vec<str> {
     v
 }
 
+/// Pixels for the two tests below: ordinary ones, ties and near ties, and values that overflow,
+/// underflow or are not finite.
+priv fn awkward_pixels() -> Vec<[f64; 2]> {
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    [
+        [0.0, 0.0], [3.0, 4.0], [4.0, 3.0], [5.0, 0.0], [-5.0, 0.0], [5.000000000000001, 0.0], [5.0000000000001, 0.0],
+        [5.1, 0.0], [1e-170, 0.0], [2e-170, 0.0], [0.0, 1e-101], [1e160, 0.0], [2e160, 1e160], [1e308, 1e308],
+        [inf, 0.0], [0.0, -inf], [nan, 0.0], [0.0, nan], [inf, nan], [nan, nan],
+    ]
+}
+
+test "a nearer pixel told from squared distances agrees with the distances" {
+    let pixels = awkward_pixels()
+    let told: u64 = 0
+    for q in pixels { for a in pixels { for b in pixels {
+        if clearly_closer(a, b, q) is .Some(nearer) {
+            told += 1
+            assert nearer == (sight.geom.dist2(a, q) < sight.geom.dist2(b, q))
+            assert nearer == (sight.linalg.total_order(sight.geom.dist2(a, q), sight.geom.dist2(b, q)) is .Less)
+        }
+    } } }
+    assert told > 1000
+    assert clearly_closer([3.0, 4.0], [4.0, 3.0], [0.0, 0.0]) is .None
+    assert clearly_closer([3.0, std.f64.NAN], [4.0, 3.0], [0.0, 0.0]) is .None
+}
+
+test "four orientations at a time cost what each costs alone" {
+    let r = sight.geom.Rng.new(7)
+    let turns: Vec<[f64; 9]> = []
+    for az in 0u64..360 { turns.push(sight.geom.rz(az.to_f64())) }
+    let costs: Vec<Option<f64>> = Vec.filled(360, .None)
+    let refused: u64 = 0
+    // No point, and one point at the mean, have no scale: every orientation is refused.
+    for n in 0..9u64 {
+        let points: Vec<[f64; 3]> = []
+        let pixels: Vec<[f64; 2]> = []
+        for i in 0..n {
+            points.push(if n == 1 { [1.0, 2.0, 3.0] } else { [r.next_f64(), r.next_f64() * 2.0, r.next_f64()] })
+            pixels.push(if n == 1 { [10.0, 20.0] } else { [r.next_f64() * 900.0, i.to_f64() * 100.0] })
+        }
+        let xm: [f64; 3] = [1.0, 2.0, 3.0]
+        let qm: [f64; 2] = [10.0, 20.0]
+        for tilt in [0.0f64, 35.0, 90.0] {
+            let base = sight.geom.mul3(sight.geom.rz(8.0), sight.geom.rtilt(tilt))
+            known_costs(centred(points, pixels, xm, qm), base, turns, mut costs)
+            for az in 0u64..360 {
+                let turned = sight.geom.rot_of(8.0, tilt, az.to_f64())
+                match known_fit(sight.geom.row(turned, 0), sight.geom.row(turned, 1), points, pixels, xm, qm) {
+                    .Some(alone) => assert (costs[az] ?? std.f64.NAN).to_bits() == alone.cost.to_bits(),
+                    .None => {
+                        refused += 1
+                        assert costs[az].is_none()
+                    },
+                }
+            }
+        }
+    }
+    assert refused >= 2160
+}
+
 test "refusals carry Rust's messages" {
     let out: Vec<str> = []
     for s in refused() { out.push(refusal(s)) }

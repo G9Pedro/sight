@@ -589,7 +589,8 @@ pub fn Problem.circle_point(prob: Problem, p: [f64], ci: u64, ctr: [f64; 3], rad
         let (st, ct) = t.sin_cos()
         return [ctr[0] + rad * ct * ca, ctr[1] + rad * ct * sa, ctr[2] + rad * st]
     }
-    [ctr[0] + rad * t.cos(), ctr[1] + rad * t.sin(), ctr[2]]
+    let (st, ct) = t.sin_cos()
+    [ctr[0] + rad * ct, ctr[1] + rad * st, ctr[2]]
 }
 
 @inline
@@ -605,9 +606,21 @@ priv struct Disc {
     radius: f64,
 }
 
-priv fn Disc.pixel(d: Disc, prob: Problem, cam: sight.geom.Camera, p: [f64], t: f64) -> [f64; 2] {
-    let (q, _) = cam.project(prob.circle_point(p, d.ci, d.center, d.radius, t))
-    q
+priv fn Disc.pixel(d: Disc, prob: Problem, cam: sight.geom.Camera, half_diag: f64, p: [f64], t: f64) -> [f64; 2] {
+    let (q, _) = cam.project_ideal(prob.circle_point(p, d.ci, d.center, d.radius, t))
+    cam.distort_within(q, half_diag)
+}
+
+/// Whether `dist2(a, q) < dist2(b, q)`, told from the squared distances unless they are too close to
+/// call, which spares the two hypotenuses almost every time.
+fn clearly_closer(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> Option<bool> {
+    let (ax, ay) = (a[0] - q[0], a[1] - q[1])
+    let (bx, by) = (b[0] - q[0], b[1] - q[1])
+    let sa = ax * ax + ay * ay
+    let sb = bx * bx + by * by
+    if sb > 1e-200 && sa < sb * (1.0 - 1e-12) { return .Some(true) }
+    if sa > 1e-200 && sa * (1.0 - 1e-12) > sb { return .Some(false) }
+    .None
 }
 
 /// The rim point nearest to the pick `q`, and its angle: the closest of the coarse `ring`, then a
@@ -621,28 +634,27 @@ priv fn nearest_on_rim(
     ring: [[f64; 2]],
 ) -> ([f64; 2], f64) {
     let k0: u64 = 0
-    let best = sight.geom.dist2(ring[0], q)
     for k in 1..RING {
-        let d = sight.geom.dist2(ring[k], q)
-        if sight.linalg.total_order(d, best) is .Less {
-            best = d
-            k0 = k
-        }
+        let nearer = clearly_closer(ring[k], ring[k0], q) ?? (sight.linalg.total_order(sight.geom.dist2(ring[k], q), sight.geom.dist2(ring[k0], q)) is .Less)
+        if nearer { k0 = k }
     }
+    let half_diag = cam.half_diag()
     let step = TAU / RING.to_f64()
     let lo = (k0.to_f64() - 1.0) * step
     let hi = (k0.to_f64() + 1.0) * step
     for _ in 0..30 {
         let m1 = lo + (hi - lo) / 3.0
         let m2 = hi - (hi - lo) / 3.0
-        if sight.geom.dist2(disc.pixel(prob, cam, p, m1), q) < sight.geom.dist2(disc.pixel(prob, cam, p, m2), q) {
+        let a = disc.pixel(prob, cam, half_diag, p, m1)
+        let b = disc.pixel(prob, cam, half_diag, p, m2)
+        if clearly_closer(a, b, q) ?? (sight.geom.dist2(a, q) < sight.geom.dist2(b, q)) {
             hi = m2
         } else {
             lo = m1
         }
     }
     let t = (lo + hi) / 2.0
-    (disc.pixel(prob, cam, p, t), t)
+    (disc.pixel(prob, cam, half_diag, p, t), t)
 }
 
 /// The residuals of one view's rim picks: two per pick, and for picks most of the way round one
@@ -657,8 +669,9 @@ fn rim_residuals(
 ) -> (Vec<[f64; 2]>, Option<f64>) {
     let disc = Disc { ci, center: prob.at(p, c.circles[ci].r), radius: p[prob.ro + ci] }
     let rim: view Rim = c.circles[ci].rims[rim_index]
+    let half_diag = cam.half_diag()
     let ring: Vec<[f64; 2]> = Vec.with_capacity(RING)
-    for k in 0..RING { ring.push(disc.pixel(prob, cam, p, k.to_f64() * TAU / RING.to_f64())) }
+    for k in 0..RING { ring.push(disc.pixel(prob, cam, half_diag, p, k.to_f64() * TAU / RING.to_f64())) }
     let around: [f64; 2] = [0.0, 0.0]
     let count = rim.pts.len().to_f64()
     let out: Vec<[f64; 2]> = Vec.with_capacity(rim.pts.len())
