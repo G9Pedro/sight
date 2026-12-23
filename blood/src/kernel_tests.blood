@@ -62,6 +62,8 @@ test "kernel errors distinguish schema from solver refusal" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
         assert refused("nope", "{}")? == "unsupported kernel command nope"
         assert refused("motion", "{\"extra\":1}")? == "invalid request: unknown field `extra`"
+        assert refused("prove", "{\"scene\":{},\"proposals\":[{\"kind\":\"mystery\"}]}")? == "invalid request: proposals: [0]: expected proposal kind length, rightAngle or pixel"
+        assert answer("capture", "{\"scene\":{},\"maxStepM\":-1}") == "error: capture: maxStepM must be 1e-6 to 1e5 metres and clickPx must be positive"
         let still = sight.json.parse(MOTION_REQUEST)?
         still.set("timesS", sight.json.parse("[0,0]")?)
         let job = (try Job.decode("motion", still)).ok()

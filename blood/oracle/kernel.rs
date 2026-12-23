@@ -40,6 +40,14 @@ fn main() {
         v["timesS"] = json!([0, 0]);
         v
     };
+    match Job::decode("prove", json!({"scene":{},"proposals":[{"kind":"mystery"}]})) {
+        Ok(_) => line("decode.prove", "ok".into()),
+        Err(e) => line("decode.prove", e.to_string()),
+    }
+    match Job::decode("capture", json!({"scene":{},"maxStepM":-1})).unwrap().execute() {
+        Ok(_) => line("capture", "ok".into()),
+        Err(e) => line("capture", e.to_string()),
+    }
     match Job::decode("motion", still).unwrap().execute() {
         Ok(_) => line("rejected", "ok".into()),
         Err(e) => line("rejected", e.to_string()),
