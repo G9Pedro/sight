@@ -86,8 +86,6 @@ priv fn logit(p: f32) -> f32 {
 }
 
 /// `expf` as the reference's libm rounds it: `std.f32.exp` can be one ulp away.
-priv fn exp32(x: f32) -> f32 { std.f64.exp(x.to_f64()).to_f32() }
-
 priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + exp32(-x)) }
 
 /// The rotation taking `[0, 0, 1]` onto the normal, as `w x y z`.
@@ -146,7 +144,7 @@ pub fn write_3dgs_ply(
         for v in quat_from_normal(nrm) { buf.push_u32_le(v.to_bits()) }
     }
     if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(d) && d != "" { make_dir(d.to_owned())? }
-    try { std.sys.Fs.write(path, buf.into_vec())? } catch { e => fail io_error(path, e) }
+    try { sight.cli.write_file(path, buf.into_vec())? } catch { e => fail io_error(path, e) }
 }
 
 priv fn compute_psnr(rendered: [[f32; 4]], target: [f32]) -> f64 {
@@ -196,7 +194,7 @@ priv struct Disc {
 /// The processor's render: discs composited front to back over the backdrop.
 fn cpu_render_splats(
     pos_xyz: [f32], scales: [f32], opacities: [f32], colors: [f32], view: sight.gpu.SplatView,
-) -> Vec<[f32; 4]> {
+) -> Vec<[f32; 4]> needs { sight.Par } {
     let r = view.r_w2c
     let t = view.t_w2c
     let w = view.w
@@ -230,7 +228,8 @@ fn cpu_render_splats(
         })
     }
     depth_sort(mut order[..])
-    let out: Vec<[f32; 4]> = Vec.filled(w * h, [0.0f32, 0.0, 0.0, 1.0])
+    // Front to back, the footprint of every disc on the screen.
+    let drawn: Vec<Footprint> = Vec.with_capacity(order.len())
     for entry in order {
         let d = discs[entry & 0xFFFF_FFFF]
         let reach = whole(((1.0 / d.inv_r2).sqrt() * 2.2).ceil())
@@ -238,29 +237,57 @@ fn cpu_render_splats(
         let x1 = std.num.min(whole(d.sx.ceil()) + reach, w.to_i64() - 1)
         let y0 = std.num.max(whole(d.sy.floor()) - reach, 0)
         let y1 = std.num.min(whole(d.sy.ceil()) + reach, h.to_i64() - 1)
-        // A disc wholly left of or above the image leaves an empty range and draws nothing.
-        for py in y0..y1 + 1 {
-            let dy = py.to_f32() + 0.5 - d.sy
-            for px in x0..x1 + 1 {
-                let at = py.to_u64() * w + px.to_u64()
-                let p = out[at]
-                if p[3] < 0.005 { continue }
-                let dx = px.to_f32() + 0.5 - d.sx
-                let fall = d.opacity * exp32(-0.5 * (dx * dx + dy * dy) * d.inv_r2)
-                let a: f32 = if fall < 0.99 { fall } else { 0.99 }
-                if a < 0.004 { continue }
-                let wgt = p[3] * a
-                out[at] = [
-                    p[0] + wgt * d.color[0], p[1] + wgt * d.color[1], p[2] + wgt * d.color[2], p[3] * (1.0 - a),
-                ]
-            }
+        // A disc wholly off the image leaves an empty range and draws nothing.
+        if x1 < x0 || y1 < y0 { continue }
+        drawn.push(Footprint { d, x0: x0.to_u64(), x1: x1.to_u64() + 1, y0: y0.to_u64(), y1: y1.to_u64() + 1 })
+    }
+    let out: Vec<[f32; 4]> = Vec.filled(w * h, [0.0f32, 0.0, 0.0, 1.0])
+    // Each band of rows meets the discs in the same order, so the picture is that of one pass.
+    sight.scheduler.chunks_mut<[f32; 4]>(mut out[..], w * BAND, |b, band| draw_band(drawn, w, b * BAND, mut band))
+    out
+}
+
+/// Rows one lane draws at a time.
+const BAND: u64 = 24
+
+/// A splat and the pixels it may touch, `x0..x1` by `y0..y1`.
+@derive(Copy)
+priv struct Footprint {
+    d: Disc,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+}
+
+/// The rows from `top` that `band` holds: every disc over them, then the backdrop behind.
+priv fn draw_band(drawn: [Footprint], w: u64, top: u64, mut band: [[f32; 4]]) {
+    let bottom = top + band.len() / w
+    for f in drawn {
+        if f.y1 <= top || f.y0 >= bottom { continue }
+        for py in std.num.max(f.y0, top)..std.num.min(f.y1, bottom) {
+            let start = (py - top) * w
+            draw_row(f.d, py.to_f32() + 0.5 - f.d.sy, f.x0, mut band[start + f.x0..start + f.x1])
         }
     }
-    for at in 0..out.len() {
-        let p = out[at]
-        out[at] = [p[0] + p[3] * 0.04, p[1] + p[3] * 0.06, p[2] + p[3] * 0.10, p[3]]
+    for at in 0..band.len() {
+        let p = band[at]
+        band[at] = [p[0] + p[3] * 0.04, p[1] + p[3] * 0.06, p[2] + p[3] * 0.10, p[3]]
     }
-    out
+}
+
+/// Composites one row of a disc, `dy` below its middle, under what `row` already holds.
+priv fn draw_row(d: Disc, dy: f32, x0: u64, mut row: [[f32; 4]]) {
+    for i in 0..row.len() {
+        let p = row[i]
+        if p[3] < 0.005 { continue }
+        let dx = (x0 + i).to_f32() + 0.5 - d.sx
+        let fall = d.opacity * exp32(-0.5 * (dx * dx + dy * dy) * d.inv_r2)
+        let a: f32 = if fall < 0.99 { fall } else { 0.99 }
+        if a < 0.004 { continue }
+        let wgt = p[3] * a
+        row[i] = [p[0] + wgt * d.color[0], p[1] + wgt * d.color[1], p[2] + wgt * d.color[2], p[3] * (1.0 - a)]
+    }
 }
 
 priv fn read_json(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -444,7 +471,7 @@ priv fn gaussians(n: u64, move pos_xyz: Vec<f32>, move scales: Vec<f32>, move op
 /// there is a target and a device.
 priv fn render(
     mut cloud: sight.gpu.SplatCloud, view: sight.gpu.SplatView, target: Option<Vec<f32>>, step: u64, lr: f32,
-) -> Vec<[f32; 4]> needs { sight.gpu.Gpu } fails { sight.Error } {
+) -> Vec<[f32; 4]> needs { sight.gpu.Gpu, sight.Par } fails { sight.Error } {
     let fallback = view_copy(view)
     match sight.gpu.Gpu.splat_render_and_optionally_step(mut cloud, view, target, step, lr)? {
         .Some(out) => out,
@@ -456,7 +483,7 @@ priv fn view_copy(v: sight.gpu.SplatView) -> sight.gpu.SplatView {
     sight.gpu.SplatView { r_w2c: v.r_w2c, t_w2c: v.t_w2c, fx: v.fx, fy: v.fy, cx: v.cx, cy: v.cy, w: v.w, h: v.h }
 }
 
-pub fn run(args: SplatArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.gpu.Gpu } fails { sight.Error } {
+pub fn run(args: SplatArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Clock, sight.gpu.Gpu, sight.Par } fails { sight.Error } {
     let t0 = std.sys.Clock.now()
     let (ply_path, run_dir) = sight.render.resolve_cloud_and_dir(args.input)?
     let cloud = sight.mesh_io.read_ply(ply_path)?

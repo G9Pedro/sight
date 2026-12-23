@@ -176,6 +176,7 @@ fn main() {
     std::env::set_var("SIGHT_DEVICE", "cpu");
     let _ = std::fs::remove_dir_all(DIR);
     std::fs::create_dir_all(DIR).unwrap();
+    exp32(if std::env::args().any(|a| a == "all") { 1 } else { 4099 });
     options();
     order();
     surfels();
@@ -205,4 +206,15 @@ fn main() {
     job("missing", "nowhere", None, 700, 1, 160);
     write_ply(&path("empty.ply"), &[], &[]).unwrap();
     job("empty", "empty.ply", None, 700, 1, 160);
+}
+
+/// `f32::exp` over every `step`-th bit pattern: the values a splat's size and fall-off go through.
+fn exp32(step: u64) {
+    let mut h = 14695981039346656037u64;
+    for bits in (0..=u32::MAX as u64).step_by(step as usize) {
+        let y = std::hint::black_box(f32::from_bits(bits as u32)).exp();
+        let y = if y.is_nan() { 0x7fc00000 } else { y.to_bits() };
+        h = (h ^ y as u64).wrapping_mul(1099511628211);
+    }
+    println!("expf {h}");
 }

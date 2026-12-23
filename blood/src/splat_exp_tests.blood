@@ -1,0 +1,24 @@
+/// `exp32` against the Rust release (`oracle/splat.rs` prints the digest).
+namespace sight.splat
+
+/// Every `step`-th bit pattern of `f32`, digested; `step 1` is all of them.
+priv fn exp_digest(step: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    let bits: u64 = 0
+    while bits <= std.u32.MAX.to_u64() {
+        let y = exp32(std.f32.from_bits(bits.to_u32()))
+        let out: u32 = if y != y { 0x7fc00000 } else { y.to_bits() }
+        h = (h ^ out.to_u64()).wrapping_mul(1099511628211)
+        bits += step
+    }
+    h
+}
+
+test "the splat exponential has the bits of Rust's f32::exp" {
+    assert exp_digest(4099) == 12031390850016644497
+}
+
+test "the two arguments a fused multiply-add rounds up are rounded up" {
+    assert exp32(std.f32.from_bits(0x4202422f)).to_bits() == 0x56fc9f1c
+    assert exp32(std.f32.from_bits(0xc27c65d9)).to_bits() == 0x11fa2993
+}

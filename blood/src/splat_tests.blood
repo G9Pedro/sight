@@ -316,7 +316,7 @@ priv const CAMERAS: str = r##"{"scene":{"radius":2.5},"cameras":[
 ]}"##
 
 priv fn job(mut out: Vec<str>, name: str, input: str, frames: str, max: u64, steps: u64, width: u64)
-    needs { std.sys.Fs, std.sys.Clock, sight.gpu.Gpu }
+    needs { std.sys.Fs, std.sys.Clock, sight.gpu.Gpu, sight.Par }
 {
     let dir = path("out-$name")
     let shots: Option<str> = if frames == "" { .None } else { .Some(path(frames)) }
@@ -338,7 +338,7 @@ priv fn job(mut out: Vec<str>, name: str, input: str, frames: str, max: u64, ste
 }
 
 test "splat writes and refuses as the Rust release does" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sight.gpu.Gpu.Cpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, sight.gpu.Gpu.Cpu, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
         std.sys.Fs.make_dir_all(DIR) catch { _ => () }
         let out: Vec<str> = []
         options(mut out)
@@ -378,7 +378,7 @@ test "splat writes and refuses as the Rust release does" {
 }
 
 test "splat initializes, renders and exports a standard 3DGS PLY" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sight.gpu.Gpu.Cpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, sight.gpu.Gpu.Cpu, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
         std.sys.Fs.make_dir_all(DIR) catch { _ => () }
         let points: Vec<sight.auto_types.DensePoint> = []
         for i in 0..256u64 {
