@@ -71,6 +71,26 @@ pub fn Shape.sdf(shape: Shape, p: [f64; 3]) -> f64 {
     }
 }
 
+/// Far more than the rounding of a distance in any scene, in metres.
+const SLACK: f64 = 1e-6
+
+/// True when the shape's bounding box alone puts `p` further than `best` from the surface.
+@inline
+fn Shape.beyond(shape: Shape, p: [f64; 3], best: f64) -> bool {
+    let limit = best + SLACK
+    match shape {
+        .Ground => false,
+        .Box { c, half, .. } => {
+            let reach = half[0] + half[1]
+            (p[2] - c[2]).abs() - half[2] > limit || (p[0] - c[0]).abs() - reach > limit || (p[1] - c[1]).abs() - reach > limit
+        },
+        .Cyl { base, r, h } => {
+            (p[0] - base[0]).abs() - r > limit || (p[1] - base[1]).abs() - r > limit || p[2] - base[2] - h > limit
+                || base[2] - p[2] > limit
+        },
+    }
+}
+
 /// Where a ray meets one primitive: distance, normal, local point and texture coordinates.
 @derive(Copy)
 struct ShapeHit {

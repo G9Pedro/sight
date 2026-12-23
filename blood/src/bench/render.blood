@@ -142,14 +142,27 @@ pub fn Scene.occluded(s: Scene, o: [f64; 3], d: [f64; 3], tmax: f64) -> bool {
     false
 }
 
-pub fn Scene.distance(s: Scene, p: [f64; 3]) -> f64 { surface_distance(s.prims, p) }
+pub fn Scene.distance(s: Scene, p: [f64; 3]) -> f64 {
+    let near: u64 = 0
+    nearest_surface(s.prims, p, mut near)
+}
 
-/// The distance from `p` to the nearest surface of `prims`.
-pub fn surface_distance(prims: [Prim], p: [f64; 3]) -> f64 {
+/// The distance from `p` to the nearest surface of `prims`. `near` names the shape to try first,
+/// so that most others can be ruled out cheaply, and then the nearest one.
+pub fn nearest_surface(prims: [Prim], p: [f64; 3], mut near: u64) -> f64 {
     let best = std.f64.INFINITY
+    let first = near
+    if first < prims.len() {
+        let d = prims[first].shape.sdf(p).abs()
+        if d < best { best = d }
+    }
     for i in 0..prims.len() {
+        if i == first || prims[i].shape.beyond(p, best) { continue }
         let d = prims[i].shape.sdf(p).abs()
-        best = if d < best { d } else { best }
+        if d < best {
+            best = d
+            near = i
+        }
     }
     best
 }
