@@ -201,6 +201,61 @@ priv fn names_circle(sc: sight.scene.Scene, name: str) -> bool {
     }
 }
 
+/// Where one output column or row reads the source: the two pixels it lies between and how far
+/// past the first, or the nearest pixel alone once magnified enough to show pixels as squares.
+@derive(Copy)
+struct Tap { inside: bool, lo: u64, hi: u64, t: f64 }
+
+priv fn taps(origin: f64, s: f64, n: u64, size: u64) -> Vec<Tap> {
+    let full = size.to_f64()
+    let out: Vec<Tap> = Vec.with_capacity(n)
+    for i in 0..n {
+        let f = origin + (i.to_f64() + 0.5) / s - 0.5
+        let inside = !(f < -0.5 || f > full - 0.5)
+        if s >= 4.0 {
+            let at = std.num.clamp(f.round(), 0.0, full - 1.0).to_u64()
+            out.push(Tap { inside, lo: at, hi: at, t: 0.0 })
+        } else {
+            let c = std.num.clamp(f, 0.0, (size - 1).to_f64())
+            let lo = c.floor().to_u64()
+            out.push(Tap { inside, lo, hi: std.num.min(lo + 1, size - 1), t: c - lo.to_f64() })
+        }
+    }
+    out
+}
+
+/// The window of `img` starting at `(x0, y0)` at `s` output pixels per source pixel, bilinear as
+/// [[sight.image.Img.sample]] below a magnification of four; dark gray outside the image.
+priv fn resample(img: sight.image.Img, x0: f64, y0: f64, s: f64, ow: u64, oh: u64) -> sight.image.Img {
+    let cols = taps(x0, s, ow, img.w)
+    let rows = taps(y0, s, oh, img.h)
+    let px: Vec<u8> = Vec.with_capacity(ow * oh * 3)
+    for v in 0..oh {
+        let y = rows[v]
+        let top = img.px[y.lo * img.w * 3..(y.lo + 1) * img.w * 3]
+        let low = img.px[y.hi * img.w * 3..(y.hi + 1) * img.w * 3]
+        for u in 0..ow {
+            let x = cols[u]
+            let a = x.lo * 3
+            let b = x.hi * 3
+            if !(x.inside && y.inside) {
+                for _ in 0..3u64 { px.push(28) }
+            } else if s >= 4.0 {
+                for k in 0..3u64 { px.push(top[a + k]) }
+            } else {
+                for k in 0..3u64 {
+                    let value = top[a + k].to_f64() * (1.0 - x.t) * (1.0 - y.t)
+                        + top[b + k].to_f64() * x.t * (1.0 - y.t)
+                        + low[a + k].to_f64() * (1.0 - x.t) * y.t
+                        + low[b + k].to_f64() * x.t * y.t
+                    px.push(value.round().to_u8())
+                }
+            }
+        }
+    }
+    sight.image.Img { w: ow, h: oh, px: move px }
+}
+
 priv fn render_crop(
     sc: sight.scene.Scene,
     img: sight.image.Img,
@@ -218,23 +273,8 @@ priv fn render_crop(
     let s = std.f64.min(target / std.f64.max(x1 - x0, y1 - y0), if zoomed { 40.0 } else { 1.0 })
     let ow = std.num.max(std.f64.max(((x1 - x0) * s).round(), 0.0).to_u64(), 16)
     let oh = std.num.max(std.f64.max(((y1 - y0) * s).round(), 0.0).to_u64(), 16)
-    let o = sight.image.Img.new(ow, oh, [0, 0, 0])
+    let o = resample(img, x0, y0, s, ow, oh)
     let zoom = Zoom { x0, y0, s }
-    for v in 0..oh {
-        for u in 0..ow {
-            let fx = x0 + (u.to_f64() + 0.5) / s - 0.5
-            let fy = y0 + (v.to_f64() + 0.5) / s - 0.5
-            let c: [u8; 3] = if fx < -0.5 || fy < -0.5 || fx > fw - 0.5 || fy > fh - 0.5 {
-                [28, 28, 28]
-            } else if s >= 4.0 {
-                img.get(std.num.clamp(fx.round(), 0.0, fw - 1.0).to_u64(), std.num.clamp(fy.round(), 0.0, fh - 1.0).to_u64())
-            } else {
-                img.sample(fx, fy)
-            }
-            let i = (v * ow + u) * 3
-            for ch in 0..3u64 { o.px[i + ch] = c[ch] }
-        }
-    }
     let step = nice_step(x1 - x0, if zoomed { 10.0 } else { 16.0 })
     draw_grid(mut o, window, zoom, step, zoomed)
     let marks: Vec<sight.json.Value> = []
@@ -438,10 +478,9 @@ pub fn look_plate(
     for idx in 0..tiles.len() {
         let ox = pad + (idx % cols) * (tw + pad)
         let oy = pad + (idx / cols) * (th + pad)
+        let width = std.num.min(tiles[idx].img.w, tw)
         for y in 0..std.num.min(tiles[idx].img.h, th) {
-            for x in 0..std.num.min(tiles[idx].img.w, tw) {
-                plate.set((ox + x).to_i64(), (oy + y).to_i64(), tiles[idx].img.get(x, y))
-            }
+            plate.px.copy_from_slice(((oy + y) * plate.w + ox) * 3, tiles[idx].img.px[..], y * tiles[idx].img.w * 3, width * 3)
         }
     }
     let path: str = match out {

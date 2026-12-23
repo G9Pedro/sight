@@ -365,7 +365,7 @@ pub fn write_svg(
     let drawing = resolve_drawing(sc, scene_path, view_name, solved, opts)?
     let svg = draw_render(drawing)
     sight.cli.make_parent(out_path)?
-    try { std.sys.Fs.write(out_path, std.bytes.of_str(svg))? } catch {
+    try { sight.cli.write_file(out_path, std.bytes.of_str(svg))? } catch {
         e => { fail sight.invalid("$out_path: ${sight.codec.os_text(e)}") },
     }
     let m = sight.json.Map.new()

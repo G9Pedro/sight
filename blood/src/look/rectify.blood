@@ -1,6 +1,44 @@
 /// Resample a calibrated image onto a metric plane.
 namespace sight.look
 
+/// [[sight.image.Img.sample_bicubic]] for a point at least one pixel inside the image, the three
+/// channels carried in one vector so their arithmetic is the same and no index needs clamping.
+/// Nearer the border it is that function.
+priv fn bicubic(img: sight.image.Img, x: f64, y: f64) -> [u8; 3] {
+    let ix = x.floor().to_i64()
+    let iy = y.floor().to_i64()
+    if ix < 1 || iy < 1 || ix + 3 > img.w.to_i64() || iy + 3 > img.h.to_i64() { return img.sample_bicubic(x, y) }
+    let fx = x - ix.to_f64()
+    let fy = y - iy.to_f64()
+    let first = ((iy.to_u64() - 1) * img.w + ix.to_u64() - 1) * 3
+    let rows: [simd<f64, 4>; 4] = [std.simd.f64x4.splat(0.0); 4]
+    for r in 0..4u64 {
+        let at = first + r * img.w * 3
+        let s = img.px[at..at + 12]
+        let p0 = std.simd.f64x4.from_array([s[0].to_f64(), s[1].to_f64(), s[2].to_f64(), 0.0])
+        let p1 = std.simd.f64x4.from_array([s[3].to_f64(), s[4].to_f64(), s[5].to_f64(), 0.0])
+        let p2 = std.simd.f64x4.from_array([s[6].to_f64(), s[7].to_f64(), s[8].to_f64(), 0.0])
+        let p3 = std.simd.f64x4.from_array([s[9].to_f64(), s[10].to_f64(), s[11].to_f64(), 0.0])
+        rows[r] = catmull_rom(p0, p1, p2, p3, fx)
+    }
+    let v: [f64; 4] = std.simd.f64x4.to_array(catmull_rom(rows[0], rows[1], rows[2], rows[3], fy))
+    [v[0].round().to_u8(), v[1].round().to_u8(), v[2].round().to_u8()]
+}
+
+@inline
+priv fn catmull_rom(p0: simd<f64, 4>, p1: simd<f64, 4>, p2: simd<f64, 4>, p3: simd<f64, 4>, t: f64) -> simd<f64, 4> {
+    let two = std.simd.f64x4.splat(2.0)
+    let three = std.simd.f64x4.splat(3.0)
+    let four = std.simd.f64x4.splat(4.0)
+    let five = std.simd.f64x4.splat(5.0)
+    let t2 = t * t
+    let t3 = t2 * t
+    let linear = p2 - p0
+    let square = two * p0 - five * p1 + four * p2 - p3
+    let cube = three * p1 - p0 - three * p2 + p3
+    std.simd.f64x4.splat(0.5) * (two * p1 + linear * std.simd.f64x4.splat(t) + square * std.simd.f64x4.splat(t2) + cube * std.simd.f64x4.splat(t3))
+}
+
 pub struct PlaneExport {
     pub ppm: Option<f64>
     pub pad: Option<f64>
@@ -210,11 +248,12 @@ priv fn render_plane_unwarp(
     let hud_h: u64 = 34
     let total_h = oh + hud_h
     let row_stride = ow * 3
-    let body: Vec<u8> = Vec.filled(oh * row_stride, 0u8)
+    let head = hud_h * row_stride
+    let px: Vec<u8> = Vec.filled(total_h * row_stride, 0u8)
     let origin = plane.origin
     let axis_u = plane.u
     let axis_v = plane.v
-    sight.scheduler.chunks_mut<u8>(mut body, row_stride, |oy, row| {
+    sight.scheduler.chunks_mut<u8>(mut px[head..px.len()], row_stride, |oy, row| {
         let vm = v_max - (oy.to_f64() + 0.5) / ppm
         for ox in 0..ow {
             let um = u_min + (ox.to_f64() + 0.5) / ppm
@@ -225,7 +264,7 @@ priv fn render_plane_unwarp(
             ]
             let (q, z) = cam.project(p3)
             let c: [u8; 3] = if z > 1e-4 && q[0] >= 0.0 && q[1] >= 0.0 && q[0] <= fw - 1.0 && q[1] <= fh - 1.0 {
-                img.sample_bicubic(q[0], q[1])
+                bicubic(img, q[0], q[1])
             } else {
                 [24, 26, 30]
             }
@@ -234,9 +273,7 @@ priv fn render_plane_unwarp(
             row[3 * ox + 2] = c[2]
         }
     })
-    let out = sight.image.Img.new(ow, total_h, [0, 0, 0])
-    let head = hud_h * row_stride
-    for i in 0..body.len() { out.px[head + i] = body[i] }
+    let out = sight.image.Img { w: ow, h: total_h, px: move px }
     let top = hud_h.to_f64()
     let step_m = nice_step(std.f64.max(w_m, h_m), 10.0)
     let grid_col: [u8; 3] = [255, 230, 40]
