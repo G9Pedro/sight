@@ -24,11 +24,11 @@ priv fn seeded_planes(cur: Level, prev: Level, previous: [Plane]) -> Vec<[f32; 4
     let none: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
     let seeded: Vec<[f32; 4]> = Vec.filled(cur.width * cur.height, none)
     for y in 0..cur.height {
-        let py = std.f32.clamp(
+        let py = clampf(
             (y.to_f32() + 0.5) * prev.height.to_f32() / cur.height.to_f32() - 0.5,
             0.0, (prev.height - 1).to_f32()).to_u64()
         for x in 0..cur.width {
-            let px = std.f32.clamp(
+            let px = clampf(
                 (x.to_f32() + 0.5) * prev.width.to_f32() / cur.width.to_f32() - 0.5,
                 0.0, (prev.width - 1).to_f32()).to_u64()
             let p = previous[py * prev.width + px]

@@ -36,7 +36,7 @@ priv fn hull_vertex(fc: ProjCam, point: sight.auto_types.DensePoint) -> CamVerte
     let nz = std.f32.max(sign * nc[2], 0.25)
     CamVertex {
         p: [u, v, cz],
-        n: [std.f32.clamp(sign * nc[0] / nz, -2.5, 2.5), std.f32.clamp(sign * nc[1] / nz, -2.5, 2.5), 1.0],
+        n: [clampf(sign * nc[0] / nz, -2.5, 2.5), clampf(sign * nc[1] / nz, -2.5, 2.5), 1.0],
     }
 }
 

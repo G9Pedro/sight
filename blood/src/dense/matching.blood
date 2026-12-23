@@ -18,9 +18,25 @@ struct PatchSample {
     weight: f32,
 }
 
+/// The fields of four neighbouring taps side by side, for [[full_patch]].
+@derive(Copy)
+struct Quad {
+    dx: [f32; 4],
+    dy: [f32; 4],
+    y: [f32; 4],
+    c1: [f32; 4],
+    c2: [f32; 4],
+    gx: [f32; 4],
+    gy: [f32; 4],
+    sr: [f32; 4],
+    weight: [f32; 4],
+}
+
 /// The reference side of one pixel's patch, shared by every plane tried there.
 struct PatchData {
     samples: [PatchSample; 13],
+    /// Taps 1 to 12, filled only when all 13 are there.
+    quads: [Quad; 3],
     count: u64,
     max_r: f32,
     w_sum: f32,
@@ -64,7 +80,7 @@ fn build_patch(level: Level, x: u64, y: u64, prefer_dilation: i32) -> PatchData 
         let dc1 = t.c1 - c.c1
         let dc2 = t.c2 - c.c2
         let cd2 = dy_o * dy_o + dc1 * dc1 + dc2 * dc2
-        let sr = std.f32.clamp(dy_o * 11.55, -1.0, 1.0)
+        let sr = clampf(dy_o * 11.55, -1.0, 1.0)
         let sw = 1.0 / (1.0 + (dx * dx + dy * dy).to_f32() * 0.14 + cd2 * 12.0)
         w_sum += sw
         ay += sw * t.y
@@ -86,23 +102,41 @@ fn build_patch(level: Level, x: u64, y: u64, prefer_dilation: i32) -> PatchData 
         count += 1
     }
     let va: f32 = if w_sum > 0.0 { aa - (ay * ay + ac1 * ac1 + ac2 * ac2) / w_sum } else { 0.0 }
-    PatchData { samples, count, max_r: (2 * dilation).to_f32(), w_sum, ay, ac1, ac2, va, gaa }
+    let zero: [f32; 4] = [0.0; 4]
+    let quads: [Quad; 3] = [Quad { dx: zero, dy: zero, y: zero, c1: zero, c2: zero, gx: zero, gy: zero, sr: zero, weight: zero }; 3]
+    if count == PATCH_LEN {
+        for g in 0..3 {
+            for k in 0..4 {
+                let s = samples[1 + 4 * g + k]
+                quads[g].dx[k] = s.dx
+                quads[g].dy[k] = s.dy
+                quads[g].y[k] = s.y
+                quads[g].c1[k] = s.c1
+                quads[g].c2[k] = s.c2
+                quads[g].gx[k] = s.gx
+                quads[g].gy[k] = s.gy
+                quads[g].sr[k] = s.sr
+                quads[g].weight[k] = s.weight
+            }
+        }
+    }
+    PatchData { samples, quads, count, max_r: (2 * dilation).to_f32(), w_sum, ay, ac1, ac2, va, gaa }
 }
 
-@inline
+@inline(always)
 priv fn view_geom_weight(rotated_ray: [f32; 3], q: [f32; 3], n_src: [f32; 3]) -> f32 {
     let r2 = dot32(rotated_ray, rotated_ray)
     let q2 = dot32(q, q)
     let rq_inv = 1.0 / std.f32.max((r2 * q2).sqrt(), 1e-12)
-    let cos_par = std.f32.clamp(dot32(rotated_ray, q) * rq_inv, -1.0, 1.0)
+    let cos_par = clampf(dot32(rotated_ray, q) * rq_inv, -1.0, 1.0)
     if cos_par <= 0.0 { return 0.0 }
     let n2 = dot32(n_src, n_src)
     let cos_inc = dot32(n_src, q) / std.f32.max((n2 * q2).sqrt(), 1e-12)
     if cos_inc <= 0.12 { return 0.0 }
     let sin_par = std.f32.max(1.0 - cos_par * cos_par, 0.0).sqrt()
-    let w_lo = 0.16 + 0.84 * std.f32.clamp(sin_par / 0.16, 0.0, 1.0)
-    let w_hi = std.f32.clamp((0.88 - sin_par) / 0.30, 0.15, 1.0)
-    let w_fore = std.f32.clamp((cos_inc - 0.12) / 0.38, 0.25, 1.0)
+    let w_lo = 0.16 + 0.84 * clampf(sin_par / 0.16, 0.0, 1.0)
+    let w_hi = clampf((0.88 - sin_par) / 0.30, 0.15, 1.0)
+    let w_fore = clampf((cos_inc - 0.12) / 0.38, 0.25, 1.0)
     w_lo * w_hi * w_fore
 }
 
@@ -112,7 +146,7 @@ struct Warp { u0: f32, v0: f32, j00: f32, j01: f32, j10: f32, j11: f32 }
 
 /// The cost of a patch whose taps all fall inside the source. For an achromatic source the chroma
 /// cross terms vanish even if the reference is coloured; its variance and summation order stay.
-@inline
+@inline(always)
 fn interior_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> f32 {
     let mono = image.achromatic
     let t0 = image.sample_texel_fast(warp.u0, warp.v0)
@@ -151,15 +185,132 @@ fn interior_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> 
         let gsy = warp.j01 * t.gx + warp.j11 * t.gy
         gbb += sw * (gsx * gsx + gsy * gsy)
         gab += sw * (sample.gx * gsx + sample.gy * gsy)
-        let ss = std.f32.clamp((t.y - t0.y) * 11.55, -1.0, 1.0)
+        let ss = clampf((t.y - t0.y) * 11.55, -1.0, 1.0)
         let dc = sample.sr - ss
         census_acc += sw * dc * dc
     }
     finish_cost(pd, min_variance, [by, bc1, bc2, bb, ab, gbb, gab, census_acc])
 }
 
+@inline(always)
+priv fn v4(a: [f32; 4]) -> simd<f32, 4> { std.simd.f32x4.from_array(a) }
+
+@inline(always)
+priv fn splat4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+/// `acc` plus the four lanes from left to right; a horizontal tree would round differently.
+@inline(always)
+priv fn add4(acc: f32, v: simd<f32, 4>) -> f32 {
+    let a: [f32; 4] = std.simd.f32x4.to_array(v)
+    acc + a[0] + a[1] + a[2] + a[3]
+}
+
+/// The `[y, gx, gy, c1]` and the `c2` of one bilinear tap whose top left texel is `i`.
+@inline(always)
+priv fn tap(image: Level, i: u64, w00: f32, w10: f32, w01: f32, w11: f32, mono: bool) -> (simd<f32, 4>, f32) {
+    let a = image.tex[i]
+    let b = image.tex[i + 1]
+    let c = image.tex[i + image.width]
+    let d = image.tex[i + image.width + 1]
+    let low = v4([a.y, a.gx, a.gy, a.c1]) * splat4(w00) + v4([b.y, b.gx, b.gy, b.c1]) * splat4(w10)
+        + v4([c.y, c.gx, c.gy, c.c1]) * splat4(w01) + v4([d.y, d.gx, d.gy, d.c1]) * splat4(w11)
+    let c2: f32 = if mono { 0.0 } else { w00 * a.c2 + w10 * b.c2 + w01 * c.c2 + w11 * d.c2 }
+    (low, c2)
+}
+
+/// [[interior_cost]] for a complete patch, the twelve outer taps four at a time: interpolate in
+/// channel order, transpose into tap order, then add every statistic up from left to right.
+@inline(always)
+fn full_patch(image: Level, pd: PatchData, min_variance: f32, warp: Warp, mono: bool) -> f32 {
+    if image.width < 2 || image.height < 2 || image.width * image.height != image.tex.len() {
+        return MAX_COST
+    }
+    let t0 = image.sample_texel_fast(warp.u0, warp.v0)
+    if mono {
+        t0.c1 = 0.0
+        t0.c2 = 0.0
+    }
+    let s0 = pd.samples[0]
+    let w = s0.weight
+    let gsx0 = warp.j00 * t0.gx + warp.j10 * t0.gy
+    let gsy0 = warp.j01 * t0.gx + warp.j11 * t0.gy
+    let by = w * t0.y
+    let bc1 = w * t0.c1
+    let bc2 = w * t0.c2
+    let bb = w * (t0.y * t0.y + t0.c1 * t0.c1 + t0.c2 * t0.c2)
+    let ab = w * (s0.y * t0.y + s0.c1 * t0.c1 + s0.c2 * t0.c2)
+    let gbb = w * (gsx0 * gsx0 + gsy0 * gsy0)
+    let gab = w * (s0.gx * gsx0 + s0.gy * gsy0)
+    let census_acc = 0.0f32
+    let one = splat4(1.0)
+    let j00 = splat4(warp.j00)
+    let j01 = splat4(warp.j01)
+    let j10 = splat4(warp.j10)
+    let j11 = splat4(warp.j11)
+    let xmax = image.width - 2
+    let ymax = image.height - 2
+    for g in 0..3 {
+        let q = pd.quads[g]
+        let dx = v4(q.dx)
+        let dy = v4(q.dy)
+        let u = splat4(warp.u0) + j00 * dx + j01 * dy
+        let v = splat4(warp.v0) + j10 * dx + j11 * dy
+        let us: [f32; 4] = std.simd.f32x4.to_array(u)
+        let vs: [f32; 4] = std.simd.f32x4.to_array(v)
+        let x: [i32; 4] = [us[0].to_i32(), us[1].to_i32(), us[2].to_i32(), us[3].to_i32()]
+        let y: [i32; 4] = [vs[0].to_i32(), vs[1].to_i32(), vs[2].to_i32(), vs[3].to_i32()]
+        // A negative lane or a missing right or lower neighbour rejects the whole patch.
+        if (x[0] | x[1] | x[2] | x[3] | y[0] | y[1] | y[2] | y[3]) < 0 { return MAX_COST }
+        let xx: [u64; 4] = [x[0].to_u64(), x[1].to_u64(), x[2].to_u64(), x[3].to_u64()]
+        let yy: [u64; 4] = [y[0].to_u64(), y[1].to_u64(), y[2].to_u64(), y[3].to_u64()]
+        if xx[0] > xmax || xx[1] > xmax || xx[2] > xmax || xx[3] > xmax { return MAX_COST }
+        if yy[0] > ymax || yy[1] > ymax || yy[2] > ymax || yy[3] > ymax { return MAX_COST }
+        let fx = u - v4([x[0].to_f32(), x[1].to_f32(), x[2].to_f32(), x[3].to_f32()])
+        let fy = v - v4([y[0].to_f32(), y[1].to_f32(), y[2].to_f32(), y[3].to_f32()])
+        let w00: [f32; 4] = std.simd.f32x4.to_array((one - fx) * (one - fy))
+        let w10: [f32; 4] = std.simd.f32x4.to_array(fx * (one - fy))
+        let w01: [f32; 4] = std.simd.f32x4.to_array((one - fx) * fy)
+        let w11: [f32; 4] = std.simd.f32x4.to_array(fx * fy)
+        let (p0, c20) = tap(image, yy[0] * image.width + xx[0], w00[0], w10[0], w01[0], w11[0], mono)
+        let (p1, c21) = tap(image, yy[1] * image.width + xx[1], w00[1], w10[1], w01[1], w11[1], mono)
+        let (p2, c22) = tap(image, yy[2] * image.width + xx[2], w00[2], w10[2], w01[2], w11[2], mono)
+        let (p3, c23) = tap(image, yy[3] * image.width + xx[3], w00[3], w10[3], w01[3], w11[3], mono)
+        let r0: [f32; 4] = std.simd.f32x4.to_array(p0)
+        let r1: [f32; 4] = std.simd.f32x4.to_array(p1)
+        let r2: [f32; 4] = std.simd.f32x4.to_array(p2)
+        let r3: [f32; 4] = std.simd.f32x4.to_array(p3)
+        let lum = v4([r0[0], r1[0], r2[0], r3[0]])
+        let gx = v4([r0[1], r1[1], r2[1], r3[1]])
+        let gy = v4([r0[2], r1[2], r2[2], r3[2]])
+        let weight = v4(q.weight)
+        let gsx = j00 * gx + j10 * gy
+        let gsy = j01 * gx + j11 * gy
+        by = add4(by, weight * lum)
+        if mono {
+            bb = add4(bb, weight * (lum * lum))
+            ab = add4(ab, weight * (v4(q.y) * lum))
+        } else {
+            let c1 = v4([r0[3], r1[3], r2[3], r3[3]])
+            let c2 = v4([c20, c21, c22, c23])
+            bc1 = add4(bc1, weight * c1)
+            bc2 = add4(bc2, weight * c2)
+            bb = add4(bb, weight * (lum * lum + c1 * c1 + c2 * c2))
+            ab = add4(ab, weight * (v4(q.y) * lum + v4(q.c1) * c1 + v4(q.c2) * c2))
+        }
+        gbb = add4(gbb, weight * (gsx * gsx + gsy * gsy))
+        gab = add4(gab, weight * (v4(q.gx) * gsx + v4(q.gy) * gsy))
+        let raw = (lum - splat4(t0.y)) * splat4(11.55)
+        let capped = std.simd.f32x4.select(one < raw, one, raw)
+        let floor = splat4(-1.0)
+        let ss = std.simd.f32x4.select(floor > capped, floor, capped)
+        let dc = v4(q.sr) - ss
+        census_acc = add4(census_acc, weight * dc * dc)
+    }
+    finish_cost(pd, min_variance, [by, bc1, bc2, bb, ab, gbb, gab, census_acc])
+}
+
 /// The cost from the source sums `[by, bc1, bc2, bb, ab, gbb, gab, census]`.
-@inline
+@inline(always)
 fn finish_cost(pd: PatchData, min_variance: f32, sums: [f32; 8]) -> f32 {
     let by = sums[0]
     let bc1 = sums[1]
@@ -169,18 +320,18 @@ fn finish_cost(pd: PatchData, min_variance: f32, sums: [f32; 8]) -> f32 {
     let inv_w = 1.0 / pd.w_sum
     let vb = sums[3] - (by * by + bc1 * bc1 + bc2 * bc2) * inv_w
     if vb < 3.0 * min_variance * pd.w_sum { return MAX_COST }
-    let zncc = std.f32.clamp((sums[4] - (pd.ay * by + pd.ac1 * bc1 + pd.ac2 * bc2) * inv_w) / (pd.va * vb).sqrt(), -1.0, 1.0)
+    let zncc = clampf((sums[4] - (pd.ay * by + pd.ac1 * bc1 + pd.ac2 * bc2) * inv_w) / (pd.va * vb).sqrt(), -1.0, 1.0)
     let zncc_cost = 1.0 - zncc
     let grad_denom = (pd.gaa * gbb).sqrt()
-    let grad_raw: f32 = if grad_denom > 1e-8 { 1.0 - std.f32.clamp(gab / grad_denom, -1.0, 1.0) } else { zncc_cost }
+    let grad_raw: f32 = if grad_denom > 1e-8 { 1.0 - clampf(gab / grad_denom, -1.0, 1.0) } else { zncc_cost }
     let g_conf = grad_denom / (grad_denom + 0.0003 * pd.w_sum)
     let grad_cost = g_conf * grad_raw + (1.0 - g_conf) * zncc_cost
-    let census_cost = std.f32.clamp(0.5 * sums[7] * inv_w, 0.0, 2.0)
+    let census_cost = clampf(0.5 * sums[7] * inv_w, 0.0, 2.0)
     0.66 * zncc_cost + 0.22 * grad_cost + 0.12 * census_cost
 }
 
 /// The photometric cost of `plane` through `source`, the point at its centre being `center`.
-@inline
+@inline(always)
 fn photo_cost(
     image: Level,
     ref_focal: f32,
@@ -223,7 +374,16 @@ fn photo_cost(
         image.edge_dist[ci].to_u64() >= need
     })
     let warp = Warp { u0, v0, j00, j01, j10, j11 }
-    if can_fast { return interior_cost(image, pd, min_variance, warp) }
+    if can_fast {
+        if pd.count == PATCH_LEN && image.width < 2147483647 && image.height < 2147483647 {
+            return if image.achromatic {
+                full_patch(image, pd, min_variance, warp, true)
+            } else {
+                full_patch(image, pd, min_variance, warp, false)
+            }
+        }
+        return interior_cost(image, pd, min_variance, warp)
+    }
     masked_cost(image, pd, min_variance, warp)
 }
 
@@ -269,7 +429,7 @@ priv fn masked_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) 
         gaa += sw * (sample.gx * sample.gx + sample.gy * sample.gy)
         gbb += sw * (gsx * gsx + gsy * gsy)
         gab += sw * (sample.gx * gsx + sample.gy * gsy)
-        let ss = std.f32.clamp((t.y - t0.y) * 11.55, -1.0, 1.0)
+        let ss = clampf((t.y - t0.y) * 11.55, -1.0, 1.0)
         let dc = sample.sr - ss
         census_acc += sw * dc * dc
         support += 1
@@ -280,13 +440,13 @@ priv fn masked_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) 
     let va = aa - (ay * ay + ac1 * ac1 + ac2 * ac2) * inv_w
     let vb = bb - (by * by + bc1 * bc1 + bc2 * bc2) * inv_w
     if std.f32.min(va, vb) < 3.0 * min_variance * w { return MAX_COST }
-    let zncc = std.f32.clamp((ab - (ay * by + ac1 * bc1 + ac2 * bc2) * inv_w) / (va * vb).sqrt(), -1.0, 1.0)
+    let zncc = clampf((ab - (ay * by + ac1 * bc1 + ac2 * bc2) * inv_w) / (va * vb).sqrt(), -1.0, 1.0)
     let zncc_cost = 1.0 - zncc
     let grad_denom = (gaa * gbb).sqrt()
-    let grad_raw: f32 = if grad_denom > 1e-8 { 1.0 - std.f32.clamp(gab / grad_denom, -1.0, 1.0) } else { zncc_cost }
+    let grad_raw: f32 = if grad_denom > 1e-8 { 1.0 - clampf(gab / grad_denom, -1.0, 1.0) } else { zncc_cost }
     let g_conf = grad_denom / (grad_denom + 0.0003 * w)
     let grad_cost = g_conf * grad_raw + (1.0 - g_conf) * zncc_cost
-    let census_cost = std.f32.clamp(0.5 * census_acc * inv_w, 0.0, 2.0)
+    let census_cost = clampf(0.5 * census_acc * inv_w, 0.0, 2.0)
     0.66 * zncc_cost
         + 0.22 * grad_cost
         + 0.12 * census_cost
@@ -402,7 +562,7 @@ fn Matcher.score(
                     views[m.reference].levels[m.level], source, found, pixel.x.to_f32(), pixel.y.to_f32())
                 0.13 * std.f32.min(found.depth_error / 0.014, 1.0)
                     + 0.07 * std.f32.min(back / 1.8, 1.0)
-                    + 0.05 * (1.0 - std.f32.clamp(angle, 0.0, 1.0))
+                    + 0.05 * (1.0 - clampf(angle, 0.0, 1.0))
             } else {
                 0.09
             }

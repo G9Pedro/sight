@@ -10,7 +10,7 @@ const MAX_COST: f32 = 2.0
 priv fn fast_exp_neg(x: f32) -> f32 { 1.0 / (1.0 + x + 0.5 * x * x) }
 
 /// `x` to a small non-negative power, by the squarings `powi` compiles to.
-@inline
+@inline(always)
 priv fn powi32(x: f32, n: u64) -> f32 {
     let a = x
     let b = n
@@ -187,7 +187,7 @@ struct Source {
 @derive(Copy)
 struct Moved { rotated: [f32; 3], q: [f32; 3] }
 
-@inline
+@inline(always)
 fn Source.to_source_with_rot(s: Source, ray: [f32; 3], inverse_depth: f32) -> Moved {
     let rotated = rotate(s.rotation, ray)
     let q: [f32; 3] = [
@@ -215,14 +215,14 @@ struct Plane {
 fn Plane.invalid() -> Plane { Plane { inverse_depth: 0.0, normal: [0.0, 0.0, 1.0], cost: MAX_COST } }
 
 /// The inverse depth this plane has along `to`, when it was fitted along `from`.
-@inline
+@inline(always)
 fn Plane.at(p: Plane, from: [f32; 3], to: [f32; 3]) -> f32 {
     let denom = dot32(p.normal, from)
     if denom < 0.15 { return 0.0 }
     p.inverse_depth * dot32(p.normal, to) / denom
 }
 
-@inline
+@inline(always)
 priv fn dot32(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 
 @inline
@@ -231,12 +231,12 @@ priv fn unit32(v: [f32; 3]) -> [f32; 3] {
     [v[0] / n, v[1] / n, v[2] / n]
 }
 
-@inline
+@inline(always)
 priv fn normal_cos(a: [f32; 3], b: [f32; 3]) -> f32 {
     dot32(a, b) / std.f32.max((dot32(a, a) * dot32(b, b)).sqrt(), 1e-12)
 }
 
-@inline
+@inline(always)
 priv fn rotate(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
     [
         m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
@@ -250,3 +250,7 @@ priv fn world_point(view: View, ray: [f32; 3], depth: f64) -> [f64; 3] {
     let delta = sight.geom.mv3(view.inverse, scaled)
     [view.center[0] + delta[0], view.center[1] + delta[1], view.center[2] + delta[2]]
 }
+
+/// `f32::clamp`: NaN passes through. Kept out of `std` for the sake of the matching loops.
+@inline(always)
+priv fn clampf(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }

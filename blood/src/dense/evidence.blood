@@ -11,7 +11,7 @@ struct Evidence {
     depth_error: f32,
 }
 
-@inline
+@inline(always)
 fn evidence(level: Level, map: [Plane], q: [f32; 3], inverse_depth: f32, max_cost: f32) -> Option<Evidence> {
     if q[2] <= 0.0 { return .None }
     let p = level.pixel(q)
@@ -107,11 +107,11 @@ fn evidence_subpixel(
 /// A unit normal rescaled so its z is one, with bounded slopes.
 @inline
 priv fn slanted(n: [f32; 3]) -> [f32; 3] {
-    [std.f32.clamp(n[0] / n[2], -2.5, 2.5), std.f32.clamp(n[1] / n[2], -2.5, 2.5), 1.0]
+    [clampf(n[0] / n[2], -2.5, 2.5), clampf(n[1] / n[2], -2.5, 2.5), 1.0]
 }
 
 /// How far in pixels the observed point lands from `(x, y)` when carried back to the reference.
-@inline
+@inline(always)
 fn back_projection(reference: Level, source: Source, observed: Evidence, x: f32, y: f32) -> f32 {
     let shifted: [f32; 3] = [
         observed.source_ray[0] - source.translation[0] * observed.inverse_depth,

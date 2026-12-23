@@ -143,7 +143,7 @@ priv fn Gather.empty() -> Gather { Gather { w_sum: 0.0, delta_sum: 0.0, n_sum: [
 priv fn settle(g: Gather, pi: ConsolPt, reach: Reach) -> ConsolPt {
     if g.cnt < 3 || g.w_sum.is_nan() || g.w_sum <= 0.0 { return pi }
     let limit = reach.normal_gate * 0.72
-    let shift = std.f32.clamp(g.delta_sum / g.w_sum, -limit, limit)
+    let shift = clampf(g.delta_sum / g.w_sum, -limit, limit)
     let xyz: [f32; 3] = [
         pi.xyz[0] + shift * pi.normal[0],
         pi.xyz[1] + shift * pi.normal[1],

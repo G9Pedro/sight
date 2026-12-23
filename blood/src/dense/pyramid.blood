@@ -290,19 +290,19 @@ priv fn edge_distances(valid: Vec<u8>, width: u64, height: u64) -> Vec<u8> {
 @inline
 priv fn bump(d: u8) -> u8 { if d == 255 { d } else { d + 1 } }
 
-@inline
+@inline(always)
 fn Level.ray(l: Level, x: f32, y: f32) -> [f32; 3] { [(x - l.cx) / l.focal, (y - l.cy) / l.focal, 1.0] }
 
 @inline
 fn Level.ray_at(l: Level, i: u64) -> [f32; 3] { l.ray((i % l.width).to_f32(), (i / l.width).to_f32()) }
 
-@inline
+@inline(always)
 fn Level.pixel(l: Level, ray: [f32; 3]) -> [f32; 2] {
     let scale = l.focal / ray[2]
     [l.cx + scale * ray[0], l.cy + scale * ray[1]]
 }
 
-@inline
+@inline(always)
 fn Level.index(l: Level, u: f32, v: f32) -> Option<u64> {
     if u >= 0.0 && v >= 0.0 && u < l.width.to_f32() && v < l.height.to_f32() {
         return .Some(v.to_u64() * l.width + u.to_u64())
@@ -311,29 +311,32 @@ fn Level.index(l: Level, u: f32, v: f32) -> Option<u64> {
 }
 
 /// Whether the four texels around `(x0, y0)` exist.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn Level.inside(l: Level, x0: u64, y0: u64) -> bool {
     x0 + 1 < l.width && y0 + 1 < l.height && l.width * l.height == l.tex.len()
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 fn Level.can_sample(l: Level, u: f32, v: f32) -> bool {
     if !(u >= 0.0 && v >= 0.0) { return false }
-    let x0 = u.to_u64()
-    let y0 = v.to_u64()
+    let x0 = u.to_u32().to_u64()
+    let y0 = v.to_u32().to_u64()
     if x0 >= l.width || y0 >= l.height || !l.inside(x0, y0) { return false }
     let i = y0 * l.width + x0
     i < l.bilinear.len() && l.bilinear[i] != 0
 }
 
 /// Bilinear sample where the four texels are known to be valid; all zero off the grid.
-@inline
+@inline(always)
+@overflow(wrap)
 fn Level.sample_texel_fast(l: Level, u: f32, v: f32) -> Texel {
-    let x0 = u.to_u64()
-    let y0 = v.to_u64()
+    let x0 = u.to_u32().to_u64()
+    let y0 = v.to_u32().to_u64()
     if x0 >= l.width || y0 >= l.height || !l.inside(x0, y0) { return Texel.zero() }
-    let fx = u - x0.to_f32()
-    let fy = v - y0.to_f32()
+    let fx = u - x0.to_u32().to_f32()
+    let fy = v - y0.to_u32().to_f32()
     let w00 = (1.0 - fx) * (1.0 - fy)
     let w10 = fx * (1.0 - fy)
     let w01 = (1.0 - fx) * fy
@@ -354,19 +357,20 @@ fn Level.sample_texel_fast(l: Level, u: f32, v: f32) -> Texel {
 }
 
 /// Bilinear sample that renormalises over the valid corners, or nothing when too few are.
-@inline
+@inline(always)
+@overflow(wrap)
 fn Level.sample_texel(l: Level, u: f32, v: f32) -> Option<Texel> {
     if !(u >= 0.0 && v >= 0.0) { return .None }
-    let x0 = u.to_u64()
-    let y0 = v.to_u64()
+    let x0 = u.to_u32().to_u64()
+    let y0 = v.to_u32().to_u64()
     if x0 >= l.width || y0 >= l.height || !l.inside(x0, y0) { return .None }
     let i = y0 * l.width + x0
     if i >= l.bilinear.len() { return .None }
     let mode = l.bilinear[i]
     if mode == 0 || (mode != 2 && l.valid.len() != l.tex.len()) { return .None }
     if mode == 2 { return .Some(l.sample_texel_fast(u, v)) }
-    let fx = u - x0.to_f32()
-    let fy = v - y0.to_f32()
+    let fx = u - x0.to_u32().to_f32()
+    let fy = v - y0.to_u32().to_f32()
     let weights: [f32; 4] = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy]
     let j = i + l.width
     let corners: [u64; 4] = [i, i + 1, j, j + 1]
