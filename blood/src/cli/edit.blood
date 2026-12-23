@@ -241,7 +241,7 @@ priv fn apply_view(mut sc: sight.scene.Scene, a: Args) -> str fails { sight.Erro
     msg
 }
 
-priv fn marks_of(sc: sight.scene.Scene, point: str) -> std.OrderedMap<str, sight.json.Value> {
+fn marks_of(sc: sight.scene.Scene, point: str) -> std.OrderedMap<str, sight.json.Value> {
     match sc.points.get_view(point.clone()) {
         .Some(m) => m.to_owned(),
         .None => std.OrderedMap.new(),
@@ -463,7 +463,7 @@ pub fn batch(ctx: Ctx, path: str, text: str) -> sight.json.Value needs { std.sys
         }
         n += 1
     }
-    solve_and_save(ctx, "batch", path, mut sc, .Some("batch of $n"))?
+    solve_and_save(ctx, path, mut sc, .Some("batch of $n"))?
 }
 
 pub fn new_scene() -> sight.scene.Scene {

@@ -187,11 +187,51 @@ pub fn next_step(ctx: Ctx, sc: sight.scene.Scene, path: str, sizes: Option<std.O
         return "say what to measure: sight measure $path distance A B (or rise, plan, z, diameter, angle)"
     }
     let .Some(found) = sizes else { return "fix what \"waiting\" says, or see the frame: sight look $path $v0" }
-    "sight explain $path"
+    let explain = "sight explain $path"
+    try {
+        let answer = sight.solve.next(sc, found.clone(), ctx.priors, .None, path, 1)?
+        let .Some(actions) = answer.get("next") else { return explain }
+        let .Some(first_action) = actions.at(0) else { return explain }
+        "${string_at(first_action, "do")} : ${string_at(first_action, "cmd")}"
+    } catch {
+        _ => explain,
+    }
+}
+
+priv fn string_at(v: sight.json.Value, key: str) -> str {
+    let .Some(found) = v.get(key) else { return "" }
+    let .Some(text) = found.as_str() else { return "" }
+    text.to_owned()
+}
+
+/// The messages of the scene's correspondence checks, which lead a solve report's warnings.
+pub fn scene_issues(sc: sight.scene.Scene) -> Vec<str> {
+    let found = sight.connect.validate_scene_correspondences(sc)
+    let out: Vec<str> = []
+    for i in 0..found.issues.len() { out.push(found.issues[i].message.clone()) }
+    out
+}
+
+// `{ok: false}`: the change is saved, but the scene does not solve yet.
+priv fn save_waiting(
+    ctx: Ctx, path: str, sc: sight.scene.Scene, changed: Option<str>, why: str,
+) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    save(path, sc)?
+    let m = sight.json.Map.new()
+    m.put("ok", false)
+    m.put("saved", path.clone())
+    m.set("changed", text_or_null(changed))
+    m.put("waiting", why.clone())
+    m.put("next", next_step(ctx, sc, path, .None))
+    .Object(move m)
+}
+
+priv fn text_or_null(text: Option<str>) -> sight.json.Value {
+    match text { .Some(what) => .String(what.clone()), .None => .Null }
 }
 
 /// Records the change, writes the scene and answers with what it now solves to.
-pub fn solve_and_save(ctx: Ctx, command: str, path: str, mut sc: sight.scene.Scene, changed: Option<str>) -> sight.json.Value
+pub fn solve_and_save(ctx: Ctx, path: str, mut sc: sight.scene.Scene, changed: Option<str>) -> sight.json.Value
     needs { std.sys.Fs, sight.Par } fails { sight.Error }
 {
     if changed is .Some(what) {
@@ -202,25 +242,30 @@ pub fn solve_and_save(ctx: Ctx, command: str, path: str, mut sc: sight.scene.Sce
         state.journal.push(what.clone())
         sc.state = .Some(move state)
     }
-    let m = sight.json.Map.new()
-    m.put("ok", true)
-    m.put("saved", path.clone())
-    m.set("changed", match changed { .Some(what) => .String(what.clone()), .None => .Null })
     if ctx.no_solve {
         save(path, sc)?
+        let m = sight.json.Map.new()
+        m.put("ok", true)
+        m.put("saved", path.clone())
+        m.set("changed", text_or_null(changed))
         return .Object(move m)
     }
-    try {
-        let _ = sizes(sc, path)?
+    let found: std.OrderedMap<str, [f64; 2]> = try {
+        sizes(sc, path)?
     } catch {
-        e => {
-            save(path, sc)?
-            m.put("ok", false)
-            m.put("waiting", e.message())
-            m.put("next", next_step(ctx, sc, path, .None))
-            return .Object(move m)
-        },
+        e => return save_waiting(ctx, path, sc, changed, e.message())?,
     }
-    // Nothing is written: the scene would be saved without the state its solve leaves.
-    fail unported(command, "sight.solve (--no-solve saves the change without it)")
+    let (solved, snapped) = sight.snap.auto(sc, path)
+    let report: sight.solve.Report = try {
+        sight.solve.report(solved, found.clone(), ctx.priors, scene_issues(solved)[..], ctx.full)?
+    } catch {
+        e => return save_waiting(ctx, path, sc, changed, e.message())?,
+    }
+    sc.state = .Some(report.state.clone())
+    save(path, sc)?
+    let out = report.json.clone()
+    if snapped is .Some(moved) { out.set("snapped", moved.clone()) }
+    if changed is .Some(what) { out.set("changed", .String(what.clone())) }
+    out.set("next", .String(next_step(ctx, sc, path, .Some(move found))))
+    out
 }

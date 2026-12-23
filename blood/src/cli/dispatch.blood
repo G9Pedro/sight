@@ -20,15 +20,12 @@ pub fn unported(command: str, waiting_for: str) -> sight.Error {
 
 /// The module each command that cannot run yet is waiting for.
 priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 11] = [
-        ("auto", "sight.auto"),
-        ("bench", "sight.bench"),
-        ("eval", "sight.eval"), ("eval-points", "sight.eval"), ("snap", "sight.snap.run"),
+    let waiting: [(str, str); 6] = [
+        ("auto", "sight.auto"), ("bench", "sight.bench"), ("snap", "sight.snap.run"),
         ("overlay", "sight.look.overlay"), ("rectify", "sight.look.rectify_with_options"),
-        ("ortho", "sight.look.ortho_with_options"), ("connect", "sight.connect"),
-        ("validate", "sight.connect"), ("predict", "sight.connect"),
+        ("ortho", "sight.look.ortho_with_options"),
     ]
-    for i in 0..11u64 {
+    for i in 0..6u64 {
         if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
     }
     .None
@@ -65,6 +62,8 @@ pub fn dispatch(a: Args, argv: [str], ctx: Ctx) -> sight.json.Value needs { sigh
 
 priv fn second_word(a: Args) -> Option<str> { if a.pos.len() > 1 { .Some(a.pos[1].clone()) } else { .None } }
 
+priv fn third_word(a: Args) -> Option<str> { if a.pos.len() > 2 { .Some(a.pos[2].clone()) } else { .None } }
+
 /// The answer of command `cmd`, `None` when there is no such command.
 priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } fails { sight.Error } {
     if cmd == "prove" || cmd == "capture" || cmd == "motion" || cmd == "edge-cad" { return .Some(kernel(cmd, a)?) }
@@ -87,7 +86,13 @@ priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.V
         "priors" => prior_list(ctx, second_word(a)),
         "init" => init(a)?,
         "solve" => solve(a, ctx)?,
-        "explain" | "next" => explain(cmd, a)?,
+        "explain" => explain(a, ctx)?,
+        "next" => next(a, ctx)?,
+        "connect" => connect(a, ctx)?,
+        "validate" => sight.connect.validate_scene_correspondences(load(a.need(1, "scene path")?)?).to_json(),
+        "predict" => predict(a, ctx)?,
+        "eval" => sight.eval.run(a.pos[1..], ctx.priors)?,
+        "eval-points" => sight.eval.points_case(a.need(1, "case file")?, ctx.priors)?,
         "batch" => run_batch(a, ctx)?,
         "grab" => sight.ingest.run_grab_cli(a.need(1, "local video file")?, a.flags)?,
         "look" => look(a, ctx)?,
@@ -168,26 +173,98 @@ priv fn edit(cmd: str, a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs
         if i != 1 { rest.push(a.pos[i].clone()) }
     }
     let message = apply(mut sc, Args { pos: move rest, flags: a.flags.clone(), videos: [] })?
-    solve_and_save(ctx, cmd, path, mut sc, .Some(move message))?
+    solve_and_save(ctx, path, mut sc, .Some(move message))?
 }
 
 priv fn solve(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
     let path = a.need(1, "scene path")?
     let (sc, imported) = read_scene(path)?
     if a.has("dry") || imported {
-        let _ = sizes(sc, path)?
-        fail unported("solve", "sight.solve")
+        // Answered without writing anything.
+        let found = sizes(sc, path)?
+        let (solved, snapped) = sight.snap.auto(sc, path)
+        let report = sight.solve.report(solved, found, ctx.priors, scene_issues(solved)[..], ctx.full)?
+        let out = report.json.clone()
+        if snapped is .Some(moved) { out.set("snapped", moved.clone()) }
+        return out
     }
-    solve_and_save(ctx, "solve", path, mut sc, .None)?
+    solve_and_save(ctx, path, mut sc, .None)?
 }
 
-// Everything up to the answer itself, so that a scene which cannot be read says why.
-priv fn explain(cmd: str, a: Args) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+priv fn explain(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
     let path = a.need(1, "scene path")?
     let (sc, _) = sight.snap.auto(load(path)?, path)
-    if cmd == "next" { let _ = a.count("top", 5)? }
-    let _ = sizes(sc, path)?
-    fail unported(cmd, "sight.solve")
+    let found = sizes(sc, path)?
+    sight.solve.explain(sc, found, ctx.priors, scene_issues(sc)[..], third_word(a))?
+}
+
+priv fn next(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let (sc, _) = sight.snap.auto(load(path)?, path)
+    let top = a.count("top", 5)?
+    let found = sizes(sc, path)?
+    sight.solve.next(sc, found, ctx.priors, third_word(a), path, top)?
+}
+
+priv fn connect(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let sc = load(path)?
+    let pair: Option<(str, str)> = if a.pos.len() > 3 { .Some((a.pos[2].clone(), a.pos[3].clone())) } else { .None }
+    let wide = a.has("wide")
+    let max_ties = a.count("max-ties", 24)?
+    let prefix = a.get("prefix") ?? "tie"
+    let apply = a.has("apply")
+    let result = sight.connect.connect_scene(mut sc, path, pair, wide, max_ties, prefix, apply)?
+    if apply { result.set("solve", solve_and_save(ctx, path, mut sc, .Some("connect"))?) }
+    result
+}
+
+priv fn add_pick(mut sc: sight.scene.Scene, point: str, view_name: str, at: [f64; 2]) {
+    let marks = marks_of(sc, point)
+    marks.insert(view_name.clone(), sight.json.Encode.encode(at))
+    sc.points.insert(point.clone(), move marks)
+}
+
+priv fn predicted_px(p: [f64; 2], places: f64) -> [f64; 2] { [to_places(p[0], places), to_places(p[1], places)] }
+
+priv fn to_places(x: f64, places: f64) -> f64 { (x * places).round() / places }
+
+priv fn predict(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let sc = load(path)?
+    let found = sight.connect.predict_correspondences(sc, path, third_word(a))?
+    let apply = a.has("apply")
+    let added: Vec<str> = []
+    if apply {
+        for i in 0..found.len() {
+            if !found[i].confident { continue }
+            add_pick(mut sc, found[i].point.clone(), found[i].view.clone(), predicted_px(found[i].at, 100.0))
+            added.push("${found[i].point}@${found[i].view}")
+        }
+    }
+    let predictions: Vec<sight.json.Value> = []
+    for i in 0..found.len() {
+        let m = sight.json.Map.new()
+        m.put("point", found[i].point.clone())
+        m.put("view", found[i].view.clone())
+        m.put("at", predicted_px(found[i].at, 100.0))
+        m.put("initial", predicted_px(found[i].initial, 100.0))
+        m.put("method", found[i].method.clone())
+        m.set("zncc", match found[i].zncc { .Some(z) => .Float(to_places(z, 1000.0)), .None => .Null })
+        m.set("sigmaPx", match found[i].sigma_px { .Some(s) => .Float(to_places(s, 100.0)), .None => .Null })
+        m.put("confident", found[i].confident)
+        predictions.push(.Object(move m))
+    }
+    let count = added.len()
+    let out = sight.json.Map.new()
+    out.put("ok", true)
+    out.put("count", found.len())
+    out.put("applied", added)
+    out.set("predictions", .Array(move predictions))
+    if apply && count != 0 {
+        out.set("solve", solve_and_save(ctx, path, mut sc, .Some("predicted $count"))?)
+    }
+    .Object(move out)
 }
 
 priv fn run_batch(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, std.sys.Stdio, sight.Par } fails { sight.Error } {

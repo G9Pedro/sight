@@ -99,7 +99,7 @@ pub fn edge_pair(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sigh
     m.set("pointB", rounded(moved_b))
     let applied: Vec<str> = ["$first@$view_name", "$second@$view_name"]
     m.put("applied", applied)
-    let solved = solve_and_save(ctx, "edge-pair --apply", target, mut sc, .Some("edge-pair $first-$second"))?
+    let solved = solve_and_save(ctx, target, mut sc, .Some("edge-pair $first-$second"))?
     m.set("solve", move solved)
     .Object(move m)
 }
@@ -144,7 +144,7 @@ pub fn look(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par
             view_name = first
         }
     }
-    if a.has("svg") { return svg(sc, target, view_name, a, !picture)? }
+    if a.has("svg") { return svg(sc, target, view_name, a, ctx, !picture)? }
     if a.has("plate") || a.pos.len() > rest + 1 { return plate(sc, target, view_name, a, rest)? }
     let at: Option<[f64; 2]> = .None
     if rest < a.pos.len() {
@@ -162,11 +162,22 @@ pub fn look(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par
 }
 
 // The blueprint of a scene that solves carries the solve, which needs `sight.solve`.
-priv fn svg(sc: sight.scene.Scene, path: str, view_name: str, a: Args, solve_scene: bool) -> sight.json.Value
+/// The full solve report to draw from, when the scene solves.
+priv fn solved_report(sc: sight.scene.Scene, path: str, ctx: Ctx) -> Option<sight.json.Value> needs { std.sys.Fs, sight.Par } {
+    try {
+        let found = sizes(sc, path)?
+        let (solved, _) = sight.snap.auto(sc, path)
+        .Some(sight.solve.report(solved, found, ctx.priors, scene_issues(solved)[..], true)?.json.clone())
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn svg(sc: sight.scene.Scene, path: str, view_name: str, a: Args, ctx: Ctx, solve_scene: bool) -> sight.json.Value
     needs { std.sys.Fs, sight.Par } fails { sight.Error }
 {
-    if solve_scene && (try sizes(sc, path)).ok().is_some() { fail unported("look <scene> --svg", "sight.solve") }
-    let .Some(written) = sight.look.write_svg_if_requested(sc, path, view_name, .None, a)? else {
+    let solved: Option<sight.json.Value> = if solve_scene { solved_report(sc, path, ctx) } else { .None }
+    let .Some(written) = sight.look.write_svg_if_requested(sc, path, view_name, solved, a)? else {
         fail sight.invalid("missing SVG output")
     }
     written
