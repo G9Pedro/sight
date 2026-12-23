@@ -311,7 +311,7 @@ pub fn block(
     }
 }
 
-/// Averages each sample with the ones `right` and `below` of it (0 or 1 away), 8 at a time.
+/// Averages each sample with the ones `right` and `below` of it (0 or 1 away).
 priv fn half_sample(
     mut dst: [u8],
     to: u64,
@@ -325,32 +325,75 @@ priv fn half_sample(
     round: i32,
     average: bool,
 ) {
-    let r = round.to_u16()
-    for j in 0..n {
-        for k in 0..n / 8 {
-            let at = from + j * stride + 8 * k
-            let down = at + below * stride
-            let a = src[at..at + 8]
-            let out = [0u8; 8]
-            if right + below == 0 {
-                for i in 0..8u64 { out[i] = a[i] }
-            } else if right + below == 1 {
-                let b = src[down + right..down + right + 8]
-                for i in 0..8u64 { out[i] = ((a[i].to_u16() + b[i].to_u16() + 1 - r) >> 1).to_u8() }
-            } else {
-                let b = src[at + 1..at + 9]
-                let c = src[down..down + 8]
-                let d = src[down + 1..down + 9]
-                for i in 0..8u64 {
-                    out[i] = ((a[i].to_u16() + b[i].to_u16() + c[i].to_u16() + d[i].to_u16() + 2 - r) >> 2).to_u8()
-                }
-            }
-            let o = to + j * dst_stride + 8 * k
-            if average {
-                let row = dst[o..o + 8]
-                for i in 0..8u64 { out[i] = ((row[i].to_u16() + out[i].to_u16() + 1) >> 1).to_u8() }
-            }
-            for i in 0..8u64 { dst[o + i] = out[i] }
+    let r = round.to_i16()
+    if n == 16 {
+        half_rows(mut dst, to, dst_stride, src, from, stride, 16, right, below, r, average)
+    } else {
+        half_rows(mut dst, to, dst_stride, src, from, stride, 8, right, below, r, average)
+    }
+}
+
+/// [[half_sample]] a whole row at a time, compiled once for each width `n`.
+@inline(always)
+priv fn half_rows(
+    mut dst: [u8],
+    to: u64,
+    dst_stride: u64,
+    src: [u8],
+    from: u64,
+    stride: u64,
+    n: u64,
+    right: u64,
+    below: u64,
+    r: i16,
+    average: bool,
+) {
+    let one = std.simd.i16x16.splat(1i16)
+    let two = std.simd.i16x16.splat(2i16)
+    if right + below == 0 {
+        for j in 0..n { put_row(row_of(src, from + j * stride, n), mut dst, to + j * dst_stride, n, average) }
+    } else if right + below == 1 {
+        let up = std.simd.i16x16.splat(1i16 - r)
+        let next = below * stride + right
+        for j in 0..n {
+            let at = from + j * stride
+            let v = (row_of(src, at, n) + row_of(src, at + next, n) + up) >> one
+            put_row(v, mut dst, to + j * dst_stride, n, average)
+        }
+    } else {
+        let up = std.simd.i16x16.splat(2i16 - r)
+        let above = row_of(src, from, n) + row_of(src, from + 1, n)
+        for j in 0..n {
+            let at = from + (j + 1) * stride
+            let under = row_of(src, at, n) + row_of(src, at + 1, n)
+            put_row((above + under + up) >> two, mut dst, to + j * dst_stride, n, average)
+            above = under
         }
     }
 }
+
+/// The `n` bytes at `at`, 8 or 16, with zeros after 8.
+@inline(always)
+priv fn row_of(s: [u8], at: u64, n: u64) -> simd<i16, 16> {
+    if n == 16 { return std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s, at)) }
+    let a = s[at..at + 8]
+    std.simd.i16x16.widen_u8(std.simd.u8x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], 0, 0, 0, 0, 0, 0, 0, 0]))
+}
+
+/// Writes the first `n` lanes at `at`, averaged with what is there when `average` is set.
+@inline(always)
+@overflow(wrap)
+priv fn put_row(v: simd<i16, 16>, mut d: [u8], at: u64, n: u64, average: bool) {
+    let one = std.simd.i16x16.splat(1i16)
+    let a = std.simd.i16x16.to_array(if average { (v + row_of(d, at, n) + one) >> one } else { v })
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = a[i].to_u8() }
+    if n == 16 {
+        std.simd.u8x16.store_slice(std.simd.u8x16.from_array(out), mut d, at)
+    } else {
+        put_8(mut d[at..at + 8], out)
+    }
+}
+
+@inline(always)
+priv fn put_8(mut d: [u8], a: [u8; 16]) { for i in 0..8u64 { d[i] = a[i] } }
