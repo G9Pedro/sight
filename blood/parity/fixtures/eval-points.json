@@ -1,0 +1,1 @@
+{"name":"pts","points":{"size":[1600,1200],"knowns":[{"name":"post","base":[800,900],"top":[800,600],"height":2.5}],"points":[{"name":"g1","x":600,"y":900},{"name":"g2","x":1000,"y":920}]},"checks":[{"kind":"distance","a":[600,900],"b":[1000,920],"truth":3},{"kind":"height","base":[700,900],"top":[700,650],"truth":2}]}

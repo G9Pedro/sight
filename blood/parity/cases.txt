@@ -155,3 +155,31 @@ printf 'Content-Length: x\n' | sight mcp
 printf 'Content-Length: 50\r\n\r\n{}' | sight mcp
 printf '{"id":1,"method":"ping"}\n\377\n{"id":2,"method":"ping"}' | sight mcp
 printf '{"id":1,"method":"ping"}' | sight mcp; sight mcp --device nope </dev/null
+# solving
+sight solve capture.json
+sight solve capture.json --full --pretty
+sight solve capture.json --dry
+sight solve capture.json --no-solve
+sight explain capture.json
+sight explain capture.json diagonal
+sight explain capture.json nothing
+sight next capture.json --top 2
+sight measure capture.json distance p0 p1
+sight rm capture.json measure diagonal
+sight note capture.json hello
+sight pick capture.json p9 a 100 100
+sight look capture.json a --svg --out l.svg
+sight validate capture.json
+sight validate points.json
+sight connect capture.json
+sight connect
+sight predict capture.json
+sight predict capture.json c --apply
+sight import points.json imported.json >/dev/null; sight solve imported.json
+sight solve points.json
+printf 'bar p0 p1 3\nmeasure distance p4 p6 --name again\n' | sight batch capture.json -
+sight eval capture.json
+sight eval eval-points.json
+sight eval-points eval-points.json
+sight eval
+sight eval missing.json
