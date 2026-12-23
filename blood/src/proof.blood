@@ -1,0 +1,617 @@
+/// Leave all proposed factors out of the reference solve. Only the independent prediction can support a
+/// tolerance decision. Never feed a proposal its own covariance.
+namespace sight.proof
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+pub struct Request {
+    scene: sight.scene.Scene,
+    @sight.json.Encode(optional: true) proposals: Vec<Proposal>,
+    @sight.json.Encode(optional: true) limits: Vec<Limit>,
+    @sight.json.Encode(key: "scaleBiasBound", optional: true) scale_bias_bound: Option<f64>,
+    @sight.json.Encode(optional: true) matches: Vec<DescriptorPair>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+priv struct Limit {
+    measure: str,
+    @sight.json.Encode(key: "nominalM") nominal_m: f64,
+    @sight.json.Encode(key: "toleranceM") tolerance_m: f64,
+}
+
+priv enum Proposal {
+    Length { id: str, source: str, a: str, b: str, length_m: f64, sigma_m: f64 }
+    RightAngle { id: str, source: str, points: [str; 3], sigma_deg: f64 }
+    Pixel { id: str, source: str, point: str, view_name: str, xy: [f64; 2], sigma_px: f64 }
+}
+
+impl sight.json.Decode for Proposal {
+    fn decode(v: sight.json.Value) -> Self fails { sight.Error } {
+        let m = sight.json.object(v)?
+        let kind = v.get("kind")
+        let kind: str = match kind {
+            .Some(k) => match k.as_str() { .Some(s) => s.to_owned(), .None => "" },
+            .None => "",
+        }
+        if kind == "length" {
+            sight.json.check_keys(m, ["kind", "id", "source", "a", "b", "lengthM", "sigmaM"])?
+            return .Length {
+                id: sight.json.field(m, "id")?,
+                source: sight.json.field(m, "source")?,
+                a: sight.json.field(m, "a")?,
+                b: sight.json.field(m, "b")?,
+                length_m: sight.json.field(m, "lengthM")?,
+                sigma_m: sight.json.field(m, "sigmaM")?,
+            }
+        }
+        if kind == "rightAngle" {
+            sight.json.check_keys(m, ["kind", "id", "source", "points", "sigmaDeg"])?
+            return .RightAngle {
+                id: sight.json.field(m, "id")?,
+                source: sight.json.field(m, "source")?,
+                points: sight.json.field(m, "points")?,
+                sigma_deg: sight.json.field(m, "sigmaDeg")?,
+            }
+        }
+        if kind == "pixel" {
+            sight.json.check_keys(m, ["kind", "id", "source", "point", "view", "xy", "sigmaPx"])?
+            return .Pixel {
+                id: sight.json.field(m, "id")?,
+                source: sight.json.field(m, "source")?,
+                point: sight.json.field(m, "point")?,
+                view_name: sight.json.field(m, "view")?,
+                xy: sight.json.field(m, "xy")?,
+                sigma_px: sight.json.field(m, "sigmaPx")?,
+            }
+        }
+        fail sight.json_error("expected proposal kind length, rightAngle or pixel")
+    }
+}
+
+/// Learned descriptors are supplied by the caller. Confidence scores are deliberately not interpreted as
+/// geometric standard deviations.
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+priv struct DescriptorPair {
+    source: str,
+    @sight.json.Encode(key: "view") view_name: str,
+    @sight.json.Encode(key: "sigmaPx") sigma_px: f64,
+    anchors: std.OrderedMap<str, Vec<f64>>,
+    candidates: Vec<Candidate>,
+}
+
+@derive(sight.json.Decode)
+@sight.json.Encode(strict: true)
+priv struct Candidate {
+    xy: [f64; 2],
+    descriptor: Vec<f64>,
+}
+
+/// The two smallest squared distances seen, and whose the smallest is.
+@derive(Copy)
+priv struct Nearest {
+    first: f64,
+    second: f64,
+    index: u64,
+}
+
+priv fn Nearest.offer(mut n: Nearest, d: f64, index: u64) {
+    if d < n.first {
+        n = Nearest { first: d, second: n.first, index }
+    } else if d < n.second {
+        n.second = d
+    }
+}
+
+/// `x` at unit length, when it has the dimension and a usable norm.
+priv fn unit_length(x: [f64], dim: u64) -> Vec<f64> fails { sight.Error } {
+    let sum: f64 = -0.0
+    for i in 0..x.len() { sum += x[i] * x[i] }
+    let n = sum.sqrt()
+    if x.len() != dim || !n.is_finite() || n <= 1e-12 { fail sight.invalid("invalid descriptor norm or dimension") }
+    let out: Vec<f64> = Vec.with_capacity(dim)
+    for i in 0..x.len() { out.push(x[i] / n) }
+    out
+}
+
+priv fn squared_distance(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = -0.0
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let d = a[i] - b[i]
+        sum += d * d
+    }
+    sum
+}
+
+/// Turns mutually distinct nearest neighbours into pixel proposals.
+priv fn DescriptorPair.propose(
+    pair: DescriptorPair,
+    scene: sight.scene.Scene,
+    mut out: Vec<Proposal>,
+    mut skipped: Vec<sight.json.Value>,
+) fails { sight.Error } {
+    let na = pair.anchors.len()
+    let nc = pair.candidates.len()
+    let dim = match pair.anchors.value_view_at(0) { .Some(x) => x.len(), .None => 0 }
+    if pair.source.trim().is_empty() || scene.views.get_view(pair.view_name).is_none() || pair.sigma_px <= 0.0
+        || dim < 2 || dim > 4096 || na < 2 || nc < 2
+        || na.saturating_mul(nc).saturating_mul(dim) > 64000000 {
+        fail sight.invalid("invalid descriptor pair: supply source, view, sigmaPx, at least two anchors and candidates, <=64M comparisons")
+    }
+    let names: Vec<str> = []
+    let anchors: Vec<Vec<f64>> = []
+    for i in 0..na {
+        let .Some(name) = pair.anchors.key_view_at(i) else { break }
+        let .Some(x) = pair.anchors.value_view_at(i) else { break }
+        names.push(name.to_owned())
+        anchors.push(unit_length(x[0..x.len()], dim)?)
+    }
+    let found: Vec<Vec<f64>> = []
+    for j in 0..nc { found.push(unit_length(pair.candidates[j].descriptor, dim)?) }
+    let none = Nearest { first: std.f64.INFINITY, second: std.f64.INFINITY, index: 0 }
+    let best: Vec<Nearest> = Vec.filled(anchors.len(), none)
+    let reverse: Vec<Nearest> = Vec.filled(found.len(), none)
+    for i in 0..anchors.len() {
+        if scene.points.get_view(names[i]).is_none() { fail sight.invalid("unknown descriptor anchor ${names[i]}") }
+        for j in 0..found.len() {
+            let d = squared_distance(anchors[i], found[j])
+            best[i].offer(d, j)
+            reverse[j].offer(d, i)
+        }
+    }
+    for i in 0..names.len() {
+        let near = best[i]
+        let back = reverse[near.index]
+        if scene.points.get_view(names[i]) is .Some(marks) && marks.get_view(pair.view_name).is_some() { continue }
+        if back.index != i || near.first >= 0.64 * near.second || back.first >= 0.64 * back.second {
+            let m = sight.json.Map.new()
+            m.put("source", pair.source)
+            m.put("point", names[i])
+            m.put("view", pair.view_name)
+            m.put("reason", "ambiguous descriptor")
+            skipped.push(.Object(move m))
+            continue
+        }
+        out.push(.Pixel {
+            id: "${pair.source}:${pair.view_name}:${names[i]}",
+            source: pair.source.clone(),
+            point: names[i].clone(),
+            view_name: pair.view_name.clone(),
+            xy: pair.candidates[near.index].xy,
+            sigma_px: pair.sigma_px,
+        })
+    }
+}
+
+priv fn unavailable(reason: str) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("status", "unavailable")
+    m.put("reason", reason)
+    let none: Vec<sight.json.Value> = []
+    m.put("measurements", none)
+    .Object(move m)
+}
+
+/// Why the reference fit cannot carry a decision, when it cannot.
+priv fn quality(f: sight.solve.Fit) -> Option<str> {
+    if f.catalog_only() { return .Some("unverified catalog scale: supply an independent measured anchor") }
+    if f.dof <= 0 || !f.verified_rank() || !f.prob.orphans.is_empty() || !f.prob.loose.is_empty() {
+        return .Some("unverified rank or weak geometry: add independent cross-view controls")
+    }
+    let bad = false
+    for i in 0..f.data_rows {
+        let res = f.rows[i].res
+        if !res.is_finite() || res.abs() > 4.0 { bad = true }
+    }
+    if !f.chi2.is_finite() || f.vf > 4.0 || bad {
+        return .Some("inconsistent reference observations: inspect residuals before proposing constraints")
+    }
+    for i in 0..f.c.obs.len() {
+        let o = f.c.obs[i]
+        if f.cam(o.v).project_visible(f.at(o.r)).is_none() { return .Some("reference point behind a camera") }
+    }
+    .None
+}
+
+/// A proposal as rows of the problem: the `count` rows of `class` from the `ordinal`th on.
+priv struct Factor {
+    id: str,
+    source: str,
+    class: sight.problem.Class,
+    ordinal: u64,
+    count: u64,
+    scale: f64,
+}
+
+priv fn landmark(c: sight.problem.Compiled, name: str) -> u64 fails { sight.Error } {
+    let .Some(r) = c.ref_index.get_cloned(name) else { fail sight.invalid("unknown landmark $name") }
+    r
+}
+
+priv fn attach_length(
+    mut f: sight.solve.Fit,
+    id: str,
+    source: str,
+    a: str,
+    b: str,
+    length_m: f64,
+    sigma_m: f64,
+) -> Factor fails { sight.Error } {
+    if a == b || length_m <= 0.0 || sigma_m <= 0.0 {
+        fail sight.invalid("length needs distinct points and positive metres and sigma")
+    }
+    let ordinal = f.c.bars.len()
+    let from = landmark(f.c, a)?
+    let to = landmark(f.c, b)?
+    f.c.bars.push(sight.problem.Bar { name: id.clone(), a: from, b: to, l: length_m, sigma: sigma_m, source: source.clone() })
+    Factor { id: id.clone(), source: source.clone(), class: .Scale, ordinal, count: 1, scale: 1.0 }
+}
+
+priv fn attach_right_angle(
+    mut f: sight.solve.Fit,
+    id: str,
+    source: str,
+    points: [str; 3],
+    sigma_deg: f64,
+) -> Factor fails { sight.Error } {
+    let ids: [u64; 3] = [landmark(f.c, points[0])?, landmark(f.c, points[1])?, landmark(f.c, points[2])?]
+    if !(0.0 < sigma_deg && sigma_deg < 90.0) || short_arm(f, ids[0], ids[1]) || short_arm(f, ids[2], ids[1])
+        || points[0] == points[2] {
+        fail sight.invalid("degenerate angle or invalid sigmaDeg")
+    }
+    let ordinal = f.c.angles.len() + f.c.angles_3d.len()
+    f.c.angles_3d.push(ids)
+    let scale = f.c.angle_sigma / (sigma_deg * (std.f64.PI / 180.0))
+    Factor { id: id.clone(), source: source.clone(), class: .Angle, ordinal, count: 1, scale }
+}
+
+priv fn short_arm(f: sight.solve.Fit, i: u64, corner: u64) -> bool {
+    sight.geom.norm(sight.geom.sub(f.prob.at(f.p, i), f.prob.at(f.p, corner))) < 1e-8
+}
+
+priv fn attach_pixel(
+    mut f: sight.solve.Fit,
+    id: str,
+    source: str,
+    point: str,
+    view_name: str,
+    xy: [f64; 2],
+    sigma_px: f64,
+) -> Factor fails { sight.Error } {
+    let found: Option<u64> = .None
+    for i in 0..f.c.views.len() {
+        if found.is_none() && f.c.views[i] == view_name { found = .Some(i) }
+    }
+    let .Some(v) = found else { fail sight.invalid("unknown pixel view") }
+    let r = landmark(f.c, point)?
+    let size = f.c.sizes[v]
+    let taken = false
+    for i in 0..f.c.obs.len() {
+        if f.c.obs[i].r == r && f.c.obs[i].v == v { taken = true }
+    }
+    if sigma_px <= 0.0 || xy[0] < 0.0 || xy[0] >= size[0] || xy[1] < 0.0 || xy[1] >= size[1] || taken {
+        fail sight.invalid("pixel must be new, in bounds and have positive sigmaPx")
+    }
+    let ordinal = 2 * f.c.obs.len()
+    let w = 1.0 / sigma_px
+    f.c.obs.push(sight.problem.Obs { v, r, q: xy, whitening: [[w, 0.0], [0.0, w]] })
+    Factor { id: id.clone(), source: source.clone(), class: .Click, ordinal, count: 2, scale: 1.0 }
+}
+
+priv fn attach(mut f: sight.solve.Fit, p: Proposal) -> Factor fails { sight.Error } {
+    match p {
+        .Length { id, source, a, b, length_m, sigma_m } => attach_length(mut f, id, source, a, b, length_m, sigma_m)?,
+        .RightAngle { id, source, points, sigma_deg } => attach_right_angle(mut f, id, source, points, sigma_deg)?,
+        .Pixel { id, source, point, view_name, xy, sigma_px } =>
+            attach_pixel(mut f, id, source, point, view_name, xy, sigma_px)?,
+    }
+}
+
+priv fn taken_views(scene: sight.scene.Scene) -> Option<sight.json.Value> fails { sight.Error } {
+    for i in 0..scene.views.len() {
+        let .Some(v) = scene.views.value_view_at(i) else { break }
+        let .Some(size) = v.size else { fail sight.invalid("include size in each view") }
+        if size[0] <= 0.0 || size[1] <= 0.0 { fail sight.invalid("invalid view size") }
+        let stated = match v.k1 {
+            .Some(k) => k.is_number() || is_auto(k) || has_sigma(k),
+            .None => false,
+        }
+        if !stated { return .Some(unavailable("declare calibrated k1 or estimate distortion with k1=auto in every view")) }
+    }
+    .None
+}
+
+priv fn is_auto(k: sight.json.Value) -> bool {
+    match k.as_str() { .Some(s) => s.to_owned() == "auto", .None => false }
+}
+
+priv fn has_sigma(k: sight.json.Value) -> bool {
+    match k.get("sigma") {
+        .Some(s) => match s.as_f64() { .Some(x) => x > 0.0, .None => false },
+        .None => false,
+    }
+}
+
+priv fn view_sizes(scene: sight.scene.Scene) -> std.OrderedMap<str, [f64; 2]> {
+    let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    for i in 0..scene.views.len() {
+        let .Some(name) = scene.views.key_view_at(i) else { break }
+        let .Some(v) = scene.views.value_view_at(i) else { break }
+        if v.size is .Some(size) { sizes.insert(name.to_owned(), size) }
+    }
+    sizes
+}
+
+/// The failure of the reference solve, with its code and witness.
+priv fn refused(e: sight.Error) -> sight.json.Value {
+    let response = unavailable(e.message())
+    let detail = e.response()
+    if detail.get("errorCode") is .Some(code) { response.set("errorCode", code.to_owned()) }
+    if detail.get("witness") is .Some(witness) { response.set("witness", witness.to_owned()) }
+    response
+}
+
+priv fn decision(low: f64, high: f64, limit: Limit) -> str {
+    let min = limit.nominal_m - limit.tolerance_m
+    let max = limit.nominal_m + limit.tolerance_m
+    if low >= min && high <= max {
+        "within"
+    } else if high < min || low > max {
+        "outside"
+    } else {
+        "indeterminate"
+    }
+}
+
+/// One measure's prediction from the reference fit, or why none can be given.
+priv enum Prediction {
+    Item { map: sight.json.Map }
+    Refused { why: str }
+}
+
+priv fn predict(
+    f: sight.solve.Fit,
+    m: sight.scene.MeasureSpec,
+    name: str,
+    limits: [Limit],
+    scale_bias_bound: Option<f64>,
+) -> Prediction fails { sight.Error } {
+    let q = f.quantity(m)?
+    let value = q.value(f.p)
+    let gradient = f.measurement_gradient(m)?
+    let half = match f.scov {
+        .Some(covariance) => 2.0 * (f.vf * covariance.quad_form(gradient)).sqrt() * q.widening(),
+        .None => fail sight.invalid("missing reference covariance"),
+    }
+    if !value.is_finite() || !half.is_finite() || half <= 0.0 { return .Refused("undefined measurement variance") }
+    // Keep random uncertainty separate from a common multiplicative calibration error. Either endpoint
+    // may be negative for a signed rise.
+    let low = value - half
+    let high = value + half
+    let unit = q.unit()
+    let bias: Option<f64> = if unit == "m" { scale_bias_bound } else { .None }
+    if bias is .Some(b) {
+        low /= if low < 0.0 { 1.0 - b } else { 1.0 + b }
+        high /= if high < 0.0 { 1.0 + b } else { 1.0 - b }
+    }
+    if !low.is_finite() || !high.is_finite() { return .Refused("unbounded measurement interval") }
+    let item = sight.json.Map.new()
+    item.put("measure", name)
+    item.put("value", value)
+    item.put("unit", unit)
+    item.put("twoSigma", half)
+    let interval: [f64; 2] = [low, high]
+    item.put("interval", interval)
+    if bias is .Some(bound) { item.put("scaleBiasBound", bound) }
+    for i in 0..limits.len() {
+        if limits[i].measure != name { continue }
+        if unit != "m" || limits[i].tolerance_m <= 0.0 {
+            fail sight.invalid("limits require a metric measurement and positive toleranceM")
+        }
+        item.put("decision", decision(low, high, limits[i]))
+        break
+    }
+    .Item(move item)
+}
+
+/// A proposal's rows and what the independent prediction says of them.
+priv struct Group {
+    rows: Vec<u64>,
+    scale: f64,
+    reject: bool,
+}
+
+priv struct Verdict {
+    witness: sight.json.Map,
+    group: Group,
+}
+
+/// Innovation covariance `R + J C J^T` in units of the declared observation sigma, or `None` when it
+/// is not a positive matrix.
+priv fn judge(
+    f: sight.solve.Fit,
+    a: Factor,
+    rows: [sight.linalg.SparseRow],
+    labels: [sight.problem.Label],
+) -> Option<Verdict> fails { sight.Error } {
+    let indices: Vec<u64> = []
+    let seen: u64 = 0
+    for i in 0..labels.len() {
+        if labels[i].class != a.class { continue }
+        if seen >= a.ordinal && indices.len() < a.count { indices.push(i) }
+        seen += 1
+    }
+    if indices.len() != a.count { fail sight.invalid("proposal row mapping failed") }
+    let residual: [f64; 2] = [0.0, 0.0]
+    let cov: [[f64; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]]
+    for i in 0..indices.len() {
+        let row = indices[i]
+        residual[i] = rows[row].res * a.scale
+        let g: Vec<f64> = Vec.filled(f.p.len(), 0.0)
+        for e in 0..rows[row].entries.len() {
+            let (k, x) = rows[row].entries[e]
+            g[k] += x * a.scale
+        }
+        let .Some(cg) = f.cov_mul(g) else { fail sight.invalid("missing reference covariance") }
+        for j in 0..indices.len() {
+            let other = indices[j]
+            let sum: f64 = -0.0
+            for e in 0..rows[other].entries.len() {
+                let (k, x) = rows[other].entries[e]
+                sum += x * a.scale * cg[k]
+            }
+            cov[i][j] += f.vf * sum
+        }
+    }
+    let x = residual[0]
+    let y = residual[1]
+    let u = cov[0][0]
+    let b = cov[0][1]
+    let v = cov[1][1]
+    let z2 = (v * x * x - 2.0 * b * x * y + u * y * y) / (u * v - b * b)
+    if !z2.is_finite() || z2 < 0.0 || u * v <= b * b { return .None }
+    let reject = z2 > 16.0
+    let shown: Vec<f64> = []
+    let matrix: Vec<Vec<f64>> = []
+    for i in 0..a.count {
+        shown.push(residual[i])
+        let line: Vec<f64> = []
+        for j in 0..a.count { line.push(cov[i][j]) }
+        matrix.push(move line)
+    }
+    let witness = sight.json.Map.new()
+    witness.put("id", a.id)
+    witness.put("source", a.source)
+    witness.put("residualSigma", shown)
+    witness.put("innovationCovariance", matrix)
+    witness.put("mahalanobis", z2.sqrt())
+    witness.put("status", if reject { "rejected" } else { "compatible" })
+    .Some(Verdict { witness: move witness, group: Group { rows: move indices, scale: a.scale, reject } })
+}
+
+/// Geman-McClure continuation. Hard holdout vetoes stay zero at every scale. `None` when a round's
+/// cost is not finite.
+priv fn continuation(mut f: sight.solve.Fit, groups: [Group], n_rows: u64) -> Option<Vec<f64>> needs { sight.Par } {
+    let joint: Vec<f64> = f.p.clone()
+    if groups.is_empty() { return .Some(move joint) }
+    let cutoffs: [f64; 4] = [32.0, 16.0, 8.0, 4.0]
+    for c in 0..4 {
+        let cutoff = cutoffs[c]
+        for _ in 0..3 {
+            let (current, _, _) = f.prob.linearize_sparse(f.c, joint, false)
+            f.prob.weights = Vec.filled(n_rows, 1.0)
+            for g in 0..groups.len() {
+                let s = groups[g].scale
+                let r2: f64 = -0.0
+                for i in 0..groups[g].rows.len() {
+                    let r = current[groups[g].rows[i]].res * s
+                    r2 += r * r
+                }
+                let w = if groups[g].reject { 0.0 } else { s / (1.0 + r2 / (cutoff * cutoff)) }
+                for i in 0..groups[g].rows.len() { f.prob.weights[groups[g].rows[i]] = w }
+            }
+            let (q, cost) = sight.solve.lm_sparse(f.c, f.prob, joint, 30)
+            if !cost.is_finite() { return .None }
+            joint = q.clone()
+        }
+    }
+    .Some(move joint)
+}
+
+pub fn run(input: sight.json.Value) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let request: Request = sight.json.Decode.decode(input)?
+    solve_request(move request)?
+}
+
+pub fn solve_request(move request: Request) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let Request { scene, proposals, limits, scale_bias_bound, matches } = move request
+    if scale_bias_bound is .Some(b) && !(b >= 0.0 && b < 1.0) {
+        fail sight.invalid("scaleBiasBound must be a fractional bound in [0, 1)")
+    }
+    if scene.views.len() < 2 || scene.points.is_empty() {
+        return unavailable("need multiple views and independent landmarks")
+    }
+    let skipped: Vec<sight.json.Value> = []
+    for i in 0..matches.len() { matches[i].propose(scene, mut proposals, mut skipped)? }
+    if taken_views(scene)? is .Some(response) { return response.clone() }
+    let sizes = view_sizes(scene)
+    scene.robust = .Some("none")
+    scene.state = .None
+    let priors = sight.priors.Priors.builtin()?
+    let f = try { sight.solve.fit(scene, sizes, priors, false, .None)? } catch { e => return refused(e) }
+    if quality(f) is .Some(why) { return unavailable(why) }
+    let names: Vec<str> = []
+    let measurements: Vec<sight.json.Map> = []
+    for i in 0..scene.measures.len() {
+        let name = scene.measures[i].label()
+        if names.contains(name) { fail sight.invalid("duplicate measure") }
+        names.push(name.clone())
+        match predict(f, scene.measures[i], name, limits, scale_bias_bound)? {
+            .Item(map) => measurements.push(map.clone()),
+            .Refused(why) => return unavailable(why),
+        }
+    }
+    let used: Vec<bool> = Vec.filled(names.len(), false)
+    for l in 0..limits.len() {
+        let known = false
+        for i in 0..names.len() {
+            if !used[i] && names[i] == limits[l].measure {
+                used[i] = true
+                known = true
+                break
+            }
+        }
+        if !known { fail sight.invalid("unknown or duplicate limit") }
+    }
+    let rank = f.geometry_diagnostics().rank.clone()
+    let rays = f.c.obs.len()
+    let factors: Vec<Factor> = []
+    let ids: Vec<str> = []
+    for i in 0..proposals.len() {
+        let factor = attach(mut f, proposals[i])?
+        if factor.id.trim().is_empty() || factor.source.trim().is_empty() || ids.contains(factor.id) {
+            fail sight.invalid("supply unique ids and nonempty sources")
+        }
+        ids.push(factor.id.clone())
+        factors.push(move factor)
+    }
+    f.prob.partition = sight.problem.make_partition(f.c, f.prob.xo, f.prob.p, f.prob.yaw_ref, f.prob.orphans, f.prob.loose)
+    let (rows, labels, _) = f.prob.linearize_sparse(f.c, f.p, true)
+    let witnesses: Vec<sight.json.Map> = []
+    let groups: Vec<Group> = []
+    for i in 0..factors.len() {
+        let .Some(verdict) = judge(f, factors[i], rows, labels)? else { return unavailable("invalid innovation covariance") }
+        let Verdict { witness, group } = move verdict
+        witnesses.push(move witness)
+        groups.push(move group)
+    }
+    let .Some(joint) = continuation(mut f, groups, rows.len()) else { return unavailable("nonfinite proposal fit") }
+    let shown: Vec<sight.json.Value> = []
+    for i in 0..witnesses.len() {
+        let witness = witnesses[i].clone()
+        let w = f.prob.weights[groups[i].rows[0]] / groups[i].scale
+        witness.put("weight", w * w)
+        shown.push(.Object(move witness))
+    }
+    let items: Vec<sight.json.Value> = []
+    for i in 0..measurements.len() {
+        let item = measurements[i].clone()
+        item.put("jointEstimate", f.quantity(scene.measures[i])?.value(joint))
+        items.push(.Object(move item))
+    }
+    let reference = sight.json.Map.new()
+    reference.put("rays", rays)
+    reference.put("chi2", f.chi2)
+    reference.put("dof", f.dof)
+    reference.put("rank", rank)
+    let out = sight.json.Map.new()
+    out.put("status", "conditional")
+    out.put("reference", sight.json.Value.Object(move reference))
+    out.put("measurements", items)
+    out.put("skipped", skipped)
+    out.put("witnesses", shown)
+    out.put("threshold", 4u64)
+    out.put("assumptions", "Independent reference observations, specified camera model and local linear covariance. Decisions exclude proposals. No field certification.")
+    .Object(move out)
+}
