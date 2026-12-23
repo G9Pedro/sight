@@ -1,0 +1,158 @@
+/// Deterministic procedural reflectance filtered by pixel footprint.
+namespace sight.bench.render
+
+fn mix(v: u64) -> u64 {
+    let z = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    z ^ (z >> 31)
+}
+
+/// The top 53 bits of `h` as a number in `0..1`.
+fn unit_of(h: u64) -> f64 { (h >> 11).to_f64() / (1u64 << 53).to_f64() }
+
+fn hash(ix: i64, iy: i64, iz: i64, seed: u64) -> f64 {
+    let h = ix.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ iy.to_u64().wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ iz.to_u64().wrapping_mul(0x1656_67B1_9E37_79F9)
+        ^ seed
+    unit_of(mix(h))
+}
+
+priv fn smooth(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// Value noise in `-1..1`.
+priv fn vnoise(p: [f64; 3], seed: u64) -> f64 {
+    let f: [f64; 3] = [p[0].floor(), p[1].floor(), p[2].floor()]
+    let (ix, iy, iz) = (f[0].to_i64(), f[1].to_i64(), f[2].to_i64())
+    let (ux, uy, uz) = (smooth(p[0] - f[0]), smooth(p[1] - f[1]), smooth(p[2] - f[2]))
+    let x00 = lerp(hash(ix, iy, iz, seed), hash(ix + 1, iy, iz, seed), ux)
+    let x10 = lerp(hash(ix, iy + 1, iz, seed), hash(ix + 1, iy + 1, iz, seed), ux)
+    let x01 = lerp(hash(ix, iy, iz + 1, seed), hash(ix + 1, iy, iz + 1, seed), ux)
+    let x11 = lerp(hash(ix, iy + 1, iz + 1, seed), hash(ix + 1, iy + 1, iz + 1, seed), ux)
+    2.0 * lerp(lerp(x00, x10, uy), lerp(x01, x11, uy), uz) - 1.0
+}
+
+/// How much of a detail of `size` survives a pixel footprint of `fp`.
+priv fn fade(size: f64, fp: f64) -> f64 { std.num.clamp((size / fp - 1.0) / 1.5, 0.0, 1.0) }
+
+priv fn fbm(p: [f64; 3], wavelength: f64, octaves: u64, fp: f64, seed: u64) -> f64 {
+    let sum = 0.0
+    let total = 0.0
+    let amp = 1.0
+    let wl = wavelength
+    for o in 0..octaves {
+        let k = fade(wl, fp)
+        if k > 0.0 {
+            sum += amp * k * vnoise([p[0] / wl, p[1] / wl, p[2] / wl], seed.wrapping_add(o * 7919))
+        }
+        total += amp
+        amp *= 0.6
+        wl *= 0.5
+    }
+    sum / total
+}
+
+priv fn fract(x: f64) -> f64 { x - x.floor() }
+
+/// Distance to the nearer of the two ends of a cell, in cells.
+priv fn from_edge(t: f64) -> f64 { std.f64.min(fract(t), 1.0 - fract(t)) }
+
+priv fn tinted(k: f64, tint: [f64; 3]) -> [f64; 3] { [tint[0] * k, tint[1] * k, tint[2] * k] }
+
+priv fn blend(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn albedo(mat: Material, q: [f64; 3], uv: [f64; 2], fp: f64, seed: u64) -> [f64; 3] {
+    let (u, v) = (uv[0], uv[1])
+    match mat {
+        .Paving => paving(q, u, v, fp, seed),
+        .Lawn => {
+            let k = 1.0 + 0.035 * fbm(q, 4.0, 3, fp, seed ^ 0x77) + 0.02 * fbm(q, 0.3, 2, fp, seed ^ 0x78)
+            tinted(k, [0.24, 0.40, 0.17])
+        },
+        .Stucco => stucco(q, u, v, fp, seed),
+        .Blocks => {
+            let (bw, bh) = (0.7f64, 0.35f64)
+            let row = (v / bh).floor()
+            let uu = u + if (row.to_i64() & 1) == 1 { 0.5 * bw } else { 0.0 }
+            let col = (uu / bw).floor()
+            let k = 1.0
+                + (hash(col.to_i64(), row.to_i64(), 31, seed) - 0.5) * 0.36 * fade(bh, fp)
+                + 0.2 * fbm(q, 0.5, 4, fp, seed ^ 0x41)
+            let edge = std.f64.min(from_edge(uu / bw) * bw, from_edge(v / bh) * bh)
+            if edge < 0.0125 { k -= 0.4 * fade(0.05, fp) }
+            tinted(k, [0.62, 0.40, 0.30])
+        },
+        .Tiles => {
+            let (fu, fv) = (fract(u / 0.9), fract(v / 0.9))
+            let c: [f64; 3] = if (fu - 0.5).abs() + (fv - 0.5).abs() < 0.2 {
+                [0.75, 0.30, 0.20]
+            } else if (fu < 0.5) != (fv < 0.5) {
+                [0.80, 0.80, 0.75]
+            } else {
+                [0.25, 0.35, 0.55]
+            }
+            blend([0.56, 0.52, 0.55], c, fade(0.45, fp))
+        },
+        .Wood => {
+            let plank = (u / 0.18).floor()
+            let k = 1.0
+                + (hash(plank.to_i64(), 0, 41, seed) - 0.5) * 0.4 * fade(0.18, fp)
+                + 0.22 * fbm([u / 0.05, v / 1.2, q[2]], 1.0, 3, fp / 0.05, seed ^ 0x61) * fade(0.1, fp)
+                + 0.2 * fbm(q, 0.6, 4, fp, seed ^ 0x62)
+            if fract(u / 0.18) * 0.18 < 0.012 { k -= 0.35 * fade(0.04, fp) }
+            tinted(k, [0.60, 0.45, 0.27])
+        },
+        .Metal => tinted(1.0 + 0.2 * fbm(q, 0.5, 3, fp, seed ^ 0x71), [0.22, 0.23, 0.25]),
+        .Roof => {
+            let k = 1.0 + 0.3 * (fract(v / 0.4) - 0.5) * fade(0.4, fp) + 0.25 * fbm(q, 1.0, 5, fp, seed ^ 0x81)
+            tinted(k, [0.50, 0.22, 0.18])
+        },
+    }
+}
+
+/// Jointed slabs with scattered stains.
+priv fn paving(q: [f64; 3], u: f64, v: f64, fp: f64, seed: u64) -> [f64; 3] {
+    let g = 0.50 + 0.34 * fbm(q, 3.0, 6, fp, seed)
+    let (cu, cv) = ((u / 1.6).floor(), (v / 1.6).floor())
+    g += (hash(cu.to_i64(), cv.to_i64(), 11, seed) - 0.5) * 0.12 * fade(1.6, fp)
+    let edge = std.f64.min(from_edge(u / 1.6), from_edge(v / 1.6)) * 1.6
+    if edge < 0.02 { g -= 0.2 * fade(0.06, fp) }
+    let (su, sv) = ((u / 0.5).floor(), (v / 0.5).floor())
+    let (si, sj) = (su.to_i64(), sv.to_i64())
+    if hash(si, sj, 21, seed) < 0.6 {
+        let cx = (su + 0.25 + 0.5 * hash(si, sj, 22, seed)) * 0.5
+        let cy = (sv + 0.25 + 0.5 * hash(si, sj, 23, seed)) * 0.5
+        let r = 0.04 + 0.07 * hash(si, sj, 24, seed)
+        let d = ((u - cx) * (u - cx) + (v - cy) * (v - cy)).sqrt()
+        if d < r {
+            let t = d / r
+            g += (hash(si, sj, 25, seed) - 0.5) * 0.7 * (1.0 - (t * t) * (t * t)) * fade(3.0 * r, fp)
+        }
+    }
+    let warm = 0.04 * fbm(q, 5.0, 2, fp, seed ^ 0x51)
+    let c = std.num.clamp(g, 0.05, 0.95)
+    [c * (1.0 + warm), c * 0.97, c * (0.92 - warm)]
+}
+
+/// Plaster with a window every 2 m by 3 m.
+priv fn stucco(q: [f64; 3], u: f64, v: f64, fp: f64, seed: u64) -> [f64; 3] {
+    let k = 1.0
+        + 0.26 * fbm(q, 2.0, 6, fp, seed ^ 0x31)
+        + 0.08 * fbm([u / 0.3, v / 3.0, 0.0], 1.0, 2, fp, seed ^ 0x32)
+    let fu = fract(u / 2.0) * 2.0
+    let fv = fract(v / 3.0) * 3.0
+    let wf = fade(0.8, fp)
+    let wall = tinted(k, [0.78, 0.70, 0.58])
+    if !(wf > 0.0 && fu >= 0.6 && fu < 1.4 && fv >= 1.0 && fv < 2.4) { return wall }
+    let frame = !(fu >= 0.66 && fu <= 1.34) || !(fv >= 1.06 && fv <= 2.34) || (fu - 1.0).abs() < 0.03
+    let glass: [f64; 3] = if frame {
+        [0.88, 0.88, 0.85]
+    } else {
+        tinted(1.0 + 0.5 * (fv - 1.0) / 1.4, [0.15, 0.20, 0.28])
+    }
+    blend(wall, glass, wf)
+}

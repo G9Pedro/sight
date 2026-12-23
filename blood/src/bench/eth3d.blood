@@ -1,0 +1,367 @@
+/// The ETH3D high-resolution multi-view reference: COLMAP poses, laser scans and what they saw.
+namespace sight.bench.eth3d
+
+const VOXEL_M: f64 = 0.005
+const PANO_W: u64 = 2048
+const ZBUF_DIV: f64 = 8.0
+
+/// The range one scanner station measured in every direction.
+pub struct Pano {
+    origin: [f64; 3],
+    range: Vec<f32>,
+}
+
+/// The panorama cell of direction `d`, and its length.
+priv fn cell(d: [f64; 3]) -> (u64, f64) {
+    let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    let az = d[1].atan2(d[0]) / (2.0 * std.f64.PI) + 0.5
+    let el = std.num.clamp(d[2] / std.f64.max(r, 1e-12), -1.0, 1.0).asin() / std.f64.PI + 0.5
+    let (h, w) = (PANO_W / 2, PANO_W)
+    (std.num.min((el * h.to_f64()).to_u64(), h - 1) * w + std.num.min((az * w.to_f64()).to_u64(), w - 1), r)
+}
+
+fn Pano.of(origin: [f64; 3], points: [[f32; 3]]) -> Pano {
+    let range: Vec<f32> = Vec.filled(PANO_W * PANO_W / 2, std.f32.INFINITY)
+    for p in points {
+        let (i, r) = cell(sight.geom.sub([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()], origin))
+        range[i] = std.f32.min(range[i], r.to_f32())
+    }
+    Pano { origin, range: move range }
+}
+
+fn Pano.sees_through(s: Pano, p: [f64; 3]) -> bool {
+    let (i, r) = cell(sight.geom.sub(p, s.origin))
+    let limit = s.range[i].to_f64()
+    limit.is_finite() && r < limit - std.f64.max(0.05, 0.02 * limit)
+}
+
+/// Whether any scanner looked through `p`, so that a point there is known to be wrong.
+pub fn seen_through(panos: [Pano], p: [f64; 3]) -> bool {
+    for i in 0..panos.len() {
+        if panos[i].sees_through(p) { return true }
+    }
+    false
+}
+
+pub struct Eth3dScene {
+    pub name: str,
+    pub images: Vec<str>,
+    pub intr: [f64; 6],
+    /// The scan, completeness samples, cameras and observed space; `px_m` and the thresholds are the caller's.
+    pub truth: sight.bench.metrics.Truth,
+    pub scan_points: u64,
+    pub gsd_m: f64,
+    pub files: Vec<str>,
+}
+
+pub struct ColmapView {
+    pub file: str,
+    pub center: [f64; 3],
+    pub c2w: [f64; 9],
+    pub intr: [f64; 6],
+}
+
+pub fn quat_to_rot(q: [f64; 4]) -> [f64; 9] {
+    let n = std.f64.max((q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt(), 1e-300)
+    let (w, x, y, z) = (q[0] / n, q[1] / n, q[2] / n, q[3] / n)
+    [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - z * w),
+        2.0 * (x * z + y * w),
+        2.0 * (x * y + z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - x * w),
+        2.0 * (x * z - y * w),
+        2.0 * (y * z + x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    ]
+}
+
+priv fn parsed(s: str) -> Option<f64> { (try std.num.parse_f64(s)).ok() }
+
+/// The text of `part` between the first `open` and the next `open` or `close`.
+priv fn between(part: str, open: str, close: str) -> Option<str> {
+    let pieces: Vec<str> = []
+    for piece in part.split(open) { pieces.push(piece.clone()) }
+    if pieces.len() < 2 { return .None }
+    for piece in pieces[1].split(close) { return .Some(piece.clone()) }
+    .Some("")
+}
+
+pub struct Mesh {
+    pub file: str,
+    pub matrix: [f64; 16],
+}
+
+pub fn parse_mlp(text: str) -> Vec<Mesh> {
+    let out: Vec<Mesh> = []
+    let first = true
+    for part in text.split("<MLMesh") {
+        if first {
+            first = false
+            continue
+        }
+        let part = part.clone()
+        let nums: Vec<f64> = []
+        if between(part, "<MLMatrix44>", "</MLMatrix44>") is .Some(body) {
+            for t in sight.ply.words(body) {
+                if parsed(t) is .Some(v) { nums.push(v) }
+            }
+        }
+        let .Some(file) = between(part, "filename=\"", "\"") else { continue }
+        if nums.len() != 16 { continue }
+        let matrix: [f64; 16] = [0.0; 16]
+        for i in 0..16 { matrix[i] = nums[i] }
+        out.push(Mesh { file, matrix })
+    }
+    out
+}
+
+priv fn bad(text: str) -> sight.Error { sight.invalid(text) }
+
+priv fn number(s: str) -> f64 fails { sight.Error } {
+    let .Some(v) = parsed(s) else { fail bad("cameras.txt: \"$s\" is not a number") }
+    v
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(match (try std.text.strip_suffix(line, "\r")).ok() { .Some(cut) => cut.clone(), .None => line.clone() }) }
+    out
+}
+
+pub fn parse_colmap(cameras: str, images: str) -> Vec<ColmapView> fails { sight.Error } {
+    let ids: Vec<str> = []
+    let intrs: Vec<[f64; 6]> = []
+    for line in lines_of(cameras) {
+        let l = std.text.trim(line).clone()
+        if l.is_empty() || l.starts_with("#") { continue }
+        let f = sight.ply.words(l)
+        if f.len() < 8 || f[1] != "PINHOLE" {
+            let found = if f.len() > 1 { f[1].clone() } else { "nothing" }
+            fail bad("cameras.txt: expected PINHOLE cameras (the undistorted images), found $found")
+        }
+        let intr: [f64; 6] = [
+            number(f[2])?, number(f[3])?, number(f[4])?, number(f[5])?, number(f[6])? - 0.5, number(f[7])? - 0.5,
+        ]
+        ids.push(f[0].clone())
+        intrs.push(intr)
+    }
+    let out: Vec<ColmapView> = []
+    let skip = false
+    for line in lines_of(images) {
+        if std.text.trim_start(line).starts_with("#") { continue }
+        if skip {
+            skip = false
+            continue
+        }
+        let t = sight.ply.words(line)
+        if t.len() < 10 { continue }
+        let v: Vec<f64> = []
+        for i in 1..8u64 {
+            if parsed(t[i]) is .Some(x) { v.push(x) }
+        }
+        if v.len() != 7 { fail bad("images.txt: bad pose line \"$line\"") }
+        let c2w = sight.geom.tr3(quat_to_rot([v[0], v[1], v[2], v[3]]))
+        let center = sight.geom.mv3(c2w, [-v[4], -v[5], -v[6]])
+        // The last camera of an id wins, as in a map.
+        let found: Option<u64> = .None
+        for i in 0..ids.len() {
+            if ids[i] == t[8] { found = .Some(i) }
+        }
+        let .Some(own) = found else {
+            let (id, file) = (t[8].clone(), t[9].clone())
+            fail bad("images.txt: camera $id of $file is not in cameras.txt")
+        }
+        out.push(ColmapView { file: t[9].clone(), center, c2w, intr: intrs[own] })
+        skip = true
+    }
+    if out.is_empty() { fail bad("images.txt lists no images") }
+    out
+}
+
+pub fn Eth3dScene.intrinsics_json(s: Eth3dScene, divisor: u64) -> sight.json.Value {
+    let d = divisor.to_f64()
+    let (w, h) = (s.intr[0], s.intr[1])
+    let (fx, fy, cx, cy) = (s.intr[2], s.intr[3], s.intr[4], s.intr[5])
+    let size: [f64; 2] = [(w / d).floor(), (h / d).floor()]
+    let principal: [f64; 2] = [(cx + 0.5) / d - 0.5, (cy + 0.5) / d - 0.5]
+    let m = sight.json.Map.new()
+    m.put("size", size)
+    m.put("focal", 0.5 * (fx + fy) / d)
+    m.put("principal", principal)
+    .Object(move m)
+}
+
+/// A camera as the visibility pass needs it.
+priv struct Viewer {
+    center: [f64; 3],
+    w2c: [f64; 9],
+    intr: [f64; 6],
+}
+
+/// The depth buffer cell and depth of `p` in `cam`, for images of `size`.
+priv fn project(cam: Viewer, size: [f64; 2], p: [f32; 3]) -> Option<(u64, f64)> {
+    let (fx, fy, cx, cy) = (cam.intr[2], cam.intr[3], cam.intr[4], cam.intr[5])
+    let c = sight.geom.mv3(cam.w2c, sight.geom.sub([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()], cam.center))
+    if c[2] <= 0.05 { return .None }
+    let (u, v) = (fx * c[0] / c[2] + cx, fy * c[1] / c[2] + cy)
+    if u < 0.0 || v < 0.0 || u > size[0] - 1.0 || v > size[1] - 1.0 { return .None }
+    let zw = (size[0] / ZBUF_DIV).ceil().to_u64()
+    let zh = (size[1] / ZBUF_DIV).ceil().to_u64()
+    .Some((std.num.min((v / ZBUF_DIV).to_u64(), zh - 1) * zw + std.num.min((u / ZBUF_DIV).to_u64(), zw - 1), c[2]))
+}
+
+priv fn depth_buffer(cam: Viewer, size: [f64; 2], points: [[f32; 3]]) -> Vec<f32> {
+    let cells = (size[0] / ZBUF_DIV).ceil().to_u64() * (size[1] / ZBUF_DIV).ceil().to_u64()
+    let z: Vec<f32> = Vec.filled(cells, std.f32.INFINITY)
+    for p in points {
+        if project(cam, size, p) is .Some(hit) { z[hit.0] = std.f32.min(z[hit.0], hit.1.to_f32()) }
+    }
+    z
+}
+
+@derive(Copy)
+priv struct Seen {
+    views: u64,
+    depth: f64,
+}
+
+priv fn seen_by(cams: [Viewer], zbufs: [Vec<f32>], size: [f64; 2], p: [f32; 3]) -> Seen {
+    let views: u64 = 0
+    let depth = 0.0
+    for i in 0..cams.len() {
+        if project(cams[i], size, p) is .Some(hit) {
+            if hit.1 <= zbufs[i][hit.0].to_f64() * 1.015 + 0.02 {
+                views += 1
+                depth += hit.1
+            }
+        }
+    }
+    Seen { views, depth }
+}
+
+priv fn voxel(v: f32) -> u64 {
+    std.num.clamp((v.to_f64() / VOXEL_M).floor().to_i64() + (1 << 20), 0, (1 << 21) - 1).to_u64()
+}
+
+@derive(Copy)
+priv struct Keyed {
+    key: u64,
+    at: u64,
+}
+
+/// The first point of every occupied voxel, in voxel order.
+priv fn one_per_voxel(all: [[f32; 3]]) -> Vec<[f32; 3]> needs { sight.Par } {
+    let keyed = sight.scheduler.map_min<Keyed>(all.len(), 4096, |i| {
+        Keyed { key: voxel(all[i][0]) << 42 | voxel(all[i][1]) << 21 | voxel(all[i][2]), at: i }
+    })
+    std.slice.sort_unstable_by(mut keyed, |a, b| if a.key != b.key { a.key.cmp(b.key) } else { a.at.cmp(b.at) })
+    let cells: Vec<[f32; 3]> = []
+    for i in 0..keyed.len() {
+        if i == 0 || keyed[i].key != keyed[i - 1].key { cells.push(all[keyed[i].at]) }
+    }
+    cells
+}
+
+priv fn join(a: str, b: str) -> str { std.path.join(a, b) }
+
+pub fn Eth3dScene.load(dir: str) -> Eth3dScene needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let name = sight.bench.name_of(dir)
+    let calib = join(dir, "dslr_calibration_undistorted")
+    let poses = parse_colmap(
+        sight.ingest.read_text_file(join(calib, "cameras.txt"))?,
+        sight.ingest.read_text_file(join(calib, "images.txt"))?,
+    )?
+    let n = poses.len().to_f64()
+    let intr: [f64; 6] = [0.0; 6]
+    for k in 0..6 {
+        let least = std.f64.INFINITY
+        let sum = -0.0
+        for i in 0..poses.len() {
+            least = std.f64.min(least, poses[i].intr[k])
+            sum += poses[i].intr[k]
+        }
+        intr[k] = if k < 2 { least } else { sum / n }
+    }
+    let cams: Vec<sight.bench.metrics.PosedCam> = []
+    let images: Vec<str> = []
+    let viewers: Vec<Viewer> = []
+    for i in 0..poses.len() {
+        let path = join(join(dir, "images"), poses[i].file)
+        if !sight.ingest.is_file(path) { fail bad("$path: image listed in images.txt is missing") }
+        images.push(path)
+        viewers.push(Viewer { center: poses[i].center, w2c: sight.geom.tr3(poses[i].c2w), intr: poses[i].intr })
+        cams.push(sight.bench.metrics.PosedCam {
+            id: sight.ingest.stem_of(poses[i].file),
+            center: poses[i].center,
+            r_c2w: .Some(poses[i].c2w),
+        })
+    }
+    let scan_dir = join(dir, "dslr_scan_eval")
+    let meshes = parse_mlp(sight.ingest.read_text_file(join(scan_dir, "scan_alignment.mlp"))?)
+    if meshes.is_empty() { fail bad("$scan_dir: no scans listed in scan_alignment.mlp") }
+    let all: Vec<[f32; 3]> = []
+    let panos: Vec<Pano> = []
+    let image_count = images.len()
+    let files: Vec<str> = [
+        "$name/dslr_calibration_undistorted/cameras.txt",
+        "$name/dslr_calibration_undistorted/images.txt",
+        "$name/images/dslr_images_undistorted ($image_count JPG images)",
+        "$name/dslr_scan_eval/scan_alignment.mlp",
+    ]
+    for k in 0..meshes.len() {
+        let file = meshes[k].file.clone()
+        let m = meshes[k].matrix
+        let local = sight.bench.read_ply_xyz(join(scan_dir, file))?
+        let count = local.len()
+        files.push("$name/dslr_scan_eval/$file ($count points)")
+        let world = sight.scheduler.map_min<[f32; 3]>(local.len(), 4096, |i| {
+            let q: [f64; 3] = [local[i][0].to_f64(), local[i][1].to_f64(), local[i][2].to_f64()]
+            let out: [f32; 3] = [0.0; 3]
+            for r in 0..3 {
+                out[r] = (m[4 * r] * q[0] + m[4 * r + 1] * q[1] + m[4 * r + 2] * q[2] + m[4 * r + 3]).to_f32()
+            }
+            out
+        })
+        panos.push(Pano.of([m[3], m[7], m[11]], world))
+        for p in world { all.push(p) }
+    }
+    let cells = one_per_voxel(all)
+    let (fx, fy) = (intr[2], intr[3])
+    let size: [f64; 2] = [intr[0], intr[1]]
+    let zbufs = sight.scheduler.map<Vec<f32>>(viewers.len(), |i| depth_buffer(viewers[i], size, all))
+    let seen = sight.scheduler.map_min<Seen>(cells.len(), 512, |i| seen_by(viewers, zbufs, size, cells[i]))
+    let samples: Vec<[f32; 3]> = []
+    let views = 0.0
+    let depth = 0.0
+    for i in 0..cells.len() {
+        if seen[i].views >= 2 {
+            samples.push(cells[i])
+            views += seen[i].views.to_f64()
+            depth += seen[i].depth
+        }
+    }
+    if samples.len() < 1000 {
+        let (kept, total) = (samples.len(), cells.len())
+        fail bad("$name: the reference images see almost none of the scan ($kept of $total cells)")
+    }
+    Eth3dScene {
+        name: move name,
+        images: move images,
+        intr,
+        truth: sight.bench.metrics.Truth {
+            surface: .Scan { tree: sight.bench.metrics.KdTree.new(all) },
+            samples: move samples,
+            regions: .None,
+            cams: move cams,
+            px_m: 0.0,
+            thresholds_px: [],
+            outlier_m: 0.1,
+            observed: .Panos { panos: move panos },
+        },
+        scan_points: all.len(),
+        gsd_m: depth / views / (0.5 * (fx + fy)),
+        files: move files,
+    }
+}

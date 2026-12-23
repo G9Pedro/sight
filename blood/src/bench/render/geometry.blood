@@ -1,0 +1,161 @@
+/// Camera projection and analytic primitive intersections.
+namespace sight.bench.render
+
+pub fn Intr.undistort(i: Intr, xd: f64, yd: f64) -> [f64; 2] {
+    let (x, y) = (xd, yd)
+    for _ in 0..8 {
+        let r2 = x * x + y * y
+        let k = 1.0 + i.k1 * r2 + i.k2 * r2 * r2
+        x = xd / k
+        y = yd / k
+    }
+    [x, y]
+}
+
+/// The unit viewing ray of pixel `(px, py)` in world coordinates.
+pub fn Intr.ray(i: Intr, cam: GtCam, px: f64, py: f64) -> [f64; 3] {
+    let q = i.undistort((px - i.cx) / i.f, (py - i.cy) / i.f)
+    sight.geom.unit(sight.geom.mv3(sight.geom.tr3(cam.r_w2c), [q[0], q[1], 1.0]))
+}
+
+/// The pixel and depth of world point `p`, `None` behind the camera.
+pub fn Intr.project(i: Intr, cam: GtCam, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+    let c = sight.geom.mv3(cam.r_w2c, sight.geom.sub(p, cam.center))
+    if c[2] <= 1e-9 { return .None }
+    let (x, y) = (c[0] / c[2], c[1] / c[2])
+    let r2 = x * x + y * y
+    let k = 1.0 + i.k1 * r2 + i.k2 * r2 * r2
+    .Some(([i.cx + i.f * x * k, i.cy + i.f * y * k], c[2]))
+}
+
+fn radians(deg: f64) -> f64 { deg * (std.f64.PI / 180.0) }
+
+pub fn look_at(id: str, center: [f64; 3], target: [f64; 3], roll_deg: f64) -> GtCam {
+    let fwd = sight.geom.unit(sight.geom.sub(target, center))
+    let right = sight.geom.unit(sight.geom.cross(fwd, [0.0, 0.0, 1.0]))
+    let down = sight.geom.cross(fwd, right)
+    let s = radians(roll_deg).sin()
+    let c = radians(roll_deg).cos()
+    let r: [f64; 9] = [0.0; 9]
+    for k in 0..3 {
+        r[k] = c * right[k] + s * down[k]
+        r[3 + k] = -s * right[k] + c * down[k]
+        r[6 + k] = fwd[k]
+    }
+    GtCam { id: id.clone(), center, r_w2c: r, target }
+}
+
+pub fn Shape.boxed(c: [f64; 3], half: [f64; 3], yaw_deg: f64) -> Shape {
+    .Box { c, half, cos: radians(yaw_deg).cos(), sin: radians(yaw_deg).sin() }
+}
+
+/// Signed distance from `p` to the surface, negative inside.
+pub fn Shape.sdf(shape: Shape, p: [f64; 3]) -> f64 {
+    match shape {
+        .Ground => p[2],
+        .Box { c, half, cos, sin } => {
+            let d = sight.geom.sub(p, c)
+            let l: [f64; 3] = [cos * d[0] + sin * d[1], -sin * d[0] + cos * d[1], d[2]]
+            let q: [f64; 3] = [l[0].abs() - half[0], l[1].abs() - half[1], l[2].abs() - half[2]]
+            let (a, b, e) = (std.f64.max(q[0], 0.0), std.f64.max(q[1], 0.0), std.f64.max(q[2], 0.0))
+            let out = (a * a + b * b + e * e).sqrt()
+            if out > 0.0 { out } else { std.f64.max(std.f64.max(q[0], q[1]), q[2]) }
+        },
+        .Cyl { base, r, h } => {
+            let d = sight.geom.sub(p, base)
+            let a = d[0].hypot(d[1]) - r
+            let b = (d[2] - 0.5 * h).abs() - 0.5 * h
+            let out = std.f64.max(a, 0.0).hypot(std.f64.max(b, 0.0))
+            if out > 0.0 { out } else { std.f64.max(a, b) }
+        },
+    }
+}
+
+/// Where a ray meets one primitive: distance, normal, local point and texture coordinates.
+@derive(Copy)
+struct ShapeHit {
+    t: f64,
+    n: [f64; 3],
+    local: [f64; 3],
+    uv: [f64; 2],
+}
+
+fn Shape.hit(shape: Shape, o: [f64; 3], d: [f64; 3], tmax: f64) -> Option<ShapeHit> {
+    match shape {
+        .Ground => ground_hit(o, d, tmax),
+        .Box { c, half, cos, sin } => box_hit(sight.geom.sub(o, c), d, half, cos, sin, tmax),
+        .Cyl { base, r, h } => cylinder_hit(sight.geom.sub(o, base), d, r, h, tmax),
+    }
+}
+
+priv fn ground_hit(o: [f64; 3], d: [f64; 3], tmax: f64) -> Option<ShapeHit> {
+    if d[2] >= -1e-12 { return .None }
+    let t = -o[2] / d[2]
+    if !(t > 1e-9 && t < tmax) { return .None }
+    let p: [f64; 3] = [o[0] + t * d[0], o[1] + t * d[1], 0.0]
+    .Some(ShapeHit { t, n: [0.0, 0.0, 1.0], local: p, uv: [p[0], p[1]] })
+}
+
+/// `e` is the ray origin relative to the box centre.
+priv fn box_hit(e: [f64; 3], d: [f64; 3], half: [f64; 3], cos: f64, sin: f64, tmax: f64) -> Option<ShapeHit> {
+    let lo: [f64; 3] = [cos * e[0] + sin * e[1], -sin * e[0] + cos * e[1], e[2]]
+    let ld: [f64; 3] = [cos * d[0] + sin * d[1], -sin * d[0] + cos * d[1], d[2]]
+    let tn = std.f64.NEG_INFINITY
+    let tf = std.f64.INFINITY
+    let ax: u64 = 0
+    for k in 0..3 {
+        if ld[k].abs() < 1e-15 {
+            if lo[k].abs() > half[k] { return .None }
+            continue
+        }
+        let a = (-half[k] - lo[k]) / ld[k]
+        let b = (half[k] - lo[k]) / ld[k]
+        let (near, far) = if a < b { (a, b) } else { (b, a) }
+        if near > tn {
+            tn = near
+            ax = k
+        }
+        tf = std.f64.min(tf, far)
+    }
+    if tn > tf || !(tn > 1e-9 && tn < tmax) { return .None }
+    let l: [f64; 3] = [lo[0] + tn * ld[0], lo[1] + tn * ld[1], lo[2] + tn * ld[2]]
+    let ln: [f64; 3] = [0.0; 3]
+    ln[ax] = if ld[ax] < 0.0 { 1.0 } else { -1.0 }
+    let n: [f64; 3] = [cos * ln[0] - sin * ln[1], sin * ln[0] + cos * ln[1], ln[2]]
+    let uv: [f64; 2] = match ax {
+        0 => [l[1], l[2] + half[2]],
+        1 => [l[0], l[2] + half[2]],
+        _ => [l[0], l[1]],
+    }
+    .Some(ShapeHit { t: tn, n, local: l, uv })
+}
+
+/// `e` is the ray origin relative to the base centre of a capped upright cylinder.
+priv fn cylinder_hit(e: [f64; 3], d: [f64; 3], r: f64, h: f64, tmax: f64) -> Option<ShapeHit> {
+    let best: Option<ShapeHit> = .None
+    let a = d[0] * d[0] + d[1] * d[1]
+    if a > 1e-18 {
+        let b = e[0] * d[0] + e[1] * d[1]
+        let disc = b * b - a * (e[0] * e[0] + e[1] * e[1] - r * r)
+        if disc > 0.0 {
+            let t = (-b - disc.sqrt()) / a
+            let z = e[2] + t * d[2]
+            if t > 1e-9 && t < tmax && z >= 0.0 && z <= h {
+                let l: [f64; 3] = [e[0] + t * d[0], e[1] + t * d[1], z]
+                best = .Some(ShapeHit { t, n: [l[0] / r, l[1] / r, 0.0], local: l, uv: [l[1].atan2(l[0]) * r, z] })
+            }
+        }
+    }
+    if d[2] < -1e-12 && e[2] > h {
+        let t = (h - e[2]) / d[2]
+        let l: [f64; 3] = [e[0] + t * d[0], e[1] + t * d[1], h]
+        let nearer = match best {
+            .Some(b) => t < b.t,
+            .None => true,
+        }
+        if t > 1e-9 && t < tmax && l[0] * l[0] + l[1] * l[1] <= r * r && nearer {
+            best = .Some(ShapeHit { t, n: [0.0, 0.0, 1.0], local: l, uv: [l[0], l[1]] })
+        }
+    }
+    best
+}

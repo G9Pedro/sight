@@ -1,0 +1,544 @@
+/// Score aggregation, comparisons and published scorecards.
+namespace sight.bench
+
+@derive(Copy, Eq)
+pub enum Kind { Eth3d, Synthetic, Real }
+
+pub fn Kind.key(k: Kind) -> str {
+    match k {
+        .Eth3d => "eth3d",
+        .Synthetic => "synthetic",
+        .Real => "real",
+    }
+}
+
+/// The repeats of one binary on one scene.
+pub struct Row {
+    pub label: str,
+    pub runs: Vec<sight.json.Map>,
+}
+
+pub struct Card {
+    pub name: str,
+    pub kind: Kind,
+    pub about: str,
+    pub notes: Vec<str>,
+    pub rows: Vec<Row>,
+}
+
+@derive(Copy)
+pub struct Agg {
+    pub mean: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// The number under `key`, if the run has one.
+pub fn metric(m: sight.json.Map, key: str) -> Option<f64> {
+    let .Some(v) = m.get(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn text_metric(m: sight.json.Map, key: str) -> Option<str> {
+    let .Some(v) = m.get(key) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    .Some(s.to_owned())
+}
+
+priv fn agg_of(v: [f64]) -> Option<Agg> {
+    if v.len() == 0 { return .None }
+    let sum = -0.0
+    let min = std.f64.INFINITY
+    let max = std.f64.NEG_INFINITY
+    for x in v {
+        sum += x
+        min = std.f64.min(min, x)
+        max = std.f64.max(max, x)
+    }
+    .Some(Agg { mean: sum / v.len().to_f64(), min, max })
+}
+
+pub fn agg(runs: [sight.json.Map], key: str) -> Option<Agg> {
+    let v: Vec<f64> = []
+    for i in 0..runs.len() {
+        if metric(runs[i], key) is .Some(x) { v.push(x) }
+    }
+    agg_of(v)
+}
+
+/// One line of a scene's table: which way is better and how much difference is noise.
+pub struct Spec {
+    pub key: str,
+    pub label: str,
+    pub dir: i8,
+    pub rel: f64,
+    pub abs: f64,
+    pub digits: u8,
+    pub scale: f64,
+}
+
+pub fn spec(key: str, label: str, dir: i8, rel: f64, abs: f64, digits: u8) -> Spec {
+    Spec { key: key.clone(), label: label.clone(), dir, rel, abs, digits, scale: 1.0 }
+}
+
+priv fn pct(key: str, label: str, dir: i8) -> Spec {
+    Spec { key: key.clone(), label: label.clone(), dir, rel: 0.0, abs: 0.3, digits: 1, scale: 100.0 }
+}
+
+priv fn stage_specs(mut s: Vec<Spec>) {
+    s.push(spec("wallSeconds", "total wall time (s)", -1, 0.05, 0.5, 1))
+    for st in ["ingest", "features", "sfm", "ba", "fusion", "hull", "dense", "measure", "write"] {
+        s.push(spec("stage.$st", "stage $st (s)", -1, 0.1, 0.3, 1))
+    }
+}
+
+priv fn any_truth(runs: [sight.json.Map], key: str) -> bool {
+    for i in 0..runs.len() {
+        if metric(runs[i], key) is .Some(n) && n > 0.0 { return true }
+    }
+    false
+}
+
+priv fn specs(kind: Kind, thresholds: [f64], runs: [sight.json.Map]) -> Vec<Spec> {
+    let s: Vec<Spec> = []
+    if kind == .Real {
+        s.push(pct("viewsRegisteredShare", "views registered (%)", 1))
+        s.push(spec("meanReprojPx", "mean reprojection (px)", -1, 0.03, 0.01, 3))
+        s.push(spec("points", "points", 0, 0.0, 0.0, 0))
+        s.push(pct("halfRegisteredShare", "views registered in the halves (%)", 1))
+        s.push(spec("repeatMedianPx", "halves apart, median (px at subject)", -1, 0.05, 0.02, 3))
+        s.push(spec("repeatP90Px", "halves apart, P90 (px at subject)", -1, 0.05, 0.05, 3))
+        s.push(spec("repeatMedianPermille", "halves apart, median (permille of distance)", -1, 0.05, 0.01, 3))
+        s.push(spec("repeatP90Permille", "halves apart, P90 (permille of distance)", -1, 0.05, 0.02, 3))
+        for t in thresholds {
+            let at = sight.fmt.display(t)
+            s.push(pct("mutualCompleteness@${at}px", "mutual completeness at $at px (%)", 1))
+        }
+        s.push(pct("overlapShare", "points in the commonly covered box (%)", 0))
+        s.push(spec("pathResidualPermille", "camera paths apart, median (permille)", -1, 0.1, 0.02, 3))
+        stage_specs(mut s)
+        return s
+    }
+    s.push(spec("gsdMm", "pixel footprint at subject, GSD (mm)", 0, 0.0, 0.0, 2))
+    s.push(pct("viewsRegisteredShare", "views registered (%)", 1))
+    s.push(spec("camPosMeanMm", "camera position error, mean (mm)", -1, 0.05, 0.1, 2))
+    s.push(spec("camPosMaxMm", "camera position error, max (mm)", -1, 0.1, 0.2, 2))
+    s.push(spec("camPosMeanPermille", "camera position error, mean (permille of path radius)", -1, 0.05, 0.01, 3))
+    s.push(spec("camRotMeanDeg", "camera rotation error, mean (deg)", -1, 0.05, 0.005, 3))
+    s.push(spec("focalAbsErrPct", "focal length error (%)", -1, 0.05, 0.03, 3))
+    s.push(spec("accMeanMm", "accuracy, mean (mm)", -1, 0.03, 0.05, 2))
+    s.push(spec("accMedianMm", "accuracy, median (mm)", -1, 0.03, 0.05, 2))
+    s.push(spec("accP90Mm", "accuracy, P90 (mm)", -1, 0.03, 0.1, 2))
+    s.push(spec("accP95Mm", "accuracy, P95 (mm)", -1, 0.03, 0.1, 2))
+    s.push(pct("within25.4mm", "points within 1 inch (%)", 1))
+    s.push(pct("within12.7mm", "points within 1/2 inch (%)", 1))
+    let thresholds_mm: [f64; 4] = [5.0, 10.0, 25.4, 50.0]
+    for t in thresholds_mm {
+        let at = sight.fmt.display(t)
+        s.push(pct("completeness@${at}mm", "completeness at $at mm (%)", 1))
+    }
+    s.push(pct("fscore@25.4mm", "F-score at 1 inch (%)", 1))
+    s.push(pct("outlierRate", "outlier rate (%)", -1))
+    s.push(spec("points", "points", 0, 0.0, 0.0, 0))
+    s.push(spec("accMedianPx", "accuracy, median (px at subject)", -1, 0.03, 0.01, 3))
+    s.push(spec("accP90Px", "accuracy, P90 (px at subject)", -1, 0.03, 0.02, 3))
+    s.push(spec("accMedianPermille", "accuracy, median (permille of path radius)", -1, 0.03, 0.005, 4))
+    for t in thresholds {
+        let at = sight.fmt.display(t)
+        s.push(pct("fscore@${at}px", "F-score at $at px (%)", 1))
+    }
+    s.push(spec("icp.accMedianMm", "after ICP re-fit: accuracy, median (mm)", -1, 0.03, 0.05, 2))
+    s.push(spec("icp.accP90Mm", "after ICP re-fit: accuracy, P90 (mm)", -1, 0.03, 0.1, 2))
+    s.push(pct("icp.within25.4mm", "after ICP re-fit: within 1 inch (%)", 1))
+    s.push(pct("icp.fscore@25.4mm", "after ICP re-fit: F-score at 1 inch (%)", 1))
+    s.push(spec("cloudScaleBiasPct", "cloud scale bias found by ICP (%)", 0, 0.0, 0.0, 3))
+    s.push(spec("icpShiftMedianMm", "cloud shift found by ICP, median (mm)", 0, 0.0, 0.0, 2))
+    for r in sight.bench.render.Region.all() {
+        let key = sight.bench.render.Region.key(r)
+        if any_truth(runs, "truthSamples.$key") {
+            s.push(pct("completeness@25.4mm.$key", "$key: completeness at 1 inch (%)", 1))
+            s.push(pct("within25.4mm.$key", "$key: points within 1 inch (%)", 1))
+            s.push(spec("accP90Mm.$key", "$key: accuracy, P90 (mm)", -1, 0.03, 0.1, 2))
+        }
+    }
+    s.push(spec("meanReprojPx", "mean reprojection (px)", -1, 0.03, 0.01, 3))
+    stage_specs(mut s)
+    s
+}
+
+priv fn cell(a: Option<Agg>, sp: Spec, repeats: u64) -> str {
+    let .Some(a) = a else { return "n/a" }
+    let mean = sight.fmt.fixed(sp.scale * a.mean, sp.digits)
+    if repeats > 1 {
+        let spread = sight.fmt.fixed(sp.scale * (a.max - a.min) / 2.0, sp.digits)
+        "$mean ±$spread"
+    } else {
+        mean
+    }
+}
+
+/// The change from `base` to `other`, and whether it is more than the repeats differ by.
+pub fn judge(base: Option<Agg>, other: Option<Agg>, sp: Spec) -> (str, str) {
+    let .Some(a) = base else { return ("", "") }
+    let .Some(b) = other else { return ("", "") }
+    let delta = sp.scale * (b.mean - a.mean)
+    let noise = std.f64.max(
+        std.f64.max(std.f64.max(sp.scale * (a.max - a.min), sp.scale * (b.max - b.min)), sp.rel * (sp.scale * a.mean).abs()),
+        sp.abs,
+    )
+    let word = if sp.dir == 0 {
+        ""
+    } else if delta.abs() <= noise {
+        "within noise"
+    } else if (delta > 0.0) == (sp.dir > 0) {
+        "better"
+    } else {
+        "worse"
+    }
+    let digits = sight.fmt.fixed(delta, sp.digits)
+    let signed = if digits.starts_with("-") || delta.is_nan() { digits } else { "+$digits" }
+    (signed, word)
+}
+
+priv fn inches(mm: f64) -> str {
+    let a = sight.fmt.fixed(mm, 2)
+    let b = sight.fmt.fixed(mm / sight.bench.metrics.INCH_MM, 3)
+    "$a mm ($b in)"
+}
+
+pub struct Verdict {
+    pub text: str,
+    pub detail: sight.json.Value,
+}
+
+/// Whether the cloud is within an inch, judged on the worst repeat.
+pub fn verdict(runs: [sight.json.Map]) -> Verdict {
+    let detail = sight.json.Map.new()
+    let med_agg = agg(runs, "accMedianMm")
+    let p90_agg = agg(runs, "accP90Mm")
+    let within_agg = agg(runs, "within25.4mm")
+    if med_agg is .None || p90_agg is .None || within_agg is .None {
+        detail.put("subInch", "no result")
+        return Verdict { text: "no result: nothing to score", detail: .Object(move detail) }
+    }
+    let inch = sight.bench.metrics.INCH_MM
+    let med = max_of(med_agg)
+    let p90 = max_of(p90_agg)
+    let within = min_of(within_agg)
+    let level: str = "at 90%"
+    let text: str = "sub-inch at 90% of points"
+    if !(p90 <= inch) {
+        if med <= inch {
+            level = "at median only"
+            let by = sight.fmt.fixed(p90 - inch, 1)
+            text = "sub-inch at the median only: P90 misses by $by mm"
+        } else {
+            level = "no"
+            let by_median = sight.fmt.fixed(med - inch, 1)
+            let by_p90 = sight.fmt.fixed(p90 - inch, 1)
+            text = "NOT sub-inch: median misses by $by_median mm, P90 by $by_p90 mm"
+        }
+    }
+    detail.put("subInch", level)
+    detail.put("within1InchWorst", within)
+    detail.put("accMedianMmWorst", med)
+    detail.put("accP90MmWorst", p90)
+    detail.put("p90MissMm", std.f64.max(p90 - inch, 0.0))
+    detail.put("medianMissMm", std.f64.max(med - inch, 0.0))
+    Verdict { text, detail: .Object(move detail) }
+}
+
+priv fn max_of(a: Option<Agg>) -> f64 {
+    match a {
+        .Some(x) => x.max,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn min_of(a: Option<Agg>) -> f64 {
+    match a {
+        .Some(x) => x.min,
+        .None => std.f64.NAN,
+    }
+}
+
+priv struct Weak {
+    score: f64,
+    text: str,
+}
+
+/// The two surface classes with the lowest accuracy or completeness.
+priv fn worst_regions(runs: [sight.json.Map]) -> str {
+    let found: Vec<Weak> = []
+    for r in sight.bench.render.Region.all() {
+        let key = sight.bench.render.Region.key(r)
+        let .Some(w) = agg(runs, "within25.4mm.$key") else { continue }
+        let complete = min_of(agg(runs, "completeness@25.4mm.$key"))
+        let a = sight.fmt.fixed(100.0 * w.min, 0)
+        let b = sight.fmt.fixed(100.0 * complete, 0)
+        found.push(Weak { score: std.f64.min(w.min, complete), text: "$key ($a% within, $b% complete)" })
+    }
+    std.slice.sort_by(mut found, |a, b| sight.linalg.total_order(a.score, b.score))
+    let out: str = ""
+    for i in 0..std.num.min(found.len(), 2) {
+        if i > 0 { out.push("; ") }
+        out.push(found[i].text)
+    }
+    out
+}
+
+priv fn worst(runs: [sight.json.Map], key: str, low: bool) -> Option<f64> {
+    let .Some(a) = agg(runs, key) else { return .None }
+    .Some(if low { a.min } else { a.max })
+}
+
+priv fn percent(v: Option<f64>) -> str {
+    let .Some(v) = v else { return "n/a" }
+    let t = sight.fmt.fixed(100.0 * v, 1)
+    "$t%"
+}
+
+priv fn millimetres(v: Option<f64>) -> str {
+    let .Some(v) = v else { return "n/a" }
+    inches(v)
+}
+
+priv fn verdict_row(name: str, row: Row) -> str {
+    let runs = row.runs.clone()
+    let fails: Vec<str> = []
+    for i in 0..runs.len() {
+        if text_metric(runs[i], "failed") is .Some(why) { fails.push(why) }
+    }
+    let text = verdict(runs).text
+    if !fails.is_empty() {
+        let (n, total, first) = (fails.len(), runs.len(), fails[0].clone())
+        text.push(" ($n of $total runs FAILED: $first)")
+    }
+    let gsd = match worst(runs, "gsdMm", false) {
+        .Some(g) => {
+            let g = sight.fmt.fixed(g, 1)
+            "$g mm/px"
+        },
+        .None => "n/a",
+    }
+    let label = row.label.clone()
+    let within = percent(worst(runs, "within25.4mm", true))
+    let half = percent(worst(runs, "within12.7mm", true))
+    let med = millimetres(worst(runs, "accMedianMm", false))
+    let p90 = millimetres(worst(runs, "accP90Mm", false))
+    let complete = percent(worst(runs, "completeness@25.4mm", true))
+    let weak = worst_regions(runs)
+    "| $name | $label | $gsd | $within | $half | $med | $p90 | $complete | $text | $weak |\n"
+}
+
+priv fn card_markdown(o: Opts, c: Card) -> str {
+    let kind = match c.kind {
+        .Eth3d => "laser-scan ground truth",
+        .Synthetic => "rendered, exact ground truth",
+        .Real => "no ground truth: repeatability",
+    }
+    let (name, about) = (c.name.clone(), c.about.clone())
+    let md: str = "## $name ($kind)\n\n$about\n\n"
+    for n in c.notes { md.push("- $n\n") }
+    if c.kind == .Real {
+        md.push("\n**This measures repeatability, not absolute accuracy.** Odd and even frames are reconstructed independently and compared; an error both halves share (a wrong focal length, a bowed model, a wrong scale) does not show here.\n")
+    }
+    let all: Vec<sight.json.Map> = []
+    for i in 0..c.rows.len() {
+        for m in c.rows[i].runs { all.push(m.clone()) }
+    }
+    md.push("\n| metric |")
+    let rule: str = "|---|"
+    for i in 0..c.rows.len() {
+        let label = c.rows[i].label.clone()
+        md.push(" $label |")
+        rule.push("---|")
+        if i > 0 {
+            let base = c.rows[0].label.clone()
+            md.push(" Δ vs $base | |")
+            rule.push("---|---|")
+        }
+    }
+    md.push("\n$rule\n")
+    let table = specs(c.kind, o.thresholds, all)
+    for k in 0..table.len() {
+        let aggs: Vec<Option<Agg>> = []
+        let none = true
+        for i in 0..c.rows.len() {
+            let a = agg(c.rows[i].runs, table[k].key)
+            if a.is_some() { none = false }
+            aggs.push(a)
+        }
+        if none { continue }
+        let label = table[k].label.clone()
+        md.push("| $label |")
+        for i in 0..aggs.len() {
+            let shown = cell(aggs[i], table[k], o.repeats)
+            md.push(" $shown |")
+            if i > 0 {
+                let (d, w) = judge(aggs[0], aggs[i], table[k])
+                md.push(" $d | $w |")
+            }
+        }
+        md.push("\n")
+    }
+    for r in 0..c.rows.len() {
+        let label = c.rows[r].label.clone()
+        for i in 0..c.rows[r].runs.len() {
+            for key in ["failed", "cloudProblem", "halvesProblem", "icpProblem"] {
+                if text_metric(c.rows[r].runs[i], key) is .Some(why) {
+                    let repeat = i + 1
+                    md.push("\n- `$label` repeat $repeat: $key: $why")
+                }
+            }
+        }
+    }
+    md.push("\n\n")
+    md
+}
+
+/// `scorecard.md`.
+pub fn markdown(o: Opts, cards: [Card], seconds: f64) -> str {
+    let md: str = "# sight bench scorecard\n\n"
+    for i in 0..o.bins.len() {
+        let label = o.bins[i].label.clone()
+        let path = plain(o.bins[i].path)
+        let flags: str = ""
+        if !o.bins[i].extra.is_empty() {
+            let joined: str = ""
+            for k in 0..o.bins[i].extra.len() {
+                if k > 0 { joined.push(" ") }
+                joined.push(o.bins[i].extra[k])
+            }
+            flags = ", engine flags `$joined`"
+        }
+        let shrunk: str = ""
+        if o.bins[i].divisor > 1 {
+            let d = o.bins[i].divisor
+            shrunk = ", frames shrunk ${d}x"
+        }
+        md.push("- `$label`: $path$flags$shrunk\n")
+    }
+    let repeats = o.repeats
+    let took = sight.fmt.fixed(seconds, 0)
+    md.push("- $repeats repeat(s) of every run; cells are the mean ± half the range between repeats; whole suite took $took s\n\n")
+    let measured = false
+    for i in 0..cards.len() {
+        if cards[i].kind != .Real { measured = true }
+    }
+    if measured {
+        md.push("## Sub-inch verdict (ground truth in millimetres)\n\nWorst repeat of each binary. A point's error is its distance to the true surface after aligning the reconstruction to the reference camera positions only (no fitting of the cloud to the truth).\n\n")
+        md.push("| scene | binary | GSD | within 1 in | within 1/2 in | median error | P90 error | complete at 1 in | verdict | weakest regions |\n|---|---|---|---|---|---|---|---|---|---|\n")
+        for i in 0..cards.len() {
+            if cards[i].kind == .Real { continue }
+            for r in 0..cards[i].rows.len() {
+                md.push(verdict_row(cards[i].name, cards[i].rows[r]))
+            }
+        }
+        md.push("\n")
+    }
+    for i in 0..cards.len() { md.push(card_markdown(o, cards[i])) }
+    md
+}
+
+priv fn summary(runs: [sight.json.Map]) -> sight.json.Map {
+    let keys: Vec<str> = []
+    let seen = sight.json.Map.new()
+    for i in 0..runs.len() {
+        for k in 0..runs[i].len() {
+            let key = runs[i].key_at(k).to_owned()
+            if !seen.contains(key) {
+                seen.put(key, true)
+                keys.push(key)
+            }
+        }
+    }
+    let out = sight.json.Map.new()
+    for key in keys {
+        let .Some(a) = agg(runs, key) else { continue }
+        let m = sight.json.Map.new()
+        m.put("mean", a.mean)
+        m.put("min", a.min)
+        m.put("max", a.max)
+        out.set(key, .Object(move m))
+    }
+    out
+}
+
+pub fn Card.to_json(c: Card) -> sight.json.Value {
+    let rows: Vec<sight.json.Value> = []
+    for i in 0..c.rows.len() {
+        let runs: Vec<sight.json.Value> = []
+        for m in c.rows[i].runs { runs.push(.Object(m.clone())) }
+        let row = sight.json.Map.new()
+        row.put("bin", c.rows[i].label)
+        row.set("summary", .Object(summary(c.rows[i].runs)))
+        row.set("runs", .Array(move runs))
+        if c.kind != .Real {
+            let v = verdict(c.rows[i].runs)
+            let m = sight.json.Map.new()
+            m.put("text", v.text)
+            m.set("detail", v.detail.clone())
+            m.put("weakestRegions", worst_regions(c.rows[i].runs))
+            row.set("verdict", .Object(move m))
+        }
+        rows.push(.Object(move row))
+    }
+    let notes: Vec<sight.json.Value> = []
+    for n in c.notes { notes.push(.String(n.clone())) }
+    let out = sight.json.Map.new()
+    out.put("scene", c.name)
+    out.put("kind", c.kind.key())
+    out.put("about", c.about)
+    out.set("notes", .Array(move notes))
+    out.put("measures", if c.kind == .Real { "repeatability between interleaved halves, not absolute accuracy" } else { "distance to ground truth in millimetres" })
+    out.set("rows", .Array(move rows))
+    .Object(move out)
+}
+
+priv fn scorecard_json(o: Opts, cards: [Card], seconds: f64) -> sight.json.Value {
+    let bins: Vec<sight.json.Value> = []
+    for i in 0..o.bins.len() {
+        let extra: Vec<sight.json.Value> = []
+        for e in o.bins[i].extra { extra.push(.String(e.clone())) }
+        let m = sight.json.Map.new()
+        m.put("label", o.bins[i].label)
+        m.put("path", plain(o.bins[i].path))
+        m.set("engineArgs", .Array(move extra))
+        m.put("frameDivisor", o.bins[i].divisor)
+        bins.push(.Object(move m))
+    }
+    let scenes: Vec<sight.json.Value> = []
+    for i in 0..cards.len() { scenes.push(cards[i].to_json()) }
+    let thresholds: Vec<sight.json.Value> = []
+    for t in o.thresholds { thresholds.push(.Float(t)) }
+    let m = sight.json.Map.new()
+    m.put("version", 1u64)
+    m.put("repeats", o.repeats)
+    m.put("seed", o.seed)
+    m.put("width", o.width)
+    m.set("thresholdsPx", .Array(move thresholds))
+    m.put("inchMm", sight.bench.metrics.INCH_MM)
+    m.put("totalSeconds", seconds)
+    m.set("bins", .Array(move bins))
+    m.set("scenes", .Array(move scenes))
+    .Object(move m)
+}
+
+
+/// Writes `scorecard.json` and `scorecard.md` into the output directory and prints the latter.
+pub fn write_report(o: Opts, cards: [Card], seconds: f64) -> sight.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { sight.Error } {
+    let md = markdown(o, cards, seconds)
+    let json_path = std.path.join(o.out, "scorecard.json")
+    let md_path = std.path.join(o.out, "scorecard.md")
+    let text = scorecard_json(o, cards, seconds).pretty()?
+    write_text(json_path, text)?
+    write_text(md_path, md)?
+    std.sys.Stdio.eprintln("\n$md")
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("scorecard", plain(json_path))
+    m.put("markdown", plain(md_path))
+    m.put("seconds", seconds)
+    .Object(move m)
+}

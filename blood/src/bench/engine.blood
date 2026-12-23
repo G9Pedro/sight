@@ -1,0 +1,345 @@
+/// Frame preparation and the external engine process boundary.
+namespace sight.bench
+
+priv fn io_error(path: str, e: std.sys.IoError) -> sight.Error {
+    .Io { path: .Some(path.clone()), text: sight.codec.os_text(e) }
+}
+
+priv fn write_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.write(path, bytes)? } catch { e => fail io_error(path, e) }
+}
+
+/// The finite vertex positions of a binary PLY whose x, y, z are floats.
+pub fn read_ply_xyz(path: str) -> Vec<[f32; 3]> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail io_error(path, e) }
+    let header = try { sight.ply.Header.read(data)? } catch {
+        e => {
+            let why = e.message()
+            fail sight.invalid("$path: $why")
+        },
+    }
+    if header.format != "binary_little_endian" || header.vi != 0 {
+        fail sight.invalid("$path: expected binary little-endian PLY with vertices first")
+    }
+    let v = header.vi
+    let offsets: [u64; 3] = [0; 3]
+    for k in 0..3 {
+        let i = header.xyz[k]
+        if !(header.elements[v].props[i].kind is .F32) { fail sight.invalid("$path: x, y, z are not 32-bit floats") }
+        offsets[k] = header.elements[v].props[i].offset
+    }
+    let end = try { header.elements[v].end_offset(header.body_start)? } catch {
+        e => {
+            let why = e.message()
+            fail sight.invalid("$path: $why")
+        },
+    }
+    if end > data.len() { fail sight.invalid("$path: truncated PLY vertices") }
+    let .Some(stride) = header.elements[v].stride() else { fail sight.invalid("$path: invalid vertex stride") }
+    let start = header.body_start
+    let records = sight.scheduler.map_min<[f32; 3]>((end - start) / stride, 4096, |i| {
+        let at = start + i * stride
+        let p: [f32; 3] = [0.0; 3]
+        for k in 0..3 { p[k] = std.f32.from_bits(std.bytes.load_u32_le(data, at + offsets[k])) }
+        p
+    })
+    let out: Vec<[f32; 3]> = []
+    for p in records {
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() { out.push(p) }
+    }
+    out
+}
+
+priv fn digit_or_dot(c: u8) -> bool { (c >= 48u8 && c <= 57u8) || c == 46u8 }
+
+/// The number in `focal N px` at byte `from` of a note, with any `/M.M` second axis skipped.
+priv fn focal_at(n: str, from: u64) -> Option<f64> {
+    let b = std.bytes.of_str(n)
+    let end = from
+    while end < n.len() && digit_or_dot(b[end]) { end += 1 }
+    let tail = end
+    while tail < n.len() && (digit_or_dot(b[tail]) || b[tail] == 47u8) { tail += 1 }
+    if !std.text.trim_start(n[tail..]).starts_with("px") { return .None }
+    (try std.num.parse_f64(n[from..end])).ok()
+}
+
+/// The last focal length the engine's notes state.
+pub fn focal_from_notes(notes: [str]) -> Option<f64> {
+    for k in 0..notes.len() {
+        let n = notes[notes.len() - 1 - k].clone()
+        let upto = n.len()
+        while (try std.text.rfind(n[0..upto], "focal ")).ok() is .Some(i) {
+            if focal_at(n, i + 6) is .Some(f) { return .Some(f) }
+            upto = i
+        }
+    }
+    .None
+}
+
+pub struct EngineRun {
+    pub cams: Vec<sight.bench.metrics.PosedCam>,
+    pub cloud: Vec<[f32; 3]>,
+    pub focal: Option<f64>,
+    pub m: sight.json.Map,
+}
+
+priv fn failed(move run: EngineRun, why: str) -> EngineRun {
+    let out = move run
+    out.m.put("failed", why)
+    out
+}
+
+/// How Rust prints a finished process's status.
+priv fn status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => {
+            let name = signal_name(number)
+            "signal: $number$name"
+        },
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => " (SIGHUP)",
+        2 => " (SIGINT)",
+        4 => " (SIGILL)",
+        6 => " (SIGABRT)",
+        7 => " (SIGBUS)",
+        8 => " (SIGFPE)",
+        9 => " (SIGKILL)",
+        11 => " (SIGSEGV)",
+        13 => " (SIGPIPE)",
+        15 => " (SIGTERM)",
+        _ => "",
+    }
+}
+
+priv fn point_of(x: sight.json.Value) -> Option<[f64; 3]> {
+    let .Some(a) = x.as_array() else { return .None }
+    if a.len() < 3 { return .None }
+    let .Some(p) = a[0].as_f64() else { return .None }
+    let .Some(q) = a[1].as_f64() else { return .None }
+    let .Some(r) = a[2].as_f64() else { return .None }
+    .Some([p, q, r])
+}
+
+priv fn camera_of(c: sight.json.Value) -> Option<sight.bench.metrics.PosedCam> {
+    let .Some(id_value) = c.get("id") else { return .None }
+    let .Some(id) = id_value.as_str() else { return .None }
+    let .Some(center_value) = c.get("center") else { return .None }
+    let .Some(center) = point_of(center_value) else { return .None }
+    let q: Vec<f64> = []
+    if c.get("qxyzw") is .Some(value) && value.as_array() is .Some(a) {
+        for i in 0..a.len() {
+            let x = a[i].clone()
+            if x.as_f64() is .Some(v) { q.push(v) }
+        }
+    }
+    let r_c2w: Option<[f64; 9]> = if q.len() == 4 {
+        .Some(sight.bench.eth3d.quat_to_rot([q[3], q[0], q[1], q[2]]))
+    } else {
+        .None
+    }
+    .Some(sight.bench.metrics.PosedCam { id: id.to_owned(), center, r_c2w })
+}
+
+priv fn number_at(v: sight.json.Value, path: str) -> Option<f64> {
+    let .Some(x) = v.pointer(path) else { return .None }
+    x.as_f64()
+}
+
+priv fn text_at(v: sight.json.Value, path: str) -> Option<str> {
+    let .Some(x) = v.pointer(path) else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    .Some(s.to_owned())
+}
+
+/// Takes the runtime figures, cameras and focal length out of an engine's `result.json`.
+priv fn read_result(mut run: EngineRun, v: sight.json.Value) {
+    if number_at(v, "/cost/wallSeconds") is .Some(w) { sight.bench.metrics.put(mut run.m, "wallSeconds", w) }
+    if v.pointer("/runtime/stageSeconds") is .Some(stages) && stages.as_object() is .Some(map) {
+        for i in 0..map.len() {
+            if map.value_at(i).as_f64() is .Some(s) {
+                let key = map.key_at(i).to_owned()
+                sight.bench.metrics.put(mut run.m, "stage.$key", s)
+            }
+        }
+    }
+    if number_at(v, "/runtime/meanReprojPx") is .Some(x) { sight.bench.metrics.put(mut run.m, "meanReprojPx", x) }
+    if number_at(v, "/runtime/tracks") is .Some(x) { sight.bench.metrics.put(mut run.m, "tracks", x) }
+    if number_at(v, "/runtime/frames") is .Some(x) { sight.bench.metrics.put(mut run.m, "framesRead", x) }
+    let notes: Vec<str> = []
+    if v.pointer("/runtime/notes") is .Some(list) && list.as_array() is .Some(a) {
+        for i in 0..a.len() {
+            let n = a[i].clone()
+            if n.as_str() is .Some(s) { notes.push(s.to_owned()) }
+        }
+    }
+    run.focal = focal_from_notes(notes)
+    if run.focal is .Some(f) { sight.bench.metrics.put(mut run.m, "focalPx", f) }
+    if v.get("cameras") is .Some(list) && list.as_array() is .Some(a) {
+        for i in 0..a.len() {
+            let c = a[i].clone()
+            if camera_of(c) is .Some(cam) { run.cams.push(cam) }
+        }
+    }
+}
+
+/// Runs `bin auto` over `frames` into `out` and reads back what it wrote.
+pub fn run_engine(bin: BinSpec, frames: str, out: str, extra: [str]) -> EngineRun needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sight.Par } {
+    let run = EngineRun { cams: [], cloud: [], focal: .None, m: sight.json.Map.new() }
+    let _ = try std.sys.Fs.remove_tree(out)
+    try { std.sys.Fs.make_dir_all(out)? } catch {
+        e => {
+            let why = sight.codec.os_text(e)
+            return failed(move run, "$out: $why")
+        },
+    }
+    let t0 = std.sys.Clock.now()
+    let command = std.sys.command(bin.path)
+    for a in ["auto", "--input"] { std.sys.arg(mut command, a) }
+    std.sys.arg(mut command, frames)
+    std.sys.arg(mut command, "--out")
+    std.sys.arg(mut command, out)
+    for a in bin.extra { std.sys.arg(mut command, a) }
+    for a in extra { std.sys.arg(mut command, a) }
+    let done = try { std.sys.Process.run_status(command)? } catch {
+        e => {
+            sight.bench.metrics.put(mut run.m, "harnessSeconds", (std.sys.Clock.now() - t0).to_f64() / 1e9)
+            let why = sight.codec.os_text(e)
+            let path = bin.path.clone()
+            return failed(move run, "$path: $why")
+        },
+    }
+    sight.bench.metrics.put(mut run.m, "harnessSeconds", (std.sys.Clock.now() - t0).to_f64() / 1e9)
+    let log = sight.video.owned_bytes(done.stdout)
+    for b in sight.video.owned_bytes(done.stderr) { log.push(b) }
+    let _ = try std.sys.Fs.write(std.path.join(out, "engine.log"), log)
+    let result = std.path.join(out, "result.json")
+    let text = try { sight.ingest.read_text_file(result)? } catch {
+        _ => {
+            let status = status_text(done.status)
+            let head = first_chars(done.stdout, 300)
+            return failed(move run, "the engine wrote no result.json ($status): $head")
+        },
+    }
+    let v = try { sight.json.parse(text)? } catch {
+        e => {
+            let why = e.message()
+            return failed(move run, "result.json: $why")
+        },
+    }
+    read_result(mut run, v)
+    let unavailable = text_at(v, "/status") is .Some(status) && status == "unavailable"
+    if unavailable || run.cams.is_empty() {
+        let why = text_at(v, "/reason").unwrap_or("the engine returned no cameras")
+        return failed(move run, why)
+    }
+    let ply = std.path.join(out, "dense.ply")
+    if text_at(v, "/geometry/path") is .Some(p) {
+        let named = if p.starts_with("/") { p } else { std.path.join(out, p) }
+        if sight.ingest.is_file(named) { ply = named }
+    }
+    try { run.cloud = read_ply_xyz(ply)? } catch {
+        e => {
+            run.m.put("cloudProblem", e.message())
+        },
+    }
+    sight.bench.metrics.put(mut run.m, "points", run.cloud.len().to_f64())
+    move run
+}
+
+priv fn first_chars(s: str, n: u64) -> str {
+    let taken: u64 = 0
+    for (at, _) in s.char_indices() {
+        if taken == n { return s[0..at].clone() }
+        taken += 1
+    }
+    s.clone()
+}
+
+priv fn prepare_one(p: str, dest: str, divisor: u64, crop: Option<[u64; 2]>) needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    if divisor <= 1 && crop is .None {
+        let name = name_of(p)
+        if name.is_empty() { fail sight.invalid("frame without a name") }
+        let bytes = try { std.sys.Fs.read(p)? } catch { e => fail io_error(p, e) }
+        try { std.sys.Fs.write(std.path.join(dest, name), bytes)? } catch { e => fail io_error(p, e) }
+        return
+    }
+    let img = sight.image.load(p)?
+    if crop is .Some(c) && (c[0] < img.w || c[1] < img.h) {
+        let (w, h) = (std.num.min(c[0], img.w), std.num.min(c[1], img.h))
+        let px: Vec<u8> = []
+        for y in 0..h {
+            for at in y * img.w * 3..(y * img.w + w) * 3 { px.push(img.px[at]) }
+        }
+        img = sight.image.Img { w, h, px: move px }
+    }
+    let stem = sight.ingest.stem_of(p)
+    sight.bench.render.save_jpeg(sight.bench.render.shrink(img, divisor), std.path.join(dest, "$stem.jpg"), 92)?
+}
+
+/// Copies, or crops and shrinks, the source frames into `dest`, once.
+pub fn prepare_frames(src: [str], dest: str, divisor: u64, crop: Option<[u64; 2]>) needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    if sight.ingest.is_file(std.path.join(dest, ".done")) { return }
+    let _ = try std.sys.Fs.remove_tree(dest)
+    try { std.sys.Fs.make_dir_all(dest)? } catch { e => fail io_error(dest, e) }
+    for p in src { prepare_one(p, dest, divisor, crop)? }
+    write_file(std.path.join(dest, ".done"), sight.video.owned_bytes("ok"))?
+}
+
+priv fn is_frame_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for ext in [".jpg", ".jpeg", ".png"] {
+        if lower.ends_with(ext) && lower.len() > ext.len() { return true }
+    }
+    false
+}
+
+/// The JPEG and PNG files of `dir`, in name order.
+pub fn list_frames(dir: str) -> Vec<str> needs { std.sys.Fs } fails { sight.Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        e => {
+            let why = sight.codec.os_text(e)
+            fail sight.invalid("$dir: $why")
+        },
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if !is_frame_name(e.name) { continue }
+        let path = std.path.join(dir, e.name)
+        if sight.ingest.is_file(path) { out.push(path) }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
+/// Reference values at the resolution actually passed to the engine.
+@derive(Copy)
+pub struct Calibration {
+    pub gsd_mm: f64,
+    pub focal_px: f64,
+}
+
+/// The scorecard metrics of a finished run against `truth`.
+pub fn EngineRun.score(move run: EngineRun, truth: sight.bench.metrics.Truth, reference: Calibration) -> sight.json.Map needs { sight.Par } {
+    let out = move run
+    sight.bench.metrics.put(mut out.m, "gsdMm", reference.gsd_mm)
+    if out.focal is .Some(f) {
+        let error = f / reference.focal_px - 1.0
+        sight.bench.metrics.put(mut out.m, "focalErrPct", 100.0 * error)
+        sight.bench.metrics.put(mut out.m, "focalAbsErrPct", 100.0 * error.abs())
+    }
+    if sight.bench.metrics.score_cameras(truth, out.cams, mut out.m) is .Some(sim) {
+        if !out.cloud.is_empty() {
+            let aligned = sight.scheduler.map_min<[f32; 3]>(out.cloud.len(), 1024, |i| sim.apply32(out.cloud[i]))
+            sight.bench.metrics.score_cloud(truth, aligned, mut out.m)
+        }
+    } else if !out.m.contains("failed") {
+        out.m.put("failed", "too few registered cameras to align with the reference")
+    }
+    std.mem.replace(mut out.m, sight.json.Map.new())
+}

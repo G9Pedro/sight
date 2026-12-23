@@ -1,0 +1,140 @@
+/// Repeatability without ground truth: how far the odd and even halves of a capture disagree.
+namespace sight.bench.real
+
+pub struct Posed {
+    pub at: u64,
+    pub center: [f64; 3],
+}
+
+pub struct Half {
+    pub cams: Vec<Posed>,
+    pub cloud: Vec<[f32; 3]>,
+}
+
+/// The camera position of frame `j` in the other half's path, interpolated between its neighbours.
+priv fn path_at(path: [Posed], j: u64) -> Option<[f64; 3]> {
+    if j == 0 { return .None }
+    let .Some(a) = position(path, j - 1) else { return .None }
+    let .Some(b) = position(path, j + 1) else { return .None }
+    let out: [f64; 3] = [0.0; 3]
+    if j >= 3 && position(path, j - 3) is .Some(p0) && position(path, j + 3) is .Some(p3) {
+        for k in 0..3 { out[k] = (-p0[k] + 9.0 * a[k] + 9.0 * b[k] - p3[k]) / 16.0 }
+    } else {
+        for k in 0..3 { out[k] = 0.5 * (a[k] + b[k]) }
+    }
+    .Some(out)
+}
+
+/// The last camera of frame `j` wins, as in a map.
+priv fn position(path: [Posed], j: u64) -> Option<[f64; 3]> {
+    for k in 0..path.len() {
+        let i = path.len() - 1 - k
+        if path[i].at == j { return .Some(path[i].center) }
+    }
+    .None
+}
+
+priv fn robust_box(pts: [[f32; 3]]) -> [[f64; 2]; 3] {
+    let out: [[f64; 2]; 3] = [[0.0; 2]; 3]
+    let some = sight.bench.metrics.thin(pts, 200_000)
+    for k in 0..3 {
+        let v: Vec<f64> = []
+        for p in some { v.push(p[k].to_f64()) }
+        let s = sight.bench.metrics.sorted_copy(v)
+        out[k] = [sight.bench.metrics.quantile_sorted(s, 0.01), sight.bench.metrics.quantile_sorted(s, 0.99)]
+    }
+    out
+}
+
+priv fn inside(p: [f32; 3], both: [[f64; 2]; 3]) -> bool {
+    for k in 0..3 {
+        if !(p[k].to_f64() >= both[k][0] && p[k].to_f64() <= both[k][1]) { return false }
+    }
+    true
+}
+
+priv fn kept(pts: [[f32; 3]], both: [[f64; 2]; 3]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = []
+    for p in pts {
+        if inside(p, both) { out.push(p) }
+    }
+    out
+}
+
+priv fn share_within(d: [f64], below: f64) -> f64 {
+    let count: u64 = 0
+    for x in d {
+        if x <= below { count += 1 }
+    }
+    count.to_f64() / d.len().to_f64()
+}
+
+/// Aligns half `b` onto half `a` and reports their disagreement in pixels at the subject.
+pub fn score_halves(a: Half, b: Half, focal_px: f64, thresholds_px: [f64]) -> sight.json.Map
+    needs { sight.Par } fails { sight.Error }
+{
+    let src: Vec<[f64; 3]> = []
+    let dst: Vec<[f64; 3]> = []
+    for i in 0..b.cams.len() {
+        if path_at(a.cams, b.cams[i].at) is .Some(p) {
+            src.push(b.cams[i].center)
+            dst.push(p)
+        }
+    }
+    if src.len() < 4 {
+        let n = src.len()
+        fail sight.invalid("only $n cameras of one half fall between registered cameras of the other: the halves cannot be aligned")
+    }
+    if a.cloud.len() < 100 || b.cloud.len() < 100 { fail sight.invalid("a half has no dense cloud to compare") }
+    let .Some(init) = sight.bench.metrics.umeyama(src, dst) else {
+        fail sight.invalid("the camera paths do not fix an alignment (collinear?)")
+    }
+    let tree_a = sight.bench.metrics.KdTree.new(a.cloud)
+    let sim = sight.bench.metrics.icp(b.cloud, tree_a, init, 0.7, 40)
+    let moved = sight.scheduler.map_min<[f32; 3]>(b.cloud.len(), 1024, |i| sim.apply32(b.cloud[i]))
+    let ba = robust_box(a.cloud)
+    let bb = robust_box(moved)
+    let both: [[f64; 2]; 3] = [[0.0; 2]; 3]
+    for k in 0..3 { both[k] = [std.f64.max(ba[k][0], bb[k][0]), std.f64.min(ba[k][1], bb[k][1])] }
+    let a_in = kept(a.cloud, both)
+    let b_in = kept(moved, both)
+    if a_in.len() < 100 || b_in.len() < 100 {
+        fail sight.invalid("the two halves' clouds do not overlap after alignment")
+    }
+    let look = sight.bench.metrics.thin(a_in, 2000)
+    let dists: Vec<f64> = []
+    for i in 0..a.cams.len() {
+        let c = a.cams[i].center
+        let d: Vec<f64> = []
+        for p in look { d.push(sight.geom.norm(sight.geom.sub([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()], c))) }
+        dists.push(sight.bench.metrics.quantile_sorted(sight.bench.metrics.sorted_copy(d), 0.5))
+    }
+    let view = sight.bench.metrics.quantile_sorted(sight.bench.metrics.sorted_copy(dists), 0.5)
+    let px = view / focal_px
+    let tree_b = sight.bench.metrics.KdTree.new(moved)
+    let d_ab = tree_b.distances(a_in)
+    let d_ba = tree_a.distances(b_in)
+    let pooled: Vec<f64> = []
+    for d in d_ab { pooled.push(d / px) }
+    for d in d_ba { pooled.push(d / px) }
+    let stats = sight.bench.metrics.spread_stats(pooled)
+    let (mean, median, p90) = (stats[0], stats[1], stats[2])
+    let m = sight.json.Map.new()
+    sight.bench.metrics.put(mut m, "repeatMedianPx", median)
+    sight.bench.metrics.put(mut m, "repeatMeanPx", mean)
+    sight.bench.metrics.put(mut m, "repeatP90Px", p90)
+    sight.bench.metrics.put(mut m, "repeatMedianPermille", 1000.0 * median * px / view)
+    sight.bench.metrics.put(mut m, "repeatP90Permille", 1000.0 * p90 * px / view)
+    for t in thresholds_px {
+        let at = sight.fmt.display(t)
+        sight.bench.metrics.put(mut m, "mutualCompleteness@${at}px", 0.5 * (share_within(d_ab, t * px) + share_within(d_ba, t * px)))
+    }
+    let resid: Vec<f64> = []
+    for i in 0..src.len() { resid.push(sight.geom.norm(sight.geom.sub(sim.apply(src[i]), dst[i]))) }
+    sight.bench.metrics.put(mut m, "pathResidualPermille", 1000.0 * sight.bench.metrics.spread_stats(resid)[1] / view)
+    let overlap = (a_in.len() + b_in.len()).to_f64()
+    sight.bench.metrics.put(mut m, "overlapPoints", overlap)
+    sight.bench.metrics.put(mut m, "overlapShare", overlap / (a.cloud.len() + b.cloud.len()).to_f64())
+    sight.bench.metrics.put(mut m, "halvesScaleRatio", sim.s)
+    m
+}

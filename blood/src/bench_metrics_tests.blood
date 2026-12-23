@@ -1,0 +1,146 @@
+/// The tests of `src/bench/metrics.rs`, and the scores of `oracle/bench.rs`.
+namespace sight.bench.metrics
+
+const CAMERAS: str = r##"{"viewsRegistered":12.0,"viewsRegisteredShare":1.0,"camPosMeanMm":6.685049680695157,"camPosMedianMm":9.938636165593831,"camPosMaxMm":10.08448651124408,"camPosMeanPermille":0.15915325890486476,"camPosMaxPermille":0.24008481152824412,"camPosMeanPx":0.13370099361390314,"camRotMeanDeg":0.00011811015453134782,"camRotMedianDeg":0.00011811118323102471,"camRotMaxDeg":0.0001181173546228951,"alignScale":3.2258063297261215}"##
+
+const CLOUD: str = r##"{"accMeanMm":26.532070891284025,"accMedianMm":29.966769739985466,"accP90Mm":69.95371207594872,"accP95Mm":70.00001966953278,"within25.4mm":0.470255303554705,"within12.7mm":0.4674457429048414,"completeness@5mm":0.0,"completeness@10mm":0.1416181440612403,"completeness@25.4mm":0.2865344680157987,"completeness@50mm":0.7194307585813755,"fscore@25.4mm":0.3560945411723296,"points":49118.0,"pointsScored":49118.0,"pointsUnobserved":0.0,"truthSamples":49118.0,"outlierRate":0.0,"outlierThresholdMm":1000.0,"accMeanPx":0.5306414178256805,"accMedianPx":0.5993353947997093,"accP90Px":1.3990742415189743,"accMedianPermille":0.7134291128371133,"precision@1px":0.788794332016776,"completeness@1px":0.7194307585813755,"fscore@1px":0.7525175229944738,"precision@2px":1.0,"completeness@2px":1.0,"fscore@2px":1.0,"precision@5px":1.0,"completeness@5px":1.0,"fscore@5px":1.0,"truthSamples.textured":32109.0,"completeness@25.4mm.textured":0.28649288361518577,"completeness@2px.textured":1.0,"points.textured":32109.0,"within25.4mm.textured":0.38764832290012147,"accMedianMm.textured":29.997024685144424,"accP90Mm.textured":69.97079104185104,"truthSamples.lowTexture":4098.0,"completeness@25.4mm.lowTexture":0.285261102977062,"completeness@2px.lowTexture":1.0,"points.lowTexture":4098.0,"within25.4mm.lowTexture":0.2857491459248414,"accMedianMm.lowTexture":30.01986164599657,"accP90Mm.lowTexture":69.97318491339684,"truthSamples.thin":2180.0,"completeness@25.4mm.thin":0.30045871559633025,"completeness@2px.thin":1.0,"points.thin":2179.0,"within25.4mm.thin":0.9444699403396053,"accMedianMm.thin":0.03739312503526354,"accP90Mm.thin":12.312412887787547,"truthSamples.shadowed":9899.0,"completeness@25.4mm.shadowed":0.2841701181937569,"completeness@2px.shadowed":1.0,"points.shadowed":9900.0,"within25.4mm.shadowed":0.6733333333333333,"accMedianMm.shadowed":0.047890705530573285,"accP90Mm.shadowed":50.026486068964005,"truthSamples.repeated":832.0,"completeness@25.4mm.repeated":0.2860576923076923,"completeness@2px.repeated":1.0,"points.repeated":832.0,"within25.4mm.repeated":0.9086538461538461,"accMedianMm.repeated":0.05080353449227193,"accP90Mm.repeated":10.041451454162598,"icp.accMeanMm":27.29796371736769,"icp.accMedianMm":22.60965777423974,"icp.accP90Mm":68.26171875000001,"icp.accP95Mm":74.9457135796547,"icp.within25.4mm":0.5234944419561057,"icp.within12.7mm":0.3962905655767743,"icp.completeness@5mm":0.06476240889287023,"icp.completeness@10mm":0.14273789649415694,"icp.completeness@25.4mm":0.36273871085956266,"icp.completeness@50mm":0.7202044057168452,"icp.fscore@25.4mm":0.42853666309818217,"cloudScaleBiasPct":-0.0007041207955360562,"icpShiftMedianMm":5.423737224191427}"##
+
+priv fn get(m: sight.json.Map, k: str) -> f64 {
+    let .Some(v) = m.get(k) else { return std.f64.NAN }
+    v.as_f64() ?? std.f64.NAN
+}
+
+/// The keys Rust wrote and no others, each value within 1e-9: the inputs go through `sin` and `cos`.
+priv fn differences(m: sight.json.Map, want: str) -> str fails { sight.Error } {
+    let document = sight.json.parse(want)?
+    let .Some(rust) = document.as_object() else { return "not an object" }
+
+    let off: str = if m.len() == rust.len() { "" } else { "the number of keys differs; " }
+    for i in 0..rust.len() {
+        let key = rust.key_at(i).to_owned()
+        let w = rust.value_at(i).as_f64() ?? std.f64.NAN
+        let g = get(m, key)
+        // An angle near zero comes from `acos` near one, where an ulp of its argument moves it by 1e-8 degrees.
+        let allowed = if key.starts_with("camRot") { 1e-7 } else { 1e-9 * std.f64.max(w.abs(), 1.0) }
+        if !((g - w).abs() <= allowed) { off.push("$key is $g, Rust $w; ") }
+    }
+    off
+}
+
+priv fn narrow(p: [f64; 3]) -> [f32; 3] { [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()] }
+
+priv fn uniform(mut rng: sight.geom.Rng, a: f64, b: f64) -> [f64; 3] { [rng.range(a, b), rng.range(a, b), rng.range(a, b)] }
+
+priv fn determinant(r: [f64; 9]) -> f64 {
+    r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6])
+}
+
+test "umeyama recovers a known similarity" {
+    let rng = sight.geom.Rng.new(5)
+    let truth = Sim { s: 3.7, r: sight.geom.rodrigues([0.4, -1.1, 0.7]), t: [12.0, -5.0, 2.5] }
+    let src: Vec<[f64; 3]> = []
+    for _ in 0..40 {
+        let x = rng.range(-3.0, 3.0)
+        let y = rng.range(-2.0, 5.0)
+        let z = rng.range(0.0, 1.0)
+        src.push([x, y, z])
+    }
+    let dst: Vec<[f64; 3]> = []
+    for p in src { dst.push(truth.apply(p)) }
+    let .Some(got) = umeyama(src, dst) else { assert false; return }
+    assert (got.s - truth.s).abs() < 1e-9
+    assert rotation_angle_deg(got.r, truth.r) < 1e-5
+    for k in 0..3 { assert (got.t[k] - truth.t[k]).abs() < 1e-8 }
+    let noisy: Vec<[f64; 3]> = []
+    for p in dst {
+        let x = p[0] + 0.02 * rng.gauss()
+        let y = p[1] + 0.02 * rng.gauss()
+        let z = p[2] + 0.02 * rng.gauss()
+        noisy.push([x, y, z])
+    }
+    let .Some(rough) = umeyama(src, noisy) else { assert false; return }
+    assert (rough.s - truth.s).abs() < 0.02 && rotation_angle_deg(rough.r, truth.r) < 0.5
+    let mirrored: Vec<[f64; 3]> = []
+    for p in src { mirrored.push([-p[0], p[1], p[2]]) }
+    let .Some(m) = umeyama(src, mirrored) else { assert false; return }
+    assert (determinant(m.r) - 1.0).abs() < 1e-9
+    assert umeyama(src[0..2], dst[0..2]).is_none()
+}
+
+test "the kd tree matches brute force" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rng = sight.geom.Rng.new(9)
+        let pts: Vec<[f32; 3]> = []
+        for _ in 0..5000 {
+            let x = rng.range(-5.0, 5.0)
+            let y = rng.range(-5.0, 5.0)
+            let z = rng.range(-1.0, 1.0)
+            pts.push(narrow([x, y, z]))
+        }
+        let tree = KdTree.new(pts)
+        for _ in 0..300 {
+            let x = rng.range(-6.0, 6.0)
+            let y = rng.range(-6.0, 6.0)
+            let z = rng.range(-2.0, 2.0)
+            let q = narrow([x, y, z])
+            let brute = std.f32.INFINITY
+            for p in pts {
+                let (a, b, c) = (p[0] - q[0], p[1] - q[1], p[2] - q[2])
+                brute = std.f32.min(brute, (a * a + b * b + c * c).sqrt())
+            }
+            let .Some(hit) = tree.nearest(q) else { assert false; return }
+            assert (hit.distance - brute.to_f64()).abs() < 1e-5
+        }
+    }
+}
+
+test "icp undoes a small misalignment" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = sight.bench.render.build("tower", 3, 320, 12)?
+        let pts: Vec<[f32; 3]> = []
+        for s in sc.surface_samples(0.25) { pts.push(s.p) }
+        let tree = KdTree.new(pts)
+        let off = Sim { s: 1.01, r: sight.geom.rodrigues([0.004, -0.003, 0.006]), t: [0.15, -0.1, 0.08] }
+        let moved: Vec<[f32; 3]> = []
+        for p in pts { moved.push(off.apply32(p)) }
+        let fix = icp(moved, tree, Sim.identity(), 0.9, 60)
+        let total = off.then(fix)
+        assert (total.s - 1.0).abs() < 2e-3
+        let aligned: Vec<[f32; 3]> = []
+        for p in thin(moved, 5000) { aligned.push(fix.apply32(p)) }
+        assert spread_stats(tree.distances(aligned))[1] < 0.02
+    }
+}
+
+priv fn pixels() -> [f64; 3] { [1.0, 2.0, 5.0] }
+
+test "cameras and a disturbed cloud score as Rust scores them" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = sight.bench.render.build("tower", 3, 320, 12)?
+        let samples = sc.surface_samples(0.25)
+        let truth = scene_truth(sc, samples, 0.05, pixels())
+        let world = Sim { s: 0.31, r: sight.geom.rodrigues([0.3, 0.2, -1.4]), t: [4.0, 9.0, -2.0] }
+        let cams: Vec<PosedCam> = []
+        for i in 0..sc.cams.len() {
+            let c = sc.cams[i].center
+            let lifted: [f64; 3] = [c[0], c[1], c[2] + 0.01 * (i % 3).to_f64()]
+            cams.push(PosedCam {
+                id: sc.cams[i].id.clone(),
+                center: world.apply(lifted),
+                r_c2w: .Some(sight.geom.mul3(world.r, sight.geom.tr3(sc.cams[i].r_w2c))),
+            })
+        }
+        let m = sight.json.Map.new()
+        let .Some(sim) = score_cameras(truth, cams, mut m) else { assert false; return }
+        assert differences(m, CAMERAS)? == ""
+        let cloud: Vec<[f32; 3]> = []
+        for i in 0..samples.len() {
+            let p = samples[i].p
+            let lifted: [f32; 3] = [p[0], p[1], p[2] + 0.02f32 * ((i % 7).to_f32() - 3.0f32)]
+            cloud.push(sim.apply32(world.apply32(lifted)))
+        }
+        let scores = sight.json.Map.new()
+        score_cloud(truth, cloud, mut scores)
+        assert differences(scores, CLOUD)? == ""
+    }
+}

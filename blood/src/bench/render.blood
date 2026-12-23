@@ -1,0 +1,492 @@
+/// Synthetic scene types, rendering and visibility-aware surface sampling.
+namespace sight.bench.render
+
+pub const RENDER_VERSION: u64 = 5
+
+@derive(Copy, Eq)
+pub enum Region { Textured, LowTexture, Thin, Shadowed, Repeated }
+
+pub fn Region.all() -> [Region; 5] { [.Textured, .LowTexture, .Thin, .Shadowed, .Repeated] }
+
+pub fn Region.key(r: Region) -> str {
+    match r {
+        .Textured => "textured",
+        .LowTexture => "lowTexture",
+        .Thin => "thin",
+        .Shadowed => "shadowed",
+        .Repeated => "repeated",
+    }
+}
+
+/// The colour that stores the region in the truth cloud.
+priv fn region_rgb(r: Region) -> [u8; 3] {
+    match r {
+        .Textured => [200, 200, 200],
+        .LowTexture => [60, 200, 60],
+        .Thin => [230, 60, 60],
+        .Shadowed => [60, 60, 160],
+        .Repeated => [230, 200, 40],
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Material { Paving, Lawn, Stucco, Blocks, Tiles, Wood, Metal, Roof }
+
+priv fn Material.label(m: Material) -> str {
+    match m {
+        .Paving => "Paving",
+        .Lawn => "Lawn",
+        .Stucco => "Stucco",
+        .Blocks => "Blocks",
+        .Tiles => "Tiles",
+        .Wood => "Wood",
+        .Metal => "Metal",
+        .Roof => "Roof",
+    }
+}
+
+@derive(Copy)
+pub enum Shape {
+    Ground,
+    Box { c: [f64; 3], half: [f64; 3], cos: f64, sin: f64 },
+    Cyl { base: [f64; 3], r: f64, h: f64 },
+}
+
+@derive(Copy)
+pub struct Prim {
+    pub shape: Shape,
+    pub mat: Material,
+    pub thin: bool,
+}
+
+@derive(Copy)
+pub struct Intr {
+    pub w: u64,
+    pub h: u64,
+    pub f: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub k1: f64,
+    pub k2: f64,
+}
+
+pub struct GtCam {
+    pub id: str,
+    pub center: [f64; 3],
+    pub r_w2c: [f64; 9],
+    pub target: [f64; 3],
+}
+
+@derive(Copy)
+pub struct GtSample {
+    pub p: [f32; 3],
+    pub n: [f32; 3],
+    pub area: Region,
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub t: f64,
+    pub p: [f64; 3],
+    pub n: [f64; 3],
+    pub prim: u64,
+    local: [f64; 3],
+    uv: [f64; 2],
+}
+
+pub struct Scene {
+    pub name: str,
+    pub seed: u64,
+    pub prims: Vec<Prim>,
+    pub sun: [f64; 3],
+    pub lawn: [f64; 4],
+    pub intr: Intr,
+    pub cams: Vec<GtCam>,
+    pub roi: [f64; 3],
+    pub tex_scale: f64,
+    pub about: str,
+    pub masked: bool,
+}
+
+pub fn Scene.cast(s: Scene, o: [f64; 3], d: [f64; 3]) -> Option<Hit> {
+    let best: Option<Hit> = .None
+    let tmax = std.f64.INFINITY
+    for i in 0..s.prims.len() {
+        if s.prims[i].shape.hit(o, d, tmax) is .Some(h) {
+            tmax = h.t
+            let p: [f64; 3] = [o[0] + h.t * d[0], o[1] + h.t * d[1], o[2] + h.t * d[2]]
+            best = .Some(Hit { t: h.t, p, n: h.n, prim: i, local: h.local, uv: h.uv })
+        }
+    }
+    best
+}
+
+pub fn Scene.occluded(s: Scene, o: [f64; 3], d: [f64; 3], tmax: f64) -> bool {
+    for pr in s.prims {
+        if pr.shape.hit(o, d, tmax).is_some() { return true }
+    }
+    false
+}
+
+pub fn Scene.distance(s: Scene, p: [f64; 3]) -> f64 { surface_distance(s.prims, p) }
+
+/// The distance from `p` to the nearest surface of `prims`.
+pub fn surface_distance(prims: [Prim], p: [f64; 3]) -> f64 {
+    let best = std.f64.INFINITY
+    for pr in prims { best = std.f64.min(best, pr.shape.sdf(p).abs()) }
+    best
+}
+
+priv fn Scene.in_lawn(s: Scene, p: [f64; 3]) -> bool {
+    p[0] >= s.lawn[0] && p[0] <= s.lawn[2] && p[1] >= s.lawn[1] && p[1] <= s.lawn[3]
+}
+
+priv fn Scene.material(s: Scene, prim: u64, p: [f64; 3]) -> Material {
+    match s.prims[prim].shape {
+        .Ground if s.in_lawn(p) => .Lawn,
+        _ => s.prims[prim].mat,
+    }
+}
+
+priv fn Scene.sunlit(s: Scene, p: [f64; 3], n: [f64; 3]) -> f64 {
+    let ndl = sight.geom.dot(n, s.sun)
+    if ndl <= 0.0 { return 0.0 }
+    let e = 1e-4 * s.tex_scale
+    let o: [f64; 3] = [p[0] + e * n[0], p[1] + e * n[1], p[2] + e * n[2]]
+    if s.occluded(o, s.sun, std.f64.INFINITY) { 0.0 } else { ndl }
+}
+
+priv fn Scene.region(s: Scene, prim: u64, p: [f64; 3], n: [f64; 3]) -> Region {
+    if s.prims[prim].thin {
+        .Thin
+    } else if s.material(prim, p) == .Lawn {
+        .LowTexture
+    } else if s.prims[prim].mat == .Tiles {
+        .Repeated
+    } else if s.sunlit(p, n) <= 0.02 {
+        .Shadowed
+    } else {
+        .Textured
+    }
+}
+
+priv fn Scene.shade(s: Scene, hit: Hit) -> [f64; 3] {
+    let k = 1.0 / s.tex_scale
+    let fp = k * hit.t / s.intr.f
+    let off = hit.prim.to_f64() * 13.37
+    let q: [f64; 3] = [k * hit.local[0] + off, k * hit.local[1] - off, k * hit.local[2] + 0.5 * off]
+    let uv: [f64; 2] = [k * hit.uv[0] + off, k * hit.uv[1]]
+    let a = albedo(s.material(hit.prim, hit.p), q, uv, fp, s.seed)
+    let light = 0.36 + 0.06 * hit.n[2] + 0.70 * s.sunlit(hit.p, hit.n)
+    [a[0] * light, a[1] * light, a[2] * light]
+}
+
+/// The depth along the optical axis of camera `cam` at pixel `(px, py)`.
+pub fn Scene.depth_at(s: Scene, cam: u64, px: f64, py: f64) -> Option<f64> {
+    let d = s.intr.ray(s.cams[cam], px, py)
+    let .Some(h) = s.cast(s.cams[cam].center, d) else { return .None }
+    let r = s.cams[cam].r_w2c
+    .Some(h.t * sight.geom.dot(d, [r[6], r[7], r[8]]))
+}
+
+pub fn Scene.view_distance(s: Scene) -> f64 {
+    let sum = -0.0
+    for c in s.cams { sum += sight.geom.norm(sight.geom.sub(c.target, c.center)) }
+    sum / std.num.max(s.cams.len(), 1).to_f64()
+}
+
+pub fn Scene.gsd(s: Scene) -> f64 { s.view_distance() / s.intr.f }
+
+pub fn Scene.sample_spacing(s: Scene) -> f64 { 0.05 * s.tex_scale }
+
+priv fn scale3(p: [f64; 3], k: f64) -> [f64; 3] { [k * p[0], k * p[1], k * p[2]] }
+
+fn Scene.scaled(move s: Scene, k: f64) -> Scene {
+    let out = move s
+    for i in 0..out.prims.len() {
+        out.prims[i].shape = match out.prims[i].shape {
+            .Ground => .Ground,
+            .Box { c, half, cos, sin } => .Box { c: scale3(c, k), half: scale3(half, k), cos, sin },
+            .Cyl { base, r, h } => .Cyl { base: scale3(base, k), r: k * r, h: k * h },
+        }
+    }
+    for i in 0..out.cams.len() {
+        out.cams[i].center = scale3(out.cams[i].center, k)
+        out.cams[i].target = scale3(out.cams[i].target, k)
+    }
+    out.lawn = [k * out.lawn[0], k * out.lawn[1], k * out.lawn[2], k * out.lawn[3]]
+    out.roi = scale3(out.roi, k)
+    out.tex_scale *= k
+    out
+}
+
+pub fn Scene.path_radius(s: Scene) -> f64 {
+    let n = std.num.max(s.cams.len(), 1).to_f64()
+    let m: [f64; 3] = [-0.0, -0.0, -0.0]
+    for c in s.cams {
+        for k in 0..3 { m[k] += c.center[k] }
+    }
+    for k in 0..3 { m[k] = m[k] / n }
+    let sum = -0.0
+    for c in s.cams {
+        let d = sight.geom.sub(c.center, m)
+        sum += sight.geom.dot(d, d)
+    }
+    (sum / n).sqrt()
+}
+
+priv fn Scene.pixel(s: Scene, cam: u64, x: u64, y: u64) -> [u8; 3] {
+    let taps: [[f64; 2]; 4] = [[-0.125, -0.375], [0.375, -0.125], [-0.375, 0.125], [0.125, 0.375]]
+    let acc: [f64; 3] = [0.0; 3]
+    for tap in taps {
+        let d = s.intr.ray(s.cams[cam], x.to_f64() + tap[0], y.to_f64() + tap[1])
+        let col: [f64; 3] = match s.cast(s.cams[cam].center, d) {
+            .Some(hit) => s.shade(hit),
+            .None => if s.masked {
+                [0.1; 3]
+            } else {
+                let k = std.num.clamp(d[2], 0.0, 1.0)
+                [0.70 - 0.25 * k, 0.80 - 0.2 * k, 0.95]
+            },
+        }
+        for k in 0..3 { acc[k] += 0.25 * col[k] }
+    }
+    let out: [u8; 3] = [0; 3]
+    let (ix, iy) = (x.to_i64(), y.to_i64())
+    for k in 0..3 {
+        let a = hash(ix, iy, (cam * 8 + k).to_i64(), s.seed ^ 0xA5A5)
+        let b = hash(ix, iy, (cam * 8 + k + 4).to_i64(), s.seed ^ 0x5A5A)
+        let g = (-2.0 * std.f64.max(a, 1e-12).ln()).sqrt() * (2.0 * std.f64.PI * b).cos()
+        out[k] = std.num.clamp((acc[k] * 255.0 + 1.3 * g).round(), 0.0, 255.0).to_u8()
+    }
+    out
+}
+
+pub fn Scene.render(s: Scene, cam: u64) -> sight.image.Img needs { sight.Par } {
+    let (w, h) = (s.intr.w, s.intr.h)
+    let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
+    sight.scheduler.chunks_mut<u8>(mut px, w * 3, |y, mut row| {
+        for x in 0..w {
+            let c = s.pixel(cam, x, y)
+            for k in 0..3 { row[x * 3 + k] = c[k] }
+        }
+    })
+    sight.image.Img { w, h, px: move px }
+}
+
+/// 255 where the ray through the pixel centre hits the scene.
+pub fn Scene.mask(s: Scene, cam: u64) -> Vec<u8> needs { sight.Par } {
+    let (w, h) = (s.intr.w, s.intr.h)
+    let px: Vec<u8> = Vec.filled(w * h, 0u8)
+    sight.scheduler.chunks_mut<u8>(mut px, w, |y, mut row| {
+        for x in 0..row.len() {
+            let d = s.intr.ray(s.cams[cam], x.to_f64(), y.to_f64())
+            if s.cast(s.cams[cam].center, d).is_some() { row[x] = 255 }
+        }
+    })
+    px
+}
+
+pub fn Scene.intrinsics_json(s: Scene, divisor: u64) -> sight.json.Value {
+    let d = divisor.to_f64()
+    let principal: [f64; 2] = [(s.intr.cx + 0.5) / d - 0.5, (s.intr.cy + 0.5) / d - 0.5]
+    let size: [u64; 2] = [s.intr.w / divisor, s.intr.h / divisor]
+    let m = sight.json.Map.new()
+    m.put("focal", s.intr.f / d)
+    m.put("principal", principal)
+    m.put("size", size)
+    .Object(move m)
+}
+
+priv fn Scene.views_seeing(s: Scene, p: [f64; 3], n: [f64; 3]) -> u64 {
+    let (w, h) = (s.intr.w.to_f64(), s.intr.h.to_f64())
+    let seen: u64 = 0
+    for i in 0..s.cams.len() {
+        let v = sight.geom.sub(p, s.cams[i].center)
+        let dist = sight.geom.norm(v)
+        if sight.geom.dot(n, v) > -0.17 * dist { continue }
+        let .Some(hit) = s.intr.project(s.cams[i], p) else { continue }
+        let uv = hit.0
+        if uv[0] < 2.0 || uv[1] < 2.0 || uv[0] > w - 3.0 || uv[1] > h - 3.0 { continue }
+        let toward: [f64; 3] = [v[0] / dist, v[1] / dist, v[2] / dist]
+        if !s.occluded(s.cams[i].center, toward, dist - 2e-3 * s.tex_scale) { seen += 1 }
+    }
+    seen
+}
+
+/// A point of a primitive's surface before visibility decides whether it is truth.
+@derive(Copy)
+priv struct Candidate {
+    p: [f64; 3],
+    n: [f64; 3],
+    prim: u64,
+}
+
+priv fn Scene.jitter(s: Scene, i: i64, j: i64, k: i64) -> f64 { (hash(i, j, k, s.seed ^ 0xC0FFEE) - 0.5) * 0.8 }
+
+priv fn rotate_z(v: [f64; 3], cos: f64, sin: f64) -> [f64; 3] { [cos * v[0] - sin * v[1], sin * v[0] + cos * v[1], v[2]] }
+
+priv fn cells(length: f64, spacing: f64, least: i64) -> i64 { std.num.max((length / spacing).ceil().to_i64(), least) }
+
+priv fn Scene.candidates(s: Scene, spacing: f64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let (rx, ry, rr) = (s.roi[0], s.roi[1], s.roi[2])
+    for pi in 0..s.prims.len() {
+        let step = if s.prims[pi].thin { 0.4 * spacing } else { spacing }
+        let id = pi.to_i64()
+        match s.prims[pi].shape {
+            .Ground => {
+                let n = (2.0 * rr / step).ceil().to_i64()
+                for i in 0..n {
+                    for j in 0..n {
+                        let p: [f64; 3] = [
+                            rx - rr + (i.to_f64() + 0.5 + s.jitter(i, j, 0)) * step,
+                            ry - rr + (j.to_f64() + 0.5 + s.jitter(i, j, 1)) * step,
+                            0.0,
+                        ]
+                        out.push(Candidate { p, n: [0.0, 0.0, 1.0], prim: pi })
+                    }
+                }
+            },
+            .Box { c, half, cos, sin } => {
+                let faces: [(u64, f64); 5] = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0)]
+                for (ax, sign) in faces {
+                    let (a, b) = ((ax + 1) % 3, (ax + 2) % 3)
+                    let na = cells(2.0 * half[a], step, 1)
+                    let nb = cells(2.0 * half[b], step, 1)
+                    for i in 0..na {
+                        for j in 0..nb {
+                            let l: [f64; 3] = [0.0; 3]
+                            l[ax] = sign * half[ax]
+                            l[a] = -half[a]
+                                + (i.to_f64() + 0.5 + s.jitter(i, j, id * 8 + ax.to_i64())) * 2.0 * half[a] / na.to_f64()
+                            l[b] = -half[b]
+                                + (j.to_f64() + 0.5 + s.jitter(j, i, id * 8 + 4 + ax.to_i64())) * 2.0 * half[b] / nb.to_f64()
+                            let ln: [f64; 3] = [0.0; 3]
+                            ln[ax] = sign
+                            let w = rotate_z(l, cos, sin)
+                            out.push(Candidate { p: [c[0] + w[0], c[1] + w[1], c[2] + w[2]], n: rotate_z(ln, cos, sin), prim: pi })
+                        }
+                    }
+                }
+            },
+            .Cyl { base, r, h } => {
+                let na = cells(2.0 * std.f64.PI * r, step, 6)
+                let nz = cells(h, step, 1)
+                for i in 0..na {
+                    for j in 0..nz {
+                        let a = (i.to_f64() + 0.5 + s.jitter(i, j, id * 8)) / na.to_f64() * (2.0 * std.f64.PI)
+                        let z = (j.to_f64() + 0.5) * h / nz.to_f64()
+                        let p: [f64; 3] = [base[0] + r * a.cos(), base[1] + r * a.sin(), base[2] + z]
+                        out.push(Candidate { p, n: [a.cos(), a.sin(), 0.0], prim: pi })
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The truth sample of a candidate inside the region of interest, not buried in another primitive
+/// and seen by at least three cameras.
+priv fn Scene.visible(s: Scene, c: Candidate) -> Option<GtSample> {
+    let p = c.p
+    if (p[0] - s.roi[0]).hypot(p[1] - s.roi[1]) > s.roi[2] { return .None }
+    for j in 0..s.prims.len() {
+        if j != c.prim && s.prims[j].shape.sdf(p) <= 1e-6 * s.tex_scale { return .None }
+    }
+    if s.views_seeing(p, c.n) < std.num.min(s.cams.len(), 3) { return .None }
+    .Some(GtSample {
+        p: [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()],
+        n: [c.n[0].to_f32(), c.n[1].to_f32(), c.n[2].to_f32()],
+        area: s.region(c.prim, p, c.n),
+    })
+}
+
+pub fn Scene.surface_samples(s: Scene, spacing: f64) -> Vec<GtSample> needs { sight.Par } {
+    let raw = s.candidates(spacing)
+    let found = sight.scheduler.map_dynamic<Option<GtSample>>(raw.len(), 512, |i| s.visible(raw[i]))
+    let out: Vec<GtSample> = []
+    for f in found {
+        if f is .Some(sample) { out.push(sample) }
+    }
+    out
+}
+
+priv fn shape_json(shape: Shape) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    match shape {
+        .Ground => {
+            m.put("kind", "plane")
+            m.put("z", 0.0f64)
+        },
+        .Box { c, half, cos, sin } => {
+            m.put("kind", "box")
+            m.put("center", c)
+            m.put("halfExtents", half)
+            m.put("yawDeg", sin.atan2(cos) * (180.0 / std.f64.PI))
+        },
+        .Cyl { base, r, h } => {
+            m.put("kind", "cylinder")
+            m.put("base", base)
+            m.put("radius", r)
+            m.put("height", h)
+        },
+    }
+    .Object(move m)
+}
+
+pub fn Scene.ground_truth_json(s: Scene) -> sight.json.Value {
+    let prims: Vec<sight.json.Value> = []
+    for p in s.prims {
+        let m = sight.json.Map.new()
+        m.set("shape", shape_json(p.shape))
+        m.put("material", p.mat.label())
+        m.put("thin", p.thin)
+        prims.push(.Object(move m))
+    }
+    let cams: Vec<sight.json.Value> = []
+    for i in 0..s.cams.len() {
+        let m = sight.json.Map.new()
+        m.put("id", s.cams[i].id)
+        m.put("center", s.cams[i].center)
+        m.put("rW2c", s.cams[i].r_w2c)
+        m.put("qxyzw", sight.auto_types.rot_w2c_to_c2w_qxyzw(s.cams[i].r_w2c))
+        m.put("target", s.cams[i].target)
+        cams.push(.Object(move m))
+    }
+    let intr = sight.json.Map.new()
+    intr.put("width", s.intr.w)
+    intr.put("height", s.intr.h)
+    intr.put("focal", s.intr.f)
+    intr.put("cx", s.intr.cx)
+    intr.put("cy", s.intr.cy)
+    intr.put("k1", s.intr.k1)
+    intr.put("k2", s.intr.k2)
+    intr.put("p1", 0.0f64)
+    intr.put("p2", 0.0f64)
+    let surface = sight.json.Map.new()
+    surface.set("primitives", .Array(move prims))
+    surface.put("lawn", s.lawn)
+    surface.put("samples", "gt_surface.ply")
+    let roi = sight.json.Map.new()
+    let centre: [f64; 2] = [s.roi[0], s.roi[1]]
+    roi.put("center", centre)
+    roi.put("radius", s.roi[2])
+    let m = sight.json.Map.new()
+    m.put("scene", s.name)
+    m.put("about", s.about)
+    m.put("seed", s.seed)
+    m.put("renderVersion", RENDER_VERSION)
+    m.put("units", "metres, z up; camera axes x right, y down, z forward; pixel centres at whole numbers")
+    m.set("intrinsics", .Object(move intr))
+    m.put("distortion", "xd = x (1 + k1 r^2 + k2 r^4) on normalized coordinates")
+    m.set("cameras", .Array(move cams))
+    m.set("surface", .Object(move surface))
+    m.put("sunDirection", s.sun)
+    m.set("regionOfInterest", .Object(move roi))
+    m.put("viewDistanceM", s.view_distance())
+    m.put("gsdM", s.gsd())
+    m.put("pathRadiusM", s.path_radius())
+    .Object(move m)
+}

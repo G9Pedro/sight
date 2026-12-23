@@ -1,0 +1,196 @@
+/// The tests of `src/bench/render.rs`, and the scenes of `oracle/bench.rs` byte for byte.
+namespace sight.bench.render
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn simple() -> Scene {
+    let intr = Intr { w: 320, h: 240, f: 300.0, cx: 159.5, cy: 119.5, k1: -0.08, k2: 0.02 }
+    let prims: Vec<Prim> = [
+        solid(.Ground, .Paving),
+        solid(Shape.boxed([0.0, 0.0, 1.0], [1.0, 1.5, 1.0], 0.0), .Wood),
+        pole(3.0, 0.0, 0.0, 0.25, 4.0),
+    ]
+    let cams: Vec<GtCam> = [
+        look_at("nadir", [0.0, 0.0, 10.0], [0.0, 1e-9, 0.0], 0.0),
+        look_at("oblique", [9.0, -7.0, 6.0], [0.0, 0.0, 1.0], 3.0),
+    ]
+    Scene {
+        name: "simple",
+        seed: 1,
+        prims: move prims,
+        sun: sun_dir(200.0, 45.0),
+        lawn: [50.0, 50.0, 60.0, 60.0],
+        intr,
+        cams: move cams,
+        roi: [0.0, 0.0, 8.0],
+        tex_scale: 1.0,
+        about: "",
+        masked: false,
+    }
+}
+
+priv fn wide(p: [f32; 3]) -> [f64; 3] { [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()] }
+
+test "the renderer reproduces known depths" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = simple()
+        assert ((sc.depth_at(0, 159.5, 119.5) ?? 0.0) - 8.0).abs() < 1e-9
+        let cases: [([f64; 3], f64); 5] = [
+            ([0.5, -1.0, 2.0], 8.0),
+            ([-2.5, 2.0, 0.0], 10.0),
+            ([3.1, 0.1, 4.0], 6.0),
+            ([0.99, 1.49, 2.0], 8.0),
+            ([1.5, 2.1, 0.0], 10.0),
+        ]
+        for i in 0..5 {
+            let (p, want) = cases[i]
+            let .Some((uv, z)) = sc.intr.project(sc.cams[0], p) else { assert false; return }
+            assert (z - want).abs() < 1e-9
+            assert ((sc.depth_at(0, uv[0], uv[1]) ?? 0.0) - want).abs() < 1e-6
+        }
+        let seen: u64 = 0
+        for s in sc.surface_samples(0.2) {
+            let p = wide(s.p)
+            let v = sight.geom.sub(p, sc.cams[1].center)
+            let far = sight.geom.norm(v)
+            if sight.geom.dot(wide(s.n), v) > -0.3 * far || sc.occluded(sc.cams[1].center, sight.geom.unit(v), far - 1e-3) {
+                continue
+            }
+            let .Some((uv, z)) = sc.intr.project(sc.cams[1], p) else { continue }
+            if uv[0] < 0.0 || uv[1] < 0.0 || uv[0] > 319.0 || uv[1] > 239.0 { continue }
+            assert ((sc.depth_at(1, uv[0], uv[1]) ?? 0.0) - z).abs() < 2e-4 * z
+            seen += 1
+        }
+        assert seen > 200
+    }
+}
+
+test "distance and samples agree with the analytic surface" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        let sc = simple()
+        assert (sc.distance([0.0, 0.0, 2.5]) - 0.5).abs() < 1e-12
+        assert (sc.distance([0.0, 0.0, 1.8]) - 0.2).abs() < 1e-12
+        assert (sc.distance([2.0, 0.0, 0.3]) - 0.3).abs() < 1e-12
+        assert (sc.distance([3.5, 0.0, 2.0]) - 0.25).abs() < 1e-12
+        let samples = sc.surface_samples(0.2)
+        assert samples.len() > 500
+        write_samples_ply("samples.ply", samples)?
+        let .Some(back) = read_samples_ply("samples.ply") else { assert false; return }
+        assert back.len() == samples.len()
+        let thin = false
+        let shadowed = false
+        for i in 0..samples.len() {
+            let (a, b) = (back[i], samples[i])
+            for k in 0..3 { assert a.p[k] == b.p[k] && a.n[k] == b.n[k] }
+            assert a.area == b.area
+            assert sc.distance(wide(b.p)) < 1e-5
+            if b.area == .Thin { thin = true }
+            if b.area == .Shadowed { shadowed = true }
+        }
+        assert thin && shadowed
+    }
+}
+
+test "turntable masks cover the object and stay inside the frame" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let names: [str; 2] = ["mug", "drum"]
+        for n in 0..2 {
+            let s = build(names[n], 7, 320, 12)?
+            for cam in 0..s.cams.len() {
+                let m = s.mask(cam)
+                let set: u64 = 0
+                for v in m { if v != 0u8 { set += 1 } }
+                let share = set.to_f64() / m.len().to_f64()
+                assert share >= 0.1 && share < 0.6
+                let (w, h) = (s.intr.w, s.intr.h)
+                for x in 0..w { assert m[x] == 0u8 && m[(h - 1) * w + x] == 0u8 }
+                for y in 0..h { assert m[y * w] == 0u8 && m[y * w + w - 1] == 0u8 }
+            }
+            assert s.surface_samples(4.0 * s.sample_spacing()).len() > 100
+        }
+    }
+}
+
+test "frames are deterministic and textured" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = build("tower", 7, 320, 8)?
+        let a = sc.render(2)
+        assert fnv(a.px) == fnv(sc.render(2).px)
+        assert fnv(a.px) != fnv(sc.render(3).px)
+        assert fnv(a.px) != fnv(build("tower", 8, 320, 8)?.render(2).px)
+        let sum = 0.0f64
+        for v in a.px { sum += v.to_f64() }
+        let mean = sum / a.px.len().to_f64()
+        let squares = 0.0f64
+        for v in a.px { squares += (v.to_f64() - mean) * (v.to_f64() - mean) }
+        assert mean > 40.0 && mean < 215.0 && (squares / a.px.len().to_f64()).sqrt() > 12.0
+        let small = shrink(a, 2)
+        assert small.w == 160 && small.h == 90
+        let m = build("model", 7, 320, 8)?
+        assert m.view_distance() > 1.5 && m.view_distance() < 2.5
+        assert sc.view_distance() > 40.0 && sc.gsd() / m.gsd() > 15.0
+        let .Some(hit) = m.cast(m.cams[0].center, m.intr.ray(m.cams[0], 160.0, 90.0)) else { assert false; return }
+        assert m.distance(hit.p) < 1e-9 && hit.p[2] < 1.0
+    }
+}
+
+/// A document with every number rounded to 1e-9: scene placement goes through `sin` and `cos`.
+priv fn canon(v: sight.json.Value, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push("$b"),
+        .String(s) => out.push(s),
+        .Array { items } => {
+            out.push("[")
+            for i in 0..items.len() { canon(items[i], mut out) }
+            out.push("]")
+        },
+        .Object(map) => {
+            out.push("{")
+            for i in 0..map.len() {
+                out.push(map.key_at(i))
+                out.push(":")
+                canon(map.value_at(i), mut out)
+            }
+            out.push("}")
+        },
+        _ => {
+            let n = ((v.as_f64() ?? 0.0) * 1e9).round().to_i64()
+            out.push("$n;")
+        },
+    }
+}
+
+priv fn rounded(v: sight.json.Value) -> u64 {
+    let out: str = ""
+    canon(v, mut out)
+    fnv(std.bytes.of_str(out))
+}
+
+priv fn scene_line(name: str) -> str needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let sc = build(name, 7, 320, 8)?
+    let samples = sc.surface_samples(4.0 * sc.sample_spacing())
+    write_samples_ply("samples.ply", samples)?
+    let ply = (try std.sys.Fs.read("samples.ply")).ok().unwrap_or([])
+    let truth = rounded(sc.ground_truth_json())
+    let intr = fnv(std.bytes.of_str(sc.intrinsics_json(2).compact()?))
+    let frame = fnv(sc.render(2).px)
+    let mask = fnv(sc.mask(2))
+    let n = samples.len()
+    let hash = fnv(ply)
+    "scene $name truth=$truth intr=$intr frame=$frame mask=$mask samples=$n:$hash"
+}
+
+test "every scene is the scene Rust renders" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        assert scene_line("tower")? == "scene tower truth=5374680210955802578 intr=5745539160123890601 frame=7168363157760074234 mask=10067993612145254437 samples=72964:4815596359979898072"
+        assert scene_line("yard")? == "scene yard truth=12158702310662037881 intr=5745539160123890601 frame=12449826946214515241 mask=260996546913678537 samples=35266:7816033215609646152"
+        assert scene_line("model")? == "scene model truth=6360575674647294268 intr=5745539160123890601 frame=13265570197181507745 mask=10067993612145254437 samples=49944:2768497570408790510"
+        assert scene_line("mug")? == "scene mug truth=12418533402329274630 intr=6515894508665581291 frame=17858417022802917481 mask=2338040021742296027 samples=4672:6610099449567195902"
+        assert scene_line("drum")? == "scene drum truth=15827500393731335177 intr=6515894508665581291 frame=7164278486012923091 mask=5394861775774146951 samples=2973:14591772093419879479"
+    }
+}

@@ -1,0 +1,88 @@
+/// The tests of `src/bench/eth3d.rs`, and the small scene `oracle/bench.rs` loads.
+namespace sight.bench.eth3d
+
+test "reads colmap poses and meshlab alignment" {
+    let cameras = "# Camera list\n0 PINHOLE 6048 4032 3410.5 3409.5 3024.5 2016.5\n"
+    let images = "# Image list\n1 1 0 0 0 -1 -2 -3 0 dslr_images_undistorted/DSC_0001.JPG\n10 20 -1\n2 0.70710678 0 0.70710678 0 1 0 3 0 dslr_images_undistorted/DSC_0002.JPG\n\n"
+    let poses = parse_colmap(cameras, images)?
+    let intr: [f64; 6] = [6048.0, 4032.0, 3410.5, 3409.5, 3024.0, 2016.0]
+    for k in 0..6 { assert poses[0].intr[k] == intr[k] }
+    let orphan = try { parse_colmap("1 PINHOLE 10 10 1 1 1 1\n", images)?; false } catch { e => true }
+    assert orphan
+    assert poses.len() == 2
+    assert sight.ingest.stem_of(sight.bench.name_of(poses[0].file)) == "DSC_0001"
+    let first: [f64; 3] = [1.0, 2.0, 3.0]
+    let second: [f64; 3] = [3.0, 0.0, -1.0]
+    for k in 0..3 {
+        assert (poses[0].center[k] - first[k]).abs() < 1e-12
+        assert (poses[1].center[k] - second[k]).abs() < 1e-6
+    }
+    let c2w = poses[1].c2w
+    assert (c2w[2] + 1.0).abs() < 1e-6 && c2w[5].abs() < 1e-6 && c2w[8].abs() < 1e-6
+    let fisheye = try { parse_colmap("0 THIN_PRISM_FISHEYE 10 10 1 1 1 1 0 0", images)?; false } catch { e => true }
+    assert fisheye
+    let mlp = "<MeshLabProject><MeshGroup><MLMesh label=\"scan1.ply\" filename=\"scan1.ply\">\n<MLMatrix44>\n1 0 0 -0.04 \n0 1 0 0.1 \n0 0 1 0.09 \n0 0 0 1 \n</MLMatrix44></MLMesh></MeshGroup></MeshLabProject>"
+    let meshes = parse_mlp(mlp)
+    assert meshes.len() == 1
+    assert meshes[0].file == "scan1.ply"
+    assert meshes[0].matrix[3] == -0.04 && meshes[0].matrix[7] == 0.1 && meshes[0].matrix[11] == 0.09
+}
+
+test "a scanner panorama separates seen-through space from space behind the scan" {
+    let wall: Vec<[f32; 3]> = []
+    for i in 0..400 {
+        for j in 0..400 {
+            let y = -2.0 + 0.01 * i.to_f64()
+            let z = -2.0 + 0.01 * j.to_f64()
+            wall.push([4.0f32, y.to_f32(), z.to_f32()])
+        }
+    }
+    let pano = Pano.of([0.0, 0.0, 0.0], wall)
+    assert pano.sees_through([2.0, 0.3, -0.2])
+    assert !pano.sees_through([4.5, 0.3, -0.2])
+    assert !pano.sees_through([3.98, 0.0, 0.0])
+    assert !pano.sees_through([-2.0, 0.0, 0.0])
+}
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn small_scene() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("scene/dslr_calibration_undistorted")?
+    std.sys.Fs.make_dir_all("scene/dslr_scan_eval")?
+    std.sys.Fs.make_dir_all("scene/images/dslr")?
+    put_text("scene/dslr_calibration_undistorted/cameras.txt", "# Camera list\n0 PINHOLE 640 480 500 501 320 240\n")?
+    put_text("scene/dslr_calibration_undistorted/images.txt", "# Image list\n1 1 0 0 0 0 0 0 0 dslr/a.jpg\n1 1 1\n2 1 0 0 0 -0.3 0 0 0 dslr/b.jpg\n\n")?
+    put_text("scene/images/dslr/a.jpg", "a")?
+    put_text("scene/images/dslr/b.jpg", "b")?
+    put_text("scene/dslr_scan_eval/scan_alignment.mlp", "<MeshLabProject><MeshGroup><MLMesh label=\"s\" filename=\"s.ply\">\n<MLMatrix44>\n1 0 0 -0.04 \n0 1 0 0.02 \n0 0 1 0.09 \n0 0 0 1 \n</MLMatrix44></MLMesh></MeshGroup></MeshLabProject>")?
+    let ply: Vec<u8> = []
+    for c in std.bytes.of_str("ply\nformat binary_little_endian 1.0\nelement vertex 3600\nproperty float x\nproperty float y\nproperty float z\nend_header\n") { ply.push(c) }
+    for i in 0..60 {
+        for j in 0..60 {
+            let p: [f32; 3] = [-1.5f32 + 0.05f32 * i.to_f32(), -1.5f32 + 0.05f32 * j.to_f32(), 5.0f32]
+            for k in 0..3 {
+                let bits = p[k].to_bits()
+                for shift in 0u32..4u32 { ply.push(((bits >> (8u32 * shift)) & 255).to_u8()) }
+            }
+        }
+    }
+    std.sys.Fs.write("scene/dslr_scan_eval/s.ply", ply)?
+}
+
+test "a scene loads as Rust loads it" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        small_scene()?
+        let sc = Eth3dScene.load("scene")?
+        assert sc.name == "scene"
+        assert sc.truth.cams.len() == 2
+        assert sc.truth.cams[0].id == "a" && sc.truth.cams[1].id == "b"
+        let intr: [f64; 6] = [640.0, 480.0, 500.0, 501.0, 319.5, 239.5]
+        for k in 0..6 { assert sc.intr[k] == intr[k] }
+        assert sc.truth.samples.len() == 3600 && sc.scan_points == 3600
+        assert sc.gsd_m == 0.01016983047470108
+        assert std.text.join(sc.files, "|") == "scene/dslr_calibration_undistorted/cameras.txt|scene/dslr_calibration_undistorted/images.txt|scene/images/dslr_images_undistorted (2 JPG images)|scene/dslr_scan_eval/scan_alignment.mlp|scene/dslr_scan_eval/s.ply (3600 points)"
+        assert sc.intrinsics_json(2).compact()? == "{\"size\":[320.0,240.0],\"focal\":250.25,\"principal\":[159.5,119.5]}"
+    }
+}

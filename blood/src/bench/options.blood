@@ -1,0 +1,189 @@
+/// Command-line validation and per-binary configuration.
+namespace sight.bench
+
+pub const USAGE: str = "sight bench: score sight binaries on accuracy, completeness and speed
+  sight bench --bin [label=]<sight binary> [--engine-args \"<flags>\"] [--frame-scale 0.5]
+              [--bin ...]                      more binaries: the first is the baseline of the deltas
+              [--scenes tower,yard,model,mug,drum|none] rendered scenes with exact ground truth (default: all)
+              [--eth3d <scene dir>]...         unpacked ETH3D scenes (laser-scan ground truth)
+              [--eth3d-divisor 3]              ETH3D photos are fed shrunk by this whole factor
+              [--real <frames dir>]...         frame sequences without ground truth (repeatability)
+              [--repeats 2] [--width 1920] [--frames N] [--seed 7] [--thresholds 1,2,4]
+              [--out <dir>] [--cache <dir>] [--keep-runs]
+--engine-args and --frame-scale apply to the --bin before them. Scenes, runs and scorecards go
+under the system temp directory unless --cache / --out say otherwise."
+
+pub struct BinSpec {
+    pub label: str,
+    pub path: str,
+    pub extra: Vec<str>,
+    pub divisor: u64,
+}
+
+pub struct Opts {
+    pub bins: Vec<BinSpec>,
+    pub scenes: Vec<str>,
+    pub eth3d: Vec<str>,
+    pub eth3d_divisor: u64,
+    pub real: Vec<str>,
+    pub repeats: u64,
+    pub width: u64,
+    pub frames: Option<u64>,
+    pub seed: u64,
+    pub thresholds: Vec<f64>,
+    pub out: str,
+    pub cache: str,
+    pub keep_runs: bool,
+}
+
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    if dir.is_empty() { "/tmp" } else { dir }
+}
+
+priv fn number(flag: str, val: str, what: str) -> f64 fails { sight.Error } {
+    let .Some(v) = (try std.num.parse_f64(val)).ok() else { fail sight.invalid("$flag: \"$val\" is not $what") }
+    v
+}
+
+priv fn split_at_equals(s: str) -> Option<(str, str)> {
+    let .Ok(i) = try std.text.find(s, "=") else { return .None }
+    .Some((s[0..i].clone(), s[i + 1..].clone()))
+}
+
+priv fn binary(val: str, bins: [BinSpec]) -> BinSpec needs { std.sys.Fs } fails { sight.Error } {
+    let label = sight.ingest.stem_of(val)
+    let path = val.clone()
+    if split_at_equals(val) is .Some(parts) {
+        let l = parts.0.clone()
+        if !l.is_empty() && !l.contains("/") && !l.contains("\\") && !l.contains(":") {
+            label = l
+            path = parts.1.clone()
+        }
+    }
+    if !sight.ingest.is_file(path) { fail sight.invalid("--bin $path: no such file") }
+    for i in 0..bins.len() {
+        if bins[i].label == label {
+            fail sight.invalid("--bin: two binaries are labelled \"$label\"; give each its own (--bin name=path)")
+        }
+    }
+    BinSpec { label, path, extra: [], divisor: 1 }
+}
+
+priv fn scene_list(val: str) -> Vec<str> fails { sight.Error } {
+    let out: Vec<str> = []
+    for s in val.split(",") {
+        if !s.is_empty() && s != "none" { out.push(s.clone()) }
+    }
+    for s in out {
+        let known = false
+        for name in sight.bench.render.scene_names() {
+            if s == name { known = true }
+        }
+        if !known { fail sight.invalid("--scenes: no scene \"$s\" (have tower, yard, model, mug, drum)") }
+    }
+    out
+}
+
+priv fn threshold_list(val: str) -> Vec<f64> fails { sight.Error } {
+    let out: Vec<f64> = []
+    for s in val.split(",") {
+        let s = s.clone()
+        let .Some(t) = (try std.num.parse_f64(std.text.trim(s))).ok() else {
+            fail sight.invalid("--thresholds: \"$s\" is not a number")
+        }
+        out.push(t)
+    }
+    let bad = out.is_empty()
+    for t in out {
+        if t.is_nan() || t <= 0.0 { bad = true }
+    }
+    if bad { fail sight.invalid("--thresholds: give positive pixel distances, e.g. 1,2,4") }
+    out
+}
+
+pub fn parse_opts(argv: [str]) -> Opts needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sight.Error } {
+    let root = std.path.join(temp_dir(), "sight-bench")
+    let scenes: Vec<str> = []
+    for s in sight.bench.render.scene_names() { scenes.push(s.clone()) }
+    let o = Opts {
+        bins: [],
+        scenes: move scenes,
+        eth3d: [],
+        eth3d_divisor: 3,
+        real: [],
+        repeats: 2,
+        width: 1920,
+        frames: .None,
+        seed: 7,
+        thresholds: [1.0, 2.0, 4.0],
+        out: "",
+        cache: root.clone(),
+        keep_runs: false,
+    }
+    let out: Option<str> = .None
+    let i: u64 = 0
+    while i < argv.len() {
+        let flag = argv[i].clone()
+        if flag == "--keep-runs" {
+            o.keep_runs = true
+            i += 1
+            continue
+        }
+        let val: str = ""
+        if split_at_equals(flag) is .Some(parts) && parts.0.starts_with("--") {
+            val = parts.1.clone()
+            flag = parts.0.clone()
+        } else {
+            i += 1
+            if i >= argv.len() { fail sight.invalid("$flag needs a value\n$USAGE") }
+            val = argv[i].clone()
+        }
+        i += 1
+        match flag {
+            "--bin" => {
+                let spec = binary(val, o.bins)?
+                o.bins.push(spec)
+            },
+            "--engine-args" => {
+                if o.bins.is_empty() { fail sight.invalid("--engine-args comes after the --bin it is for") }
+                let last = o.bins.len() - 1
+                o.bins[last].extra = sight.cli.split_words(val)
+            },
+            "--frame-scale" => {
+                let s = number(flag, val, "a scale")?
+                let d = (1.0 / s).round()
+                if !(s > 0.0 && s <= 1.0) || (d * s - 1.0).abs() > 0.02 {
+                    fail sight.invalid("--frame-scale $val: use 1, 0.5, 0.333 or 0.25 (frames shrink by a whole factor)")
+                }
+                if o.bins.is_empty() { fail sight.invalid("--frame-scale comes after the --bin it is for") }
+                let last = o.bins.len() - 1
+                o.bins[last].divisor = d.to_u64()
+            },
+            "--scenes" => o.scenes = scene_list(val)?,
+            "--eth3d" => o.eth3d.push(val.clone()),
+            "--eth3d-divisor" => o.eth3d_divisor = std.num.max(number(flag, val, "a whole number")?.to_u64(), 1),
+            "--real" => o.real.push(val.clone()),
+            "--repeats" => o.repeats = std.num.max(number(flag, val, "a count")?.to_u64(), 1),
+            "--width" => o.width = number(flag, val, "a width")?.to_u64(),
+            "--frames" => o.frames = .Some(number(flag, val, "a count")?.to_u64()),
+            "--seed" => o.seed = number(flag, val, "a seed")?.to_u64(),
+            "--thresholds" => o.thresholds = threshold_list(val)?,
+            "--out" => out = .Some(val.clone()),
+            "--cache" => o.cache = val.clone(),
+            _ => fail sight.invalid("unknown flag $flag\n$USAGE"),
+        }
+    }
+    if o.bins.is_empty() { fail sight.invalid("no --bin given\n$USAGE") }
+    if o.scenes.is_empty() && o.eth3d.is_empty() && o.real.is_empty() {
+        fail sight.invalid("nothing to run: --scenes none and no --eth3d or --real")
+    }
+    o.out = match out {
+        .Some(dir) => dir,
+        .None => {
+            let stamp = std.num.max(std.sys.Clock.wall().ns / 1000000000, 0i64)
+            std.path.join(std.path.join(root, "out"), "run-$stamp")
+        },
+    }
+    o
+}

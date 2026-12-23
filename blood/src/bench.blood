@@ -1,0 +1,302 @@
+/// Run engines against reference data and interleaved real captures.
+namespace sight.bench
+
+/// The last component of a path, a trailing separator aside.
+pub fn name_of(p: str) -> str { (try std.path.file_name(p)).ok().unwrap_or("") }
+
+pub fn plain(p: str) -> str {
+    match (try std.text.strip_prefix(p, "\\\\?\\")).ok() {
+        .Some(rest) => rest.clone(),
+        .None => p.clone(),
+    }
+}
+
+/// What every part of a run needs.
+pub bundle sight.bench.Services = { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, sight.Par }
+
+priv fn elapsed(t0: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - t0).to_f64() / 1e9 }
+
+priv fn say(t0: u64, s: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let t = sight.fmt.fixed(elapsed(t0), 0)
+    let pad: str = if t.len() >= 6 { "" } else { std.text.repeat(" ", 6 - t.len()) }
+    std.sys.Stdio.eprintln("[bench $pad${t}s] $s")
+}
+
+priv fn run_dir(o: Opts, data: str, bin: str, rep: u64, part: str) -> str {
+    let flat: str = ""
+    let from: u64 = 0
+    for (at, c) in data.char_indices() {
+        if c == '/' || c == ' ' || c == '+' {
+            flat.push(data[from..at])
+            flat.push("_")
+            from = at + 1
+        }
+    }
+    flat.push(data[from..])
+    let number = rep + 1
+    std.path.join(std.path.join(std.path.join(std.path.join(o.out, "runs"), flat), bin), "r$number$part")
+}
+
+/// Deletes a run's output except what explains it.
+priv fn tidy(o: Opts, dir: str) needs { std.sys.Fs } {
+    if o.keep_runs { return }
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return }
+    for e in entries {
+        if e.name == "result.json" || e.name == "engine.log" { continue }
+        let path = std.path.join(dir, e.name)
+        if sight.ingest.is_dir(path) {
+            let _ = try std.sys.Fs.remove_tree(path)
+        } else {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
+
+fn write_text(path: str, text: str) needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.write(path, sight.video.owned_bytes(text))? } catch {
+        e => {
+            let why = sight.codec.os_text(e)
+            fail sight.invalid("$path: $why")
+        },
+    }
+}
+
+priv fn prefixed(flag: str, value: str) -> Vec<str> { [flag.clone(), value.clone()] }
+
+priv fn eth3d_cards(o: Opts, dir: str, t0: u64, mut cards: Vec<Card>) needs { sight.bench.Services } fails { sight.Error } {
+    say(t0, "eth3d: loading $dir")
+    let sc = sight.bench.eth3d.Eth3dScene.load(dir)?
+    let px_m = sc.gsd_m * o.eth3d_divisor.to_f64()
+    sc.truth.px_m = px_m
+    sc.truth.thresholds_px = o.thresholds.clone()
+    let (name_of, images, divisor) = (sc.name.clone(), sc.images.len(), o.eth3d_divisor)
+    let wide = sight.fmt.display(sc.intr[0])
+    let high = sight.fmt.display(sc.intr[1])
+    let (points, cells) = (sc.scan_points, sc.truth.samples.len())
+    let footprint = sight.fmt.fixed(1000.0 * sc.gsd_m, 2)
+    let about = "ETH3D `$name_of`: $images DSLR photos (${wide}x$high, fed at 1/$divisor size), laser scan of $points points in metres; $cells scan cells (5 mm) seen by two or more photos are the completeness set. Mean pixel footprint on the surface $footprint mm at full size."
+    let crop: [u64; 2] = [sc.intr[0].to_u64(), sc.intr[1].to_u64()]
+    for with_k in [false, true] {
+        let suffix: str = if with_k { " +K" } else { "" }
+        let name = "eth3d/$name_of$suffix"
+        let notes: Vec<str> = []
+        notes.push(if with_k {
+            "engine given the dataset's intrinsics (`--intrinsics`), nothing else"
+        } else {
+            "engine given the photos only: no intrinsics, no poses, no scale"
+        })
+        for f in sc.files { notes.push("file: $f") }
+        let card = Card { name: name.clone(), kind: .Eth3d, about: about.clone(), notes: move notes, rows: [] }
+        for b in 0..o.bins.len() {
+            let d = o.eth3d_divisor * o.bins[b].divisor
+            let base = std.path.join(std.path.join(std.path.join(o.cache, "eth3d-frames"), sc.name), "div$d")
+            let frames = std.path.join(base, "frames")
+            prepare_frames(sc.images, frames, d, .Some(crop))?
+            let kfile = std.path.join(base, "intrinsics.json")
+            write_text(kfile, sc.intrinsics_json(d).compact()?)?
+            let extra: Vec<str> = if with_k { prefixed("--intrinsics", plain(kfile)) } else { [] }
+            let label = o.bins[b].label.clone()
+            let runs: Vec<sight.json.Map> = []
+            for rep in 0..o.repeats {
+                let number = rep + 1
+                say(t0, "$name: $label repeat $number")
+                let out = run_dir(o, name, label, rep, "")
+                let run = run_engine(o.bins[b], frames, out, extra)
+                let m = run.score(sc.truth, Calibration {
+                    gsd_mm: 1000.0 * sc.gsd_m * d.to_f64(),
+                    focal_px: 0.5 * (sc.intr[2] + sc.intr[3]) / d.to_f64(),
+                })
+                tidy(o, out)
+                runs.push(move m)
+            }
+            card.rows.push(Row { label, runs: move runs })
+        }
+        cards.push(move card)
+    }
+}
+
+priv fn scene_card(o: Opts, name: str, t0: u64) -> Card needs { sight.bench.Services } fails { sight.Error } {
+    let frames = o.frames.unwrap_or(sight.bench.render.default_frames(name))
+    let scene = sight.bench.render.build(name, o.seed, o.width, frames)?
+    let (seed, width, version) = (o.seed, o.width, sight.bench.render.RENDER_VERSION)
+    let dir = std.path.join(std.path.join(o.cache, "scenes"), "$name-seed$seed-w$width-n$frames-v$version")
+    let started = std.sys.Clock.now()
+    let cached: Option<Vec<sight.bench.render.GtSample>> = if sight.ingest.is_file(std.path.join(dir, "done")) {
+        sight.bench.render.read_samples_ply(std.path.join(dir, "gt_surface.ply"))
+    } else {
+        .None
+    }
+    let samples = match cached {
+        .Some(s) => s,
+        .None => scene.surface_samples(scene.sample_spacing()),
+    }
+    let native = sight.bench.render.ensure_rendered(scene, dir, samples)?
+    let count = samples.len()
+    let took = sight.fmt.fixed(elapsed(started), 1)
+    say(t0, "synthetic/$name: $frames frames, $count truth samples ($took s to render or find cached)")
+    let truth = sight.bench.metrics.scene_truth(scene, samples, scene.gsd(), o.thresholds)
+    let (w, h) = (scene.intr.w, scene.intr.h)
+    let f = sight.fmt.fixed(scene.intr.f, 0)
+    let k1 = sight.fmt.display(scene.intr.k1)
+    let k2 = sight.fmt.display(scene.intr.k2)
+    let given = if scene.masked { "the frames, object masks and lens intrinsics" } else { "the frames only" }
+    let gsd = sight.fmt.fixed(1000.0 * scene.gsd(), 2)
+    let card = Card {
+        name: "synthetic/$name",
+        kind: .Synthetic,
+        about: scene.about.clone(),
+        notes: [
+            "$frames frames of ${w}x$h, seed $seed, lens f $f px, k1 $k1, k2 $k2; engine given $given",
+            "\"px\" is one pixel's footprint on the subject at the rendered size: $gsd mm",
+        ],
+        rows: [],
+    }
+    for b in 0..o.bins.len() {
+        let divisor = o.bins[b].divisor
+        let fed = native.clone()
+        if divisor > 1 {
+            fed = std.path.join(dir, "frames_div$divisor")
+            prepare_frames(list_frames(native)?, fed, divisor, .None)?
+        }
+        let extra: Vec<str> = []
+        if scene.masked {
+            let masks = std.path.join(dir, "masks_div$divisor")
+            let kfile = std.path.join(dir, "intrinsics_div$divisor.json")
+            if !sight.ingest.is_file(kfile) {
+                sight.bench.render.write_masks(scene, masks, divisor)?
+                write_text(kfile, scene.intrinsics_json(divisor).compact()?)?
+            }
+            extra = prefixed("--masks", plain(masks))
+            for a in prefixed("--intrinsics", plain(kfile)) { extra.push(a.clone()) }
+        }
+        let label = o.bins[b].label.clone()
+        let runs: Vec<sight.json.Map> = []
+        for rep in 0..o.repeats {
+            let number = rep + 1
+            say(t0, "synthetic/$name: $label repeat $number")
+            let out = run_dir(o, card.name, label, rep, "")
+            let run = run_engine(o.bins[b], fed, out, extra)
+            let m = run.score(truth, Calibration {
+                gsd_mm: 1000.0 * scene.gsd() * divisor.to_f64(),
+                focal_px: scene.intr.f / divisor.to_f64(),
+            })
+            tidy(o, out)
+            runs.push(move m)
+        }
+        card.rows.push(Row { label, runs: move runs })
+    }
+    card
+}
+
+/// The cameras of a half, by the index of their frame in the whole sequence.
+priv fn indexed(cams: [sight.bench.metrics.PosedCam], stems: [str]) -> Vec<sight.bench.real.Posed> {
+    let out: Vec<sight.bench.real.Posed> = []
+    for i in 0..cams.len() {
+        let found: Option<u64> = .None
+        for k in 0..stems.len() {
+            if stems[k] == cams[i].id { found = .Some(k) }
+        }
+        if found is .Some(at) { out.push(sight.bench.real.Posed { at, center: cams[i].center }) }
+    }
+    out
+}
+
+/// One repeat on a real capture: all the frames, then each interleaved half.
+priv fn real_run(o: Opts, b: u64, name: str, base: str, stems: [str], size: [f64; 2], rep: u64) -> sight.json.Map
+    needs { sight.bench.Services }
+{
+    let label = o.bins[b].label.clone()
+    let total = stems.len().to_f64()
+    let out = run_dir(o, name, label, rep, "")
+    let full = run_engine(o.bins[b], std.path.join(base, "all"), out, [])
+    tidy(o, out)
+    let m = full.m.clone()
+    sight.bench.metrics.put(mut m, "viewsRegistered", full.cams.len().to_f64())
+    sight.bench.metrics.put(mut m, "viewsRegisteredShare", full.cams.len().to_f64() / total)
+    let halves: Vec<sight.bench.real.Half> = []
+    let registered: u64 = 0
+    for part in ["even", "odd"] {
+        let out = run_dir(o, name, label, rep, "-$part")
+        let h = run_engine(o.bins[b], std.path.join(base, part), out, [])
+        tidy(o, out)
+        registered += h.cams.len()
+        sight.bench.metrics.put(mut m, "wallSeconds.$part", metric(h.m, "wallSeconds").unwrap_or(std.f64.NAN))
+        halves.push(sight.bench.real.Half { cams: indexed(h.cams, stems), cloud: h.cloud.clone() })
+    }
+    sight.bench.metrics.put(mut m, "halfRegisteredShare", registered.to_f64() / total)
+    let focal = full.focal.unwrap_or(1.2 * std.f64.max(size[0], size[1]))
+    try {
+        let more = sight.bench.real.score_halves(halves[0], halves[1], focal, o.thresholds)?
+        for k in 0..more.len() {
+            m.set(more.key_at(k).to_owned(), more.value_at(k).to_owned())
+        }
+    } catch {
+        e => {
+            m.put("halvesProblem", e.message())
+        },
+    }
+    m
+}
+
+priv fn real_card(o: Opts, dir: str, t0: u64) -> Card needs { sight.bench.Services } fails { sight.Error } {
+    let all = list_frames(dir)?
+    if all.len() < 12 {
+        let n = all.len()
+        fail sight.invalid("$dir: $n frames; the odd/even comparison needs at least 12")
+    }
+    let stem = sight.ingest.stem_of(name_of(dir))
+    let name = "real/$stem"
+    let stems: Vec<str> = []
+    let even: Vec<str> = []
+    let odd: Vec<str> = []
+    for i in 0..all.len() {
+        stems.push(sight.ingest.stem_of(all[i]))
+        if i % 2 == 0 { even.push(all[i].clone()) } else { odd.push(all[i].clone()) }
+    }
+    let (count, from) = (all.len(), plain(dir))
+    let card = Card {
+        name: name.clone(),
+        kind: .Real,
+        about: "$count frames from $from",
+        notes: ["\"px at subject\" is one pixel's footprint at the median viewing distance, for the frames as fed to that binary"],
+        rows: [],
+    }
+    for b in 0..o.bins.len() {
+        let divisor = o.bins[b].divisor
+        let base = std.path.join(std.path.join(std.path.join(o.cache, "real-frames"), stem), "div$divisor")
+        prepare_frames(all, std.path.join(base, "all"), divisor, .None)?
+        prepare_frames(even, std.path.join(base, "even"), divisor, .None)?
+        prepare_frames(odd, std.path.join(base, "odd"), divisor, .None)?
+        let prepared = list_frames(std.path.join(base, "all"))?
+        let size = sight.imgsize.image_size(plain(prepared[0]))?
+        let label = o.bins[b].label.clone()
+        let runs: Vec<sight.json.Map> = []
+        for rep in 0..o.repeats {
+            let number = rep + 1
+            say(t0, "$name: $label repeat $number (all frames, then each half)")
+            runs.push(real_run(o, b, name, base, stems, size, rep))
+        }
+        card.rows.push(Row { label, runs: move runs })
+    }
+    card
+}
+
+/// `sight bench`: scores each `--bin` on every scene and writes the scorecard.
+pub fn run(argv: [str]) -> sight.json.Value needs { sight.bench.Services } fails { sight.Error } {
+    for a in argv {
+        if a == "--help" || a == "-h" {
+            try { std.sys.Stdio.write_out("$USAGE\n")? } catch { e => fail sight.Error.Io { path: .None, text: sight.codec.os_text(e) } }
+            return .Null
+        }
+    }
+    let o = parse_opts(argv)?
+    let t0 = std.sys.Clock.now()
+    try { std.sys.Fs.make_dir_all(o.out)? } catch {
+        e => fail sight.Error.Io { path: .Some(o.out.clone()), text: sight.codec.os_text(e) },
+    }
+    let cards: Vec<Card> = []
+    for dir in o.eth3d { eth3d_cards(o, dir, t0, mut cards)? }
+    for name in o.scenes { cards.push(scene_card(o, name, t0)?) }
+    for dir in o.real { cards.push(real_card(o, dir, t0)?) }
+    write_report(o, cards, elapsed(t0))?
+}

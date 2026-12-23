@@ -1,0 +1,269 @@
+/// Seeded reference geometry, illumination and camera paths.
+namespace sight.bench.render
+
+/// Part of the seeded benchmark: changing this bound changes every reference camera.
+priv const PHASE_LIMIT: f64 = 6.28
+
+priv struct Rand { state: u64 }
+
+priv fn Rand.next(mut r: Rand) -> f64 {
+    r.state = r.state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    unit_of(mix(r.state))
+}
+
+priv fn Rand.range(mut r: Rand, a: f64, b: f64) -> f64 { a + (b - a) * r.next() }
+
+fn sun_dir(az_deg: f64, el_deg: f64) -> [f64; 3] {
+    let a = radians(az_deg)
+    let e = radians(el_deg)
+    [e.cos() * a.cos(), e.cos() * a.sin(), e.sin()]
+}
+
+fn solid(shape: Shape, mat: Material) -> Prim { Prim { shape, mat, thin: false } }
+
+priv fn thin_part(shape: Shape) -> Prim { Prim { shape, mat: .Metal, thin: true } }
+
+fn pole(x: f64, y: f64, z: f64, r: f64, h: f64) -> Prim { thin_part(.Cyl { base: [x, y, z], r, h }) }
+
+priv fn clear_of(prims: [Prim], p: [f64; 3], reach: f64) -> bool {
+    for i in 1..prims.len() {
+        if prims[i].shape.sdf(p) < reach { return false }
+    }
+    true
+}
+
+/// Scatters wooden crates over `area` (x0, y0, x1, y1), away from everything but the ground.
+priv fn crates(mut prims: Vec<Prim>, mut rng: Rand, count: u64, area: [f64; 4], keep_out: |f64, f64| -> bool) {
+    let placed: u64 = 0
+    for _ in 0..4000 {
+        if placed == count { break }
+        let x = rng.range(area[0], area[2])
+        let y = rng.range(area[1], area[3])
+        let hx = rng.range(0.5, 1.3)
+        let hy = rng.range(0.5, 1.3)
+        let hz = rng.range(0.45, 1.2)
+        let yaw = rng.range(0.0, 90.0)
+        let reach = hx.hypot(hy) + 0.8
+        if keep_out(x, y) || !clear_of(prims, [x, y, 0.5], reach) { continue }
+        prims.push(solid(Shape.boxed([x, y, hz], [hx, hy, hz], yaw), .Wood))
+        placed += 1
+    }
+}
+
+pub fn scene_names() -> [str; 5] { ["tower", "yard", "model", "mug", "drum"] }
+
+pub fn default_frames(name: str) -> u64 {
+    match name {
+        "tower" => 60,
+        "mug" | "drum" => 84,
+        _ => 48,
+    }
+}
+
+priv fn frame_id(i: u64) -> str {
+    let digits: str = ""
+    digits.push_u64(i + 1)
+    let zeros: str = if digits.len() >= 4 { "" } else { std.text.repeat("0", 4 - digits.len()) }
+    "f_$zeros$digits"
+}
+
+/// The scene being laid out, before its camera path is complete.
+priv struct Layout {
+    prims: Vec<Prim>,
+    cams: Vec<GtCam>,
+    lawn: [f64; 4],
+    sun: [f64; 3],
+    roi: [f64; 3],
+    about: str,
+    scale: f64,
+}
+
+pub fn build(name: str, seed: u64, width: u64, frames: u64) -> Scene fails { sight.Error } {
+    if width < 160 || frames < 4 {
+        fail sight.invalid("bench scene: need a width of at least 160 px and at least 4 frames")
+    }
+    let height = width * 9 / 16
+    let s = width.to_f64() / 1920.0
+    let masked = name == "mug" || name == "drum"
+    let intr = Intr {
+        w: width,
+        h: height,
+        f: 1500.0 * s,
+        cx: (width.to_f64() - 1.0) / 2.0 + 7.0 * s,
+        cy: (height.to_f64() - 1.0) / 2.0 - 5.0 * s,
+        k1: -0.05,
+        k2: 0.012,
+    }
+    let rng = Rand { state: mix(seed ^ 0xD1B5_4A32_D192_ED03) }
+    let layout = Layout {
+        prims: [solid(.Ground, .Paving)],
+        cams: [],
+        lawn: [0.0; 4],
+        sun: [0.0; 3],
+        roi: [0.0; 3],
+        about: "",
+        scale: 1.0,
+    }
+    match name {
+        "tower" => tower(mut layout, mut rng, frames),
+        "yard" => yard(mut layout, mut rng, frames),
+        "model" => model(mut layout, mut rng, frames),
+        "mug" | "drum" => {
+            intr.f = 2200.0 * s
+            intr.k1 = 0.0
+            intr.k2 = 0.0
+            turntable(mut layout, mut rng, frames, name == "mug")
+        },
+        _ => {
+            fail sight.invalid("bench scene \"$name\": known scenes are tower, yard, model, mug, drum")
+        },
+    }
+    let scene = Scene {
+        name: name.clone(),
+        seed,
+        prims: std.mem.take(mut layout.prims),
+        sun: layout.sun,
+        lawn: layout.lawn,
+        intr,
+        cams: std.mem.take(mut layout.cams),
+        roi: layout.roi,
+        tex_scale: 1.0,
+        about: layout.about.clone(),
+        masked,
+    }
+    if layout.scale == 1.0 { scene } else { scene.scaled(layout.scale) }
+}
+
+priv fn phases(mut rng: Rand) -> (f64, f64) {
+    let phase = rng.range(0.0, PHASE_LIMIT)
+    let ph2 = rng.range(0.0, PHASE_LIMIT)
+    (phase, ph2)
+}
+
+priv fn tower(mut l: Layout, mut rng: Rand, frames: u64) {
+    l.lawn = [7.0, -24.0, 25.0, -6.0]
+    l.sun = sun_dir(215.0, 42.0)
+    l.roi = [0.0, 0.0, 27.0]
+    l.about = "an 18.5 m tower with outbuildings, walls and crates on a 54 m site, orbited by a drone 26 m up at 42 m radius"
+    l.prims.push(solid(Shape.boxed([0.0, 0.0, 9.0], [3.0, 3.0, 9.0], 12.0), .Stucco))
+    l.prims.push(solid(Shape.boxed([0.0, 0.0, 18.25], [3.4, 3.4, 0.25], 12.0), .Roof))
+    l.prims.push(pole(0.8, 0.5, 18.5, 0.05, 4.0))
+    l.prims.push(solid(Shape.boxed([-13.0, -15.0, 2.0], [4.0, 2.5, 2.0], -25.0), .Blocks))
+    l.prims.push(solid(Shape.boxed([-13.0, -15.0, 4.15], [4.3, 2.8, 0.15], -25.0), .Roof))
+    l.prims.push(solid(Shape.boxed([-9.0, 16.0, 1.0], [6.0, 0.2, 1.0], 30.0), .Blocks))
+    l.prims.push(solid(Shape.boxed([-21.0, 1.0, 1.5], [0.2, 7.0, 1.5], 8.0), .Tiles))
+    for i in 0..9 { l.prims.push(pole(6.0, -24.0 + 2.25 * i.to_f64(), 0.0, 0.05, 1.4)) }
+    l.prims.push(thin_part(Shape.boxed([6.09, -15.0, 1.3], [0.035, 9.0, 0.035], 0.0)))
+    l.prims.push(pole(16.0, 9.0, 0.0, 0.08, 7.0))
+    l.prims.push(pole(-4.0, -12.0, 0.0, 0.08, 7.0))
+    crates(mut l.prims, mut rng, 8, [-22.0, -22.0, 22.0, 22.0], |x, y| x.hypot(y) < 7.5)
+    let (phase, ph2) = phases(mut rng)
+    for i in 0..frames {
+        let a = radians(10.0 + 360.0 * i.to_f64() / frames.to_f64())
+        let r = 42.0 * (1.0 + 0.015 * (3.0 * a + phase).sin())
+        let z = 26.0 + 0.5 * (2.0 * a + ph2).sin()
+        let target: [f64; 3] = [
+            0.5 * (a * 2.0 + ph2).cos(),
+            0.5 * (a * 3.0 + phase).sin(),
+            7.0 + 0.4 * (a * 2.0 + phase).sin(),
+        ]
+        l.cams.push(look_at(frame_id(i), [r * a.cos(), r * a.sin(), z], target, 1.2 * (a * 4.0 + phase).sin()))
+    }
+}
+
+priv fn yard(mut l: Layout, mut rng: Rand, frames: u64) {
+    l.lawn = [-20.0, -12.0, -2.0, -3.0]
+    l.sun = sun_dir(250.0, 38.0)
+    l.roi = [0.0, -3.0, 24.0]
+    l.about = "a 48 m yard with three buildings up to 9.3 m tall, filmed by a drone in two offset passes 11 to 21 m up (not an orbit)"
+    l.prims.push(solid(Shape.boxed([-12.0, 7.0, 2.5], [4.0, 3.0, 2.5], 5.0), .Blocks))
+    l.prims.push(solid(Shape.boxed([-12.0, 7.0, 5.15], [4.3, 3.3, 0.15], 5.0), .Roof))
+    l.prims.push(solid(Shape.boxed([0.0, 8.0, 4.5], [3.0, 3.0, 4.5], -8.0), .Stucco))
+    l.prims.push(solid(Shape.boxed([0.0, 8.0, 9.15], [3.3, 3.3, 0.15], -8.0), .Roof))
+    l.prims.push(solid(Shape.boxed([12.0, 7.0, 2.0], [5.0, 2.5, 2.0], 3.0), .Stucco))
+    l.prims.push(solid(Shape.boxed([12.0, 7.0, 4.15], [5.3, 2.8, 0.15], 3.0), .Roof))
+    l.prims.push(solid(Shape.boxed([20.0, -4.0, 1.25], [0.2, 5.0, 1.25], -15.0), .Tiles))
+    for i in 0..9 { l.prims.push(pole(-20.0 + 2.25 * i.to_f64(), -12.3, 0.0, 0.05, 1.4)) }
+    l.prims.push(thin_part(Shape.boxed([-11.0, -12.39, 1.3], [9.0, 0.035, 0.035], 0.0)))
+    l.prims.push(pole(4.0, -6.0, 0.0, 0.08, 6.0))
+    l.prims.push(pole(-8.0, 0.5, 0.0, 0.08, 6.0))
+    crates(mut l.prims, mut rng, 7, [-19.0, -15.0, 17.0, 2.0], |_, _| false)
+    let n1 = frames / 2
+    let (phase, ph2) = phases(mut rng)
+    let tau = 2.0 * std.f64.PI
+    for i in 0..frames {
+        let first = i < n1
+        let t = if first {
+            i.to_f64() / std.num.max(n1 - 1, 1).to_f64()
+        } else {
+            (i - n1).to_f64() / std.num.max(frames - n1 - 1, 1).to_f64()
+        }
+        let c: [f64; 3] = if first {
+            [-27.0 + 54.0 * t, -31.0 + 2.5 * (tau * t + phase).sin(), 11.0 + 2.0 * t]
+        } else {
+            [27.0 - 54.0 * t, -23.0 + 2.0 * (tau * t + ph2).sin(), 21.0 - 1.5 * t]
+        }
+        l.cams.push(look_at(frame_id(i), c, [0.45 * c[0], 3.0, 2.0], 1.0 * (9.0 * t + phase).sin()))
+    }
+}
+
+priv fn model(mut l: Layout, mut rng: Rand, frames: u64) {
+    l.scale = 0.05
+    l.lawn = [6.0, -20.0, 20.0, -6.0]
+    l.sun = sun_dir(120.0, 50.0)
+    l.roi = [0.0, 0.0, 22.0]
+    l.about = "a 0.67 m object (0.85 m with its rod) on a 2.2 m floor patch, orbited at arm's length: 1.2 m up at 1.8 m radius"
+    l.prims.push(solid(Shape.boxed([0.0, 0.0, 3.0], [4.0, 4.0, 3.0], 20.0), .Blocks))
+    l.prims.push(solid(Shape.boxed([0.0, 0.0, 9.5], [2.5, 2.5, 3.5], 40.0), .Stucco))
+    l.prims.push(solid(Shape.boxed([0.0, 0.0, 13.2], [3.0, 3.0, 0.2], 40.0), .Roof))
+    l.prims.push(pole(0.5, -0.3, 13.4, 0.07, 3.5))
+    l.prims.push(solid(Shape.boxed([-15.0, 3.0, 1.2], [0.2, 5.0, 1.2], 10.0), .Tiles))
+    for i in 0..7 { l.prims.push(pole(5.0, -20.0 + 2.25 * i.to_f64(), 0.0, 0.07, 2.0)) }
+    l.prims.push(thin_part(Shape.boxed([5.12, -13.25, 1.9], [0.05, 6.9, 0.05], 0.0)))
+    l.prims.push(pole(12.0, 10.0, 0.0, 0.1, 6.0))
+    crates(mut l.prims, mut rng, 7, [-18.0, -18.0, 18.0, 18.0], |x, y| x.hypot(y) < 8.0)
+    let (phase, ph2) = phases(mut rng)
+    for i in 0..frames {
+        let a = radians(25.0 + 360.0 * i.to_f64() / frames.to_f64())
+        let r = 36.0 * (1.0 + 0.03 * (2.0 * a + phase).sin())
+        let z = 24.0 + 1.5 * (3.0 * a + ph2).sin()
+        let target: [f64; 3] = [
+            0.4 * (a * 2.0 + ph2).cos(),
+            0.4 * (a * 3.0 + phase).sin(),
+            6.0 + 0.4 * (a * 2.0 + phase).sin(),
+        ]
+        l.cams.push(look_at(frame_id(i), [r * a.cos(), r * a.sin(), z], target, 1.5 * (a * 4.0 + phase).sin()))
+    }
+}
+
+priv fn turntable(mut l: Layout, mut rng: Rand, frames: u64, mug: bool) {
+    l.scale = 0.02
+    l.sun = sun_dir(60.0, 55.0)
+    l.roi = [0.0, 0.0, 8.0]
+    l.prims.clear()
+    if mug {
+        l.about = "a 0.18 m mug with a handle on a square base, masked on a turntable, photographed in three rings"
+        l.prims.push(solid(Shape.boxed([0.0, 0.0, 0.4], [3.6, 3.6, 0.4], 20.0), .Blocks))
+        l.prims.push(solid(.Cyl { base: [0.0, 0.0, 0.8], r: 2.8, h: 7.6 }, .Stucco))
+        l.prims.push(solid(Shape.boxed([3.9, 0.0, 5.0], [1.3, 0.45, 2.2], 0.0), .Wood))
+        l.prims.push(solid(Shape.boxed([0.6, -0.4, 8.7], [1.4, 0.9, 0.3], 35.0), .Wood))
+    } else {
+        l.about = "a 0.18 m round drum, masked on a turntable and photographed in three rings; its outline is the same from every side"
+        l.prims.push(solid(.Cyl { base: [0.0, 0.0, 0.0], r: 3.6, h: 1.6 }, .Blocks))
+        l.prims.push(solid(.Cyl { base: [0.0, 0.0, 1.6], r: 2.8, h: 6.4 }, .Stucco))
+        l.prims.push(solid(.Cyl { base: [0.0, 0.0, 8.0], r: 3.4, h: 1.0 }, .Wood))
+    }
+    let (phase, ph2) = phases(mut rng)
+    let starts: [f64; 3] = [0.0, 0.05, 0.11]
+    let elevations: [f64; 3] = [12.0, 32.0, 52.0]
+    for i in 0..frames {
+        let ring = 3 * i / frames
+        let first = (ring * frames + 2) / 3
+        let next = ((ring + 1) * frames + 2) / 3
+        let a = 2.0 * std.f64.PI * (i - first).to_f64() / (next - first).to_f64() + starts[ring] + phase
+        let el = radians(elevations[ring])
+        let r = 29.0 * (1.0 + 0.004 * (2.0 * a + ph2).sin())
+        let eye: [f64; 3] = [r * el.cos() * a.cos(), r * el.cos() * a.sin(), 4.5 + r * el.sin()]
+        l.cams.push(look_at(frame_id(i), eye, [0.0, 0.0, 4.5], 0.4 * (3.0 * a + ph2).sin()))
+    }
+}

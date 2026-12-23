@@ -1,0 +1,141 @@
+/// Image, mask and ground-truth artifacts for repeatable benchmark inputs.
+namespace sight.bench.render
+
+priv fn io_error(path: str, e: std.sys.IoError) -> sight.Error {
+    .Io { path: .Some(path.clone()), text: sight.codec.os_text(e) }
+}
+
+priv fn write_bytes(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.write(path, bytes)? } catch { e => fail io_error(path, e) }
+}
+
+priv fn make_dir(dir: str) needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_error(dir, e) }
+}
+
+pub fn save_jpeg(img: sight.image.Img, path: str, quality: u8) needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = sight.codec.encode_jpeg(img, quality)?
+    write_bytes(path, move bytes)?
+}
+
+/// One mask PNG per camera, shrunk by `divisor`: a pixel is set when half of its block is.
+pub fn write_masks(scene: Scene, dir: str, divisor: u64) needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let (w, h) = (scene.intr.w / divisor, scene.intr.h / divisor)
+    make_dir(dir)?
+    for i in 0..scene.cams.len() {
+        let full = scene.mask(i)
+        let px: Vec<u8> = Vec.filled(w * h, 0u8)
+        for k in 0..px.len() {
+            let x = k % w * divisor
+            let y = k / w * divisor
+            let covered: u64 = 0
+            for t in 0..divisor * divisor {
+                if full[(y + t / divisor) * scene.intr.w + x + t % divisor] != 0 { covered += 1 }
+            }
+            px[k] = if 2 * covered >= divisor * divisor { 255 } else { 0 }
+        }
+        let bytes = sight.codec.encode_png(px, w, h, 1)?
+        let id = scene.cams[i].id.clone()
+        write_bytes(std.path.join(dir, "$id.png"), move bytes)?
+    }
+}
+
+/// `img` reduced by the whole factor `n`, each pixel the rounded mean of its block.
+pub fn shrink(img: sight.image.Img, n: u64) -> sight.image.Img needs { sight.Par } {
+    let (w, h) = (img.w / n, img.h / n)
+    let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
+    sight.scheduler.chunks_mut<u8>(mut px, w * 3, |y, mut row| {
+        for x in 0..w {
+            let acc: [u64; 3] = [0; 3]
+            for dy in 0..n {
+                for dx in 0..n {
+                    let i = ((y * n + dy) * img.w + x * n + dx) * 3
+                    for k in 0..3 { acc[k] += img.px[i + k].to_u64() }
+                }
+            }
+            for k in 0..3 { row[x * 3 + k] = ((acc[k] + n * n / 2) / (n * n)).to_u8() }
+        }
+    })
+    sight.image.Img { w, h, px: move px }
+}
+
+pub fn write_samples_ply(path: str, samples: [GtSample]) needs { std.sys.Fs } fails { sight.Error } {
+    let buf = std.bytes.Bytes.new()
+    let count = samples.len()
+    buf.push_str("ply\nformat binary_little_endian 1.0\ncomment colour is the region: grey textured, green low texture, red thin, blue shadowed, yellow repeated\nelement vertex $count\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n")
+    for s in samples {
+        for v in s.p { buf.push_u32_le(v.to_bits()) }
+        for v in s.n { buf.push_u32_le(v.to_bits()) }
+        buf.push_bytes(region_rgb(s.area))
+    }
+    write_bytes(path, buf.into_vec())?
+}
+
+priv fn region_of(rgb: [u8; 3]) -> Option<Region> {
+    for r in Region.all() {
+        let c = region_rgb(r)
+        if c[0] == rgb[0] && c[1] == rgb[1] && c[2] == rgb[2] { return .Some(r) }
+    }
+    .None
+}
+
+/// Whether `h` is exactly the layout [[write_samples_ply]] writes, for a file of `len` bytes.
+priv fn is_cache_layout(h: sight.ply.Header, len: u64) -> bool {
+    if h.format != "binary_little_endian" || h.vi != 0 { return false }
+    if h.xyz[0] != 0 || h.xyz[1] != 1 || h.xyz[2] != 2 { return false }
+    let .Some(nrm) = h.nrm else { return false }
+    let .Some(rgb) = h.rgb else { return false }
+    if nrm[0] != 3 || nrm[1] != 4 || nrm[2] != 5 { return false }
+    if rgb[0] != 6 || rgb[1] != 7 || rgb[2] != 8 { return false }
+    if h.elements[h.vi].props.len() != 9 { return false }
+    for i in 0..9u64 {
+        let floating = h.elements[h.vi].props[i].kind.is_float() && h.elements[h.vi].props[i].kind.size() == 4
+        let byte = h.elements[h.vi].props[i].kind is .U8
+        if (i < 6 && !floating) || (i >= 6 && !byte) { return false }
+    }
+    let end = (try h.elements[h.vi].end_offset(h.body_start)).ok()
+    end is .Some(e) && e == len
+}
+
+priv fn f32_at(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+
+/// The samples of a cached truth cloud; `None` asks for it to be generated again.
+pub fn read_samples_ply(path: str) -> Option<Vec<GtSample>> needs { std.sys.Fs, sight.Par } {
+    let .Some(data) = (try std.sys.Fs.read(path)).ok() else { return .None }
+    let .Some(header) = (try sight.ply.Header.read(data)).ok() else { return .None }
+    if !is_cache_layout(header, data.len()) { return .None }
+    let start = header.body_start
+    let records = sight.scheduler.map_min<Option<GtSample>>((data.len() - start) / 27, 4096, |i| {
+        let at = start + 27 * i
+        let .Some(area) = region_of([data[at + 24], data[at + 25], data[at + 26]]) else { return .None }
+        .Some(GtSample {
+            p: [f32_at(data, at), f32_at(data, at + 4), f32_at(data, at + 8)],
+            n: [f32_at(data, at + 12), f32_at(data, at + 16), f32_at(data, at + 20)],
+            area,
+        })
+    })
+    let out: Vec<GtSample> = []
+    for r in records {
+        let .Some(sample) = r else { return .None }
+        out.push(sample)
+    }
+    .Some(move out)
+}
+
+/// Renders the frames and writes the truth beside them, once; returns the frames directory.
+pub fn ensure_rendered(scene: Scene, dir: str, samples: [GtSample]) -> str needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let frames = std.path.join(dir, "frames")
+    let done = std.path.join(dir, "done")
+    if sight.ingest.is_file(done) { return frames }
+    make_dir(frames)?
+    for i in 0..scene.cams.len() {
+        let id = scene.cams[i].id.clone()
+        let img = scene.render(i)
+        save_jpeg(img, std.path.join(frames, "$id.jpg"), 90)?
+    }
+    let truth: str = scene.ground_truth_json().pretty()?
+    write_bytes(std.path.join(dir, "gt.json"), sight.video.owned_bytes(truth))?
+    write_samples_ply(std.path.join(dir, "gt_surface.ply"), samples)?
+    write_bytes(done, sight.video.owned_bytes("ok"))?
+    frames
+}

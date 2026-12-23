@@ -1,0 +1,77 @@
+/// The test of `src/bench/real.rs`, and the halves `oracle/bench.rs` scores.
+namespace sight.bench.real
+
+const HALVES: str = r##"{"repeatMedianPx":4.966169144090203,"repeatMeanPx":5.880560599473051,"repeatP90Px":10.572363020868668,"repeatMedianPermille":3.3107794293934685,"repeatP90Permille":7.0482420139124455,"mutualCompleteness@2px":0.056651226280600445,"mutualCompleteness@5px":0.483867770197985,"pathResidualPermille":4.002896130431259,"overlapPoints":172503.0,"overlapShare":0.7822875049317267,"halvesScaleRatio":2.28972731171319}"##
+
+priv struct Rig {
+    cams: Vec<[f64; 3]>,
+    samples: Vec<sight.bench.render.GtSample>,
+    frame: sight.bench.metrics.Sim,
+}
+
+priv fn placed(b: sight.bench.metrics.Sim, own_frame: bool, p: [f64; 3]) -> [f64; 3] {
+    if !own_frame { return p }
+    let d: [f64; 3] = [(p[0] - b.t[0]) / b.s, (p[1] - b.t[1]) / b.s, (p[2] - b.t[2]) / b.s]
+    sight.geom.mv3(sight.geom.tr3(b.r), d)
+}
+
+/// The odd or even frames and samples, optionally moved into another frame and jittered.
+priv fn half(rig: Rig, parity: u64, noise: f64, own_frame: bool) -> Half {
+    let rng = sight.geom.Rng.new(40 + parity)
+    let b = rig.frame
+    let cams: Vec<Posed> = []
+    for i in 0..rig.cams.len() {
+        if i % 2 == parity { cams.push(Posed { at: i, center: placed(b, own_frame, rig.cams[i]) }) }
+    }
+    let cloud: Vec<[f32; 3]> = []
+    for i in 0..rig.samples.len() {
+        if i % 2 != parity { continue }
+        let s = rig.samples[i].p
+        let x = s[0].to_f64() + noise * rng.gauss()
+        let y = s[1].to_f64() + noise * rng.gauss()
+        let z = s[2].to_f64() + noise * rng.gauss()
+        let p = placed(b, own_frame, [x, y, z])
+        cloud.push([p[0].to_f32(), p[1].to_f32(), p[2].to_f32()])
+    }
+    Half { cams: move cams, cloud: move cloud }
+}
+
+priv fn get(m: sight.json.Map, k: str) -> f64 {
+    let .Some(v) = m.get(k) else { return std.f64.NAN }
+    v.as_f64() ?? std.f64.NAN
+}
+
+priv fn pixels() -> [f64; 2] { [2.0, 5.0] }
+
+test "interleaved halves align and report their disagreement" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let sc = sight.bench.render.build("tower", 4, 320, 36)?
+        let cams: Vec<[f64; 3]> = []
+        for i in 0..sc.cams.len() { cams.push(sc.cams[i].center) }
+        let frame = sight.bench.metrics.Sim { s: 2.3, r: sight.geom.rodrigues([0.5, -0.2, 1.9]), t: [-7.0, 3.0, 11.0] }
+        let rig = Rig { cams: move cams, samples: sc.surface_samples(0.12), frame }
+        let focal = sc.intr.f * 1920.0 / 320.0
+        let clean = score_halves(half(rig, 0, 0.0, false), half(rig, 1, 0.0, true), focal, pixels())?
+        assert (get(clean, "halvesScaleRatio") - 2.3).abs() < 0.01
+        assert get(clean, "pathResidualPermille") < 5.0
+        assert get(clean, "mutualCompleteness@5px") > 0.9
+        let noisy = score_halves(half(rig, 0, 0.0, false), half(rig, 1, 0.3, true), focal, pixels())?
+        let apart = get(noisy, "repeatMedianPx") * (sc.view_distance() / focal)
+        assert get(noisy, "repeatMedianPx") > 2.0 * get(clean, "repeatMedianPx")
+        assert apart > 0.12 && apart < 0.45
+        assert get(noisy, "mutualCompleteness@2px") < get(clean, "mutualCompleteness@2px")
+        // Rust's figures for the noisy pair; the second frame goes through `sin` and `cos`.
+        let want = sight.json.parse(HALVES)?
+        let .Some(rust) = want.as_object() else { assert false; return }
+        assert noisy.len() == rust.len()
+        for i in 0..rust.len() {
+            let key = rust.key_at(i).to_owned()
+            let w = rust.value_at(i).as_f64() ?? std.f64.NAN
+            assert (get(noisy, key) - w).abs() <= 1e-6 * std.f64.max(w.abs(), 1.0)
+        }
+        let few = half(rig, 1, 0.0, true)
+        few.cams.truncate(2)
+        let refused = try { score_halves(half(rig, 0, 0.0, false), few, focal, pixels())?; false } catch { e => true }
+        assert refused
+    }
+}

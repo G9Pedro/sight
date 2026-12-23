@@ -1,0 +1,210 @@
+/// The tests of `src/bench/{engine,options,report}.rs`, and the scorecard `oracle/bench.rs` writes.
+namespace sight.bench
+
+priv const MARKDOWN: str = "# sight bench scorecard\n\n- `main`: /bin/main\n- `half`: /bin/half, engine flags `--max-frames 40`, frames shrunk 2x\n- 2 repeat(s) of every run; cells are the mean ± half the range between repeats; whole suite took 12 s\n\n## Sub-inch verdict (ground truth in millimetres)\n\nWorst repeat of each binary. A point's error is its distance to the true surface after aligning the reconstruction to the reference camera positions only (no fitting of the cloud to the truth).\n\n| scene | binary | GSD | within 1 in | within 1/2 in | median error | P90 error | complete at 1 in | verdict | weakest regions |\n|---|---|---|---|---|---|---|---|---|---|\n| tower | main | 12.5 mm/px | 94.6% | 80.0% | 4.40 mm (0.173 in) | 20.40 mm (0.803 in) | 75.0% | sub-inch at 90% of points |  |\n| tower | half | 12.5 mm/px | 92.0% | 80.0% | 7.00 mm (0.276 in) | 23.00 mm (0.906 in) | 75.0% | sub-inch at 90% of points (1 of 2 runs FAILED: exit status: 1) |  |\n\n## tower (rendered, exact ground truth)\n\na synthetic tower\n\n- first note\n\n| metric | main | half | Δ vs main | |\n|---|---|---|---|---|\n| pixel footprint at subject, GSD (mm) | 12.50 ±0.00 | 12.50 ±0.00 | +0.00 |  |\n| accuracy, median (mm) | 4.20 ±0.20 | 7.00 ±0.00 | +2.80 | worse |\n| accuracy, P90 (mm) | 20.20 ±0.20 | 23.00 ±0.00 | +2.80 | worse |\n| accuracy, P95 (mm) | 31.70 ±0.20 | 34.50 ±0.00 | +2.80 | worse |\n| points within 1 inch (%) | 94.8 ±0.2 | 92.0 ±0.0 | -2.8 | worse |\n| points within 1/2 inch (%) | 80.0 ±0.0 | 80.0 ±0.0 | +0.0 | within noise |\n| completeness at 25.4 mm (%) | 75.0 ±0.0 | 75.0 ±0.0 | +0.0 | within noise |\n| total wall time (s) | 10.2 ±0.2 | 7.5 ±5.5 | -2.7 | within noise |\n| stage sfm (s) | 3.2 ±0.2 | 6.0 ±0.0 | +2.8 | worse |\n\n- `half` repeat 2: failed: exit status: 1\n\n## walk (no ground truth: repeatability)\n\na real walk\n\n\n**This measures repeatability, not absolute accuracy.** Odd and even frames are reconstructed independently and compared; an error both halves share (a wrong focal length, a bowed model, a wrong scale) does not show here.\n\n| metric | main |\n|---|---|\n| halves apart, median (px at subject) | 0.750 ±0.000 |\n| camera paths apart, median (permille) | 1.500 ±0.000 |\n\n\n"
+
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+test "reads the focal length from the notes and binary ply vertices" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.MemFs } {
+        let notes: [str; 3] = [
+            "sfm: start focal 1900.0 px",
+            "bundle adjustment: 60 views, focal 1418.9 px, k1 -0.04",
+            "dense: 5 px steps",
+        ]
+        assert (focal_from_notes(notes) ?? 0.0) == 1418.9
+        let both: [str; 2] = ["self-calibrated focal 396.8 px", "bundle adjustment: focal 999.7/999.5 px, k1 -0.04"]
+        assert (focal_from_notes(both) ?? 0.0) == 999.7
+        let none: [str; 1] = ["no such thing"]
+        assert focal_from_notes(none).is_none()
+        let ply: Vec<u8> = []
+        for c in std.bytes.of_str("ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n") { ply.push(c) }
+        let points: [[f32; 6]; 2] = [[1.0f32, 2.0f32, 3.0f32, 0.0f32, 0.0f32, 1.0f32], [-4.0f32, 5.5f32, 6.25f32, 0.0f32, 0.0f32, 1.0f32]]
+        for i in 0..2 {
+            for k in 0..6 {
+                let bits = points[i][k].to_bits()
+                for shift in 0u32..4u32 { ply.push(((bits >> (8u32 * shift)) & 255).to_u8()) }
+            }
+            for _ in 0..3 { ply.push(9u8) }
+        }
+        std.sys.Fs.write("cloud.ply", ply)?
+        let cloud = read_ply_xyz("cloud.ply")?
+        assert cloud.len() == 2
+        assert cloud[0][0] == 1.0f32 && cloud[0][1] == 2.0f32 && cloud[0][2] == 3.0f32
+        assert cloud[1][0] == -4.0f32 && cloud[1][1] == 5.5f32 && cloud[1][2] == 6.25f32
+    }
+}
+
+test "flags attach to the binary before them" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Live } {
+        std.sys.Fs.write("sight", std.bytes.of_str("x"))?
+        let argv: [str; 12] = ["--bin", "main=sight", "--bin", "half=sight", "--frame-scale", "0.5", "--engine-args", "--max-frames 40", "--scenes", "tower", "--repeats", "3"]
+        let o = parse_opts(argv)?
+        assert o.bins[0].label == "main" && o.bins[0].divisor == 1 && o.bins[0].extra.len() == 0
+        assert o.bins[1].label == "half" && o.bins[1].divisor == 2
+        assert std.text.join(o.bins[1].extra, "|") == "--max-frames|40"
+        assert o.scenes.len() == 1 && o.repeats == 3
+        let twice: [str; 4] = ["--bin", "main=sight", "--bin", "main=sight"]
+        let duplicate = try { parse_opts(twice)?; false } catch { e => true }
+        assert duplicate
+        let lone: [str; 2] = ["--scenes", "tower"]
+        let without = try { parse_opts(lone)?; false } catch { e => true }
+        assert without
+    }
+}
+
+priv fn metrics_of(pairs: [(str, f64)]) -> sight.json.Map {
+    let m = sight.json.Map.new()
+    for pair in pairs { m.put(pair.0, pair.1) }
+    m
+}
+
+priv fn runs_of(values: [f64]) -> Vec<sight.json.Map> {
+    let out: Vec<sight.json.Map> = []
+    for v in values {
+        let m = sight.json.Map.new()
+        m.put("x", v)
+        out.push(move m)
+    }
+    out
+}
+
+priv fn row(label: str, move runs: Vec<sight.json.Map>) -> Row { Row { label: label.clone(), runs: move runs } }
+
+priv fn value_text(v: sight.json.Value, path: str) -> str {
+    let .Some(x) = v.pointer(path) else { return "" }
+    let .Some(s) = x.as_str() else { return "" }
+    s.to_owned()
+}
+
+test "only reference datasets issue accuracy verdicts" {
+    let kinds: [Kind; 3] = [.Real, .Eth3d, .Synthetic]
+    let keys: [str; 3] = ["real", "eth3d", "synthetic"]
+    let values: [f64; 2] = [1.0, 3.0]
+    for i in 0..3 {
+        let rows: Vec<Row> = [row("engine", runs_of(values))]
+        let card = Card { name: "check", kind: kinds[i], about: "", notes: [], rows: move rows }
+        let value = card.to_json()
+        assert value_text(value, "/kind") == keys[i]
+        assert value.pointer("/rows/0/verdict/text").is_some() == (i > 0)
+        let .Some(mean) = value.pointer("/rows/0/summary/x/mean") else { assert false; return }
+        assert (mean.as_f64() ?? 0.0) == 2.0
+    }
+}
+
+test "differences inside the spread are noise and the direction decides better or worse" {
+    let lower = spec("x", "x", -1i8, 0.05, 0.1, 2u8)
+    let first: [f64; 2] = [10.0, 10.4]
+    let second: [f64; 2] = [12.0, 12.2]
+    let third: [f64; 2] = [10.5, 10.6]
+    let a = agg(runs_of(first), "x")
+    let slower = agg(runs_of(second), "x")
+    let close = agg(runs_of(third), "x")
+    assert judge(a, slower, lower).1 == "worse"
+    assert judge(slower, a, lower).1 == "better"
+    assert judge(a, close, lower).1 == "within noise"
+    let higher = spec("x", "x", 1i8, 0.0, 0.3, 1u8)
+    assert judge(a, slower, higher).1 == "better"
+    assert judge(a, .None, higher).1 == ""
+}
+
+priv fn sub_inch(median: f64, p90: f64, within: f64) -> sight.json.Map {
+    let pairs: [(str, f64); 3] = [("accMedianMm", median), ("accP90Mm", p90), ("within25.4mm", within)]
+    metrics_of(pairs)
+}
+
+priv fn called(v: Verdict) -> str { value_text(v.detail, "/subInch") }
+
+test "the verdict uses the worst repeat and does not round towards a pass" {
+    let edge: Vec<sight.json.Map> = [sub_inch(4.0, 20.0, 0.95), sub_inch(4.0, 25.4, 0.9)]
+    assert called(verdict(edge)) == "at 90%"
+    let over: Vec<sight.json.Map> = [sub_inch(4.0, 20.0, 0.95), sub_inch(4.0, 25.41, 0.9)]
+    assert called(verdict(over)) == "at median only"
+    let far: Vec<sight.json.Map> = [sub_inch(30.0, 90.0, 0.4)]
+    let v = verdict(far)
+    assert called(v) == "no"
+    assert v.text.contains("median misses by 4.6 mm")
+    let empty: Vec<sight.json.Map> = [sight.json.Map.new()]
+    assert called(verdict(empty)) == "no result"
+}
+
+priv fn good(x: f64) -> sight.json.Map {
+    let pairs: [(str, f64); 16] = [
+        ("accMedianMm", 4.0 + x),
+        ("accP90Mm", 20.0 + x),
+        ("accP95Mm", 31.5 + x),
+        ("within25.4mm", 0.95 - 0.01 * x),
+        ("within12.7mm", 0.8),
+        ("completeness@25.4mm", 0.75),
+        ("completeness@25.4mm.thin", 0.25),
+        ("completeness@25.4mm.shadowed", 0.5),
+        ("gsdMm", 12.5),
+        ("completeness@1px", 0.5 + 0.1 * x),
+        ("completeness@2px", 0.7),
+        ("accMeanPx", 1.25),
+        ("viewsRegistered", 12.0),
+        ("wallSeconds", 10.0 + x),
+        ("stage.sfm", 3.0 + x),
+        ("focalPx", 1418.9),
+    ]
+    metrics_of(pairs)
+}
+
+priv fn failed_run() -> sight.json.Map {
+    let m = sight.json.Map.new()
+    m.put("failed", "exit status: 1")
+    m.put("wallSeconds", 2.0f64)
+    m
+}
+
+priv fn options() -> Opts {
+    let extra: Vec<str> = ["--max-frames", "40"]
+    let bins: Vec<BinSpec> = [
+        BinSpec { label: "main", path: "/bin/main", extra: [], divisor: 1 },
+        BinSpec { label: "half", path: "/bin/half", extra: move extra, divisor: 2 },
+    ]
+    let thresholds: Vec<f64> = [1.0, 2.0]
+    Opts {
+        bins: move bins,
+        scenes: [],
+        eth3d: [],
+        eth3d_divisor: 3,
+        real: [],
+        repeats: 2,
+        width: 640,
+        frames: .None,
+        seed: 7,
+        thresholds: move thresholds,
+        out: "out",
+        cache: "cache",
+        keep_runs: false,
+    }
+}
+
+priv fn scorecards() -> Vec<Card> {
+    let main: Vec<sight.json.Map> = [good(0.0), good(0.4)]
+    let half: Vec<sight.json.Map> = [good(3.0), failed_run()]
+    let tower: Vec<Row> = [row("main", move main), row("half", move half)]
+    let pairs: [(str, f64); 2] = [("repeatMedianPx", 0.75), ("pathResidualPermille", 1.5)]
+    let walked: Vec<sight.json.Map> = [metrics_of(pairs)]
+    let walk: Vec<Row> = [row("main", move walked)]
+    let notes: Vec<str> = ["first note"]
+    [
+        Card { name: "tower", kind: .Synthetic, about: "a synthetic tower", notes: move notes, rows: move tower },
+        Card { name: "walk", kind: .Real, about: "a real walk", notes: [], rows: move walk },
+    ]
+}
+
+test "the scorecard files are the ones Rust writes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("out")?
+        let result = write_report(options(), scorecards(), 12.34)?
+        assert result.compact()?.contains("\"ok\":true")
+        assert std.text.from_utf8_slice(std.sys.Fs.read("out/scorecard.md")?)? == MARKDOWN
+        assert fnv(std.sys.Fs.read("out/scorecard.json")?) == 8005488020911754057
+    }
+}
