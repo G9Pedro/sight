@@ -1,0 +1,477 @@
+/// Resample a calibrated image onto a metric plane.
+namespace sight.look
+
+pub struct PlaneExport {
+    pub ppm: Option<f64>
+    pub pad: Option<f64>
+    pub units: str
+    pub out: Option<str>
+}
+
+priv struct RectPlane {
+    name: str
+    origin: [f64; 3]
+    u: [f64; 3]
+    v: [f64; 3]
+    n: [f64; 3]
+    pts: Vec<u64>
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+priv fn level_ground(name: str, origin: [f64; 3], move pts: Vec<u64>) -> RectPlane {
+    RectPlane { name: name.clone(), origin, u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0], n: [0.0, 0.0, 1.0], pts: move pts }
+}
+
+priv fn flipped(v: [f64; 3]) -> [f64; 3] { [-v[0], -v[1], -v[2]] }
+
+priv fn ground_plane(fit: sight.solve.Fit) -> RectPlane {
+    let z0 = fit.at(fit.c.datum_ref)[2]
+    let pts: Vec<u64> = []
+    for r in 0..fit.c.n() { if (fit.at(r)[2] - z0).abs() < 0.35 { pts.push(r) } }
+    if pts.len() < 2 {
+        pts = []
+        for r in 0..fit.c.n() { pts.push(r) }
+    }
+    let o = fit.at(fit.c.origin_ref)
+    level_ground("ground", [o[0], o[1], z0], move pts)
+}
+
+/// The least-squares plane through a coplanar group.
+priv fn fitted_plane(fit: sight.solve.Fit, name: str, refs: Vec<u64>) -> RectPlane {
+    let mu: [f64; 3] = [0.0, 0.0, 0.0]
+    let share = 1.0 / refs.len().to_f64()
+    for i in 0..refs.len() { mu = sight.geom.add(mu, fit.at(refs[i]), share) }
+    let cov: Vec<Vec<f64>> = []
+    for _ in 0..3u64 { cov.push(Vec.filled(3, 0.0)) }
+    for k in 0..refs.len() {
+        let d = sight.geom.sub(fit.at(refs[k]), mu)
+        for i in 0..3u64 {
+            for j in 0..3u64 { cov[i][j] += d[i] * d[j] }
+        }
+    }
+    let (_, vecs) = sight.linalg.sym_eig(cov)
+    let n = sight.geom.unit([vecs[0][0], vecs[0][1], vecs[0][2]])
+    let u = sight.geom.unit([vecs[2][0], vecs[2][1], vecs[2][2]])
+    let v = sight.geom.unit(sight.geom.cross(n, u))
+    if v[2] < 0.0 { v = flipped(v) }
+    RectPlane { name: name.clone(), origin: mu, u, v, n, pts: refs.clone() }
+}
+
+/// The plane through three or more named points.
+priv fn point_plane(fit: sight.solve.Fit, spec: str, parts: Vec<str>) -> RectPlane fails { sight.Error } {
+    let idxs: Vec<u64> = []
+    for i in 0..parts.len() {
+        let .Some(r) = fit.c.ref_index.get_view(parts[i]) else {
+            let name: view str = parts[i]
+            fail sight.invalid("no point named \"$name\"")
+        }
+        idxs.push(r.to_owned())
+    }
+    let p0 = fit.at(idxs[0])
+    let p1 = fit.at(idxs[1])
+    let p2 = fit.at(idxs[2])
+    let u = sight.geom.unit(sight.geom.sub(p1, p0))
+    let n = sight.geom.unit(sight.geom.cross(u, sight.geom.sub(p2, p0)))
+    if sight.geom.norm(n) < 0.5 { fail sight.invalid("points $spec are collinear and do not define a plane") }
+    let v = sight.geom.unit(sight.geom.cross(n, u))
+    if v[2] < -0.5 { v = flipped(v) }
+    RectPlane { name: spec.clone(), origin: p0, u, v, n, pts: move idxs }
+}
+
+priv fn resolve_plane(fit: sight.solve.Fit, spec: str) -> RectPlane fails { sight.Error } {
+    if same_name(spec, "ground") || same_name(spec, "datum") { return ground_plane(fit) }
+    for i in 0..fit.c.planes.len() {
+        if !(same_name(fit.c.planes[i].name, spec) || same_name(fit.c.planes[i].name, "plane $spec")) { continue }
+        let through = fit.c.planes[i].through
+        let u0 = fit.c.planes[i].u0
+        let u1 = fit.c.planes[i].u1
+        let p0 = fit.at(u0)
+        let p1 = fit.at(u1)
+        let u = sight.geom.unit([p1[0] - p0[0], p1[1] - p0[1], 0.0])
+        let v: [f64; 3] = [0.0, 0.0, 1.0]
+        let n = sight.geom.unit(sight.geom.cross(u, v))
+        let pts: Vec<u64> = [through, u0, u1]
+        for k in 0..fit.c.planes[i].refs.len() { pts.push(fit.c.planes[i].refs[k]) }
+        return RectPlane { name: fit.c.planes[i].name.clone(), origin: fit.at(through), u, v, n, pts: move pts }
+    }
+    for i in 0..fit.c.rects.len() {
+        if !same_name(fit.c.rects[i].name, spec) { continue }
+        let corners = fit.c.rects[i].pts
+        let p0 = fit.at(corners[0])
+        let p1 = fit.at(corners[1])
+        let p3 = fit.at(corners[3])
+        let u = sight.geom.unit(sight.geom.sub(p1, p0))
+        let n = sight.geom.unit(sight.geom.cross(u, sight.geom.sub(p3, p0)))
+        let v = sight.geom.unit(sight.geom.cross(n, u))
+        if v[2] < -0.5 { v = flipped(v) }
+        let pts: Vec<u64> = [corners[0], corners[1], corners[2], corners[3]]
+        return RectPlane { name: fit.c.rects[i].name.clone(), origin: p0, u, v, n, pts: move pts }
+    }
+    for i in 0..fit.c.levels.len() {
+        if !same_name(fit.c.levels[i].name, spec) { continue }
+        let count = fit.c.levels[i].refs.len()
+        let sum: f64 = -0.0
+        for k in 0..count { sum += fit.at(fit.c.levels[i].refs[k])[2] }
+        let z0 = sum / std.num.max(count, 1).to_f64()
+        let o = fit.at(fit.c.levels[i].refs[0])
+        return level_ground(fit.c.levels[i].name, [o[0], o[1], z0], fit.c.levels[i].refs.clone())
+    }
+    for i in 0..fit.c.coplanar.len() {
+        if same_name(fit.c.coplanar[i].name, spec) {
+            return fitted_plane(fit, fit.c.coplanar[i].name, fit.c.coplanar[i].refs)
+        }
+    }
+    let parts: Vec<str> = []
+    let bytes: [u8] = spec
+    let from: u64 = 0
+    for at in 0..bytes.len() + 1 {
+        if at == bytes.len() || bytes[at] == ',' {
+            let piece = sight.cli.trim_space(spec[from..at].clone())
+            if piece.len() > 0 { parts.push(move piece) }
+            from = at + 1
+        }
+    }
+    if parts.len() >= 3 { return point_plane(fit, spec, parts)? }
+    fail sight.invalid("unknown plane \"$spec\": pass a plane/rect/level/coplanar name, \"ground\", or 3+ point names A,B,C")
+}
+
+priv fn fmt_grid_m(v: f64, step: f64) -> str {
+    let places: u8 = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 }
+    "${sight.fmt.fixed(v, places)}M"
+}
+
+/// The extent of some points along the plane's axes.
+@derive(Copy)
+priv struct Extent { u_min: f64, u_max: f64, v_min: f64, v_max: f64 }
+
+priv fn widen(e: Extent, fit: sight.solve.Fit, plane: RectPlane, r: u64) -> Extent {
+    let d = sight.geom.sub(fit.at(r), plane.origin)
+    let uu = sight.geom.dot(d, plane.u)
+    let vv = sight.geom.dot(d, plane.v)
+    Extent {
+        u_min: std.f64.min(e.u_min, uu),
+        u_max: std.f64.max(e.u_max, uu),
+        v_min: std.f64.min(e.v_min, vv),
+        v_max: std.f64.max(e.v_max, vv),
+    }
+}
+
+priv fn label_both(mut o: sight.image.Img, x: i64, y: i64, lab: str, color: [u8; 3]) {
+    sight.image.text(mut o, x, y, lab, 2, color, [0, 0, 0])
+}
+
+priv fn render_plane_unwarp(
+    sc: sight.scene.Scene,
+    fit: sight.solve.Fit,
+    img: sight.image.Img,
+    vi: u64,
+    view_name: str,
+    plane: RectPlane,
+    export: PlaneExport,
+    out_path: str,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let cam = fit.cam(vi)
+    let fw = img.w.to_f64()
+    let fh = img.h.to_f64()
+    let units: view str = export.units
+    let none = Extent { u_min: std.f64.INFINITY, u_max: -std.f64.INFINITY, v_min: std.f64.INFINITY, v_max: -std.f64.INFINITY }
+    let e = none
+    for i in 0..plane.pts.len() { e = widen(e, fit, plane, plane.pts[i]) }
+    if !e.u_min.is_finite() || (e.u_max - e.u_min) < 1e-3 || (e.v_max - e.v_min) < 1e-3 {
+        for r in 0..fit.c.n() { e = widen(e, fit, plane, r) }
+    }
+    let u_min = e.u_min
+    let u_max = e.u_max
+    let v_min = e.v_min
+    let v_max = e.v_max
+    let span = std.f64.max(std.f64.max(u_max - u_min, v_max - v_min), 0.5)
+    let pad: f64 = match export.pad { .Some(p) => p, .None => std.num.clamp(span * 0.15, 0.15, 2.0) }
+    u_min -= pad
+    u_max += pad
+    v_min -= pad
+    v_max += pad
+    let w_m = std.f64.max(u_max - u_min, 0.1)
+    let h_m = std.f64.max(v_max - v_min, 0.1)
+    let center_3d = sight.geom.add(sight.geom.add(plane.origin, plane.u, 0.5 * (u_min + u_max)), plane.v, 0.5 * (v_min + v_max))
+    let (q0, z0) = cam.project(center_3d)
+    let (qu, _) = cam.project(sight.geom.add(center_3d, plane.u, 0.1))
+    let (qv, _) = cam.project(sight.geom.add(center_3d, plane.v, 0.1))
+    let native_ppm: f64 = if z0 > 0.0 {
+        std.num.clamp(std.f64.max(sight.geom.dist2(q0, qu), sight.geom.dist2(q0, qv)) * 10.0, 20.0, 2000.0)
+    } else {
+        100.0
+    }
+    let max_dim: f64 = if export.ppm.is_some() { 4096.0 } else { 2000.0 }
+    let ppm = std.f64.max(export.ppm ?? native_ppm, 5.0)
+    if w_m * ppm > max_dim || h_m * ppm > max_dim { ppm = std.f64.max(max_dim / std.f64.max(w_m, h_m), 5.0) }
+    let ow = std.num.clamp((w_m * ppm).round().to_u64(), 64, 4096)
+    let oh = std.num.clamp((h_m * ppm).round().to_u64(), 64, 4096)
+    let hud_h: u64 = 34
+    let total_h = oh + hud_h
+    let row_stride = ow * 3
+    let body: Vec<u8> = Vec.filled(oh * row_stride, 0u8)
+    let origin = plane.origin
+    let axis_u = plane.u
+    let axis_v = plane.v
+    sight.scheduler.chunks_mut<u8>(mut body, row_stride, |oy, row| {
+        let vm = v_max - (oy.to_f64() + 0.5) / ppm
+        for ox in 0..ow {
+            let um = u_min + (ox.to_f64() + 0.5) / ppm
+            let p3: [f64; 3] = [
+                origin[0] + um * axis_u[0] + vm * axis_v[0],
+                origin[1] + um * axis_u[1] + vm * axis_v[1],
+                origin[2] + um * axis_u[2] + vm * axis_v[2],
+            ]
+            let (q, z) = cam.project(p3)
+            let c: [u8; 3] = if z > 1e-4 && q[0] >= 0.0 && q[1] >= 0.0 && q[0] <= fw - 1.0 && q[1] <= fh - 1.0 {
+                img.sample_bicubic(q[0], q[1])
+            } else {
+                [24, 26, 30]
+            }
+            row[3 * ox] = c[0]
+            row[3 * ox + 1] = c[1]
+            row[3 * ox + 2] = c[2]
+        }
+    })
+    let out = sight.image.Img.new(ow, total_h, [0, 0, 0])
+    let head = hud_h * row_stride
+    for i in 0..body.len() { out.px[head + i] = body[i] }
+    let top = hud_h.to_f64()
+    let step_m = nice_step(std.f64.max(w_m, h_m), 10.0)
+    let grid_col: [u8; 3] = [255, 230, 40]
+    let sub_col: [u8; 3] = [80, 220, 255]
+    let g = (u_min / step_m).ceil() * step_m
+    while g <= u_max {
+        let x = (g - u_min) * ppm
+        sight.image.line(mut out, [x, top], [x, total_h.to_f64() - 1.0], grid_col, 0.55)
+        let inches = sight.fmt.fixed(g / 0.0254, 0)
+        let lab: str = match units {
+            "in" => "${inches}IN",
+            "both" => "${fmt_grid_m(g, step_m)}/${inches}IN",
+            _ => fmt_grid_m(g, step_m),
+        }
+        if x > 45.0 && x < ow.to_f64() - 45.0 {
+            let at = (x - sight.image.text_width(lab, 2).to_f64() * 0.5).to_i64()
+            label_both(mut out, at, hud_h.to_i64() + 4, lab, grid_col)
+            label_both(mut out, at, total_h.to_i64() - 16, lab, grid_col)
+        }
+        g += step_m
+    }
+    g = (v_min / step_m).ceil() * step_m
+    while g <= v_max {
+        let y = top + (v_max - g) * ppm
+        sight.image.line(mut out, [0.0, y], [ow.to_f64() - 1.0, y], grid_col, 0.55)
+        let lab: str = match units {
+            "in" => "${sight.fmt.fixed(g / 0.0254, 0)}IN",
+            _ => fmt_grid_m(g, step_m),
+        }
+        if y > top + 18.0 && y < total_h.to_f64() - 22.0 {
+            label_both(mut out, 4, (y - 5.0).to_i64(), lab, grid_col)
+            label_both(mut out, ow.to_i64() - sight.image.text_width(lab, 2) - 4, (y - 5.0).to_i64(), lab, grid_col)
+        }
+        g += step_m
+    }
+    let inch_step: Option<f64> = if ppm >= 80.0 {
+        .Some(0.0254 * 12.0)
+    } else if ppm >= 20.0 {
+        .Some(0.0254 * 36.0)
+    } else {
+        .None
+    }
+    if (units == "in" || units == "both") && inch_step is .Some(ist) {
+        let gi = (u_min / ist).ceil() * ist
+        while gi <= u_max {
+            let x = (gi - u_min) * ppm
+            sight.image.line(mut out, [x, top], [x, top + 10.0], sub_col, 0.8)
+            gi += ist
+        }
+    }
+
+    let on_plane: Vec<sight.json.Value> = []
+    for r in 0..fit.c.n() {
+        let d = sight.geom.sub(fit.at(r), plane.origin)
+        let off_n = sight.geom.dot(d, plane.n).abs()
+        if off_n > 0.25 && !plane.pts.contains(r) { continue }
+        let uu = sight.geom.dot(d, plane.u)
+        let vv = sight.geom.dot(d, plane.v)
+        let p: [f64; 2] = [(uu - u_min) * ppm, top + (v_max - vv) * ppm]
+        sight.image.crosshair(mut out, p, 2.0, 9.0, PICK, 1.0)
+        label_both(mut out, (p[0] + 7.0).to_i64(), (p[1] - 6.0).to_i64(), fit.c.refs[r], PICK)
+        let m = sight.json.Map.new()
+        m.put("name", fit.c.refs[r].clone())
+        let uv: [f64; 2] = [round3(uu), round3(vv)]
+        m.put("uvM", uv)
+        m.put("offPlaneM", round3(off_n))
+        let pixel: [f64; 2] = [(p[0] * 10.0).round() / 10.0, (p[1] * 10.0).round() / 10.0]
+        m.put("pixel", pixel)
+        on_plane.push(.Object(move m))
+    }
+    for i in 0..sc.measures.len() {
+        let .Some(b_name) = sc.measures[i].b else { continue }
+        let .Some(q) = (try { fit.quantity(sc.measures[i])? }).ok() else { continue }
+        if q.unit() != "m" { continue }
+        let .Some(ra) = fit.c.ref_index.get_view(sc.measures[i].a) else { continue }
+        let .Some(rb) = fit.c.ref_index.get_view(b_name) else { continue }
+        let da = sight.geom.sub(fit.at(ra.to_owned()), plane.origin)
+        let db = sight.geom.sub(fit.at(rb.to_owned()), plane.origin)
+        if sight.geom.dot(da, plane.n).abs() <= 0.3 && sight.geom.dot(db, plane.n).abs() <= 0.3 {
+            let qa: [f64; 2] = [(sight.geom.dot(da, plane.u) - u_min) * ppm, top + (v_max - sight.geom.dot(da, plane.v)) * ppm]
+            let qb: [f64; 2] = [(sight.geom.dot(db, plane.u) - u_min) * ppm, top + (v_max - sight.geom.dot(db, plane.v)) * ppm]
+            sight.image.thick_line(mut out, qa, qb, 1, CALIPER, 0.9)
+            let value = q.value(fit.p)
+            let err = fit.error(|p| q.value(p)) * q.widening()
+            let lab = "${sight.fmt.fixed(value, 3)}M +-${sight.fmt.fixed(err, 3)}M"
+            let mid: [f64; 2] = [0.5 * (qa[0] + qb[0]), 0.5 * (qa[1] + qb[1])]
+            let at = (mid[0] - sight.image.text_width(lab, 2).to_f64() * 0.5).to_i64()
+            label_both(mut out, at, (mid[1] - 12.0).to_i64(), lab, CALIPER)
+        }
+    }
+
+    let bar_m = nice_step(w_m * 0.22, 1.0)
+    let bar_px = bar_m * ppm
+    let bx0: f64 = 18.0
+    let by0 = total_h.to_f64() - 28.0
+    sight.image.rect_fill(
+        mut out,
+        (bx0 - 6.0).to_i64(),
+        (by0 - 18.0).to_i64(),
+        (bx0 + bar_px + 12.0).to_i64(),
+        (by0 + 10.0).to_i64(),
+        [10, 12, 16],
+        0.85,
+    )
+    sight.image.thick_line(mut out, [bx0, by0], [bx0 + bar_px, by0], 2, [255, 255, 255], 1.0)
+    sight.image.thick_line(mut out, [bx0, by0 - 5.0], [bx0, by0 + 5.0], 1, [255, 255, 255], 1.0)
+    sight.image.thick_line(mut out, [bx0 + bar_px, by0 - 5.0], [bx0 + bar_px, by0 + 5.0], 1, [255, 255, 255], 1.0)
+    let bar_lab = "${sight.fmt.fixed(bar_m, 2)}M (${sight.fmt.fixed(bar_m / 0.0254, 1)}IN)"
+    sight.image.text(mut out, bx0.to_i64(), (by0 - 16.0).to_i64(), bar_lab, 2, [255, 255, 255], [10, 12, 16])
+
+    sight.image.rect_fill(mut out, 0, 0, ow.to_i64() - 1, hud_h.to_i64() - 1, [12, 14, 18], 1.0)
+    let gsd_mm = 1000.0 / ppm
+    let plane_name: view str = plane.name
+    let density = sight.fmt.fixed(ppm, 1)
+    let gsd = sight.fmt.fixed(gsd_mm, 2)
+    let size = "${sight.fmt.fixed(w_m, 2)}X${sight.fmt.fixed(h_m, 2)}M"
+    let hud = "RECTIFY $plane_name VIEW $view_name | $density PX/M | GSD $gsd MM/PX | $size | GRID ${fmt_grid_m(step_m, step_m)}"
+    sight.image.text(mut out, 8, 10, hud, 2, [245, 248, 255], [12, 14, 18])
+
+    sight.image.save_png(out, out_path)?
+    let bounds = sight.json.Map.new()
+    bounds.put("uMin", round3(u_min))
+    bounds.put("uMax", round3(u_max))
+    bounds.put("vMin", round3(v_min))
+    bounds.put("vMax", round3(v_max))
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("image", out_path.clone())
+    m.put("view", view_name.clone())
+    m.put("plane", plane.name.clone())
+    m.put("ppm", round2(ppm))
+    m.put("gsdMmPx", round2(gsd_mm))
+    let size_px: [u64; 2] = [ow, total_h]
+    m.put("sizePx", size_px)
+    m.put("hudHeightPx", hud_h)
+    m.set("boundsM", .Object(move bounds))
+    m.put("widthM", round3(w_m))
+    m.put("heightM", round3(h_m))
+    m.put("gridStepM", step_m)
+    m.put("origin3d", plane.origin)
+    m.put("axisU", plane.u)
+    m.put("axisV", plane.v)
+    m.put("normal", plane.n)
+    m.set("pointsOnPlane", .Array(move on_plane))
+    .Object(move m)
+}
+
+/// A plane name as part of a file name.
+priv fn slug(name: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            let piece: str = name[i..i + 1].clone()
+            out.push(piece)
+        } else if b < 0x80 || b >= 0xC0 {
+            out.push("-")
+        }
+    }
+    out
+}
+
+pub fn rectify_with_options(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    plane_spec: str,
+    priors: sight.priors.Priors,
+    export: PlaneExport,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let fit = solve_for_viz(sc, scene_path, priors)?
+    let vi = view_of(fit, view_name)?
+    let plane = resolve_plane(fit, plane_spec)?
+    let img = sight.image.load(frame_path(sc, scene_path, view_name)?)?
+    let path: str = match export.out {
+        .Some(p) => p.clone(),
+        .None => beside_scene(scene_path, "rectify-$view_name-${slug(plane.name)}.png"),
+    }
+    render_plane_unwarp(sc, fit, img, vi, view_name, plane, export, path)?
+}
+
+pub fn ortho_with_options(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    priors: sight.priors.Priors,
+    z_opt: Option<f64>,
+    level_opt: Option<str>,
+    export: PlaneExport,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let fit = solve_for_viz(sc, scene_path, priors)?
+    let vi = view_of(fit, view_name)?
+    let spec: str = match level_opt { .Some(l) => l.clone(), .None => "ground" }
+    let plane = resolve_plane(fit, spec)?
+    if z_opt is .Some(z) {
+        plane.origin[2] = z
+        plane.name = "ortho-z${sight.fmt.fixed(z, 2)}"
+    } else if level_opt.is_none() {
+        plane.name = "ortho"
+    }
+    let img = sight.image.load(frame_path(sc, scene_path, view_name)?)?
+    let path: str = match export.out {
+        .Some(p) => p.clone(),
+        .None => beside_scene(scene_path, "ortho-$view_name.png"),
+    }
+    render_plane_unwarp(sc, fit, img, vi, view_name, plane, export, path)?
+}
+
+/// [rectify_with_options] with the options spelt out, kept for callers of the older form.
+pub fn rectify(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    plane_spec: str,
+    priors: sight.priors.Priors,
+    ppm: Option<f64>,
+    pad: Option<f64>,
+    units: str,
+    out: Option<str>,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    rectify_with_options(sc, scene_path, view_name, plane_spec, priors, PlaneExport { ppm, pad, units: units.clone(), out: out.clone() })?
+}
+
+pub fn ortho(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    priors: sight.priors.Priors,
+    z_opt: Option<f64>,
+    level_opt: Option<str>,
+    ppm: Option<f64>,
+    pad: Option<f64>,
+    units: str,
+    out: Option<str>,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    ortho_with_options(sc, scene_path, view_name, priors, z_opt, level_opt, PlaneExport { ppm, pad, units: units.clone(), out: out.clone() })?
+}

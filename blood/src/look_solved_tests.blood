@@ -1,0 +1,328 @@
+/// Parity with `oracle/look.rs`: a two-view facade, solved, drawn over, rectified and snapped.
+namespace sight.look
+
+const VIZ: str = "/tmp/sight_look_viz"
+const VIZ_SCENE: str = r#"{"version":1,"clickPx":0.5,"views":{"a":{"frame":"a.png","size":[640.0,480.0],"fovDeg":52.42275603566306,"fovSigmaDeg":1.0},"b":{"frame":"b.png","size":[640.0,480.0],"fovDeg":52.42275603566306,"fovSigmaDeg":1.0}},"points":{"p0":{"a":[163.1590176549188,407.95851280591296],"b":[149.2108488341058,326.38883003526547]},"p1":{"a":[479.04772490652664,329.4374212072216],"b":[492.0045557708072,437.9323290438029]},"p2":{"a":[486.8137270992281,117.96083457969237],"b":[516.3764375661749,114.6557749662817]},"p3":{"a":[152.01974334063746,105.93298705782303],"b":[133.03380396875943,99.71890065703735]},"g0":{"a":[295.39365362293154,516.5315671302271],"b":[-27.759693905924166,397.266298846534]},"g1":{"a":[643.109564721834,377.09944797241087],"b":[357.7847764588742,603.6239927917845]},"mid":{"a":[349.5608300682893,240.9407273707893]}},"level":{"ground":["p0","p1","g0","g1"]},"rects":[{"name":"facade","points":["p0","p1","p2","p3"],"width":4.0,"height":2.5,"orientation":"vertical","sigma":0.005}],"planes":[{"name":"wall","through":"p0","along":["p0","p1"],"points":["p2","p3","mid"],"sigma":0.01}],"snap":false,"measures":[{"name":"diag","kind":"distance","a":"p0","b":"p2"},{"name":"deep","kind":"distance","a":"p0","b":"g0"},{"kind":"angle3d","a":"p1","b":"p0","c":"p3"}]}"#
+const DISC_SCENE: str = r#"{"version":1,"views":{"d":{"frame":"disc.png","size":[200.0,200.0]}},"points":{},"circles":{"c":{"rim":{"d":[[161.5,90.0],[143.0,116.5],[101.0,126.9],[57.0,114.0],[39.0,91.5],[58.5,65.0],[99.5,54.6],[141.5,66.8]]}}}}"#
+
+priv fn viz_render(cam: sight.geom.Camera) -> sight.image.Img {
+    let im = sight.image.Img.new(640, 480, [40, 50, 65])
+    let o = cam.center()
+    for y in 0..480u64 {
+        for x in 0..640u64 {
+            let d = cam.ray([x.to_f64(), y.to_f64()])
+            if d[1].abs() > 1e-6 {
+                let ty = (0.0 - o[1]) / d[1]
+                if ty > 0.0 {
+                    let px = o[0] + ty * d[0]
+                    let pz = o[2] + ty * d[2]
+                    if px >= 0.0 && px <= 4.0 && pz >= 0.0 && pz <= 2.5 {
+                        let cell = (px * 4.0).floor().to_i64() + (pz * 4.0).floor().to_i64()
+                        let c: [u8; 3] = if cell % 2 == 0 { [220, 215, 200] } else { [55, 65, 80] }
+                        im.set(x.to_i64(), y.to_i64(), c)
+                        continue
+                    }
+                }
+            }
+            if d[2] < -1e-6 {
+                let tz = (0.0 - o[2]) / d[2]
+                if tz > 0.0 && tz < 30.0 {
+                    let cell = ((o[0] + tz * d[0]) * 2.0).floor().to_i64() + ((o[1] + tz * d[1]) * 2.0).floor().to_i64()
+                    let c: [u8; 3] = if cell % 2 == 0 { [140, 145, 140] } else { [105, 110, 108] }
+                    im.set(x.to_i64(), y.to_i64(), c)
+                }
+            }
+        }
+    }
+    im
+}
+
+/// A light shape on a dark ground, supersampled 4x: the ellipse or the slanted stripe.
+priv fn viz_covered(ellipse: bool) -> sight.image.Img {
+    let img = sight.image.Img.new(200, 200, [0, 0, 0])
+    for y in 0..200u64 {
+        for x in 0..200u64 {
+            let hits: u64 = 0
+            for sy in 0..4u64 {
+                for sx in 0..4u64 {
+                    let px = x.to_f64() - 0.5 + (sx.to_f64() + 0.5) / 4.0
+                    let py = y.to_f64() - 0.5 + (sy.to_f64() + 0.5) / 4.0
+                    let inside = if ellipse {
+                        let ex = (px - 100.3) / 60.0
+                        let ey = (py - 90.7) / 35.0
+                        ex * ex + ey * ey <= 1.0
+                    } else {
+                        px + 0.2 * py >= 90.3 && px + 0.2 * py <= 120.7
+                    }
+                    if inside { hits += 1 }
+                }
+            }
+            let v = (40 + hits * 10).to_u8()
+            img.set(x.to_i64(), y.to_i64(), [v, v, v])
+        }
+    }
+    img
+}
+
+priv fn viz_write(path: str, text: str) needs { std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { _ => fail sight.invalid("cannot write $path") }
+}
+
+priv fn viz_hash(path: str) -> u64 needs { std.sys.Fs } fails { sight.Error } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail sight.invalid("cannot read $path") }
+    fnv(bytes)
+}
+
+/// The solver's wall time is the one thing that differs from run to run.
+priv fn without_ms(text: str) -> str {
+    let .Some(at) = sight.cli.find_text(text, "\"ms\":") else { return text.clone() }
+    let bytes: [u8] = text
+    let end = at
+    while end < bytes.len() && bytes[end] != ',' { end += 1 }
+    let out: str = text[0..at].clone()
+    let tail: str = text[end + 1..text.len()].clone()
+    out.push(tail)
+    out
+}
+
+/// The solve goes through sin and cos, so a solved number can differ from Rust's in its last bits:
+/// compare eight decimals, and take anything under 1e-12 for zero.
+priv fn settled(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    // The scene names no heading, so the yaw of the solved frame is arbitrary, and the condition
+    // number with it: those two are not compared.
+    for i in 0..lines.len() { out.push(without(without(settled_line(lines[i]), "\"azimuthDeg\":"), "\"condNorm\":")) }
+    out
+}
+
+/// `text` without the number after any `key`.
+priv fn without(text: str, key: str) -> str {
+    let .Some(at) = sight.cli.find_text(text, key) else { return text.clone() }
+    let bytes: [u8] = text
+    let end = at + key.len()
+    while end < bytes.len() && bytes[end] != ',' && bytes[end] != '}' { end += 1 }
+    let out: str = text[0..at + key.len()].clone()
+    out.push(without(text[end..text.len()].clone(), key))
+    out
+}
+
+priv fn settled_line(line: str) -> str {
+    let bytes: [u8] = line
+    let out: str = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] != '.' || at == 0 || !is_digit(bytes[at - 1]) {
+            at += 1
+            continue
+        }
+        let from = at
+        while from > kept && (is_digit(bytes[from - 1]) || bytes[from - 1] == '-') { from -= 1 }
+        let end = at + 1
+        while end < bytes.len() && (is_digit(bytes[end]) || bytes[end] == 'e' || (bytes[end] == '-' && bytes[end - 1] == 'e')) { end += 1 }
+        let token: str = line[from..end].clone()
+        if (try std.num.parse_f64(token)).ok() is .Some(x) {
+            let before: str = line[kept..from].clone()
+            out.push(before)
+            out.push(if x.abs() < 1e-12 { "0" } else { sight.fmt.fixed(x, 8) })
+            kept = end
+        }
+        at = end
+    }
+    let rest: str = line[kept..line.len()].clone()
+    out.push(rest)
+    out
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn viz_line(tag: str, res: sight.json.Value) -> str needs { std.sys.Fs } fails { sight.Error } {
+    let hash: u64 = if res.get("image") is .Some(v) && v.as_str() is .Some(image) {
+        viz_hash(image)?
+    } else if res.get("picture") is .Some(v) && v.as_str() is .Some(picture) {
+        viz_hash(picture)?
+    } else {
+        0
+    }
+    "$tag $hash ${without_ms(res.compact()?)}"
+}
+
+priv fn keep(mut out: Vec<str>, tag: str, move res: Result<sight.json.Value, sight.Error>) needs { std.sys.Fs } fails { sight.Error } {
+    match move res {
+        .Ok(v) => out.push(viz_line(tag, v)?),
+        .Err(e) => out.push("$tag ERR ${e.message()}"),
+    }
+}
+
+priv fn viz_lines() -> Vec<str> needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    try { std.sys.Fs.make_dir_all(VIZ)? } catch { _ => () }
+    let target: [f64; 3] = [2.0, 0.5, 1.2]
+    sight.image.save_png(viz_render(sight.geom.Camera.look_at([-2.0, -5.0, 2.2], target, 650.0, 320.0, 240.0)), "$VIZ/a.png")?
+    sight.image.save_png(viz_render(sight.geom.Camera.look_at([5.5, -4.5, 2.8], target, 650.0, 320.0, 240.0)), "$VIZ/b.png")?
+    let path = "$VIZ/scene.json"
+    viz_write(path, VIZ_SCENE)?
+    let priors = sight.priors.Priors.builtin()?
+    let sc = sight.cli.load(path)?
+    let sz = sight.cli.sizes(sc, path)?
+    let rep = sight.solve.report(sc, sz, priors, [], false)?
+    sc.state = .Some(rep.state.clone())
+    let out: Vec<str> = []
+    let svg = "$VIZ/o.svg"
+    let small = "$VIZ/o.png"
+    keep(mut out, "overlay", try overlay(sc, path, "a", priors, .None, .None))?
+    keep(mut out, "overlay-vec", try overlay(sc, path, "b", priors, .Some(small.clone()), .Some(300.0)))?
+    keep(mut out, "overlay-svg", try overlay(sc, path, "a", priors, .Some(svg.clone()), .Some(10.0)))?
+    out.push("svg ${viz_hash(svg)?}")
+    keep(mut out, "overlay-none", try overlay(sc, path, "z", priors, .None, .None))?
+    let specs: [str; 8] = ["facade", "Ground", "wall", "p0,p1,p3", "p0, p1 ,mid", "nope", "p0,p1,q", "p0,p1,mid,"]
+    for spec in specs {
+        keep(mut out, "rectify $spec", try rectify(sc, path, "a", spec, priors, .None, .None, "m", .None))?
+    }
+    let all_units: [str; 3] = ["m", "in", "both"]
+    for units in all_units {
+        keep(mut out, "rectify-$units", try rectify(sc, path, "a", "facade", priors, .Some(117.3), .Some(0.31), units, .None))?
+    }
+    keep(mut out, "rectify-fine", try rectify(sc, path, "b", "facade", priors, .Some(900.0), .None, "both", .None))?
+    keep(mut out, "ortho", try ortho(sc, path, "a", priors, .None, .None, .Some(77.7), .Some(0.47), "both", .None))?
+    keep(mut out, "ortho-z", try ortho(sc, path, "a", priors, .Some(1.25), .None, .None, .None, "m", .None))?
+    keep(mut out, "ortho-level", try ortho(sc, path, "b", priors, .None, .Some("facade"), .Some(10.0), .Some(3.0), "in", .None))?
+    out
+}
+
+priv fn run_snap(mut out: Vec<str>, tag: str, words: Vec<str>) needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let ctx = sight.cli.Ctx { priors: sight.priors.Priors.builtin()?, no_solve: false, pretty: false, full: false }
+    keep(mut out, tag, try sight.snap.run(sight.cli.parse(words), ctx))?
+}
+
+priv fn near(sc: sight.scene.Scene, name: str) -> str {
+    let q = sc.point_pixel(name, "a") ?? [0.0, 0.0]
+    "${sight.fmt.display(q[0] + 1.3)},${sight.fmt.display(q[1] - 0.8)}"
+}
+
+priv fn command_lines() -> Vec<str> needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let path = "$VIZ/scene.json"
+    viz_write(path, VIZ_SCENE)?
+    let sc = sight.cli.load(path)?
+    let n2 = near(sc, "p2")
+    let n3 = near(sc, "p3")
+    let frame = "$VIZ/a.png"
+    let cases: Vec<Vec<str>> = [
+        ["snap"],
+        ["snap", path.clone(), "a", n2.clone(), n3.clone(), "mid"],
+        ["snap", path.clone(), "a", "--mode", "off"],
+        ["snap", path.clone(), "p2", "p3@a", "--r", "9", "--mode", "corner"],
+        ["snap", frame.clone(), n2.clone()],
+        ["snap", frame.clone(), n2.clone(), "--apply"],
+        ["snap", path.clone(), "a", "nope"],
+        ["snap", path.clone(), "a", n2.clone(), "--r", "x"],
+        ["snap", path.clone(), "a", n2.clone(), "--r", "90"],
+        ["snap", path.clone(), "a", n2.clone(), "--mode", "zig"],
+        ["snap", path.clone(), "a", n2.clone(), "--circle", "c"],
+        ["snap", path.clone(), "a", "12", "--mode", "rim"],
+        ["snap", path.clone(), "a", n2.clone(), "--mode", "edge-pair"],
+        ["snap", path.clone(), "a", n2.clone(), "--apply"],
+        ["snap", path.clone(), "a", n2.clone(), n3.clone(), "--apply=p2, p3"],
+        ["snap", path.clone(), "a", "p2", "--apply"],
+    ]
+    let out: Vec<str> = []
+    for i in 0..cases.len() { run_snap(mut out, "snap$i", cases[i].clone())? }
+    let written = sight.cli.load(path)?
+    out.push("saved ${sight.json.Encode.encode(written.points).compact()?}")
+
+    let disc = "$VIZ/disc.png"
+    let bar = "$VIZ/bar.png"
+    sight.image.save_png(viz_covered(true), disc)?
+    sight.image.save_png(viz_covered(false), bar)?
+    let cpath = "$VIZ/c.json"
+    viz_write(cpath, DISC_SCENE)?
+    let rim: Vec<str> = [
+        "snap", disc.clone(), "161.5,90", "143,116.5", "101,126.9", "57,114", "39,91.5", "58.5,65", "99.5,54.6", "141.5,66.8",
+        "--mode", "rim",
+    ]
+    let more: Vec<Vec<str>> = [
+        rim,
+        ["snap", cpath.clone(), "d", "--circle", "c"],
+        ["snap", cpath.clone(), "d", "--circle", "c", "--apply"],
+        ["snap", cpath.clone(), "e", "--circle", "c"],
+        ["snap", bar.clone(), "71,100", "100,101", "--mode", "edge-pair"],
+        ["snap", bar.clone(), "71,100", "100,101", "--mode", "edge-pair", "--along", "40", "--polarity", "opposite"],
+        ["snap", bar.clone(), "71,100", "100,101", "--mode", "edge-pair", "--polarity", "rising"],
+        ["snap", bar.clone(), "71,100", "100,101", "--mode", "edge-pair", "--along", "z"],
+        ["snap", bar.clone(), "3,3", "--mode", "edge"],
+    ]
+    for i in 0..more.len() { run_snap(mut out, "more$i", more[i].clone())? }
+    out.push("circle saved ${viz_hash(cpath)?}")
+    out
+}
+
+test "overlay, rectify and ortho draw what Rust draws" {
+    let want: Vec<str> = []
+    want.push(r#"overlay 6522072910091858037 {"ok":true,"image":"/tmp/sight_look_viz/look/overlay-a.png","view":"a","rmsPx":0.0,"tiltDeg":81.64,"hfovDeg":52.42,"rangeM":5.82,"horizonInFrame":true,"vecScale":10.0,"picks":[{"name":"p0","picked":[163.16,407.96],"reproj":[163.16,407.96],"residPx":0.0},{"name":"p1","picked":[479.05,329.44],"reproj":[479.05,329.44],"residPx":0.0},{"name":"p2","picked":[486.81,117.96],"reproj":[486.81,117.96],"residPx":0.0},{"name":"p3","picked":[152.02,105.93],"reproj":[152.02,105.93],"residPx":0.0},{"name":"g0","picked":[295.39,516.53],"reproj":[295.39,516.53],"residPx":0.0},{"name":"g1","picked":[643.11,377.1],"reproj":[643.11,377.1],"residPx":0.0},{"name":"mid","picked":[349.56,240.94],"reproj":[349.56,240.94],"residPx":0.0}],"circles":[],"calipers":[{"label":"4.717M +-0.004M","a":"p0","b":"p2"},{"label":"2.000M +-0.007M","a":"p0","b":"g0"}]}"#)
+    want.push(r#"overlay-vec 8722521293197430028 {"ok":true,"image":"/tmp/sight_look_viz/o.png","view":"b","rmsPx":0.0,"tiltDeg":75.31,"hfovDeg":52.42,"rangeM":7.64,"horizonInFrame":true,"vecScale":300.0,"picks":[{"name":"p0","picked":[149.21,326.39],"reproj":[149.21,326.39],"residPx":0.0},{"name":"p1","picked":[492.0,437.93],"reproj":[492.0,437.93],"residPx":0.0},{"name":"p2","picked":[516.38,114.66],"reproj":[516.38,114.66],"residPx":0.0},{"name":"p3","picked":[133.03,99.72],"reproj":[133.03,99.72],"residPx":0.0},{"name":"g0","picked":[-27.76,397.27],"reproj":[-27.76,397.27],"residPx":0.0},{"name":"g1","picked":[357.78,603.62],"reproj":[357.78,603.62],"residPx":0.0}],"circles":[],"calipers":[{"label":"4.717M +-0.004M","a":"p0","b":"p2"},{"label":"2.000M +-0.007M","a":"p0","b":"g0"}]}"#)
+    want.push(r#"overlay-svg 0 {"ok":true,"svg":"/tmp/sight_look_viz/o.svg","view":"a","size":[640.0,480.0],"theme":"dark","bytes":16874,"vecScale":10.0,"embedImage":false}"#)
+    want.push(r#"svg 12533186980277014212"#)
+    want.push(r#"overlay-none ERR no view "z""#)
+    want.push(r#"rectify facade 2509933514812726904 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-facade.png","view":"a","plane":"facade","ppm":99.65,"gsdMmPx":10.03,"sizePx":[518,403],"hudHeightPx":34,"boundsM":{"uMin":-0.6,"uMax":4.6,"vMin":-0.6,"vMax":3.1},"widthM":5.2,"heightM":3.7,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.5769514986882594e-17,2.7488258386222014e-17,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,3.182885861352234e-17],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[59.8,342.9]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[458.4,342.9]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[458.4,93.8]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[59.8,93.8]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[259.1,218.4]}]}"#)
+    want.push(r#"rectify Ground 9139412299369527707 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-ground.png","view":"a","plane":"ground","ppm":92.32,"gsdMmPx":10.83,"sizePx":[507,381],"hudHeightPx":34,"boundsM":{"uMin":-0.889,"uMax":4.601,"vMin":-3.128,"vMax":0.633},"widthM":5.489,"heightM":3.761,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[1.0,0.0,0.0],"axisV":[0.0,1.0,0.0],"normal":[0.0,0.0,1.0],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[82.0,92.5]},{"name":"p1","uvM":[3.967,-0.511],"offPlaneM":0.0,"pixel":[448.3,139.6]},{"name":"g0","uvM":[-0.255,-1.984],"offPlaneM":0.0,"pixel":[58.5,275.6]},{"name":"g1","uvM":[3.712,-2.494],"offPlaneM":0.0,"pixel":[424.7,322.7]}]}"#)
+    want.push(r#"rectify wall 11644112915031035893 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-plane-wall.png","view":"a","plane":"plane wall","ppm":99.65,"gsdMmPx":10.03,"sizePx":[518,403],"hudHeightPx":34,"boundsM":{"uMin":-0.6,"uMax":4.6,"vMin":-0.6,"vMax":3.1},"widthM":5.2,"heightM":3.7,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,0.0],"axisV":[0.0,0.0,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,0.0],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[59.8,342.9]},{"name":"p1","uvM":[4.0,-0.0],"offPlaneM":0.0,"pixel":[458.4,342.9]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[458.4,93.8]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[59.8,93.8]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[259.1,218.4]}]}"#)
+    want.push(r#"rectify p0,p1,p3 17281308046185413707 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-p0-p1-p3.png","view":"a","plane":"p0,p1,p3","ppm":99.65,"gsdMmPx":10.03,"sizePx":[518,403],"hudHeightPx":34,"boundsM":{"uMin":-0.6,"uMax":4.6,"vMin":-0.6,"vMax":3.1},"widthM":5.2,"heightM":3.7,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.5769514986882594e-17,2.7488258386222014e-17,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,3.182885861352234e-17],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[59.8,342.9]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[458.4,342.9]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[458.4,93.8]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[59.8,93.8]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[259.1,218.4]}]}"#)
+    want.push(r#"rectify p0, p1 ,mid 15693691923367353637 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-p0--p1--mid.png","view":"a","plane":"p0, p1 ,mid","ppm":96.91,"gsdMmPx":10.32,"sizePx":[504,271],"hudHeightPx":34,"boundsM":{"uMin":-0.6,"uMax":4.6,"vMin":-0.6,"vMax":1.85},"widthM":5.2,"heightM":2.45,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.170705939889233e-17,-4.08028125746759e-18,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,0.0],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[58.1,213.3]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[445.8,213.3]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[445.8,-29.0]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[58.1,-29.0]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[252.0,92.1]}]}"#)
+    want.push(r#"rectify nope ERR unknown plane "nope": pass a plane/rect/level/coplanar name, "ground", or 3+ point names A,B,C"#)
+    want.push(r#"rectify p0,p1,q ERR no point named "q""#)
+    want.push(r#"rectify p0,p1,mid, 8229120552622525339 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-p0-p1-mid-.png","view":"a","plane":"p0,p1,mid,","ppm":96.91,"gsdMmPx":10.32,"sizePx":[504,271],"hudHeightPx":34,"boundsM":{"uMin":-0.6,"uMax":4.6,"vMin":-0.6,"vMax":1.85},"widthM":5.2,"heightM":2.45,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.170705939889233e-17,-4.08028125746759e-18,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,0.0],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[58.1,213.3]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[445.8,213.3]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[445.8,-29.0]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[58.1,-29.0]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[252.0,92.1]}]}"#)
+    want.push(r#"rectify-m 5963052504660387907 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-facade.png","view":"a","plane":"facade","ppm":117.3,"gsdMmPx":8.53,"sizePx":[542,400],"hudHeightPx":34,"boundsM":{"uMin":-0.31,"uMax":4.31,"vMin":-0.31,"vMax":2.81},"widthM":4.62,"heightM":3.12,"gridStepM":0.5,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.5769514986882594e-17,2.7488258386222014e-17,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,3.182885861352234e-17],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[36.4,363.6]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[505.6,363.6]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[505.6,70.4]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[36.4,70.4]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[271.0,217.0]}]}"#)
+    want.push(r#"rectify-in 18264853386306569475 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-facade.png","view":"a","plane":"facade","ppm":117.3,"gsdMmPx":8.53,"sizePx":[542,400],"hudHeightPx":34,"boundsM":{"uMin":-0.31,"uMax":4.31,"vMin":-0.31,"vMax":2.81},"widthM":4.62,"heightM":3.12,"gridStepM":0.5,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.5769514986882594e-17,2.7488258386222014e-17,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,3.182885861352234e-17],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[36.4,363.6]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[505.6,363.6]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[505.6,70.4]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[36.4,70.4]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[271.0,217.0]}]}"#)
+    want.push(r#"rectify-both 2099942333615660164 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-a-facade.png","view":"a","plane":"facade","ppm":117.3,"gsdMmPx":8.53,"sizePx":[542,400],"hudHeightPx":34,"boundsM":{"uMin":-0.31,"uMax":4.31,"vMin":-0.31,"vMax":2.81},"widthM":4.62,"heightM":3.12,"gridStepM":0.5,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.5769514986882594e-17,2.7488258386222014e-17,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,3.182885861352234e-17],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[36.4,363.6]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[505.6,363.6]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[505.6,70.4]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[36.4,70.4]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[271.0,217.0]}]}"#)
+    want.push(r#"rectify-fine 3783246402224122979 {"ok":true,"image":"/tmp/sight_look_viz/look/rectify-b-facade.png","view":"b","plane":"facade","ppm":787.69,"gsdMmPx":1.27,"sizePx":[4096,2948],"hudHeightPx":34,"boundsM":{"uMin":-0.6,"uMax":4.6,"vMin":-0.6,"vMax":3.1},"widthM":5.2,"heightM":3.7,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.5769514986882594e-17,2.7488258386222014e-17,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,3.182885861352234e-17],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[472.6,2475.8]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[3623.4,2475.8]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[3623.4,506.6]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[472.6,506.6]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[2048.0,1491.2]}]}"#)
+    want.push(r#"ortho 17690998688889707714 {"ok":true,"image":"/tmp/sight_look_viz/look/ortho-a.png","view":"a","plane":"ortho","ppm":77.7,"gsdMmPx":12.87,"sizePx":[401,301],"hudHeightPx":34,"boundsM":{"uMin":-0.725,"uMax":4.437,"vMin":-2.964,"vMax":0.47},"widthM":5.163,"heightM":3.434,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[1.0,0.0,0.0],"axisV":[0.0,1.0,0.0],"normal":[0.0,0.0,1.0],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[56.4,70.5]},{"name":"p1","uvM":[3.967,-0.511],"offPlaneM":0.0,"pixel":[364.6,110.2]},{"name":"g0","uvM":[-0.255,-1.984],"offPlaneM":0.0,"pixel":[36.5,224.6]},{"name":"g1","uvM":[3.712,-2.494],"offPlaneM":0.0,"pixel":[344.8,264.3]}]}"#)
+    want.push(r#"ortho-z 4810827165094599522 {"ok":true,"image":"/tmp/sight_look_viz/look/ortho-a.png","view":"a","plane":"ortho-z1.25","ppm":91.51,"gsdMmPx":10.93,"sizePx":[502,378],"hudHeightPx":34,"boundsM":{"uMin":-0.889,"uMax":4.601,"vMin":-3.128,"vMax":0.633},"widthM":5.489,"heightM":3.761,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,1.25],"axisU":[1.0,0.0,0.0],"axisV":[0.0,1.0,0.0],"normal":[0.0,0.0,1.0],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":1.25,"pixel":[81.3,92.0]},{"name":"p1","uvM":[3.967,-0.511],"offPlaneM":1.25,"pixel":[444.3,138.7]},{"name":"g0","uvM":[-0.255,-1.984],"offPlaneM":1.25,"pixel":[58.0,273.5]},{"name":"g1","uvM":[3.712,-2.494],"offPlaneM":1.25,"pixel":[421.0,320.2]},{"name":"mid","uvM":[1.984,-0.255],"offPlaneM":0.0,"pixel":[262.8,115.3]}]}"#)
+    want.push(r#"ortho-level 7298637844367642197 {"ok":true,"image":"/tmp/sight_look_viz/look/ortho-b.png","view":"b","plane":"facade","ppm":10.0,"gsdMmPx":100.0,"sizePx":[100,119],"hudHeightPx":34,"boundsM":{"uMin":-3.0,"uMax":7.0,"vMin":-3.0,"vMax":5.5},"widthM":10.0,"heightM":8.5,"gridStepM":1.0,"origin3d":[-9.031273656032962e-18,7.007465647729087e-19,-4.431438892562458e-18],"axisU":[0.9918212910807256,-0.12763434709733343,-3.196852062365301e-17],"axisV":[3.5769514986882594e-17,2.7488258386222014e-17,1.0],"normal":[-0.12763434709733343,-0.9918212910807256,3.182885861352234e-17],"pointsOnPlane":[{"name":"p0","uvM":[0.0,0.0],"offPlaneM":0.0,"pixel":[30.0,89.0]},{"name":"p1","uvM":[4.0,0.0],"offPlaneM":0.0,"pixel":[70.0,89.0]},{"name":"p2","uvM":[4.0,2.5],"offPlaneM":0.0,"pixel":[70.0,64.0]},{"name":"p3","uvM":[-0.0,2.5],"offPlaneM":0.0,"pixel":[30.0,64.0]},{"name":"mid","uvM":[2.0,1.25],"offPlaneM":0.0,"pixel":[50.0,76.5]}]}"#)
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let got: Vec<str> = []
+        try { got = viz_lines()? } catch { e => got.push(e.message()) }
+        got = settled(got)
+        want = settled(want)
+        std.test.assert_eq("lines", differing(got, want), "")
+    }
+}
+
+test "the snap command answers and writes like Rust" {
+    let want: Vec<str> = []
+    want.push(r#"snap0 ERR sight snap <scene|frame> [view] X,Y|point ... [--r PX] [--mode off|corner|edge|rim|edge-pair] [--circle NAME] [--apply [names]]"#)
+    want.push(r#"snap1 18328371215108765968 {"ok":true,"picture":"/tmp/sight_look_viz/look/snap-a-488-117.png","radius":6.0,"mode":"auto","snaps":[{"n":1,"from":[488.11,117.16],"kind":"corner","to":[486.51,117.5],"movedPx":1.64,"sigmaPx":0.045,"sharpness":1.0},{"n":2,"from":[153.32,105.13],"kind":"corner","to":[152.08,105.64],"movedPx":1.34,"sigmaPx":0.045,"sharpness":1.0},{"n":3,"from":[349.56,240.94],"kind":"saddle","point":"mid","to":[349.5,241.0],"movedPx":0.08,"sigmaPx":0.045,"sharpness":1.0}],"read":"Magenta: your pick and the search radius. Green: the corner/intersection chosen. Cyan: other corners in reach.","next":"look at the picture; if each green cross is on the feature, write them: sight snap /tmp/sight_look_viz/scene.json a <same picks> --apply <names>"}"#)
+    want.push(r#"snap2 0 {"ok":true,"mode":"off","snaps":[{"n":1,"from":[163.16,407.96],"to":[163.16,407.96],"movedPx":0.0,"kind":"off","point":"p0"},{"n":2,"from":[479.05,329.44],"to":[479.05,329.44],"movedPx":0.0,"kind":"off","point":"p1"},{"n":3,"from":[486.81,117.96],"to":[486.81,117.96],"movedPx":0.0,"kind":"off","point":"p2"},{"n":4,"from":[152.02,105.93],"to":[152.02,105.93],"movedPx":0.0,"kind":"off","point":"p3"},{"n":5,"from":[295.39,516.53],"to":[295.39,516.53],"movedPx":0.0,"kind":"off","point":"g0"},{"n":6,"from":[643.11,377.1],"to":[643.11,377.1],"movedPx":0.0,"kind":"off","point":"g1"},{"n":7,"from":[349.56,240.94],"to":[349.56,240.94],"movedPx":0.0,"kind":"off","point":"mid"}]}"#)
+    want.push(r#"snap3 13697482778555540063 {"ok":true,"picture":"/tmp/sight_look_viz/look/snap-a-487-118.png","radius":9.0,"mode":"corner","snaps":[{"n":1,"from":[486.81,117.96],"kind":"corner","point":"p2","to":[486.51,117.5],"movedPx":0.56,"sigmaPx":0.045,"sharpness":1.0},{"n":2,"from":[152.02,105.93],"kind":"corner","point":"p3","to":[152.05,105.79],"movedPx":0.14,"sigmaPx":0.045,"sharpness":1.0}],"read":"Magenta: your pick and the search radius. Green: the corner/intersection chosen. Cyan: other corners in reach.","next":"look at the picture; if each green cross is on the feature, write them: sight snap /tmp/sight_look_viz/scene.json a <same picks> --apply <names>"}"#)
+    want.push(r#"snap4 15727360753611117925 {"ok":true,"picture":"/tmp/sight_look_viz/look/snap-a-488-117.png","radius":6.0,"mode":"auto","snaps":[{"n":1,"from":[488.11,117.16],"kind":"corner","to":[486.51,117.5],"movedPx":1.64,"sigmaPx":0.045,"sharpness":1.0}],"read":"Magenta: your pick and the search radius. Green: the corner/intersection chosen. Cyan: other corners in reach.","next":"look at the picture; if each green cross is on the feature, pick \"to\""}"#)
+    want.push(r#"snap5 ERR --apply needs a scene: sight snap <scene> <view> ... --apply"#)
+    want.push(r#"snap6 ERR "nope" is neither X,Y nor a point picked in view "a""#)
+    want.push(r#"snap7 ERR --r "x" is not a number"#)
+    want.push(r#"snap8 ERR --r is 1.5 to 40 pixels"#)
+    want.push(r#"snap9 ERR unknown snap mode "zig": use off, corner, edge, rim, or edge-pair"#)
+    want.push(r#"snap10 ERR no circle named "c""#)
+    want.push(r#"snap11 ERR "12": give X,Y"#)
+    want.push(r#"snap12 ERR edge-pair needs two opposing picks: sight snap /tmp/sight_look_viz/scene.json a X0,Y0 X1,Y1 --mode edge-pair [--along PX] [--r PX]"#)
+    want.push(r#"snap13 ERR pick 1 has no point name: --apply name1,name2,... in the order of the picks"#)
+    want.push(r#"snap14 3566593629105170199 {"ok":true,"reliability":{"status":"conditional","blockers":[],"cautions":[],"action":"Check the required tolerance and independently verify scale and calibration."},"solve":1,"measures":[{"name":"diag","value":4.717,"unit":"m","errorM":0.003898964271786203,"limitedBy":"rect: rect facade (68%)","subInchReady":true},{"name":"deep","value":1.998,"unit":"m","errorM":0.00717744662636795,"limitedBy":"click: clicks in view b (57%)","subInchReady":true},{"name":"angle3d p1-p0-p3","value":90.002,"unit":"deg","errorDeg":0.08824454188860155,"limitedBy":"rect: rect facade vertical (45%)","subInchReady":false}],"fit":{"chi2":0.238,"dof":15,"varianceFactor":1.0},"views":[{"name":"a","points":7,"rmsPx":0.061,"tiltDeg":81.669,"tiltErrorDeg":0.2,"azimuthDeg":58.115,"rangeM":5.831,"hfovDeg":52.23},{"name":"b","points":6,"rmsPx":0.022,"tiltDeg":75.319,"tiltErrorDeg":0.188,"azimuthDeg":129.248,"rangeM":7.646,"hfovDeg":52.364}],"worstPx":[["p2@a",0.121],["p1@a",0.068],["p0@a",0.054]],"scaleFusion":{"anchors":[{"kind":"rect","name":"facade","knownW":4.0,"fittedW":4.0,"knownH":2.5,"fittedH":2.5,"zW":-0.025,"zH":0.04,"source":"given x given"}],"anchorCount":1,"anchorChi2":0.002,"fusedScaleRelSigma":0.001},"scaleResiduals":[],"warnings":[],"diagnostics":{"rank":35,"dim":35,"schurBlocks":0,"condNorm":200.70781459306355,"ridge":0.0,"weakModes":[]},"next":"add a frame from 45 degrees other side of view \"a\", showing the same points : sight view /tmp/sight_look_viz/scene.json <name> --frame <png>, then `sight connect /tmp/sight_look_viz/scene.json --apply` or pick the same points","changed":"snapped p2, p3 in a","snaps":[{"n":1,"from":[488.11,117.16],"kind":"corner","to":[486.51,117.5],"movedPx":1.64,"sigmaPx":0.045,"sharpness":1.0},{"n":2,"from":[153.32,105.13],"kind":"corner","to":[152.08,105.64],"movedPx":1.34,"sigmaPx":0.045,"sharpness":1.0}],"picture":"/tmp/sight_look_viz/look/snap-a-488-117.png"}"#)
+    want.push(r#"snap15 4669646083986006889 {"ok":true,"reliability":{"status":"conditional","blockers":[],"cautions":[],"action":"Check the required tolerance and independently verify scale and calibration."},"solve":2,"measures":[{"name":"diag","value":4.717,"unit":"m","errorM":0.003898964271786203,"limitedBy":"rect: rect facade (68%)","subInchReady":true},{"name":"deep","value":1.998,"unit":"m","errorM":0.00717744662636795,"limitedBy":"click: clicks in view b (57%)","subInchReady":true},{"name":"angle3d p1-p0-p3","value":90.002,"unit":"deg","errorDeg":0.08824454188860155,"limitedBy":"rect: rect facade vertical (45%)","subInchReady":false}],"fit":{"chi2":0.238,"dof":15,"varianceFactor":1.0},"views":[{"name":"a","points":7,"rmsPx":0.061,"tiltDeg":81.669,"tiltErrorDeg":0.2,"azimuthDeg":58.115,"rangeM":5.831,"hfovDeg":52.23},{"name":"b","points":6,"rmsPx":0.022,"tiltDeg":75.319,"tiltErrorDeg":0.188,"azimuthDeg":129.248,"rangeM":7.646,"hfovDeg":52.364}],"worstPx":[["p2@a",0.121],["p1@a",0.068],["p0@a",0.054]],"scaleFusion":{"anchors":[{"kind":"rect","name":"facade","knownW":4.0,"fittedW":4.0,"knownH":2.5,"fittedH":2.5,"zW":-0.025,"zH":0.04,"source":"given x given"}],"anchorCount":1,"anchorChi2":0.002,"fusedScaleRelSigma":0.001},"scaleResiduals":[],"warnings":[],"diagnostics":{"rank":35,"dim":35,"schurBlocks":0,"condNorm":200.70781459306355,"ridge":0.0,"weakModes":[]},"next":"add a frame from 45 degrees other side of view \"a\", showing the same points : sight view /tmp/sight_look_viz/scene.json <name> --frame <png>, then `sight connect /tmp/sight_look_viz/scene.json --apply` or pick the same points","changed":"snapped p2 in a","snaps":[{"n":1,"from":[486.51,117.5],"kind":"corner","point":"p2","to":[486.51,117.5],"movedPx":0.01,"sigmaPx":0.045,"sharpness":1.0}],"picture":"/tmp/sight_look_viz/look/snap-a-487-118.png"}"#)
+    want.push(r#"saved {"p0":{"a":[163.1590176549188,407.95851280591296],"b":[149.2108488341058,326.38883003526547]},"p1":{"a":[479.04772490652664,329.4374212072216],"b":[492.0045557708072,437.9323290438029]},"p2":{"a":[486.51,117.5],"b":[516.3764375661749,114.6557749662817]},"p3":{"a":[152.08,105.64],"b":[133.03380396875943,99.71890065703735]},"g0":{"a":[295.39365362293154,516.5315671302271],"b":[-27.759693905924166,397.266298846534]},"g1":{"a":[643.109564721834,377.09944797241087],"b":[357.7847764588742,603.6239927917845]},"mid":{"a":[349.5608300682893,240.9407273707893]}}"#)
+    want.push(r#"more0 0 {"ok":true,"mode":"rim","rmsPx":0.015,"arcDeg":312.6,"medianMovePx":1.1,"ellipse":{"center":[100.39,90.63],"a":60.01,"b":34.98},"points":[[160.4,90.12],[142.46,115.57],[101.02,125.59],[56.61,114.6],[40.4,91.36],[58.76,65.46],[99.48,55.63],[142.24,65.56]]}"#)
+    want.push(r#"more1 0 {"ok":true,"mode":"rim","rmsPx":0.015,"arcDeg":312.6,"medianMovePx":1.1,"ellipse":{"center":[100.39,90.63],"a":60.01,"b":34.98},"points":[[160.4,90.12],[142.46,115.57],[101.02,125.59],[56.61,114.6],[40.4,91.36],[58.76,65.46],[99.48,55.63],[142.24,65.56]],"circle":"c","view":"d","applied":false}"#)
+    want.push(r#"more2 0 {"ok":true,"mode":"rim","rmsPx":0.015,"arcDeg":312.6,"medianMovePx":1.1,"ellipse":{"center":[100.39,90.63],"a":60.01,"b":34.98},"points":[[160.4,90.12],[142.46,115.57],[101.02,125.59],[56.61,114.6],[40.4,91.36],[58.76,65.46],[99.48,55.63],[142.24,65.56]],"circle":"c","view":"d","applied":true}"#)
+    want.push(r#"more3 0 {"ok":true,"mode":"rim","rmsPx":0.009,"arcDeg":312.5,"medianMovePx":0.02,"ellipse":{"center":[100.36,90.65],"a":60.01,"b":34.99},"points":[[160.37,90.12],[142.45,115.56],[101.02,125.63],[56.6,114.62],[40.37,91.36],[58.76,65.47],[99.48,55.64],[142.23,65.56]],"circle":"c","view":"d","applied":false}"#)
+    want.push(r#"more4 0 {"ok":true,"mode":"edge-pair","separationPx":29.858,"sigmaPx":0.02,"angleDeg":101.31,"normal":[0.9806,0.1961],"edgeA":[[82.37,39.5],[59.15,155.61]],"edgeB":[[111.65,45.35],[88.43,161.46]],"midpoint":[85.4,100.48],"contrastA":71.1,"contrastB":71.0,"inliersA":120,"inliersB":120,"rmsPx":0.008,"polarity":"opposite"}"#)
+    want.push(r#"more5 0 {"ok":true,"mode":"edge-pair","separationPx":29.858,"sigmaPx":0.035,"angleDeg":101.31,"normal":[0.9806,0.1961],"edgeA":[[74.64,78.2],[66.89,116.9]],"edgeB":[[103.91,84.06],[96.17,122.76]],"midpoint":[85.4,100.48],"contrastA":71.0,"contrastB":71.3,"inliersA":64,"inliersB":64,"rmsPx":0.008,"polarity":"opposite"}"#)
+    want.push(r#"more6 ERR unknown edge polarity "rising": use opposite, same, or auto"#)
+    want.push(r#"more7 ERR --along "z" is not a number"#)
+    want.push(r#"more8 14748151211787107562 {"ok":true,"picture":"/tmp/sight_look_viz/look/snap-a-3-3.png","radius":6.0,"mode":"edge","snaps":[{"n":1,"from":[3.0,3.0],"kind":"none","to":null,"warning":"fewer than two distinct edge orientations found in search window"}],"read":"Magenta: your pick and the search radius. Green: the corner/intersection chosen. Cyan: other corners in reach.","next":"snaps 1 need a decision (no corner, or two in reach): look at the picture, then snap again nearer with a smaller --r or keep the pick"}"#)
+    want.push(r#"circle saved 12698469313312255544"#)
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let got: Vec<str> = []
+        try {
+            let _ = viz_lines()?
+            got = command_lines()?
+        } catch { e => got.push(e.message()) }
+        got = settled(got)
+        want = settled(want)
+        std.test.assert_eq("lines", differing(got, want), "")
+    }
+}

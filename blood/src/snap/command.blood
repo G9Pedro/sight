@@ -1,0 +1,445 @@
+/// Snap command, JSON output and annotated contact sheet.
+namespace sight.snap
+
+priv fn hundredths(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+priv fn thousandths(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+priv fn tenths(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+priv fn r2(v: [f64; 2]) -> sight.json.Value {
+    let q: [f64; 2] = [hundredths(v[0]), hundredths(v[1])]
+    sight.json.Encode.encode(q)
+}
+
+priv fn cross_mark(mut o: sight.image.Img, p: [f64; 2], arm: f64, c: [u8; 3]) {
+    sight.image.line(mut o, [p[0] - arm, p[1]], [p[0] - 2.0, p[1]], c, 1.0)
+    sight.image.line(mut o, [p[0] + 2.0, p[1]], [p[0] + arm, p[1]], c, 1.0)
+    sight.image.line(mut o, [p[0], p[1] - arm], [p[0], p[1] - 2.0], c, 1.0)
+    sight.image.line(mut o, [p[0], p[1] + 2.0], [p[0], p[1] + arm], c, 1.0)
+}
+
+/// An image position inside its enlarged tile of the sheet.
+priv fn in_tile(p: [f64; 2], corner: [f64; 2], base: [f64; 2], scale: f64) -> [f64; 2] {
+    [corner[0] + (p[0] - base[0] + 0.5) * scale, corner[1] + (p[1] - base[1] + 0.5) * scale]
+}
+
+priv fn sheet(img: sight.image.Img, snaps: Vec<Snapped>, radius: f64) -> sight.image.Img {
+    let half = radius.ceil().to_i64() + 10
+    let scale = std.f64.max((300.0 / (2 * half + 1).to_f64()).round(), 6.0)
+    let tile = ((2 * half + 1).to_f64() * scale).to_u64()
+    let cols = std.num.min(snaps.len(), 4)
+    let rows = (snaps.len() + cols - 1) / cols
+    let out = sight.image.Img.new(cols * (tile + 6) + 6, rows * (tile + 6) + 6, [18, 18, 18])
+    for i in 0..snaps.len() {
+        let from = snaps[i].from
+        let cx = from[0].round().to_i64()
+        let cy = from[1].round().to_i64()
+        let ox = 6 + (i % cols) * (tile + 6)
+        let oy = 6 + (i / cols) * (tile + 6)
+        for v in 0..tile {
+            for u in 0..tile {
+                let sx = cx - half + (u.to_f64() / scale).to_i64()
+                let sy = cy - half + (v.to_f64() / scale).to_i64()
+                if sx >= 0 && sy >= 0 && sx.to_u64() < img.w && sy.to_u64() < img.h {
+                    out.set((ox + u).to_i64(), (oy + v).to_i64(), img.get(sx.to_u64(), sy.to_u64()))
+                }
+            }
+        }
+        let corner: [f64; 2] = [ox.to_f64(), oy.to_f64()]
+        let base: [f64; 2] = [(cx - half).to_f64(), (cy - half).to_f64()]
+        let p = in_tile(from, corner, base, scale)
+        for k in 0..64u64 {
+            let a = k.to_f64() / 64.0 * 6.283185307179586
+            let b = (k + 1).to_f64() / 64.0 * 6.283185307179586
+            let r = radius * scale
+            sight.image.line(
+                mut out,
+                [p[0] + r * a.cos(), p[1] + r * a.sin()],
+                [p[0] + r * b.cos(), p[1] + r * b.sin()],
+                [255, 40, 200],
+                0.6,
+            )
+        }
+        cross_mark(mut out, p, 10.0, [255, 40, 200])
+        for k in 0..snaps[i].alternatives.len() { cross_mark(mut out, in_tile(snaps[i].alternatives[k].0, corner, base, scale), 8.0, [40, 230, 255]) }
+        if snaps[i].corner { cross_mark(mut out, in_tile(snaps[i].to, corner, base, scale), 16.0, [40, 255, 90]) }
+        sight.image.text(mut out, ox.to_i64() + 4, oy.to_i64() + 4, "${i + 1}", 3, [255, 255, 255], [0, 0, 0])
+    }
+    out
+}
+
+priv fn rim_result(sr: SnappedRim) -> sight.json.Map {
+    let ellipse = sight.json.Map.new()
+    ellipse.set("center", r2(sr.ellipse.center))
+    ellipse.put("a", hundredths(sr.ellipse.a))
+    ellipse.put("b", hundredths(sr.ellipse.b))
+    let points: Vec<sight.json.Value> = []
+    for i in 0..sr.to.len() { points.push(r2(sr.to[i])) }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("mode", "rim")
+    m.put("rmsPx", thousandths(sr.rms_px))
+    m.put("arcDeg", tenths(sr.arc_deg))
+    m.put("medianMovePx", hundredths(sr.moved_median_px))
+    m.set("ellipse", .Object(move ellipse))
+    m.set("points", .Array(move points))
+    m
+}
+
+priv struct Target { sc: sight.scene.Scene, view: str, rest: u64 }
+
+priv fn target_scene(a: sight.cli.Args, target: str, is_img: bool) -> Target needs { std.sys.Fs } fails { sight.Error } {
+    if is_img {
+        let sc = sight.scene.Scene.default()
+        let spec = sight.scene.ViewSpec.default()
+        spec.frame = .Some(target.clone())
+        sc.views.insert("a", move spec)
+        return Target { sc: move sc, view: "a", rest: 2 }
+    }
+    let sc = sight.cli.load(target)?
+    if a.pos.len() > 2 && sc.views.contains(a.pos[2].clone()) {
+        return Target { sc: move sc, view: a.pos[2].clone(), rest: 3 }
+    }
+    let first: str = match sc.views.key_view_at(0) {
+        .Some(name) => name.to_owned(),
+        .None => fail sight.invalid("the scene has no views: sight view $target a --frame <png|jpg>"),
+    }
+    Target { sc: move sc, view: move first, rest: 2 }
+}
+
+priv fn flag_number(a: sight.cli.Args, key: str, default: f64) -> f64 fails { sight.Error } {
+    let .Some(s) = a.get(key) else { return default }
+    let .Some(x) = (try std.num.parse_f64(s)).ok() else { fail sight.invalid("--$key \"$s\" is not a number") }
+    x
+}
+
+priv fn pair_number(token: str, part: str) -> f64 fails { sight.Error } {
+    let text = sight.cli.trim_space(part.clone())
+    let .Some(x) = (try std.num.parse_f64(text)).ok() else { fail sight.invalid("\"$token\"") }
+    x
+}
+
+priv fn strict_xy(token: str) -> [f64; 2] fails { sight.Error } {
+    let .Some(i) = sight.cli.find_text(token, ",") else { fail sight.invalid("\"$token\": give X,Y") }
+    [pair_number(token, token[0..i])?, pair_number(token, token[i + 1..token.len()])?]
+}
+
+priv fn loose_xy(token: str) -> Option<[f64; 2]> {
+    (try { strict_xy(token)? }).ok()
+}
+
+/// `--mode rim` over picks given on the command line.
+priv fn rim_of_picks(a: sight.cli.Args, img: sight.image.Img, rest: u64, radius: f64) -> sight.json.Value fails { sight.Error } {
+    let pts: Vec<[f64; 2]> = []
+    for i in rest..a.pos.len() { pts.push(strict_xy(a.pos[i])?) }
+    let sr = snap_rim(img, pts, radius)?
+    .Object(rim_result(sr))
+}
+
+priv fn rim_of_circle(
+    a: sight.cli.Args,
+    mut sc: sight.scene.Scene,
+    target: str,
+    view_name: str,
+    img: sight.image.Img,
+    cname: str,
+    radius: f64,
+) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let .Some(circ) = sc.circles.get_view(cname) else { fail sight.invalid("no circle named \"$cname\"") }
+    let .Some(found) = circ.rim.get_view(view_name) else {
+        fail sight.invalid("circle \"$cname\" has no rim picks in view \"$view_name\"")
+    }
+    let pts: Vec<[f64; 2]> = []
+    for i in 0..found.len() { pts.push(found[i]) }
+    let sr = snap_rim(img, pts, radius)?
+    let apply = a.has("apply")
+    if apply {
+        let updated: Option<sight.scene.CircleSpec> = match sc.circles.get_view(cname) {
+            .Some(c) => .Some(c.to_owned()),
+            .None => .None,
+        }
+        if updated is .Some(c) {
+            let spec = c.clone()
+            spec.rim.insert(view_name.clone(), sr.to.clone())
+            sc.circles.insert(cname.clone(), move spec)
+        }
+        sight.cli.save(target, sc)?
+    }
+    let result = rim_result(sr)
+    result.put("circle", cname.clone())
+    result.put("view", view_name.clone())
+    result.put("applied", apply)
+    .Object(move result)
+}
+
+priv fn edge_pair_picks(
+    a: sight.cli.Args, img: sight.image.Img, target: str, view_name: str, rest: u64, radius: f64,
+) -> sight.json.Value fails { sight.Error } {
+    if a.pos.len() < rest + 2 {
+        fail sight.invalid("edge-pair needs two opposing picks: sight snap $target $view_name X0,Y0 X1,Y1 --mode edge-pair [--along PX] [--r PX]")
+    }
+    let p0 = strict_xy(a.pos[rest])?
+    let p1 = strict_xy(a.pos[rest + 1])?
+    let along_px = flag_number(a, "along", 120.0)?
+    let polarity: sight.edge_pair.EdgePolarity = match a.get("polarity") {
+        .Some(s) => sight.edge_pair.EdgePolarity.parse(s)?,
+        .None => .Auto,
+    }
+    let fit = snap_edge_pair(img, p0, p1, along_px, radius, polarity)?
+    let normal: [f64; 2] = [(fit.normal[0] * 10000.0).round() / 10000.0, (fit.normal[1] * 10000.0).round() / 10000.0]
+    let edge_a: Vec<sight.json.Value> = [r2(fit.edge_a[0]), r2(fit.edge_a[1])]
+    let edge_b: Vec<sight.json.Value> = [r2(fit.edge_b[0]), r2(fit.edge_b[1])]
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("mode", "edge-pair")
+    m.put("separationPx", thousandths(fit.separation_px))
+    m.put("sigmaPx", thousandths(fit.sigma_px))
+    m.put("angleDeg", hundredths(fit.angle_rad * sight.geom.RAD))
+    m.put("normal", normal)
+    m.set("edgeA", .Array(move edge_a))
+    m.set("edgeB", .Array(move edge_b))
+    m.set("midpoint", r2(fit.midpoint))
+    m.put("contrastA", tenths(fit.contrast_a))
+    m.put("contrastB", tenths(fit.contrast_b))
+    m.put("inliersA", fit.inliers_a)
+    m.put("inliersB", fit.inliers_b)
+    m.put("rmsPx", thousandths(fit.rms_px))
+    m.put("polarity", fit.polarity.as_str())
+    .Object(move m)
+}
+
+priv struct Pick { name: Option<str>, at: [f64; 2] }
+
+priv fn read_picks(
+    a: sight.cli.Args, sc: sight.scene.Scene, target: str, view_name: str, rest: u64,
+) -> Vec<Pick> fails { sight.Error } {
+    let picks: Vec<Pick> = []
+    for i in rest..a.pos.len() {
+        let token: str = a.pos[i].clone()
+        if loose_xy(token) is .Some(q) {
+            picks.push(Pick { name: .None, at: q })
+            continue
+        }
+        let name: str = match sight.cli.find_text(token, "@") {
+            .Some(k) => token[0..k].clone(),
+            .None => token.clone(),
+        }
+        let .Some(q) = sc.point_pixel(name, view_name) else {
+            fail sight.invalid("\"$token\" is neither X,Y nor a point picked in view \"$view_name\"")
+        }
+        picks.push(Pick { name: .Some(move name), at: q })
+    }
+    if picks.len() == 0 {
+        for i in 0..sc.points.len() {
+            let .Some(key) = sc.points.key_view_at(i) else { continue }
+            let name = key.to_owned()
+            if sc.point_pixel(name, view_name) is .Some(q) { picks.push(Pick { name: .Some(move name), at: q }) }
+        }
+        if picks.len() == 0 {
+            fail sight.invalid("give picks to snap: sight snap $target $view_name X,Y ... (or point names)")
+        }
+    }
+    picks
+}
+
+priv fn unsnapped(picks: Vec<Pick>) -> sight.json.Value {
+    let list: Vec<sight.json.Value> = []
+    let still: f64 = 0.0
+    for i in 0..picks.len() {
+        let o = sight.json.Map.new()
+        o.put("n", i + 1)
+        o.set("from", r2(picks[i].at))
+        o.set("to", r2(picks[i].at))
+        o.put("movedPx", still)
+        o.put("kind", "off")
+        if picks[i].name is .Some(n) { o.put("point", n.clone()) }
+        list.push(.Object(move o))
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("mode", "off")
+    m.set("snaps", .Array(move list))
+    .Object(move m)
+}
+
+priv fn described(snaps: Vec<Snapped>, picks: Vec<Pick>) -> Vec<sight.json.Value> {
+    let list: Vec<sight.json.Value> = []
+    for i in 0..snaps.len() {
+        let o = sight.json.Map.new()
+        o.put("n", i + 1)
+        o.set("from", r2(snaps[i].from))
+        o.put("kind", snaps[i].kind.clone())
+        if picks[i].name is .Some(n) { o.put("point", n.clone()) }
+        if snaps[i].corner {
+            o.set("to", r2(snaps[i].to))
+            o.put("movedPx", hundredths(snaps[i].moved))
+            o.put("sigmaPx", thousandths(snaps[i].sigma_px))
+            o.put("sharpness", hundredths(snaps[i].sharpness))
+            if snaps[i].alternatives.len() > 0 {
+                let others: Vec<sight.json.Value> = []
+                for k in 0..snaps[i].alternatives.len() {
+                    let other = sight.json.Map.new()
+                    other.set("at", r2(snaps[i].alternatives[k].0))
+                    other.put("strength", hundredths(snaps[i].alternatives[k].1))
+                    others.push(.Object(move other))
+                }
+                o.set("alternatives", .Array(move others))
+            }
+        } else {
+            o.set("to", .Null)
+        }
+        if snaps[i].warning is .Some(w) { o.put("warning", w.clone()) }
+        list.push(.Object(move o))
+    }
+    list
+}
+
+/// The names `--apply` lists, trimmed.
+priv fn given_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for at in 0..bytes.len() + 1 {
+        if at == bytes.len() || bytes[at] == ',' {
+            out.push(sight.cli.trim_space(text[from..at].clone()))
+            from = at + 1
+        }
+    }
+    out
+}
+
+/// Writes the snapped corners into the scene, solves it and answers with the solve.
+priv fn apply_snaps(
+    a: sight.cli.Args,
+    ctx: sight.cli.Ctx,
+    mut sc: sight.scene.Scene,
+    target: str,
+    view_name: str,
+    snaps: Vec<Snapped>,
+    picks: Vec<Pick>,
+    move list: Vec<sight.json.Value>,
+    picture: str,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let given: Vec<str> = match a.get("apply") { .Some(names) => given_names(names), .None => [] }
+    let done: Vec<str> = []
+    for i in 0..snaps.len() {
+        let name: str = if i < given.len() {
+            given[i].clone()
+        } else {
+            match picks[i].name {
+                .Some(n) => n.clone(),
+                .None => fail sight.invalid("pick ${i + 1} has no point name: --apply name1,name2,... in the order of the picks"),
+            }
+        }
+        if !snaps[i].corner { continue }
+        let marks: std.OrderedMap<str, sight.json.Value> = match sc.points.get_view(name.clone()) {
+            .Some(e) => e.to_owned(),
+            .None => std.OrderedMap.new(),
+        }
+        marks.insert(view_name.clone(), r2(snaps[i].to))
+        sc.points.insert(name.clone(), move marks)
+        done.push(move name)
+    }
+    let joined: str = ""
+    for i in 0..done.len() {
+        if i > 0 { joined.push(", ") }
+        joined.push(done[i])
+    }
+    let changed = "snapped $joined in $view_name"
+    let state: sight.scene.State = match std.mem.take(mut sc.state) {
+        .Some(s) => s,
+        .None => sight.scene.State.default(),
+    }
+    state.journal.push(changed.clone())
+    sc.state = .Some(move state)
+
+    let result = sight.json.Map.new()
+    try {
+        let sz = sight.cli.sizes(sc, target)?
+        let checked = sight.connect.validate_scene_correspondences(sc)
+        let issues: Vec<str> = []
+        for i in 0..checked.issues.len() { issues.push(checked.issues[i].message.clone()) }
+        let rep = sight.solve.report(sc, sz.clone(), ctx.priors, issues, ctx.full)?
+        sc.state = .Some(rep.state.clone())
+        let solved: sight.json.Value = rep.json.clone()
+        match move solved {
+            .Object(o) => result = move o,
+            _ => (),
+        }
+        result.put("next", sight.cli.next_step(ctx, sc, target, .Some(move sz)))
+    } catch {
+        e => {
+            result.put("ok", false)
+            result.put("waiting", e.message())
+            result.put("next", sight.cli.next_step(ctx, sc, target, .None))
+        },
+    }
+    sight.cli.save(target, sc)?
+    result.put("changed", changed.clone())
+    result.set("snaps", .Array(move list))
+    result.put("picture", picture.clone())
+    .Object(move result)
+}
+
+pub fn run(a: sight.cli.Args, ctx: sight.cli.Ctx) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    if a.pos.len() < 2 {
+        fail sight.invalid("sight snap <scene|frame> [view] X,Y|point ... [--r PX] [--mode off|corner|edge|rim|edge-pair] [--circle NAME] [--apply [names]]")
+    }
+    let target: str = a.pos[1].clone()
+    let lower = std.text.lower(target)
+    let is_img = lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+    let t = target_scene(a, target, is_img)?
+    let view_name: str = t.view.clone()
+    let rest = t.rest
+    let frame: str = if is_img { target.clone() } else { sight.look.frame_path(t.sc, target, view_name)? }
+    let img = sight.image.load(frame)?
+    let radius = flag_number(a, "r", 6.0)?
+    if !(radius >= 1.5 && radius <= 40.0) { fail sight.invalid("--r is 1.5 to 40 pixels") }
+    let mode_str: str = match a.get("mode") { .Some(s) => s.clone(), .None => "auto" }
+    let snap_mode = SnapMode.parse(mode_str)?
+    if a.get("circle") is .Some(cname) {
+        return rim_of_circle(a, mut t.sc, target, view_name, img, cname, radius)?
+    }
+    if snap_mode == .Rim { return rim_of_picks(a, img, rest, radius)? }
+    if snap_mode == .EdgePair { return edge_pair_picks(a, img, target, view_name, rest, radius)? }
+    let picks = read_picks(a, t.sc, target, view_name, rest)?
+    if snap_mode == .Off { return unsnapped(picks) }
+    let snaps: Vec<Snapped> = []
+    for i in 0..picks.len() { snaps.push(snap_with_mode(img, picks[i].at, radius, snap_mode)) }
+    let out: str = match a.get("out") {
+        .Some(p) => p.clone(),
+        .None => {
+            let x = sight.fmt.display(snaps[0].from[0].round())
+            let y = sight.fmt.display(snaps[0].from[1].round())
+            sight.cli.join_path(sight.cli.join_path(sight.cli.parent_dir(target), "look"), "snap-$view_name-$x-$y.png")
+        },
+    }
+    sight.image.save_png(sheet(img, snaps, radius), out)?
+    let list = described(snaps, picks)
+    if a.has("apply") {
+        if is_img { fail sight.invalid("--apply needs a scene: sight snap <scene> <view> ... --apply") }
+        return apply_snaps(a, ctx, mut t.sc, target, view_name, snaps, picks, move list, out)?
+    }
+    let unsure: str = ""
+    for i in 0..snaps.len() {
+        if !snaps[i].corner || snaps[i].warning.is_some() {
+            if unsure.len() > 0 { unsure.push(", ") }
+            unsure.push("${i + 1}")
+        }
+    }
+    let next: str = if unsure.len() > 0 {
+        "snaps $unsure need a decision (no corner, or two in reach): look at the picture, then snap again nearer with a smaller --r or keep the pick"
+    } else if is_img {
+        "look at the picture; if each green cross is on the feature, pick \"to\""
+    } else {
+        "look at the picture; if each green cross is on the feature, write them: sight snap $target $view_name <same picks> --apply <names>"
+    }
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("picture", out.clone())
+    m.put("radius", radius)
+    m.put("mode", mode_str.clone())
+    m.set("snaps", .Array(move list))
+    m.put("read", "Magenta: your pick and the search radius. Green: the corner/intersection chosen. Cyan: other corners in reach.")
+    m.put("next", next.clone())
+    .Object(move m)
+}

@@ -9,7 +9,7 @@ const CALIPER: [u8; 3] = [255, 220, 40]
 const CIRCLE_COL: [u8; 3] = [80, 240, 220]
 const HORIZON: [u8; 3] = [255, 180, 40]
 
-priv fn nice_step(span: f64, lines: f64) -> f64 {
+fn nice_step(span: f64, lines: f64) -> f64 {
     let raw = std.f64.max(span / std.f64.max(lines, 1.0), 1e-9)
     let p = std.f64.pow(10.0, raw.log10().floor())
     let ladder: [f64; 4] = [1.0, 2.0, 5.0, 10.0]
@@ -64,7 +64,7 @@ pub fn blueprint_opts_from_args(args: sight.cli.Args) -> sight.blueprint.Bluepri
 }
 
 /// The default place of a picture: `look/NAME` beside the scene.
-priv fn beside_scene(scene_path: str, name: str) -> str {
+fn beside_scene(scene_path: str, name: str) -> str {
     sight.cli.join_path(sight.cli.join_path(sight.cli.parent_dir(scene_path), "look"), name)
 }
 

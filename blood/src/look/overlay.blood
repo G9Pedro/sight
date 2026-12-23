@@ -1,0 +1,359 @@
+/// Solved geometry drawn back over a view: picks, reprojections, rims, calipers and horizon.
+namespace sight.look
+
+/// The fit the pictures are drawn from: snapped picks, warm-started from the saved state.
+fn solve_for_viz(
+    sc: sight.scene.Scene, scene_path: str, priors: sight.priors.Priors,
+) -> sight.solve.Fit needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let sz = sight.cli.sizes(sc, scene_path)?
+    let (snapped, _) = sight.snap.auto(sc.clone(), scene_path)
+    let warm: Option<sight.scene.State> = sc.state.clone()
+    sight.solve.fit(snapped, sz, priors, false, warm)?
+}
+
+fn view_of(fit: sight.solve.Fit, view_name: str) -> u64 fails { sight.Error } {
+    for v in 0..fit.c.views.len() { if fit.c.views[v] == view_name { return v } }
+    fail sight.invalid("no view \"$view_name\"")
+}
+
+priv fn horizon_curve(cam: sight.geom.Camera, dip_rad: f64, fw: f64, fh: f64) -> Vec<[f64; 2]> {
+    let pts: Vec<[f64; 2]> = []
+    let target = -dip_rad.sin()
+    let steps: u64 = 64
+    for i in 0..steps + 1 {
+        let x = fw * i.to_f64() / steps.to_f64()
+        let f_top = cam.ray([x, 0.0])[2] - target
+        let f_bot = cam.ray([x, fh - 1.0])[2] - target
+        if f_top * f_bot <= 0.0 {
+            let lo: f64 = 0.0
+            let hi = fh - 1.0
+            let flo = f_top
+            for _ in 0..24u64 {
+                let mid = 0.5 * (lo + hi)
+                let fm = cam.ray([x, mid])[2] - target
+                if flo * fm <= 0.0 {
+                    hi = mid
+                } else {
+                    lo = mid
+                    flo = fm
+                }
+            }
+            pts.push([x, 0.5 * (lo + hi)])
+        }
+    }
+    pts
+}
+
+priv fn scaled(p: [f64; 2], s: f64) -> [f64; 2] { [p[0] * s, p[1] * s] }
+
+priv fn draw_horizon(mut o: sight.image.Img, cam: sight.geom.Camera, pts: [[f64; 2]], s: f64) {
+    if pts.len() < 2 { return }
+    for i in 0..pts.len() - 1 {
+        sight.image.dashed_line(mut o, scaled(pts[i], s), scaled(pts[i + 1], s), 10.0, 6.0, HORIZON, 0.9)
+    }
+    let mid = scaled(pts[pts.len() / 2], s)
+    let lab = "HORIZON TILT ${sight.fmt.fixed(cam.tilt_from_nadir_deg(), 1)} DEG"
+    sight.image.text(
+        mut o,
+        (mid[0] - sight.image.text_width(lab, 2).to_f64() * 0.5).to_i64(),
+        (mid[1] - 18.0).to_i64(),
+        lab,
+        2,
+        HORIZON,
+        [0, 0, 0],
+    )
+}
+
+/// The fitted rims; returns the diameters labelled on the picture.
+priv fn draw_circles(
+    mut o: sight.image.Img, fit: sight.solve.Fit, cam: sight.geom.Camera, fw: f64, fh: f64, s: f64,
+) -> Vec<sight.json.Value> {
+    let out: Vec<sight.json.Value> = []
+    for ci in 0..fit.c.circles.len() {
+        let name: str = fit.c.circles[ci].name.clone()
+        let rad = fit.p[fit.prob.ro + ci]
+        let ctr = fit.at(fit.c.circles[ci].r)
+        let segs: u64 = 128
+        let prev: Option<[f64; 2]> = .None
+        for k in 0..segs + 1 {
+            let t = k.to_f64() / segs.to_f64() * 6.283185307179586
+            let p3 = fit.prob.circle_point(fit.p, ci, ctr, rad, t)
+            let (q, z) = cam.project(p3)
+            if z > 0.0 {
+                let qp = scaled(q, s)
+                if prev is .Some(pr) { sight.image.thick_line(mut o, pr, qp, 1, CIRCLE_COL, 0.9) }
+                prev = .Some(qp)
+            } else {
+                prev = .None
+            }
+        }
+        let (cq, cz) = cam.project(ctr)
+        if cz > 0.0 && cq[0] >= 0.0 && cq[1] >= 0.0 && cq[0] <= fw && cq[1] <= fh {
+            let cp = scaled(cq, s)
+            sight.image.crosshair(mut o, cp, 3.0, 12.0, CIRCLE_COL, 1.0)
+            let derr = 2.0 * fit.parameter_error(fit.prob.ro + ci)
+            let lab = "$name D=${sight.fmt.fixed(2.0 * rad, 3)}M +-${sight.fmt.fixed(derr, 3)}M"
+            sight.image.text(mut o, (cp[0] + 10.0).to_i64(), (cp[1] - 8.0).to_i64(), lab, 2, CIRCLE_COL, [0, 0, 0])
+            let m = sight.json.Map.new()
+            m.put("name", name.clone())
+            m.put("diameterM", round3(2.0 * rad))
+            m.put("errorM", round3(derr))
+            out.push(.Object(move m))
+        }
+    }
+    out
+}
+
+priv struct Frame { cam: sight.geom.Camera, fw: f64, fh: f64, s: f64 }
+
+priv fn far_outside(p: [f64; 2], f: Frame) -> bool {
+    p[0] < -50.0 || p[0] > f.fw + 50.0 || p[1] < -50.0 || p[1] > f.fh + 50.0
+}
+
+priv fn draw_caliper(
+    mut o: sight.image.Img,
+    fit: sight.solve.Fit,
+    frame: Frame,
+    a: u64,
+    b: u64,
+    label: str,
+    col: [u8; 3],
+    mut calipers: Vec<sight.json.Value>,
+) {
+    let (pa, za) = frame.cam.project(fit.at(a))
+    let (pb, zb) = frame.cam.project(fit.at(b))
+    if za <= 0.0 || zb <= 0.0 { return }
+    if far_outside(pa, frame) || far_outside(pb, frame) { return }
+    let qa = scaled(pa, frame.s)
+    let qb = scaled(pb, frame.s)
+    sight.image.thick_line(mut o, qa, qb, 1, col, 0.9)
+    let dx = qb[0] - qa[0]
+    let dy = qb[1] - qa[1]
+    let l = std.f64.max(dx.hypot(dy), 1.0)
+    let nx = -dy / l * 7.0
+    let ny = dx / l * 7.0
+    sight.image.thick_line(mut o, [qa[0] - nx, qa[1] - ny], [qa[0] + nx, qa[1] + ny], 1, col, 0.95)
+    sight.image.thick_line(mut o, [qb[0] - nx, qb[1] - ny], [qb[0] + nx, qb[1] + ny], 1, col, 0.95)
+    let mid: [f64; 2] = [0.5 * (qa[0] + qb[0]), 0.5 * (qa[1] + qb[1])]
+    sight.image.text(
+        mut o,
+        (mid[0] - sight.image.text_width(label, 2).to_f64() * 0.5).to_i64(),
+        (mid[1] - 12.0).to_i64(),
+        label,
+        2,
+        col,
+        [0, 0, 0],
+    )
+    let m = sight.json.Map.new()
+    m.put("label", label.clone())
+    m.put("a", fit.c.refs[a].clone())
+    m.put("b", fit.c.refs[b].clone())
+    calipers.push(.Object(move m))
+}
+
+/// A named measurement that solves: its value, its error and its unit.
+priv fn measured(fit: sight.solve.Fit, spec: sight.scene.MeasureSpec) -> Option<(f64, f64, str)> {
+    let .Some(q) = (try { fit.quantity(spec)? }).ok() else { return .None }
+    let value = q.value(fit.p)
+    let err = fit.error(|p| q.value(p)) * q.widening()
+    .Some((value, err, q.unit()))
+}
+
+priv fn draw_calipers(mut o: sight.image.Img, sc: sight.scene.Scene, fit: sight.solve.Fit, frame: Frame) -> Vec<sight.json.Value> {
+    let calipers: Vec<sight.json.Value> = []
+    for i in 0..fit.c.bars.len() {
+        let a = fit.c.bars[i].a
+        let b = fit.c.bars[i].b
+        let fitted = sight.geom.norm(sight.geom.sub(fit.at(a), fit.at(b)))
+        let lab = "BAR ${sight.fmt.fixed(fitted, 3)}M"
+        draw_caliper(mut o, fit, frame, a, b, lab, [110, 230, 255], mut calipers)
+    }
+    for i in 0..sc.measures.len() {
+        let .Some(b_name) = sc.measures[i].b else { continue }
+        if measured(fit, sc.measures[i]) is .Some(found) && found.2 == "m"
+            && fit.c.ref_index.get_view(sc.measures[i].a) is .Some(ra)
+            && fit.c.ref_index.get_view(b_name) is .Some(rb)
+        {
+            let lab = "${sight.fmt.fixed(found.0, 3)}M +-${sight.fmt.fixed(found.1, 3)}M"
+            draw_caliper(mut o, fit, frame, ra.to_owned(), rb.to_owned(), lab, CALIPER, mut calipers)
+        }
+    }
+    calipers
+}
+
+priv struct Residuals { sum_sq: f64, n: u64, picks: Vec<sight.json.Value> }
+
+priv fn draw_picks(mut o: sight.image.Img, fit: sight.solve.Fit, vi: u64, frame: Frame, vamp: f64) -> Residuals {
+    let sum_sq: f64 = 0.0
+    let count: u64 = 0
+    let picks: Vec<sight.json.Value> = []
+    for i in 0..fit.c.obs.len() {
+        if fit.c.obs[i].v != vi { continue }
+        let q = fit.c.obs[i].q
+        let r = fit.c.obs[i].r
+        let (rp, z) = frame.cam.project(fit.at(r))
+        if z <= 0.0 { continue }
+        let err = sight.geom.dist2(q, rp)
+        sum_sq += err * err
+        count += 1
+        let pq = scaled(q, frame.s)
+        let pr = scaled(rp, frame.s)
+        sight.image.crosshair(mut o, pq, 2.0, 9.0, PICK, 1.0)
+        sight.image.crosshair(mut o, pr, 2.0, 7.0, SOLVED, 1.0)
+        let tip: [f64; 2] = [pq[0] + (pr[0] - pq[0]) * vamp, pq[1] + (pr[1] - pq[1]) * vamp]
+        if err * frame.s * vamp >= 2.0 { sight.image.arrow(mut o, pq, tip, RESID, 0.95) }
+        let name: str = fit.c.refs[r].clone()
+        let lab: str = if err > 1.2 { "$name ${sight.fmt.fixed(err, 1)}PX" } else { name.clone() }
+        sight.image.text(mut o, (pq[0] + 8.0).to_i64(), (pq[1] + 5.0).to_i64(), lab, 2, [255, 255, 255], [0, 0, 0])
+        let m = sight.json.Map.new()
+        m.put("name", name.clone())
+        m.set("picked", point_value(q))
+        m.set("reproj", point_value(rp))
+        m.put("residPx", round2(err))
+        picks.push(.Object(move m))
+    }
+    Residuals { sum_sq, n: count, picks: move picks }
+}
+
+/// Points the view has no pick of, where the solve puts them.
+priv fn draw_predictions(mut o: sight.image.Img, fit: sight.solve.Fit, vi: u64, frame: Frame) {
+    for r in 0..fit.c.n() {
+        if fit.c.seen[vi].contains(r) { continue }
+        let is_centre = false
+        for i in 0..fit.c.circles.len() { if fit.c.circles[i].r == r { is_centre = true } }
+        if is_centre { continue }
+        let (rp, z) = frame.cam.project(fit.at(r))
+        if z <= 0.0 || rp[0] < 0.0 || rp[1] < 0.0 || rp[0] > frame.fw || rp[1] > frame.fh { continue }
+        let pr = scaled(rp, frame.s)
+        sight.image.ellipse_outline(mut o, pr, 8.0, 8.0, PRED, 0.95)
+        if fit.reproj_sigma_px(vi, r) is .Some(sigma) {
+            sight.image.ellipse_outline(
+                mut o,
+                pr,
+                std.num.clamp(2.0 * sigma[0] * frame.s, 4.0, 80.0),
+                std.num.clamp(2.0 * sigma[1] * frame.s, 4.0, 80.0),
+                PRED,
+                0.55,
+            )
+        }
+        sight.image.text(mut o, (pr[0] + 8.0).to_i64(), (pr[1] + 5.0).to_i64(), fit.c.refs[r], 2, PRED, [0, 0, 0])
+    }
+}
+
+/// The blueprint of the fit, for an `--out` that ends in `.svg`.
+priv fn overlay_svg(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    fit: sight.solve.Fit,
+    move head: sight.json.Map,
+    move circles: Vec<sight.json.Value>,
+    vamp: f64,
+    path: str,
+) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
+    let drawn = sc.clone()
+    let st = sight.scene.State.default()
+    for v in 0..fit.c.nv() { st.cameras.insert(fit.c.views[v].clone(), fit.cam(v)) }
+    for r in 0..fit.c.n() { st.positions.insert(fit.c.refs[r].clone(), fit.at(r)) }
+    for i in 0..fit.c.circles.len() {
+        st.radii.insert(fit.c.circles[i].name.clone(), fit.p[fit.prob.ro + i])
+        if fit.prob.azidx[i] is .Some(ai) { st.circle_azimuths.insert(fit.c.circles[i].name.clone(), fit.p[ai]) }
+    }
+    drawn.state = .Some(move st)
+    let measures: Vec<sight.json.Value> = []
+    for i in 0..sc.measures.len() {
+        let .Some(found) = measured(fit, sc.measures[i]) else { continue }
+        let m = sight.json.Map.new()
+        m.put("name", sc.measures[i].label())
+        m.put("value", found.0)
+        m.put(if found.2 == "deg" { "errorDeg" } else { "errorM" }, found.1)
+        m.put("unit", found.2.clone())
+        measures.push(.Object(move m))
+    }
+    let views: Vec<sight.json.Value> = [.Object(move head)]
+    let solved = sight.json.Map.new()
+    solved.set("views", .Array(move views))
+    solved.set("circles", .Array(move circles))
+    solved.set("measures", .Array(move measures))
+    let opts = sight.blueprint.BlueprintOpts.default()
+    opts.vec_scale = vamp
+    sight.blueprint.write_svg(drawn, scene_path, .Some(view_name.clone()), path, .Some(.Object(move solved)), opts)?
+}
+
+pub fn overlay(
+    sc: sight.scene.Scene,
+    scene_path: str,
+    view_name: str,
+    priors: sight.priors.Priors,
+    out: Option<str>,
+    vec_scale: Option<f64>,
+) -> sight.json.Value needs { sight.Par, std.sys.Fs } fails { sight.Error } {
+    let fit = solve_for_viz(sc, scene_path, priors)?
+    let vi = view_of(fit, view_name)?
+    let cam = fit.cam(vi)
+    let img = sight.image.load(frame_path(sc, scene_path, view_name)?)?
+    let fw = img.w.to_f64()
+    let fh = img.h.to_f64()
+    let s = std.f64.min(1920.0 / std.f64.max(fw, fh), 1.0)
+    let ow = (fw * s).round().to_u64()
+    let oh = (fh * s).round().to_u64()
+    let o = sight.image.Img.new(ow, oh, [0, 0, 0])
+    for v in 0..oh {
+        for u in 0..ow {
+            let c = if (s - 1.0).abs() < 1e-6 { img.get(u, v) } else { img.sample(u.to_f64() / s, v.to_f64() / s) }
+            o.set(u.to_i64(), v.to_i64(), c)
+        }
+    }
+    let frame = Frame { cam, fw, fh, s }
+    let vamp = vec_scale ?? 10.0
+
+    let dz: f64 = if fit.c.abs_z { 0.0 } else { fit.at(fit.c.datum_ref)[2] }
+    let dip = ((2.0 * std.f64.max(cam.center()[2] - dz, 1.0)) / 6.371e6).sqrt() * 0.93
+    let h_pts = horizon_curve(cam, dip, fw, fh)
+    draw_horizon(mut o, cam, h_pts, s)
+    let circles = draw_circles(mut o, fit, cam, fw, fh, s)
+    let calipers = draw_calipers(mut o, sc, fit, frame)
+    let found = draw_picks(mut o, fit, vi, frame, vamp)
+    draw_predictions(mut o, fit, vi, frame)
+
+    let rms_px = (found.sum_sq / std.num.max(found.n, 1).to_f64()).sqrt()
+    let tilt_deg = cam.tilt_from_nadir_deg()
+    let hfov_deg = cam.hfov_deg(fw)
+    let range_m = sight.geom.norm(sight.geom.sub(cam.center(), fit.at(fit.c.origin_ref)))
+    sight.image.rect_fill(mut o, 0, 0, ow.to_i64() - 1, 28, [12, 14, 18], 0.85)
+    let rms = sight.fmt.fixed(rms_px, 2)
+    let tilt = sight.fmt.fixed(tilt_deg, 1)
+    let hfov = sight.fmt.fixed(hfov_deg, 1)
+    let range = sight.fmt.fixed(range_m, 1)
+    let times = sight.fmt.fixed(vamp, 0)
+    let hud = "VIEW $view_name | RMS $rms PX | TILT $tilt DEG | HFOV $hfov DEG | RANGE ${range}M | VEC ${times}X"
+    sight.image.text(mut o, 8, 8, hud, 2, [245, 248, 255], [12, 14, 18])
+
+    let path: str = match out {
+        .Some(p) => p.clone(),
+        .None => beside_scene(scene_path, "overlay-$view_name.png"),
+    }
+    let head = sight.json.Map.new()
+    head.put("name", view_name.clone())
+    head.put("rmsPx", round3(rms_px))
+    head.put("tiltDeg", round2(tilt_deg))
+    head.put("hfovDeg", round2(hfov_deg))
+    if std.text.ascii_lower_str(path).ends_with(".svg") {
+        return overlay_svg(sc, scene_path, view_name, fit, move head, move circles, vamp, path)?
+    }
+    sight.image.save_png(o, path)?
+    let m = sight.json.Map.new()
+    m.put("ok", true)
+    m.put("image", path.clone())
+    m.put("view", view_name.clone())
+    m.put("rmsPx", round3(rms_px))
+    m.put("tiltDeg", round2(tilt_deg))
+    m.put("hfovDeg", round2(hfov_deg))
+    m.put("rangeM", round2(range_m))
+    m.put("horizonInFrame", h_pts.len() >= 2)
+    m.put("vecScale", vamp)
+    m.set("picks", .Array(found.picks.clone()))
+    m.set("circles", .Array(move circles))
+    m.set("calipers", .Array(move calipers))
+    .Object(move m)
+}
