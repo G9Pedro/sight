@@ -17,10 +17,6 @@ priv fn frame_bit(words: u64, f: u32) -> Vec<u64> {
     v
 }
 
-priv fn pair_order(a: (u32, u32), b: (u32, u32)) -> std.Ordering {
-    std.Ordering.then(a.0.cmp(b.0), a.1.cmp(b.1))
-}
-
 /// Union the matched keypoints into tracks that hold at most one keypoint per frame, taking the
 /// pairs with the most correspondences first.
 pub fn build_tracks(nframes: u64, kp_counts: [u64], matches: [sight.auto_types.MatchPair]) -> Vec<SfmTrack> {
@@ -81,9 +77,8 @@ pub fn build_tracks(nframes: u64, kp_counts: [u64], matches: [sight.auto_types.M
     let tracks: Vec<SfmTrack> = []
     for r in 0..total {
         if groups[r].is_empty() { continue }
-        let sorted = groups[r].clone()
-        sorted.sort_by(|a, b| pair_order(a, b))
-        // Sorted by frame, so a frame seen twice sits next to itself.
+        // Nodes come in frame order, so a frame seen twice sits next to itself.
+        let sorted: view Vec<(u32, u32)> = groups[r]
         let obs: Vec<(u32, u32)> = []
         for k in 0..sorted.len() {
             let f = sorted[k].0
@@ -236,10 +231,10 @@ priv fn Recon.extend_track(mut rc: Recon, ti: u64, v: u64) {
 
 /// Extend or triangulate every track that view `v` sees.
 pub fn Recon.add_view_points(mut rc: Recon, v: u64) {
-    let tids = rc.views[v].track.clone()
-    for i in 0..tids.len() {
-        if tids[i] == NONE { continue }
-        let t = tids[i].to_u64()
+    for i in 0..rc.views[v].track.len() {
+        let tid = rc.views[v].track[i]
+        if tid == NONE { continue }
+        let t = tid.to_u64()
         if rc.tracks[t].has {
             rc.extend_track(t, v)
         } else {

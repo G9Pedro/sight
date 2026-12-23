@@ -211,10 +211,10 @@ pub fn Recon.init_from(mut rc: Recon, i: u64, j: u64, r: [f64; 9], t: [f64; 3]) 
     rc.views[j].r = r
     rc.views[j].t = tn
     rc.order = [i, j]
-    let tids = rc.views[i].track.clone()
-    for k in 0..tids.len() {
-        if tids[k] != NONE {
-            let _ = rc.triangulate_track(tids[k].to_u64())
+    for k in 0..rc.views[i].track.len() {
+        let tid = rc.views[i].track[k]
+        if tid != NONE {
+            let _ = rc.triangulate_track(tid.to_u64())
         }
     }
     if rc.point_count() < 20 { return false }

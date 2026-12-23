@@ -9,10 +9,58 @@ pub fn ray_angle(c1: [f64; 3], c2: [f64; 3], x: [f64; 3]) -> f64 {
     if d < -1.0 { std.f64.PI } else if d > 1.0 { 0.0 } else { d.acos() }
 }
 
+/// The eigenvector of the smallest eigenvalue: `sight.linalg.sym_eig` for four by four, held in
+/// vectors. `v` keeps one eigenvector a row, so only the columns of `a` turn one by one.
+priv fn least_eigenvector(input: [simd<f64, 4>; 4]) -> [f64; 4] {
+    let a: [[f64; 4]; 4] = [std.simd.f64x4.to_array(input[0]), std.simd.f64x4.to_array(input[1]), std.simd.f64x4.to_array(input[2]), std.simd.f64x4.to_array(input[3])]
+    let v: [simd<f64, 4>; 4] = [std.simd.f64x4.splat(0.0); 4]
+    let scale: f64 = 0.0
+    for i in 0..4 {
+        let unit: [f64; 4] = [0.0; 4]
+        unit[i] = 1.0
+        v[i] = std.simd.f64x4.from_array(unit)
+        for j in 0..4 { scale = std.f64.max(scale, a[i][j].abs()) }
+    }
+    scale = std.f64.max(scale, 1e-300)
+    for _ in 0..100 {
+        let off: f64 = 0.0
+        for i in 0..4 { for j in i + 1..4 { off += a[i][j] * a[i][j] } }
+        if off < 1e-30 * scale * scale { break }
+        for p in 0..4 {
+            for q in p + 1..4 {
+                if a[p][q].abs() < 1e-300 { continue }
+                let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+                let t: f64 = if theta == 0.0 { 1.0 } else { theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt()) }
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for k in 0..4 {
+                    let akp = a[k][p]
+                    let akq = a[k][q]
+                    a[k][p] = c * akp - s * akq
+                    a[k][q] = s * akp + c * akq
+                }
+                let cc = std.simd.f64x4.splat(c)
+                let ss = std.simd.f64x4.splat(s)
+                let ap = std.simd.f64x4.from_array(a[p])
+                let aq = std.simd.f64x4.from_array(a[q])
+                a[p] = std.simd.f64x4.to_array(cc * ap - ss * aq)
+                a[q] = std.simd.f64x4.to_array(ss * ap + cc * aq)
+                let vp = v[p]
+                let vq = v[q]
+                v[p] = cc * vp - ss * vq
+                v[q] = ss * vp + cc * vq
+            }
+        }
+    }
+    let least: u64 = 0
+    for i in 1..4 { if a[i][i] < a[least][least] { least = i } }
+    std.simd.f64x4.to_array(v[least])
+}
+
 /// The linear least-squares point of `(R, t, normalized image point)` observations.
 pub fn triangulate(obs: [([f64; 9], [f64; 3], [f64; 2])]) -> Option<[f64; 3]> {
     if obs.len() < 2 { return .None }
-    let ata: Vec<Vec<f64>> = [Vec.filled(4, 0.0), Vec.filled(4, 0.0), Vec.filled(4, 0.0), Vec.filled(4, 0.0)]
+    let ata: [simd<f64, 4>; 4] = [std.simd.f64x4.splat(0.0); 4]
     for o in obs {
         let r = o.0
         let t = o.1
@@ -25,13 +73,12 @@ pub fn triangulate(obs: [([f64; 9], [f64; 3], [f64; 2])]) -> Option<[f64; 3]> {
             let squares: f64 = -0.0
             for v in row { squares += v * v }
             let n = std.f64.max(squares.sqrt(), 1e-300)
-            for i in 0..4 {
-                for j in 0..4 { ata[i][j] += row[i] * row[j] / (n * n) }
-            }
+            let wide = std.simd.f64x4.from_array(row)
+            let nn = std.simd.f64x4.splat(n * n)
+            for i in 0..4 { ata[i] = ata[i] + std.simd.f64x4.splat(row[i]) * wide / nn }
         }
     }
-    let (_, vecs) = sight.linalg.sym_eig(ata)
-    let v: view Vec<f64> = vecs[0]
+    let v = least_eigenvector(ata)
     if v[3].abs() < 1e-14 { return .None }
     let x: [f64; 3] = [v[0] / v[3], v[1] / v[3], v[2] / v[3]]
     if x[0].is_finite() && x[1].is_finite() && x[2].is_finite() { .Some(x) } else { .None }

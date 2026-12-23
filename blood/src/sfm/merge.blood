@@ -710,8 +710,8 @@ pub fn try_merge_component(
             best_scale = sim.s
         }
     }
-    if best.is_empty() { return .None }
-    .Some((best[0].clone(), best_bridge, best_scale))
+    let .Some(found) = (try best.pop()).ok() else { return .None }
+    .Some((move found, best_bridge, best_scale))
 }
 
 /// Register in `merged` the views only `other` had.

@@ -206,6 +206,6 @@ pub fn attempt(
             break
         }
     }
-    if best.is_empty() { return .None }
-    .Some((best[0].clone(), best_k))
+    let .Some(found) = (try best.pop()).ok() else { return .None }
+    .Some((move found, best_k))
 }
