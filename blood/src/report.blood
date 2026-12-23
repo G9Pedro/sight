@@ -237,7 +237,7 @@ pub fn run(args: ReportArgs) -> sight.json.Value needs { std.sys.Fs, std.sys.Clo
     if dir != "" {
         try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail sight.Error.Io { path: .Some(dir.clone()), text: "${e.kind}" } }
     }
-    try { std.sys.Fs.write(out_path, std.bytes.of_str(html))? } catch { e => fail sight.Error.Io { path: .Some(out_path.clone()), text: "${e.kind}" } }
+    try { sight.cli.write_file(out_path, std.bytes.of_str(html))? } catch { e => fail sight.Error.Io { path: .Some(out_path.clone()), text: "${e.kind}" } }
 
     let out = sight.json.Map.new()
     out.put("ok", true)

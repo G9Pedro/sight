@@ -169,7 +169,7 @@ priv fn write_slice_svg(
         try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail sight.Error.Io { path: .Some(dir.clone()), text: "${e.kind}" } }
     }
     let bytes = svg.into_vec()
-    try { std.sys.Fs.write(path, bytes)? } catch { e => fail sight.Error.Io { path: .Some(path.clone()), text: "${e.kind}" } }
+    try { sight.cli.write_file(path, bytes)? } catch { e => fail sight.Error.Io { path: .Some(path.clone()), text: "${e.kind}" } }
 }
 
 priv fn pair6(p: [f64; 2]) -> [f64; 2] { [r6(p[0]), r6(p[1])] }

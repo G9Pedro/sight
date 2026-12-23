@@ -299,7 +299,7 @@ priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { sight.Error
         let dir = dir.to_owned()
         try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_failure(dir, e) }
     }
-    try { std.sys.Fs.write(path, bytes)? } catch { e => fail sight.invalid("$path: ${os_text(e)}") }
+    try { sight.cli.write_file(path, bytes)? } catch { e => fail sight.invalid("$path: ${os_text(e)}") }
 }
 
 priv fn normal_of(mesh: sight.mesh.Mesh, i: u64) -> [f32; 3] {

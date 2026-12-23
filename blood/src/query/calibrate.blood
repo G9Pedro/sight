@@ -103,7 +103,7 @@ priv fn query_calibrate(
     res.set("calibration", .Object(move calibration))
     let res_path: str = std.path.join(out_dir, "result.json").clone()
     let text = res.pretty()?
-    try { std.sys.Fs.write(res_path, std.bytes.of_str(text))? } catch { e => fail sight.invalid("$res_path: ${e.kind}") }
+    try { sight.cli.write_file(res_path, std.bytes.of_str(text))? } catch { e => fail sight.invalid("$res_path: ${e.kind}") }
 
     let out = sight.json.Map.new()
     out.put("ok", true)
