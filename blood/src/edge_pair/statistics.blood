@@ -5,12 +5,40 @@ pub fn quad_cov2(g: [f64; 2], cov: [f64; 3]) -> f64 {
     g[0] * g[0] * cov[0] + 2.0 * g[0] * g[1] * cov[1] + g[1] * g[1] * cov[2]
 }
 
-/// The median, sorting `xs` in place; zero when empty.
+/// The `k`th smallest value, with the values below it moved before index `k`.
+priv fn select(mut xs: [f64], k: u64) -> f64 {
+    let lo: i64 = 0
+    let hi = xs.len().to_i64() - 1
+    let at = k.to_i64()
+    while lo < hi {
+        let (a, b, c) = (xs[lo.to_u64()], xs[((lo + hi) / 2).to_u64()], xs[hi.to_u64()])
+        let pivot = std.f64.max(std.f64.min(a, b), std.f64.min(std.f64.max(a, b), c))
+        let (i, j) = (lo, hi)
+        while i <= j {
+            while xs[i.to_u64()] < pivot { i += 1 }
+            while xs[j.to_u64()] > pivot { j -= 1 }
+            if i <= j {
+                let kept = xs[i.to_u64()]
+                xs[i.to_u64()] = xs[j.to_u64()]
+                xs[j.to_u64()] = kept
+                i += 1
+                j -= 1
+            }
+        }
+        if at <= j { hi = j } else if at >= i { lo = i } else { break }
+    }
+    xs[k]
+}
+
+/// The median, reordering `xs`; zero when empty.
 pub fn median(mut xs: Vec<f64>) -> f64 {
     let n = xs.len()
     if n == 0 { return 0.0 }
-    xs.sort_by { a, b => sight.linalg.total_order(a, b) }
-    if n % 2 == 1 { xs[n / 2] } else { 0.5 * (xs[n / 2 - 1] + xs[n / 2]) }
+    let upper = select(mut xs, n / 2)
+    if n % 2 == 1 { return upper }
+    let lower = xs[0]
+    for x in xs[0..n / 2] { lower = std.f64.max(lower, x) }
+    0.5 * (lower + upper)
 }
 
 /// Variance inflation from the overlap of neighbouring derivative kernels `du` pixels apart.
@@ -71,24 +99,30 @@ pub fn associate_per_transect(
     out
 }
 
+@inline
 pub fn line_offset(p: Peak, o: [f64; 2], n: [f64; 2]) -> f64 {
     (p.p[0] - o[0]) * n[0] + (p.p[1] - o[1]) * n[1]
 }
 
 /// The score of the line at `d`: each transect counts its strongest peak, tapered by distance.
-pub fn line_support(cands: [Peak], o: [f64; 2], n: [f64; 2], d: f64, n_samples: u64) -> f64 {
-    let per_transect: Vec<f64> = Vec.filled(n_samples, 0.0)
+/// `cands` are in transect order, as scanned.
+pub fn line_support(cands: [Peak], o: [f64; 2], n: [f64; 2], d: f64) -> f64 {
+    let total: f64 = 0.0
+    let transect: u64 = 0
+    let strongest: f64 = 0.0
     for p in cands {
         let r = (line_offset(p, o, n) - d).abs()
-        if r < 1.25 {
-            let q = r / 1.25
-            let w = p.contrast * (1.0 - q * q)
-            if w > per_transect[p.transect] { per_transect[p.transect] = w }
+        if r >= 1.25 { continue }
+        let q = r / 1.25
+        let w = p.contrast * (1.0 - q * q)
+        if p.transect != transect {
+            total += strongest
+            transect = p.transect
+            strongest = 0.0
         }
+        if w > strongest { strongest = w }
     }
-    let total: f64 = -0.0
-    for w in per_transect { total += w }
-    total
+    total + strongest
 }
 
 /// The robust scale of one reweighting round; Huber weights first, then Tukey.

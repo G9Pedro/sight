@@ -21,7 +21,7 @@ priv fn of_sign(peaks: [Peak], sign: i64) -> Vec<Peak> {
 }
 
 /// The best offset of one line with normal `n`, seeded by the median and four candidates.
-priv fn best_offset(cands: [Peak], o: [f64; 2], n: [f64; 2], samples: u64) -> (f64, f64) {
+priv fn best_offset(cands: [Peak], o: [f64; 2], n: [f64; 2]) -> (f64, f64) {
     let offsets: Vec<f64> = []
     for p in cands { offsets.push(line_offset(p, o, n)) }
     let first = median(mut offsets)
@@ -35,7 +35,7 @@ priv fn best_offset(cands: [Peak], o: [f64; 2], n: [f64; 2], samples: u64) -> (f
     let at = first
     let best: f64 = 0.0
     for d in tries {
-        let s = line_support(cands, o, n, d, samples)
+        let s = line_support(cands, o, n, d)
         if s > best {
             best = s
             at = d
@@ -44,9 +44,9 @@ priv fn best_offset(cands: [Peak], o: [f64; 2], n: [f64; 2], samples: u64) -> (f
     (at, best)
 }
 
-priv fn propose(ca: [Peak], cb: [Peak], o: [f64; 2], n: [f64; 2], samples: u64, mut best: Option<Proposal>) {
-    let (da, score_a) = best_offset(ca, o, n, samples)
-    let (db, score_b) = best_offset(cb, o, n, samples)
+priv fn propose(ca: [Peak], cb: [Peak], o: [f64; 2], n: [f64; 2], mut best: Option<Proposal>) {
+    let (da, score_a) = best_offset(ca, o, n)
+    let (db, score_b) = best_offset(cb, o, n)
     if db <= da + 1.0 { return }
     let score = (score_a * score_b).sqrt()
     let better = match best { .Some(b) => score > b.score, .None => true }
@@ -54,19 +54,19 @@ priv fn propose(ca: [Peak], cb: [Peak], o: [f64; 2], n: [f64; 2], samples: u64, 
 }
 
 /// The seed direction and 48 sampled ones.
-priv fn search(ca: [Peak], cb: [Peak], signs: [i64; 2], c: Corridor, samples: u64) -> Option<Proposal> {
+priv fn search(ca: [Peak], cb: [Peak], signs: [i64; 2], c: Corridor) -> Option<Proposal> {
     let negative: u64 = 0xFFFF_FFFF_FFFF_FFFF
     let sa: u64 = if signs[0] > 0 { 1 } else { negative }
     let sb: u64 = if signs[1] > 0 { 1 } else { negative }
     let rng = sight.geom.Rng.new(0xE09E_9A18 ^ sa.wrapping_mul(31) ^ sb.wrapping_mul(131))
     let best: Option<Proposal> = .None
-    propose(ca, cb, c.origin, c.normal, samples, mut best)
+    propose(ca, cb, c.origin, c.normal, mut best)
     for iter in 0..48u64 {
         let src: [Peak] = if iter % 2 == 0 { ca } else { cb }
         let i = random_index(mut rng, src.len())
         let j = random_index(mut rng, src.len())
         if sampled_normal(src[i], src[j], c.normal, c.length * 0.2) is .Some(n) {
-            propose(ca, cb, c.origin, n, samples, mut best)
+            propose(ca, cb, c.origin, n, mut best)
         }
     }
     best
@@ -187,7 +187,7 @@ pub fn fit_parallel(side: Sides, corridor: Corridor, search_px: f64) -> Option<(
     let cb = of_sign(side.peaks_b, side.signs[1])
     let min_inliers = std.num.max(side.valid / 4, 6)
     if ca.len() < min_inliers || cb.len() < min_inliers { return .None }
-    let .Some(start) = search(ca, cb, side.signs, corridor, side.samples) else { return .None }
+    let .Some(start) = search(ca, cb, side.signs, corridor) else { return .None }
     let .Some(r) = refine(side, o, start, min_inliers) else { return .None }
     let (n, da, db) = (r.n, r.da, r.db)
     if db <= da + 1.0 { return .None }

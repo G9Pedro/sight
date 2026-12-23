@@ -22,7 +22,7 @@ priv struct SingleLineFit {
 @derive(Copy)
 priv struct LimbPair { left: SingleLineFit, right: SingleLineFit, score: f64, signs: [i64; 2] }
 
-priv fn try_normal(cands: [Peak], o: [f64; 2], n: [f64; 2], samples: u64, mut best: Option<LineProposal>) {
+priv fn try_normal(cands: [Peak], o: [f64; 2], n: [f64; 2], mut best: Option<LineProposal>) {
     let offsets: Vec<f64> = []
     for p in cands { offsets.push(line_offset(p, o, n)) }
     let tries: Vec<f64> = []
@@ -31,23 +31,23 @@ priv fn try_normal(cands: [Peak], o: [f64; 2], n: [f64; 2], samples: u64, mut be
     let steps: [u64; 3] = [0, len / 3, (2 * len) / 3]
     for step in steps { tries.push(line_offset(cands[step], o, n)) }
     for d in tries {
-        let score = line_support(cands, o, n, d, samples)
+        let score = line_support(cands, o, n, d)
         let better = match best { .Some(b) => score > b.score, .None => true }
         if better { best = .Some(LineProposal { normal: n, offset: d, score }) }
     }
 }
 
 /// The seed direction and 40 sampled ones.
-priv fn search_line(cands: [Peak], sign: i64, o: [f64; 2], seg: LimbSegment, samples: u64) -> Option<LineProposal> {
+priv fn search_line(cands: [Peak], sign: i64, o: [f64; 2], seg: LimbSegment) -> Option<LineProposal> {
     let s: u64 = if sign > 0 { 1 } else { 0xFFFF_FFFF_FFFF_FFFF }
     let rng = sight.geom.Rng.new(0x51A6_1E17 ^ s.wrapping_mul(73))
     let best: Option<LineProposal> = .None
-    try_normal(cands, o, seg.n0, samples, mut best)
+    try_normal(cands, o, seg.n0, mut best)
     for _ in 0..40 {
         let i = random_index(mut rng, cands.len())
         let j = random_index(mut rng, cands.len())
         if sampled_normal(cands[i], cands[j], seg.n0, seg.corridor_len * 0.2) is .Some(n) {
-            try_normal(cands, o, n, samples, mut best)
+            try_normal(cands, o, n, mut best)
         }
     }
     best
@@ -64,7 +64,7 @@ priv fn fit_single_edge(peaks: [Peak], sign: i64, seg: LimbSegment, samples: u64
     let ay = seg.p1[1] - seg.p0[1]
     let al = std.f64.max(ax.hypot(ay), 1e-9)
     let t0: [f64; 2] = [ax / al, ay / al]
-    let .Some(start) = search_line(cands, sign, o, seg, samples) else { return .None }
+    let .Some(start) = search_line(cands, sign, o, seg) else { return .None }
     let n = start.normal
     let d = start.offset
     let sel = associate_per_transect(peaks, sign, n, o, d, 2.2, samples)

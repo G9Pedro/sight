@@ -1,9 +1,29 @@
 /// Image-space gradient peaks, subpixel refinement and support checks.
 namespace sight.edge_pair
 
-priv fn luma_at(img: sight.image.Img, x: u64, y: u64) -> f64 {
-    let i = (y * img.w + x) * 3
-    0.299 * img.px[i].to_f64() + 0.587 * img.px[i + 1].to_f64() + 0.114 * img.px[i + 2].to_f64()
+/// The luminance of a part of an image, column by column.
+priv struct Lumas { x0: u64, y0: u64, h: u64, v: Vec<f64> }
+
+/// The kernels of every in-bounds position within `reach` of the segment `a..b`.
+priv fn Lumas.around(img: sight.image.Img, a: [f64; 2], b: [f64; 2], reach: f64) -> Lumas {
+    let edge = reach + GAUSS_RAD.to_f64() + 1.0
+    let start: [u64; 2] = [0; 2]
+    let end: [u64; 2] = [0; 2]
+    let size: [u64; 2] = [img.w, img.h]
+    for k in 0..2u64 {
+        start[k] = std.num.clamp((std.f64.min(a[k], b[k]) - edge).floor(), 0.0, size[k].to_f64()).to_u64()
+        end[k] = std.num.clamp((std.f64.max(a[k], b[k]) + edge).ceil() + 1.0, start[k].to_f64(), size[k].to_f64()).to_u64()
+    }
+    let (w, h) = (end[0] - start[0], end[1] - start[1])
+    // Eight rows are read where the kernel has seven.
+    let v: Vec<f64> = Vec.filled(w * h + 1, 0.0f64)
+    for y in 0..h {
+        let row = img.px[((start[1] + y) * img.w + start[0]) * 3..((start[1] + y) * img.w + end[0]) * 3]
+        for x in 0..w {
+            v[x * h + y] = sight.image.luma([row[3 * x], row[3 * x + 1], row[3 * x + 2]])
+        }
+    }
+    Lumas { x0: start[0], y0: start[1], h, v: move v }
 }
 
 priv fn in_bounds(img: sight.image.Img, x: f64, y: f64) -> bool {
@@ -12,7 +32,7 @@ priv fn in_bounds(img: sight.image.Img, x: f64, y: f64) -> bool {
 }
 
 /// Gaussian-derivative gradient of the luminance at a subpixel position.
-priv fn gauss_grad(img: sight.image.Img, x: f64, y: f64) -> Option<[f64; 2]> {
+priv fn gauss_grad(img: sight.image.Img, lumas: Lumas, x: f64, y: f64) -> Option<[f64; 2]> {
     if !in_bounds(img, x, y) { return .None }
     let ix0 = x.round().to_i64()
     let iy0 = y.round().to_i64()
@@ -45,19 +65,29 @@ priv fn gauss_grad(img: sight.image.Img, x: f64, y: f64) -> Option<[f64; 2]> {
     let sum_wi: f64 = 0.0
     let sum_wxi: f64 = 0.0
     let sum_wyi: f64 = 0.0
-    let left = (ix0 - GAUSS_RAD).to_u64()
-    let top = (iy0 - GAUSS_RAD).to_u64()
+    let left = (ix0 - GAUSS_RAD).to_u64() - lumas.x0
+    let top = (iy0 - GAUSS_RAD).to_u64() - lumas.y0
+    // Every row's sums at once, a row per lane.
+    let zero = std.simd.f64x4.splat(0.0)
+    let (i_low, i_high, xi_low, xi_high) = (zero, zero, zero, zero)
+    for rx in 0..7u64 {
+        let at = (left + rx) * lumas.h + top
+        let weight = std.simd.f64x4.splat(wx[rx])
+        let off = std.simd.f64x4.splat(dx[rx])
+        let low = weight * std.simd.f64x4.load_slice(lumas.v, at)
+        let high = weight * std.simd.f64x4.load_slice(lumas.v, at + 4)
+        i_low = i_low + low
+        i_high = i_high + high
+        xi_low = xi_low + low * off
+        xi_high = xi_high + high * off
+    }
+    let row_i: [[f64; 4]; 2] = [std.simd.f64x4.to_array(i_low), std.simd.f64x4.to_array(i_high)]
+    let row_xi: [[f64; 4]; 2] = [std.simd.f64x4.to_array(xi_low), std.simd.f64x4.to_array(xi_high)]
     for ry in 0..7u64 {
-        let row_i: f64 = 0.0
-        let row_xi: f64 = 0.0
-        for rx in 0..7u64 {
-            let wv = wx[rx] * luma_at(img, left + rx, top + ry)
-            row_i += wv
-            row_xi += wv * dx[rx]
-        }
-        sum_wi += wy[ry] * row_i
-        sum_wxi += wy[ry] * row_xi
-        sum_wyi += wy[ry] * dy[ry] * row_i
+        let (i, xi) = (row_i[ry / 4][ry % 4], row_xi[ry / 4][ry % 4])
+        sum_wi += wy[ry] * i
+        sum_wxi += wy[ry] * xi
+        sum_wyi += wy[ry] * dy[ry] * i
     }
     let i_mean = sum_wi / sum_w
     let gx = (sum_wxi / sum_w - swdx / swx * i_mean) * invs2
@@ -66,8 +96,8 @@ priv fn gauss_grad(img: sight.image.Img, x: f64, y: f64) -> Option<[f64; 2]> {
 }
 
 /// The gradient along `n` and how well it lines up with `n`.
-priv fn dir_grad(img: sight.image.Img, x: f64, y: f64, n: [f64; 2]) -> Option<(f64, f64)> {
-    let .Some(g) = gauss_grad(img, x, y) else { return .None }
+priv fn dir_grad(img: sight.image.Img, lumas: Lumas, x: f64, y: f64, n: [f64; 2]) -> Option<(f64, f64)> {
+    let .Some(g) = gauss_grad(img, lumas, x, y) else { return .None }
     let gn = g[0] * n[0] + g[1] * n[1]
     let mag = g[0].hypot(g[1])
     let align = if mag > 1e-9 { std.f64.clamp(gn.abs() / mag, 0.0, 1.0) } else { 0.0 }
@@ -129,6 +159,7 @@ priv fn keep_best(mut found: Vec<Peak>, search_px: f64, mut out: Vec<Peak>) {
 /// The gradient extremum at sample `s0`, refined first by a parabola and then by moments.
 priv fn refine_peak(
     img: sight.image.Img,
+    lumas: Lumas,
     base: [f64; 2],
     n: [f64; 2],
     s0: f64,
@@ -140,9 +171,9 @@ priv fn refine_peak(
     let s_star = s0
     let c_star = g0.abs()
     let al_star = align
-    let below = dir_grad(img, base[0] + (s0 - hf) * n[0], base[1] + (s0 - hf) * n[1], n)
-    let at = dir_grad(img, base[0] + s0 * n[0], base[1] + s0 * n[1], n)
-    let above = dir_grad(img, base[0] + (s0 + hf) * n[0], base[1] + (s0 + hf) * n[1], n)
+    let below = dir_grad(img, lumas, base[0] + (s0 - hf) * n[0], base[1] + (s0 - hf) * n[1], n)
+    let at = dir_grad(img, lumas, base[0] + s0 * n[0], base[1] + s0 * n[1], n)
+    let above = dir_grad(img, lumas, base[0] + (s0 + hf) * n[0], base[1] + (s0 + hf) * n[1], n)
     match (below, at, above) {
         (.Some(m), .Some(c), .Some(p)) => {
             let (gm, gc, gp) = (m.0, c.0, p.0)
@@ -161,6 +192,9 @@ priv fn refine_peak(
     if refine_moment_peak(img, base, n, t, s_star, sign) is .Some(s) { s_star = s }
     (s_star, c_star, al_star)
 }
+
+/// How many transects share one copy of the luminance.
+priv const TRANSECTS: u64 = 32
 
 /// Peaks on `n_samples` transects across the segment, and how many transects stayed in the image.
 pub fn scan_edge_peaks(
@@ -182,13 +216,20 @@ pub fn scan_edge_peaks(
     let vals: Vec<f64> = Vec.filled(m, 0.0)
     let aligns: Vec<f64> = Vec.filled(m, 0.0)
     let valid: u64 = 0
+    // Neighbouring transects share their pixels, so take blocks of transects.
+    let reach = nh.to_f64() * ds
+    let lumas = Lumas { x0: 0, y0: 0, h: 0, v: [] }
     for k in 0..n_samples {
         let frac = (k.to_f64() + 0.5) / n_samples.to_f64()
         let base: [f64; 2] = [p0[0] + frac * (p1[0] - p0[0]), p0[1] + frac * (p1[1] - p0[1])]
+        if k % TRANSECTS == 0 {
+            let last = (std.num.min(k + TRANSECTS, n_samples).to_f64() - 0.5) / n_samples.to_f64()
+            lumas = Lumas.around(img, base, [p0[0] + last * (p1[0] - p0[0]), p0[1] + last * (p1[1] - p0[1])], reach)
+        }
         let ok = true
         for j in 0..m {
             let s = (j.to_i64() - nh).to_f64() * ds
-            let .Some(g) = dir_grad(img, base[0] + s * n[0], base[1] + s * n[1], n) else {
+            let .Some(g) = dir_grad(img, lumas, base[0] + s * n[0], base[1] + s * n[1], n) else {
                 ok = false
                 break
             }
@@ -212,7 +253,7 @@ pub fn scan_edge_peaks(
                 0.0
             }
             let s0 = ((i.to_i64() - nh).to_f64() + off) * ds
-            let (s, contrast, align) = refine_peak(img, base, n, s0, g0, aligns[i], sign)
+            let (s, contrast, align) = refine_peak(img, lumas, base, n, s0, g0, aligns[i], sign)
             if s.abs() <= search_px {
                 let p: [f64; 2] = [base[0] + s * n[0], base[1] + s * n[1]]
                 let pk = Peak { transect: k, p, offset: s, contrast, align, sign }
@@ -252,7 +293,8 @@ pub fn edge_support_sigma(
             let edge = edges[j]
             let x = edge[0][0] + u * (edge[1][0] - edge[0][0])
             let y = edge[0][1] + u * (edge[1][1] - edge[0][1])
-            let .Some(found) = dir_grad(img, x, y, n) else {
+            let lumas = Lumas.around(img, [x, y], [x, y], 0.0)
+            let .Some(found) = dir_grad(img, lumas, x, y, n) else {
                 seen = false
                 break
             }
