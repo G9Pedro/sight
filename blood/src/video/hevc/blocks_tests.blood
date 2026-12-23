@@ -70,6 +70,13 @@ priv fn intra_digest() -> u64 {
         for y in 0..n {
             for x in 0..n { h = fold(h, out[y * 64 + x].to_i64()) }
         }
+        if bd == 8 {
+            let bytes = Vec.filled(64 * 64, 0u8)
+            r.predict(mode, n, edges, bd, mut bytes[0..bytes.len()], 64)
+            for y in 0..n {
+                for x in 0..n { assert bytes[y * 64 + x].to_i16() == out[y * 64 + x] }
+            }
+        }
     }
     h
 }
@@ -97,10 +104,18 @@ priv fn random_frame(mut rng: Rng, bd: i32) -> Frame {
             for v in chroma { planes[c].push(v) }
         }
     }
-    Frame { id: 1, poc: 0, width: 88, height: 72, cwidth: 44, cheight: 36, bit_depth: bd, bit_depth_c: bd, planes, col: [] }
+    let bytes: [Vec<u8>; 3] = [[], [], []]
+    if bd == 8 {
+        for c in 0..3u64 {
+            for v in planes[c] { bytes[c].push(v.to_u8()) }
+            planes[c].clear()
+        }
+    }
+    Frame { id: 1, poc: 0, width: 88, height: 72, cwidth: 44, cheight: 36, bit_depth: bd, bit_depth_c: bd, bytes, words: planes, col: [] }
 }
 
-priv fn inter_digest(bd: i32, seed: u64) -> u64 {
+// `zero` is of the type that stores samples of the depth `bd`
+priv fn inter_digest<S: Sample + std.Copy + std.Storable>(bd: i32, seed: u64, zero: S) -> u64 {
     let rng = Rng { state: seed }
     let h = DIGEST_SEED
     let frame = random_frame(mut rng, bd)
@@ -124,7 +139,7 @@ priv fn inter_digest(bd: i32, seed: u64) -> u64 {
         let o0 = (below(mut rng, 256) - 128) << (bd - 8)
         let o1 = (below(mut rng, 256) - 128) << (bd - 8)
         for kind in 0..4u64 {
-            let dst = Vec.filled(64 * 64, 0i16)
+            let dst: Vec<S> = Vec.filled(64 * 64, Sample.of(Sample.wide(zero)))
             let d = dst[0..dst.len()].len()
             if kind == 0 {
                 put_uni(p0, w, ht, bd, mut dst[0..d], 64)
@@ -136,17 +151,18 @@ priv fn inter_digest(bd: i32, seed: u64) -> u64 {
                 put_weighted_bi(p0, p1, w, ht, bd, log2wd, w0, w1, o0, o1, mut dst[0..d], 64)
             }
             for y in 0..ht {
-                for x in 0..w { h = fold(h, dst[y * 64 + x].to_i64()) }
+                for x in 0..w { h = fold(h, Sample.wide(dst[y * 64 + x]).to_i64()) }
             }
         }
         let c = rng.next() % 3
         let x = below(mut rng, 120) - 30
         let y = below(mut rng, 110) - 30
-        let dst = Vec.filled(64 * 64, 0i16)
+        let dst: Vec<S> = Vec.filled(64 * 64, Sample.of(Sample.wide(zero)))
         let pw = if c == 0 { frame.width } else { frame.cwidth }
         let ph = if c == 0 { frame.height } else { frame.cheight }
-        copy_block(frame.planes[c], pw, ph, x, y, w, ht, mut dst[0..4096], 64)
-        for v in dst { h = fold(h, v.to_i64()) }
+        let plane: [S] = Sample.plane(frame, c)
+        copy_block(plane, pw, ph, x, y, w, ht, mut dst[0..4096], 64)
+        for v in dst { h = fold(h, Sample.wide(v).to_i64()) }
     }
     h
 }
@@ -174,11 +190,11 @@ test "transforms match the Rust release" { assert transform_digest() == 17213477
 
 test "intra prediction matches the Rust release" { assert intra_digest() == 17821481375499257198 }
 
-test "inter prediction of 8-bit samples matches the Rust release" { assert inter_digest(8, 3) == 6783331028905060492 }
+test "inter prediction of 8-bit samples matches the Rust release" { assert inter_digest(8, 3, 0u8) == 6783331028905060492 }
 
-test "inter prediction of 10-bit samples matches the Rust release" { assert inter_digest(10, 4) == 9450098636250725957 }
+test "inter prediction of 10-bit samples matches the Rust release" { assert inter_digest(10, 4, 0i16) == 9450098636250725957 }
 
-test "inter prediction of 12-bit samples matches the Rust release" { assert inter_digest(12, 5) == 11199276978639857528 }
+test "inter prediction of 12-bit samples matches the Rust release" { assert inter_digest(12, 5, 0i16) == 11199276978639857528 }
 
 test "a DC-only block gets one value, as the full transform gives it" {
     let col = Vec.filled(1024, 0i32)

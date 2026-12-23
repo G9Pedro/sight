@@ -210,7 +210,7 @@ priv fn SliceState.pcm_sample(mut d: SliceState, mut pic: PicState, job: SliceJo
     for y in 0..n {
         for x in 0..n {
             let v = r.read(job.rbsp[start..job.rbsp.len()], bl)?.to_i32()
-            pic.planes[0][(y0.to_u64() + y) * w + x0.to_u64() + x] = (v << sy).to_i16()
+            pic.store(0, (y0.to_u64() + y) * w + x0.to_u64() + x, v << sy)
         }
     }
     let cw = pic.cwidth
@@ -218,7 +218,7 @@ priv fn SliceState.pcm_sample(mut d: SliceState, mut pic: PicState, job: SliceJo
         for y in 0..n / 2 {
             for x in 0..n / 2 {
                 let v = r.read(job.rbsp[start..job.rbsp.len()], bc)?.to_i32()
-                pic.planes[c][(y0.to_u64() / 2 + y) * cw + x0.to_u64() / 2 + x] = (v << sc).to_i16()
+                pic.store(c, (y0.to_u64() / 2 + y) * cw + x0.to_u64() / 2 + x, v << sc)
             }
         }
     }
@@ -396,6 +396,26 @@ priv fn available(pic: PicState, xl: i32, yl: i32, xn: i32, yn: i32, addr: u64, 
 /// Intra prediction of an n x n block of component `c` at component position (x0, y0).
 priv fn SliceState.intra_predict(mut d: SliceState, mut pic: PicState, x0: i32, y0: i32, log2: u64, c: u64, mode: u64) {
     let n = 1u64 << log2
+    if pic.in_bytes() {
+        neighbours(pic, pic.bytes.now[c], x0, y0, n, c, d.slice_addr, mut d.intra)
+    } else {
+        neighbours(pic, pic.words.now[c], x0, y0, n, c, d.slice_addr, mut d.intra)
+    }
+    let bd = if c == 0 { pic.bd_y } else { pic.bd_c }
+    if c == 0 { d.intra.smooth(mode, n, pic.sps.strong_intra_smoothing, bd) }
+    let stride = if c == 0 { pic.width } else { pic.cwidth }
+    let off = y0.to_u64() * stride + x0.to_u64()
+    if pic.in_bytes() {
+        let end = pic.bytes.now[c].len()
+        d.intra.predict(mode, n, c == 0, bd, mut pic.bytes.now[c][off..end], stride)
+    } else {
+        let end = pic.words.now[c].len()
+        d.intra.predict(mode, n, c == 0, bd, mut pic.words.now[c][off..end], stride)
+    }
+}
+
+/// The reference samples of an n x n block at (x0, y0) of component `c`, whose samples are `plane`.
+priv fn neighbours<S: Sample + std.Copy + std.Storable>(pic: PicState, plane: [S], x0: i32, y0: i32, n: u64, c: u64, addr: u64, mut refs: IntraRefs) {
     let sc: i32 = if c == 0 { 1 } else { 2 }
     let xl = x0 * sc
     let yl = y0 * sc
@@ -404,14 +424,13 @@ priv fn SliceState.intra_predict(mut d: SliceState, mut pic: PicState, x0: i32, 
     let constrained = pic.pps.constrained_intra_pred
     let al = [false; 129]
     let at_top = [false; 129]
-    let addr = d.slice_addr
     // corner
     if available(pic, xl, yl, xl - 1, yl - 1, addr, constrained) {
         al[0] = true
         at_top[0] = true
-        let v = pic.planes[c][(y0 - 1).to_u64() * stride + (x0 - 1).to_u64()]
-        d.intra.left[0] = v
-        d.intra.top[0] = v
+        let v = Sample.wide(plane[(y0 - 1).to_u64() * stride + (x0 - 1).to_u64()]).to_i16()
+        refs.left[0] = v
+        refs.top[0] = v
     }
     let k: u64 = 0
     while k < 2 * n {
@@ -419,7 +438,7 @@ priv fn SliceState.intra_predict(mut d: SliceState, mut pic: PicState, x0: i32, 
         if available(pic, xl, yl, xl - 1, yn * sc, addr, constrained) {
             for i in 0..unit {
                 al[1 + k + i] = true
-                d.intra.left[1 + k + i] = pic.planes[c][(yn.to_u64() + i) * stride + (x0 - 1).to_u64()]
+                refs.left[1 + k + i] = Sample.wide(plane[(yn.to_u64() + i) * stride + (x0 - 1).to_u64()]).to_i16()
             }
         }
         let xn = x0 + k.to_i32()
@@ -427,15 +446,10 @@ priv fn SliceState.intra_predict(mut d: SliceState, mut pic: PicState, x0: i32, 
             let o = (y0 - 1).to_u64() * stride + xn.to_u64()
             for i in 0..unit {
                 at_top[1 + k + i] = true
-                d.intra.top[1 + k + i] = pic.planes[c][o + i]
+                refs.top[1 + k + i] = Sample.wide(plane[o + i]).to_i16()
             }
         }
         k += unit
     }
-    let bd = if c == 0 { pic.bd_y } else { pic.bd_c }
-    d.intra.substitute(al, at_top, n, bd)
-    if c == 0 { d.intra.smooth(mode, n, pic.sps.strong_intra_smoothing, bd) }
-    let off = y0.to_u64() * stride + x0.to_u64()
-    let end = pic.planes[c].len()
-    d.intra.predict(mode, n, c == 0, bd, mut pic.planes[c][off..end], stride)
+    refs.substitute(al, at_top, n, if c == 0 { pic.bd_y } else { pic.bd_c })
 }

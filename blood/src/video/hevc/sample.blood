@@ -1,0 +1,137 @@
+/// How planes hold their samples: bytes in 8-bit video, `i16` in deeper video. Predictions between
+/// the two are `i16` always.
+namespace sight.video.hevc
+
+/// A stored sample, one or several at a time. What is stored must be in range.
+pub trait Sample {
+    fn wide(x: Self) -> i32;
+    fn of(v: i32) -> Self;
+    fn load_8(s: [Self], at: u64) -> simd<i16, 8>;
+    fn load_16(s: [Self], at: u64) -> simd<i16, 16>;
+    fn store_8(v: simd<i16, 8>, mut d: [Self], at: u64);
+    fn store_16(v: simd<i16, 16>, mut d: [Self], at: u64);
+    /// `count` samples from `s[from..]` to `d[to..]`.
+    fn copy_row(mut d: [Self], to: u64, s: [Self], from: u64, count: u64);
+    /// Appends the samples, `shift` bits deeper than bytes, rounded to bytes.
+    fn append_bytes(mut out: Vec<u8>, s: [Self], shift: i32);
+    /// Plane `c` of a reference picture.
+    fn plane(f: Frame, c: u64) -> [Self];
+}
+
+impl Sample for i16 {
+    @inline(always) fn wide(x: Self) -> i32 { x.to_i32() }
+    @inline(always) @overflow(wrap) fn of(v: i32) -> Self { v.to_i16() }
+    @inline(always) fn load_8(s: [Self], at: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(s, at) }
+    @inline(always) fn load_16(s: [Self], at: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(s, at) }
+    @inline(always) fn store_8(v: simd<i16, 8>, mut d: [Self], at: u64) { std.simd.i16x8.store_slice(v, mut d, at) }
+    @inline(always) fn store_16(v: simd<i16, 16>, mut d: [Self], at: u64) { std.simd.i16x16.store_slice(v, mut d, at) }
+    @inline
+    fn copy_row(mut d: [Self], to: u64, s: [Self], from: u64, count: u64) {
+        if count < 8 {
+            for i in 0..count { d[to + i] = s[from + i] }
+        } else if count <= 16 {
+            Sample.store_8(Sample.load_8(s, from), mut d, to)
+            Sample.store_8(Sample.load_8(s, from + count - 8), mut d, to + count - 8)
+        } else {
+            let _ = std.slice.copy_from(mut d[to..to + count], s[from..from + count])
+        }
+    }
+    fn append_bytes(mut out: Vec<u8>, s: [Self], shift: i32) { append_narrow(mut out, s, shift) }
+    @inline(always) fn plane(f: Frame, c: u64) -> [Self] { f.words[c] }
+}
+
+impl Sample for u8 {
+    @inline(always) fn wide(x: Self) -> i32 { x.to_i32() }
+    @inline(always) @overflow(wrap) fn of(v: i32) -> Self { v.to_u8() }
+    @inline(always)
+    fn load_8(s: [Self], at: u64) -> simd<i16, 8> {
+        let s = s[at..at + 8]
+        std.simd.i16x8.from_array([
+            s[0].to_i16(), s[1].to_i16(), s[2].to_i16(), s[3].to_i16(),
+            s[4].to_i16(), s[5].to_i16(), s[6].to_i16(), s[7].to_i16(),
+        ])
+    }
+    @inline(always) fn load_16(s: [Self], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s, at)) }
+    @inline(always) @overflow(wrap)
+    fn store_8(v: simd<i16, 8>, mut d: [Self], at: u64) {
+        let a = std.simd.i16x8.to_array(v)
+        put_8(mut d[at..at + 8], [
+            a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        ])
+    }
+    @inline(always) @overflow(wrap)
+    fn store_16(v: simd<i16, 16>, mut d: [Self], at: u64) {
+        let a = std.simd.i16x16.to_array(v)
+        std.simd.u8x16.store_slice(std.simd.u8x16.from_array([
+            a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+            a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(), a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+        ]), mut d, at)
+    }
+    @inline
+    fn copy_row(mut d: [Self], to: u64, s: [Self], from: u64, count: u64) {
+        if count < 8 {
+            for i in 0..count { d[to + i] = s[from + i] }
+        } else if count < 16 {
+            Sample.store_8(Sample.load_8(s, from), mut d, to)
+            Sample.store_8(Sample.load_8(s, from + count - 8), mut d, to + count - 8)
+        } else if count <= 32 {
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(s, from), mut d, to)
+            std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(s, from + count - 16), mut d, to + count - 16)
+        } else {
+            let _ = std.slice.copy_from(mut d[to..to + count], s[from..from + count])
+        }
+    }
+    fn append_bytes(mut out: Vec<u8>, s: [Self], shift: i32) { out.push_bytes(s) }
+    @inline(always) fn plane(f: Frame, c: u64) -> [Self] { f.bytes[c] }
+}
+
+@inline(always)
+priv fn put_8(mut d: [u8], a: [u8; 8]) { for i in 0..8u64 { d[i] = a[i] } }
+
+/// The planes of a picture being decoded.
+pub struct Planes<S> {
+    /// Y, Cb and Cr, final up to row `rows_published`.
+    pub now: [Vec<S>; 3],
+    /// The deblocked lines [[sao_plane]] reads while it writes the planes.
+    pub deblocked: [Vec<S>; 3],
+    pub above: [Vec<S>; 3],
+}
+
+pub fn Planes.none<S: Sample + std.Copy + std.Storable>() -> Planes<S> { Planes { now: [[], [], []], deblocked: [[], [], []], above: [[], [], []] } }
+
+/// The planes of `n` luma and `nc` chroma samples, taken from `spare` where it can be.
+pub fn Planes.new<S: Sample + std.Copy + std.Storable>(mut spare: Vec<Vec<S>>, n: u64, nc: u64) -> Planes<S> {
+    let p: Planes<S> = Planes.none()
+    p.now = [spare_plane(mut spare, n), spare_plane(mut spare, nc), spare_plane(mut spare, nc)]
+    p
+}
+
+/// Leaves the planes to `spare` for a later picture.
+pub fn keep_planes<S: Sample + std.Copy + std.Storable>(mut spare: Vec<Vec<S>>, mut planes: [Vec<S>; 3]) {
+    for c in 0..3u64 { keep_plane(mut spare, std.mem.take(mut planes[c])) }
+}
+
+// planes of two pictures
+priv const SPARE_PLANES: u64 = 12
+
+/// Keeps `plane` for a later [[spare_plane]], unless there are enough already.
+priv fn keep_plane<S: Sample + std.Copy + std.Storable>(mut spare: Vec<Vec<S>>, move plane: Vec<S>) {
+    if plane.len() == 0 { return }
+    for i in 0..spare.len() {
+        if spare[i].len() == 0 {
+            spare[i] = move plane
+            return
+        }
+    }
+    if spare.len() < SPARE_PLANES { spare.push(move plane) }
+}
+
+/// A plane of `n` samples of any value.
+priv fn spare_plane<S: Sample + std.Copy + std.Storable>(mut spare: Vec<Vec<S>>, n: u64) -> Vec<S> {
+    for i in 0..spare.len() {
+        if spare[i].len() == n { return std.mem.take(mut spare[i]) }
+    }
+    // of another size: the sequence has changed
+    if spare.len() == SPARE_PLANES { spare.clear() }
+    Vec.filled(n, Sample.of(0))
+}

@@ -103,7 +103,7 @@ priv fn smooth_side(mut p: [i16], n2: u64) {
 
 /// Predict an n x n block with `mode` into `out` (stride `os`). `edge_filters`: DC / horizontal /
 /// vertical boundary smoothing (luma blocks smaller than 32x32).
-pub fn IntraRefs.predict(r: IntraRefs, mode: u64, n: u64, edge_filters: bool, bit_depth: i32, mut out: [i16], os: u64) {
+pub fn IntraRefs.predict<D: Sample + std.Copy + std.Storable>(r: IntraRefs, mode: u64, n: u64, edge_filters: bool, bit_depth: i32, mut out: [D], os: u64) {
     if mode == 0 {
         predict_planar(r, n, mut out, os)
     } else if mode == 1 {
@@ -114,7 +114,7 @@ pub fn IntraRefs.predict(r: IntraRefs, mode: u64, n: u64, edge_filters: bool, bi
             let max = (1i32 << bit_depth) - 1
             for y in 0..n {
                 let v = r.top[1].to_i32() + ((r.left[1 + y].to_i32() - r.left[0].to_i32()) >> 1)
-                out[y * os] = std.num.clamp(v, 0, max).to_i16()
+                out[y * os] = Sample.of(std.num.clamp(v, 0, max))
             }
         }
     } else {
@@ -123,13 +123,13 @@ pub fn IntraRefs.predict(r: IntraRefs, mode: u64, n: u64, edge_filters: bool, bi
             let max = (1i32 << bit_depth) - 1
             for x in 0..n {
                 let v = r.left[1].to_i32() + ((r.top[1 + x].to_i32() - r.top[0].to_i32()) >> 1)
-                out[x] = std.num.clamp(v, 0, max).to_i16()
+                out[x] = Sample.of(std.num.clamp(v, 0, max))
             }
         }
     }
 }
 
-priv fn predict_planar(r: IntraRefs, n: u64, mut out: [i16], os: u64) {
+priv fn predict_planar<D: Sample + std.Copy + std.Storable>(r: IntraRefs, n: u64, mut out: [D], os: u64) {
     let shift = n.trailing_zeros().to_i32() + 1
     let size = n.to_i32()
     let tr = r.top[1 + n].to_i32()
@@ -140,28 +140,28 @@ priv fn predict_planar(r: IntraRefs, n: u64, mut out: [i16], os: u64) {
         for x in 0..n {
             let i = x.to_i32()
             let t = r.top[1 + x].to_i32()
-            out[y * os + x] = (((size - 1 - i) * l + (i + 1) * tr + (size - 1 - j) * t + (j + 1) * bl + size) >> shift).to_i16()
+            out[y * os + x] = Sample.of(((size - 1 - i) * l + (i + 1) * tr + (size - 1 - j) * t + (j + 1) * bl + size) >> shift)
         }
     }
 }
 
-priv fn predict_dc(r: IntraRefs, n: u64, edge_filters: bool, mut out: [i16], os: u64) {
+priv fn predict_dc<D: Sample + std.Copy + std.Storable>(r: IntraRefs, n: u64, edge_filters: bool, mut out: [D], os: u64) {
     let sum = n.to_i32()
     for i in 1..n + 1 { sum += r.top[i].to_i32() + r.left[i].to_i32() }
     let d = sum >> (n.trailing_zeros().to_i32() + 1)
-    let dc = d.to_i16()
+    let dc: D = Sample.of(d)
     for y in 0..n {
         for x in 0..n { out[y * os + x] = dc }
     }
     if edge_filters && n < 32 {
-        out[0] = ((r.left[1].to_i32() + 2 * d + r.top[1].to_i32() + 2) >> 2).to_i16()
-        for x in 1..n { out[x] = ((r.top[1 + x].to_i32() + 3 * d + 2) >> 2).to_i16() }
-        for y in 1..n { out[y * os] = ((r.left[1 + y].to_i32() + 3 * d + 2) >> 2).to_i16() }
+        out[0] = Sample.of((r.left[1].to_i32() + 2 * d + r.top[1].to_i32() + 2) >> 2)
+        for x in 1..n { out[x] = Sample.of((r.top[1 + x].to_i32() + 3 * d + 2) >> 2) }
+        for y in 1..n { out[y * os] = Sample.of((r.left[1 + y].to_i32() + 3 * d + 2) >> 2) }
     }
 }
 
 // Angular prediction along `main`, extended by `side`; `transpose` for the horizontal modes.
-priv fn predict_angular(main: [i16], side: [i16], mode: u64, n: u64, transpose: bool, mut out: [i16], os: u64) {
+priv fn predict_angular<D: Sample + std.Copy + std.Storable>(main: [i16], side: [i16], mode: u64, n: u64, transpose: bool, mut out: [D], os: u64) {
     let angle = INTRA_PRED_ANGLE[mode].to_i32()
     let size = n.to_i32()
     // reference array ref[-n..=2n] stored at offset n
@@ -192,9 +192,9 @@ priv fn predict_angular(main: [i16], side: [i16], mode: u64, n: u64, transpose: 
                 refa[k + i]
             }
             if transpose {
-                out[i * os + j] = v.to_i16()
+                out[i * os + j] = Sample.of(v)
             } else {
-                out[j * os + i] = v.to_i16()
+                out[j * os + i] = Sample.of(v)
             }
         }
     }

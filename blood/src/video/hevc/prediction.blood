@@ -74,7 +74,7 @@ pub fn SliceState.prediction_unit(mut d: SliceState, mut pic: PicState, job: Sli
     // store motion
     let w4 = pic.w4
     for by in (b.yp >> 2).to_u64()..((b.yp + b.h) >> 2).to_u64() {
-        for i in by * w4 + (b.xp >> 2).to_u64()..by * w4 + ((b.xp + b.w) >> 2).to_u64() { pic.mvf[i] = field }
+        std.slice.fill(mut pic.mvf[by * w4 + (b.xp >> 2).to_u64()..by * w4 + ((b.xp + b.w) >> 2).to_u64()], field)
     }
     d.motion_compensate(mut pic, job, frames, b, field)
     merge
@@ -157,19 +157,29 @@ priv fn SliceState.motion_compensate(mut d: SliceState, mut pic: PicState, job: 
         let h = if c == 0 { b.h.to_u64() } else { b.h.to_u64() / 2 }
         let stride = if c == 0 { pic.width } else { pic.cwidth }
         let off = y.to_u64() * stride + x.to_u64()
-        let end = pic.planes[c].len()
-        if weighted {
-            if job.sh.pwt is .Some(pwt) {
-                // Explicit weights equal to the default ones (as signalled for most slices of a
-                // weighted-prediction stream) give exactly the default prediction.
-                if !default_weights(pwt, f, c) {
-                    d.weighted(frames, job, pwt, f, c, x, y, w, h, if c == 0 { pic.bd_y } else { pic.bd_c }, mut pic.planes[c][off..end], stride)
-                    continue
-                }
+        let bd = if c == 0 { pic.bd_y } else { pic.bd_c }
+        if pic.in_bytes() {
+            let end = pic.bytes.now[c].len()
+            d.predict_plane(frames, job, weighted, f, c, x, y, w, h, bd, mut pic.bytes.now[c][off..end], stride)
+        } else {
+            let end = pic.words.now[c].len()
+            d.predict_plane(frames, job, weighted, f, c, x, y, w, h, bd, mut pic.words.now[c][off..end], stride)
+        }
+    }
+}
+
+priv fn SliceState.predict_plane<S: Sample + std.Copy + std.Storable>(mut d: SliceState, frames: [Frame], job: SliceJob, weighted: bool, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [S], stride: u64) {
+    if weighted {
+        if job.sh.pwt is .Some(pwt) {
+            // Explicit weights equal to the default ones (as signalled for most slices of a
+            // weighted-prediction stream) give exactly the default prediction.
+            if !default_weights(pwt, f, c) {
+                d.weighted(frames, job, pwt, f, c, x, y, w, h, bd, mut dst, stride)
+                return
             }
         }
-        d.unweighted(frames, job, f, c, x, y, w, h, if c == 0 { pic.bd_y } else { pic.bd_c }, mut pic.planes[c][off..end], stride)
     }
+    d.unweighted(frames, job, f, c, x, y, w, h, bd, mut dst, stride)
 }
 
 /// Whether list `l` moves component `c` by whole samples.
@@ -190,7 +200,7 @@ priv fn Frame.inside(r: Frame, f: MvField, l: u64, c: u64, x: i32, y: i32, w: u6
     .Some(y0.to_u64() * pw + x0.to_u64())
 }
 
-priv fn SliceState.unweighted(mut d: SliceState, frames: [Frame], job: SliceJob, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [i16], stride: u64) {
+priv fn SliceState.unweighted<S: Sample + std.Copy + std.Storable>(mut d: SliceState, frames: [Frame], job: SliceJob, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [S], stride: u64) {
     let bi = f.uses(0) && f.uses(1)
     // Bi-prediction from two full-sample positions: the mean of the reference samples (8-228, 8-263).
     if bi && f.full_sample(0, c) && f.full_sample(1, c) {
@@ -201,10 +211,12 @@ priv fn SliceState.unweighted(mut d: SliceState, frames: [Frame], job: SliceJob,
         if at0 is .Some(a) && at1 is .Some(b) {
             let pw = if c == 0 { frames[s0].width } else { frames[s0].cwidth }
             let max = ((1i32 << bd) - 1).to_i16()
+            let from0: [S] = Sample.plane(frames[s0], c)
+            let from1: [S] = Sample.plane(frames[s1], c)
             for r in 0..h {
                 let p0 = a + r * pw
                 let p1 = b + r * pw
-                average_row(mut dst[r * stride..r * stride + w], frames[s0].planes[c][p0..p0 + w], frames[s1].planes[c][p1..p1 + w], 1, 1, max)
+                average_row(mut dst[r * stride..r * stride + w], from0[p0..p0 + w], from1[p1..p1 + w], 1, 1, max)
             }
             return
         }
@@ -219,7 +231,8 @@ priv fn SliceState.unweighted(mut d: SliceState, frames: [Frame], job: SliceJob,
             let slot = job.refs[l][f.ref_idx[l].to_u64()].slot
             let pw = if c == 0 { frames[slot].width } else { frames[slot].cwidth }
             let ph = if c == 0 { frames[slot].height } else { frames[slot].cheight }
-            copy_block(frames[slot].planes[c], pw, ph, x + (mv[0].to_i32() >> s), y + (mv[1].to_i32() >> s), w, h, mut dst, stride)
+            let from: [S] = Sample.plane(frames[slot], c)
+            copy_block(from, pw, ph, x + (mv[0].to_i32() >> s), y + (mv[1].to_i32() >> s), w, h, mut dst, stride)
             return
         }
     }
@@ -233,7 +246,7 @@ priv fn SliceState.unweighted(mut d: SliceState, frames: [Frame], job: SliceJob,
     }
 }
 
-priv fn SliceState.weighted(mut d: SliceState, frames: [Frame], job: SliceJob, pwt: PredWeightTable, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [i16], stride: u64) {
+priv fn SliceState.weighted<S: Sample + std.Copy + std.Storable>(mut d: SliceState, frames: [Frame], job: SliceJob, pwt: PredWeightTable, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [S], stride: u64) {
     let bi = f.uses(0) && f.uses(1)
     for l in 0..2u64 {
         if f.uses(l) { d.interpolated(frames, job, f, l, c, x, y, w, h, l == 1 && bi) }

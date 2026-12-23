@@ -22,7 +22,11 @@ pub fn mc_luma(f: Frame, x: i32, y: i32, mv: [i16; 2], w: u64, h: u64, mut out: 
     let y0 = y + (mv[1].to_i32() >> 2) - 3
     let shift1 = std.num.min(f.bit_depth, 12) - 8
     let shift3 = 14 - f.bit_depth
-    predict_block(f.planes[0], f.width, f.height, x0, y0, fx, fy, true, w, h, shift1, shift3, mut out, mut sc)
+    if f.bit_depth == 8 {
+        predict_block(f.bytes[0], f.width, f.height, x0, y0, fx, fy, true, w, h, shift1, shift3, mut out, mut sc)
+    } else {
+        predict_block(f.words[0], f.width, f.height, x0, y0, fx, fy, true, w, h, shift1, shift3, mut out, mut sc)
+    }
 }
 
 /// Chroma prediction samples of a w x h block of chroma component `c` (0 = Cb, 1 = Cr) at chroma
@@ -34,13 +38,17 @@ pub fn mc_chroma(f: Frame, c: u64, x: i32, y: i32, mv: [i16; 2], w: u64, h: u64,
     let y0 = y + (mv[1].to_i32() >> 3) - 1
     let shift1 = std.num.min(f.bit_depth_c, 12) - 8
     let shift3 = 14 - f.bit_depth_c
-    predict_block(f.planes[c + 1], f.cwidth, f.cheight, x0, y0, fx, fy, false, w, h, shift1, shift3, mut out, mut sc)
+    if f.bit_depth_c == 8 {
+        predict_block(f.bytes[c + 1], f.cwidth, f.cheight, x0, y0, fx, fy, false, w, h, shift1, shift3, mut out, mut sc)
+    } else {
+        predict_block(f.words[c + 1], f.cwidth, f.cheight, x0, y0, fx, fy, false, w, h, shift1, shift3, mut out, mut sc)
+    }
 }
 
 // Prediction from the filter window starting at (x0, y0): read straight from the reference when
 // the window is inside the picture, else from an edge-replicated copy.
-priv fn predict_block(
-    plane: [i16],
+priv fn predict_block<S: Sample + std.Copy + std.Storable>(
+    plane: [S],
     pw: u64,
     ph: u64,
     x0: i32,
@@ -72,8 +80,8 @@ priv fn predict_block(
 
 // Separable sub-sample interpolation of a w x h block from the window at `at` of `src`, whose
 // lines are `stride` apart; the block's top-left sample is at (m, m) with m = taps / 2 - 1.
-priv fn interpolate(
-    src: [i16],
+priv fn interpolate<S: Sample + std.Copy + std.Storable>(
+    src: [S],
     at: u64,
     stride: u64,
     fx: u64,
@@ -105,27 +113,27 @@ priv fn interpolate(
 }
 
 // `out.len()` samples of `line` from x0, the edge samples repeated outside the line
-priv fn copy_line(line: [i16], x0: i32, mut out: [i16]) {
+priv fn copy_line<S: Sample + std.Copy + std.Storable, D: Sample + std.Copy + std.Storable>(line: [S], x0: i32, mut out: [D]) {
     let n = out.len()
     let len = line.len()
     // samples left of the line, and up to its end
     let left = std.num.min(std.num.max(-x0, 0).to_u64(), n)
     let end = std.num.clamp(std.num.max(len.to_i32() - x0, 0).to_u64(), left, n)
-    for i in 0..left { out[i] = line[0] }
-    if left < end { copy_row(mut out, left, line, (x0 + left.to_i32()).to_u64(), end - left) }
-    for i in end..n { out[i] = line[len - 1] }
+    for i in 0..left { out[i] = Sample.of(Sample.wide(line[0])) }
+    if left < end { convert_row(mut out, left, line, (x0 + left.to_i32()).to_u64(), end - left) }
+    for i in end..n { out[i] = Sample.of(Sample.wide(line[len - 1])) }
 }
 
 /// Copy the w x h block at (x0, y0) of a pw x ph plane into `dst` (stride `ds`), samples outside
 /// the picture replicated from its edges (8-228, 8-229).
-pub fn copy_block(plane: [i16], pw: u64, ph: u64, x0: i32, y0: i32, w: u64, h: u64, mut dst: [i16], ds: u64) {
+pub fn copy_block<S: Sample + std.Copy + std.Storable>(plane: [S], pw: u64, ph: u64, x0: i32, y0: i32, w: u64, h: u64, mut dst: [S], ds: u64) {
     let inside = x0 >= 0 && x0.to_u64() + w <= pw
     let max_y = ph.to_i32() - 1
     for r in 0..h {
         let yy = std.num.clamp(y0 + r.to_i32(), 0, max_y).to_u64()
         if inside {
             let s = yy * pw + x0.to_u64()
-            copy_row(mut dst, r * ds, plane, s, w)
+            Sample.copy_row(mut dst, r * ds, plane, s, w)
         } else {
             copy_line(plane[yy * pw..yy * pw + pw], x0, mut dst[r * ds..r * ds + w])
         }
@@ -133,7 +141,7 @@ pub fn copy_block(plane: [i16], pw: u64, ph: u64, x0: i32, y0: i32, w: u64, h: u
 }
 
 /// Default weighted prediction, one list (8-262).
-pub fn put_uni(p: [i16], w: u64, h: u64, bd: i32, mut dst: [i16], ds: u64) {
+pub fn put_uni<D: Sample + std.Copy + std.Storable>(p: [i16], w: u64, h: u64, bd: i32, mut dst: [D], ds: u64) {
     let shift = 14 - bd
     let off: i16 = if shift > 0 { 1i16 << (shift - 1).to_i16() } else { 0 }
     let max = ((1i32 << bd) - 1).to_i16()
@@ -141,7 +149,7 @@ pub fn put_uni(p: [i16], w: u64, h: u64, bd: i32, mut dst: [i16], ds: u64) {
 }
 
 /// Default weighted prediction, bi-prediction (8-263).
-pub fn put_bi(p0: [i16], p1: [i16], w: u64, h: u64, bd: i32, mut dst: [i16], ds: u64) {
+pub fn put_bi<D: Sample + std.Copy + std.Storable>(p0: [i16], p1: [i16], w: u64, h: u64, bd: i32, mut dst: [D], ds: u64) {
     let shift = 15 - bd
     let off = 1i16 << (shift - 1).to_i16()
     let max = ((1i32 << bd) - 1).to_i16()
@@ -150,18 +158,18 @@ pub fn put_bi(p0: [i16], p1: [i16], w: u64, h: u64, bd: i32, mut dst: [i16], ds:
 
 /// Explicit weighted prediction, one list (8-265). `o` is the offset already scaled to the bit
 /// depth.
-pub fn put_weighted_uni(p: [i16], w: u64, h: u64, bd: i32, log2wd: i32, wt: i32, o: i32, mut dst: [i16], ds: u64) {
+pub fn put_weighted_uni<D: Sample + std.Copy + std.Storable>(p: [i16], w: u64, h: u64, bd: i32, log2wd: i32, wt: i32, o: i32, mut dst: [D], ds: u64) {
     let max = (1i32 << bd) - 1
     let round: i32 = if log2wd >= 1 { 1i32 << (log2wd - 1) } else { 0 }
     for r in 0..h {
         for i in 0..w {
-            dst[r * ds + i] = std.num.clamp(((p[r * w + i].to_i32() * wt + round) >> log2wd) + o, 0, max).to_i16()
+            dst[r * ds + i] = Sample.of(std.num.clamp(((p[r * w + i].to_i32() * wt + round) >> log2wd) + o, 0, max))
         }
     }
 }
 
 /// Explicit weighted bi-prediction (8-266).
-pub fn put_weighted_bi(
+pub fn put_weighted_bi<D: Sample + std.Copy + std.Storable>(
     p0: [i16],
     p1: [i16],
     w: u64,
@@ -172,7 +180,7 @@ pub fn put_weighted_bi(
     w1: i32,
     o0: i32,
     o1: i32,
-    mut dst: [i16],
+    mut dst: [D],
     ds: u64,
 ) {
     let max = (1i32 << bd) - 1
@@ -180,7 +188,7 @@ pub fn put_weighted_bi(
     for r in 0..h {
         for i in 0..w {
             let v = (p0[r * w + i].to_i32() * w0 + p1[r * w + i].to_i32() * w1 + off) >> (log2wd + 1)
-            dst[r * ds + i] = std.num.clamp(v, 0, max).to_i16()
+            dst[r * ds + i] = Sample.of(std.num.clamp(v, 0, max))
         }
     }
 }

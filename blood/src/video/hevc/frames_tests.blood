@@ -26,7 +26,8 @@ priv fn deep(d: Decoder) -> u64 {
     let slot = d.refs.pictures[d.refs.pictures.len() - 1].slot
     let h = DIGEST_SEED
     for c in 0..3u64 {
-        for v in d.frames[slot].planes[c] { h = fold(h, v.to_i64()) }
+        for v in d.frames[slot].bytes[c] { h = fold(h, v.to_i64()) }
+        for v in d.frames[slot].words[c] { h = fold(h, v.to_i64()) }
     }
     h
 }

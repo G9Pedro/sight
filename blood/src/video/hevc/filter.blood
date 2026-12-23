@@ -177,7 +177,13 @@ priv fn deblock_edges(mut pic: PicState, y0: u64, y1: u64, vertical: bool, mut s
                         let beta = BETA_TABLE[qb.to_u64()].to_i32() << (bd - 8)
                         let step: u64 = if vertical { 1 } else { w }
                         let along: u64 = if vertical { w } else { 1 }
-                        filter_luma(mut pic.planes[0], y * w + x, step, along, tc, beta, p.flags & F_NOFILTER != 0, q.flags & F_NOFILTER != 0, bd)
+                        let nfp = p.flags & F_NOFILTER != 0
+                        let nfq = q.flags & F_NOFILTER != 0
+                        if pic.in_bytes() {
+                            filter_luma(mut pic.bytes.now[0], y * w + x, step, along, tc, beta, nfp, nfq, bd)
+                        } else {
+                            filter_luma(mut pic.words.now[0], y * w + x, step, along, tc, beta, nfp, nfq, bd)
+                        }
                     }
                 }
             }
@@ -216,7 +222,11 @@ priv fn deblock_chroma(mut pic: PicState, y0: u64, y1: u64, vertical: bool, stre
                         let tc = TC_TABLE[qt.to_u64()].to_i32() << (bdc - 8)
                         let step: u64 = if vertical { 1 } else { cw }
                         let along: u64 = if vertical { cw } else { 1 }
-                        filter_chroma(mut pic.planes[c], (y / 2) * cw + x / 2, step, along, tc, nfp, nfq, bdc)
+                        if pic.in_bytes() {
+                            filter_chroma(mut pic.bytes.now[c], (y / 2) * cw + x / 2, step, along, tc, nfp, nfq, bdc)
+                        } else {
+                            filter_chroma(mut pic.words.now[c], (y / 2) * cw + x / 2, step, along, tc, nfp, nfq, bdc)
+                        }
                     }
                 }
             }
@@ -228,7 +238,7 @@ priv fn deblock_chroma(mut pic: PicState, y0: u64, y1: u64, vertical: bool, stre
 
 // One 4-line luma edge segment (8.7.2.5.3 decisions, 8.7.2.5.7 filtering). `o` = offset of q0 of
 // the first line, `step` = distance between samples across the edge, `along` = between lines.
-priv fn filter_luma(mut s: [i16], o: u64, step: u64, along: u64, tc: i32, beta: i32, nfp: bool, nfq: bool, bd: i32) {
+priv fn filter_luma<S: Sample + std.Copy + std.Storable>(mut s: [S], o: u64, step: u64, along: u64, tc: i32, beta: i32, nfp: bool, nfq: bool, bd: i32) {
     let o3 = o + 3 * along
     let dp0 = second_difference(s[o - 3 * step], s[o - 2 * step], s[o - step])
     let dp3 = second_difference(s[o3 - 3 * step], s[o3 - 2 * step], s[o3 - step])
@@ -243,14 +253,14 @@ priv fn filter_luma(mut s: [i16], o: u64, step: u64, along: u64, tc: i32, beta: 
     let max = (1i32 << bd) - 1
     for k in 0..4u64 {
         let at = o + k * along
-        let p3 = s[at - 4 * step].to_i32()
-        let p2 = s[at - 3 * step].to_i32()
-        let p1 = s[at - 2 * step].to_i32()
-        let p0 = s[at - step].to_i32()
-        let q0 = s[at].to_i32()
-        let q1 = s[at + step].to_i32()
-        let q2 = s[at + 2 * step].to_i32()
-        let q3 = s[at + 3 * step].to_i32()
+        let p3 = Sample.wide(s[at - 4 * step])
+        let p2 = Sample.wide(s[at - 3 * step])
+        let p1 = Sample.wide(s[at - 2 * step])
+        let p0 = Sample.wide(s[at - step])
+        let q0 = Sample.wide(s[at])
+        let q1 = Sample.wide(s[at + step])
+        let q2 = Sample.wide(s[at + 2 * step])
+        let q3 = Sample.wide(s[at + 3 * step])
         if strong {
             let t2 = 2 * tc
             if !nfp {
@@ -267,46 +277,46 @@ priv fn filter_luma(mut s: [i16], o: u64, step: u64, along: u64, tc: i32, beta: 
             let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4
             if magnitude(delta) < tc * 10 {
                 delta = std.num.clamp(delta, -tc, tc)
-                if !nfp { s[at - step] = std.num.clamp(p0 + delta, 0, max).to_i16() }
-                if !nfq { s[at] = std.num.clamp(q0 - delta, 0, max).to_i16() }
+                if !nfp { s[at - step] = Sample.of(std.num.clamp(p0 + delta, 0, max)) }
+                if !nfq { s[at] = Sample.of(std.num.clamp(q0 - delta, 0, max)) }
                 if dep && !nfp {
                     let d = std.num.clamp((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1, -(tc >> 1), tc >> 1)
-                    s[at - 2 * step] = std.num.clamp(p1 + d, 0, max).to_i16()
+                    s[at - 2 * step] = Sample.of(std.num.clamp(p1 + d, 0, max))
                 }
                 if deq && !nfq {
                     let d = std.num.clamp((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1, -(tc >> 1), tc >> 1)
-                    s[at + step] = std.num.clamp(q1 + d, 0, max).to_i16()
+                    s[at + step] = Sample.of(std.num.clamp(q1 + d, 0, max))
                 }
             }
         }
     }
 }
 
-priv fn second_difference(a: i16, b: i16, c: i16) -> i32 { magnitude(a.to_i32() - 2 * b.to_i32() + c.to_i32()) }
+priv fn second_difference<S: Sample + std.Copy + std.Storable>(a: S, b: S, c: S) -> i32 { magnitude(Sample.wide(a) - 2 * Sample.wide(b) + Sample.wide(c)) }
 
 // the dSam decision of one line
-priv fn flat_line(s: [i16], at: u64, step: u64, dpq: i32, tc: i32, beta: i32) -> bool {
-    let p3 = s[at - 4 * step].to_i32()
-    let p0 = s[at - step].to_i32()
-    let q0 = s[at].to_i32()
-    let q3 = s[at + 3 * step].to_i32()
+priv fn flat_line<S: Sample + std.Copy + std.Storable>(s: [S], at: u64, step: u64, dpq: i32, tc: i32, beta: i32) -> bool {
+    let p3 = Sample.wide(s[at - 4 * step])
+    let p0 = Sample.wide(s[at - step])
+    let q0 = Sample.wide(s[at])
+    let q3 = Sample.wide(s[at + 3 * step])
     dpq < (beta >> 2) && magnitude(p3 - p0) + magnitude(q0 - q3) < (beta >> 3) && magnitude(p0 - q0) < ((5 * tc + 1) >> 1)
 }
 
 // `v` held within `t` of `centre`
-priv fn near(v: i32, centre: i32, t: i32) -> i16 { std.num.clamp(v, centre - t, centre + t).to_i16() }
+priv fn near<S: Sample + std.Copy + std.Storable>(v: i32, centre: i32, t: i32) -> S { Sample.of(std.num.clamp(v, centre - t, centre + t)) }
 
 // one 4-line chroma edge segment
-priv fn filter_chroma(mut s: [i16], o: u64, step: u64, along: u64, tc: i32, nfp: bool, nfq: bool, bd: i32) {
+priv fn filter_chroma<S: Sample + std.Copy + std.Storable>(mut s: [S], o: u64, step: u64, along: u64, tc: i32, nfp: bool, nfq: bool, bd: i32) {
     let max = (1i32 << bd) - 1
     for k in 0..4u64 {
         let at = o + k * along
-        let p0 = s[at - step].to_i32()
-        let p1 = s[at - 2 * step].to_i32()
-        let q0 = s[at].to_i32()
-        let q1 = s[at + step].to_i32()
+        let p0 = Sample.wide(s[at - step])
+        let p1 = Sample.wide(s[at - 2 * step])
+        let q0 = Sample.wide(s[at])
+        let q1 = Sample.wide(s[at + step])
         let delta = std.num.clamp((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc)
-        if !nfp { s[at - step] = std.num.clamp(p0 + delta, 0, max).to_i16() }
-        if !nfq { s[at] = std.num.clamp(q0 - delta, 0, max).to_i16() }
+        if !nfp { s[at - step] = Sample.of(std.num.clamp(p0 + delta, 0, max)) }
+        if !nfq { s[at] = Sample.of(std.num.clamp(q0 - delta, 0, max)) }
     }
 }

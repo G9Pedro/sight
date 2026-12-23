@@ -1,6 +1,5 @@
 // Adapted from Rust Motion 1.3.0. See hevc.blood and hevc/LICENSE-MIT.
-// Decoded pictures, and the state of the one being decoded. Samples are `i16` for every bit depth
-// (they are within 0..4095).
+// Decoded pictures, and the state of the one being decoded.
 namespace sight.video.hevc
 
 pub const F_INTRA: u8 = 1
@@ -104,8 +103,9 @@ pub struct Frame {
     pub cheight: u64,
     pub bit_depth: i32,
     pub bit_depth_c: i32,
-    /// Luma, Cb, Cr, after the in-loop filters.
-    pub planes: [Vec<i16>; 3],
+    /// Luma, Cb, Cr, after the in-loop filters: `bytes` of 8-bit video, else `words`.
+    pub bytes: [Vec<u8>; 3],
+    pub words: [Vec<i16>; 3],
     /// Motion per 16x16 block, raster, `width16` per row.
     pub col: Vec<ColMv>,
 }
@@ -133,11 +133,10 @@ pub struct PicState {
     pub hctb: u64,
     pub bd_y: i32,
     pub bd_c: i32,
-    /// The planes, final up to row `rows_published`.
-    pub planes: [Vec<i16>; 3],
-    /// The deblocked lines [[sao_plane]] reads while it writes the planes.
-    pub deblocked: [Vec<i16>; 3],
-    pub above: [Vec<i16>; 3],
+    /// The planes of 8-bit video.
+    pub bytes: Planes<u8>,
+    /// The planes of deeper video.
+    pub words: Planes<i16>,
     /// Compressed motion, filled row by row behind the decoding.
     pub col: Vec<ColMv>,
     pub blk: Vec<Blk>,
@@ -161,29 +160,13 @@ pub struct PicState {
     pub deblocking_enabled_anywhere: bool,
 }
 
-// planes of two pictures
-priv const SPARE_PLANES: u64 = 12
+/// Whether samples are stored as bytes. Luma and chroma have the same depth.
+@inline
+pub fn PicState.in_bytes(p: PicState) -> bool { p.bd_y == 8 }
 
-/// Keeps `plane` for a later [[spare_plane]], unless there are enough already.
-pub fn keep_plane(mut spare: Vec<Vec<i16>>, move plane: Vec<i16>) {
-    if plane.len() == 0 { return }
-    for i in 0..spare.len() {
-        if spare[i].len() == 0 {
-            spare[i] = move plane
-            return
-        }
-    }
-    if spare.len() < SPARE_PLANES { spare.push(move plane) }
-}
-
-/// A plane of `n` samples of any value.
-priv fn spare_plane(mut spare: Vec<Vec<i16>>, n: u64) -> Vec<i16> {
-    for i in 0..spare.len() {
-        if spare[i].len() == n { return std.mem.take(mut spare[i]) }
-    }
-    // of another size: the sequence has changed
-    if spare.len() == SPARE_PLANES { spare.clear() }
-    Vec.filled(n, 0i16)
+/// Stores the sample at `at` of plane `c`.
+pub fn PicState.store(mut p: PicState, c: u64, at: u64, v: i32) {
+    if p.in_bytes() { p.bytes.now[c][at] = v.to_u8() } else { p.words.now[c][at] = v.to_i16() }
 }
 
 /// An empty picture for the given parameter sets, made of `spare` planes where it can be. Its
@@ -196,7 +179,8 @@ pub fn PicState.new(
     move scaling: Vec<Vec<u8>>,
     id: u32,
     poc: i32,
-    mut spare: Vec<Vec<i16>>,
+    mut spare_bytes: Vec<Vec<u8>>,
+    mut spare_words: Vec<Vec<i16>>,
 ) -> PicState {
     let width = sps.width
     let height = sps.height
@@ -228,9 +212,8 @@ pub fn PicState.new(
         hctb,
         bd_y,
         bd_c,
-        planes: [spare_plane(mut spare, n), spare_plane(mut spare, nc), spare_plane(mut spare, nc)],
-        deblocked: [[], [], []],
-        above: [[], [], []],
+        bytes: if bd_y == 8 { Planes.new(mut spare_bytes, n, nc) } else { Planes.none() },
+        words: if bd_y == 8 { Planes.none() } else { Planes.new(mut spare_words, n, nc) },
         col: Vec.filled((width + 15) / 16 * ((height + 15) / 16), ColMv.none()),
         blk: Vec.filled(w4 * h4, Blk { flags: 0, depth: 0, qp: 0, ipm: 0, edges: 0 }),
         mvf: Vec.filled(w4 * h4, MvField.unused()),

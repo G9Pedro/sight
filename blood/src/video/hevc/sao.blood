@@ -4,7 +4,7 @@ namespace sight.video.hevc
 
 // SAO of CTB row `r` of component `c` in its plane `dst`. `src` gets the deblocked lines of the row
 // and one more on either side; `above` holds the last deblocked line of the row before.
-priv fn sao_plane(pic: PicState, c: u64, r: u64, mut dst: [i16], mut src: Vec<i16>, mut above: Vec<i16>) {
+priv fn sao_plane<S: Sample + std.Copy + std.Storable>(pic: PicState, c: u64, r: u64, mut dst: [S], mut src: Vec<S>, mut above: Vec<S>) {
     let ctb = 1u64 << pic.log2_ctb
     let w = if c == 0 { pic.width } else { pic.cwidth }
     let h = if c == 0 { pic.height } else { pic.cheight }
@@ -14,20 +14,20 @@ priv fn sao_plane(pic: PicState, c: u64, r: u64, mut dst: [i16], mut src: Vec<i1
     let any = false
     for rx in 0..pic.wctb { any = any || pic.sao[r * pic.wctb + rx].type_idx[c] != 0 }
     if any {
-        if src.len() != (cs + 2) * w { src = Vec.filled((cs + 2) * w, 0i16) }
-        if r > 0 { copy_row(mut src, 0, above, 0, w) }
-        copy_row(mut src, w, dst, y0 * w, (std.num.min(y1 + 1, h) - y0) * w)
+        if src.len() != (cs + 2) * w { src = Vec.filled((cs + 2) * w, Sample.of(0)) }
+        if r > 0 { Sample.copy_row(mut src, 0, above, 0, w) }
+        Sample.copy_row(mut src, w, dst, y0 * w, (std.num.min(y1 + 1, h) - y0) * w)
     }
     if r + 1 < pic.hctb {
-        if above.len() != w { above = Vec.filled(w, 0i16) }
-        copy_row(mut above, 0, dst, (y1 - 1) * w, w)
+        if above.len() != w { above = Vec.filled(w, Sample.of(0)) }
+        Sample.copy_row(mut above, 0, dst, (y1 - 1) * w, w)
     }
     for rx in 0..pic.wctb {
         let rs = r * pic.wctb + rx
         let si = pic.ctb_slice[rs]
         if si == NO_SLICE {
             // never decoded: the middle value
-            let grey = 1i16 << ((if c == 0 { pic.bd_y } else { pic.bd_c }) - 1).to_i16()
+            let grey: S = Sample.of(1i32 << ((if c == 0 { pic.bd_y } else { pic.bd_c }) - 1))
             for y in y0..y1 { std.slice.fill(mut dst[y * w + rx * cs..y * w + std.num.min(rx * cs + cs, w)], grey) }
             continue
         }
@@ -78,7 +78,7 @@ priv fn any_unfiltered(pic: PicState, b: SaoBlock) -> bool {
     false
 }
 
-priv fn sao_band(pic: PicState, b: SaoBlock, src: [i16], mut dst: [i16]) {
+priv fn sao_band<S: Sample + std.Copy + std.Storable>(pic: PicState, b: SaoBlock, src: [S], mut dst: [S]) {
     let bd = if b.c == 0 { pic.bd_y } else { pic.bd_c }
     let max = (1i32 << bd) - 1
     let shift = bd - 5
@@ -103,8 +103,8 @@ priv fn sao_band(pic: PicState, b: SaoBlock, src: [i16], mut dst: [i16]) {
     for y in b.y0..b.y1 {
         for x in b.x0..b.x1 {
             if skip && unfiltered(pic, b.c, x, y) { continue }
-            let v = src[b.line(y) + x].to_i32()
-            dst[y * b.w + x] = std.num.clamp(v + table[(v >> shift).to_u64()], 0, max).to_i16()
+            let v = Sample.wide(src[b.line(y) + x])
+            dst[y * b.w + x] = Sample.of(std.num.clamp(v + table[(v >> shift).to_u64()], 0, max))
         }
     }
 }
@@ -142,7 +142,7 @@ priv fn edge_class(p: SaoParams, c: u64) -> EdgeClass {
     EdgeClass { dx, dy, by_sum }
 }
 
-priv fn sao_edge(pic: PicState, b: SaoBlock, src: [i16], mut dst: [i16]) {
+priv fn sao_edge<S: Sample + std.Copy + std.Storable>(pic: PicState, b: SaoBlock, src: [S], mut dst: [S]) {
     let e = edge_class(pic.sao[b.rs], b.c)
     let bd = if b.c == 0 { pic.bd_y } else { pic.bd_c }
     let max = (1i32 << bd) - 1
@@ -178,21 +178,21 @@ priv fn sao_edge(pic: PicState, b: SaoBlock, src: [i16], mut dst: [i16]) {
     }
 }
 
-priv fn sao_edge_run(cur: [i16], na: [i16], nb: [i16], by_sum: [i32; 5], max: i32, mut out: [i16]) {
+priv fn sao_edge_run<S: Sample + std.Copy + std.Storable>(cur: [S], na: [S], nb: [S], by_sum: [i32; 5], max: i32, mut out: [S]) {
     for i in 0..out.len() {
-        let v = cur[i]
-        let sum = sign(v, na[i]) + sign(v, nb[i])
-        out[i] = std.num.clamp(v.to_i32() + by_sum[(2 + sum).to_u64()], 0, max).to_i16()
+        let v = Sample.wide(cur[i])
+        let sum = sign(v, Sample.wide(na[i])) + sign(v, Sample.wide(nb[i]))
+        out[i] = Sample.of(std.num.clamp(v + by_sum[(2 + sum).to_u64()], 0, max))
     }
 }
 
-priv fn sign(a: i16, b: i16) -> i32 { if a > b { 1 } else if a < b { -1 } else { 0 } }
+priv fn sign(a: i32, b: i32) -> i32 { if a > b { 1 } else if a < b { -1 } else { 0 } }
 
 // any sample: neighbours outside the picture or in a CTB that may not be used leave it as is
-priv fn sao_edge_sample(pic: PicState, b: SaoBlock, e: EdgeClass, skip: bool, x: u64, y: u64, max: i32, src: [i16], mut dst: [i16]) {
+priv fn sao_edge_sample<S: Sample + std.Copy + std.Storable>(pic: PicState, b: SaoBlock, e: EdgeClass, skip: bool, x: u64, y: u64, max: i32, src: [S], mut dst: [S]) {
     if skip && unfiltered(pic, b.c, x, y) { return }
     let s = pic.log2_ctb - (if b.c == 0 { 0u64 } else { 1u64 })
-    let v = src[b.line(y) + x]
+    let v = Sample.wide(src[b.line(y) + x])
     let sum: i32 = 0
     for k in 0..2u64 {
         let xn = x.to_i32() + e.dx[k]
@@ -201,9 +201,9 @@ priv fn sao_edge_sample(pic: PicState, b: SaoBlock, e: EdgeClass, skip: bool, x:
         let xu = xn.to_u64()
         let yu = yn.to_u64()
         if (xu < b.x0 || xu >= b.x1 || yu < b.y0 || yu >= b.y1) && !cross_ok(pic, b.rs, xu, yu, s) { return }
-        sum += sign(v, src[b.line(yu) + xu])
+        sum += sign(v, Sample.wide(src[b.line(yu) + xu]))
     }
-    dst[y * b.w + x] = std.num.clamp(v.to_i32() + e.by_sum[(2 + sum).to_u64()], 0, max).to_i16()
+    dst[y * b.w + x] = Sample.of(std.num.clamp(v + e.by_sum[(2 + sum).to_u64()], 0, max))
 }
 
 /// Publish CTB row `r`: its final samples and compressed motion.
@@ -217,14 +217,14 @@ pub fn publish_row(mut pic: PicState, r: u64) {
             pic.col[j * w16 + i] = cm
         }
     }
-    for c in 0..3u64 {
-        let dst = std.mem.take(mut pic.planes[c])
-        let src = std.mem.take(mut pic.deblocked[c])
-        let above = std.mem.take(mut pic.above[c])
-        sao_plane(pic, c, r, mut dst[0..dst.len()], mut src, mut above)
-        pic.planes[c] = move dst
-        pic.deblocked[c] = move src
-        pic.above[c] = move above
+    if pic.in_bytes() {
+        let p = std.mem.replace(mut pic.bytes, Planes.none())
+        for c in 0..3u64 { sao_plane(pic, c, r, mut p.now[c], mut p.deblocked[c], mut p.above[c]) }
+        pic.bytes = move p
+    } else {
+        let p = std.mem.replace(mut pic.words, Planes.none())
+        for c in 0..3u64 { sao_plane(pic, c, r, mut p.now[c], mut p.deblocked[c], mut p.above[c]) }
+        pic.words = move p
     }
 }
 
