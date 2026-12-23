@@ -15,6 +15,16 @@ pub fn display(x: f64) -> str {
 pub fn debug(x: f64) -> str {
     if !x.is_finite() { return display(x) }
     let a = x.abs()
+    if a >= 1e-4 && a < 1e16 {
+        // Most numbers are short and already laid out as wanted. Below 15 digits nothing can
+        // stop half way, so the general path below would only allocate its way to the same text.
+        let short: str = ""
+        short.push_f64_shortest(x)
+        if short.len() <= 15 && !short.contains("e") {
+            if !short.contains(".") { short.push(".0") }
+            return short
+        }
+    }
     let (neg, digits, point) = decimal(x)
     let out: str = if neg { "-" } else { "" }
     if a != 0.0 && (a < 1e-4 || a >= 1e16) {
