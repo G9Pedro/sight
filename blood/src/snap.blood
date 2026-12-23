@@ -55,6 +55,23 @@ pub fn Gray.sample(g: Gray, x: f64, y: f64) -> f64 {
     a * (1.0 - fy) + b * fy
 }
 
+/// Adds `k` times `row` to `out`.
+@inline
+priv fn add_scaled(mut out: [f32], row: [f32], k: f32) {
+    let n = out.len()
+    let many = std.simd.f32x8.splat(k)
+    let x: u64 = 0
+    while x + 8 <= n {
+        let sum = std.simd.f32x8.load_slice(out, x) + many * std.simd.f32x8.load_slice(row, x)
+        std.simd.f32x8.store_slice(sum, mut out, x)
+        x += 8
+    }
+    while x < n {
+        out[x] += k * row[x]
+        x += 1
+    }
+}
+
 priv fn gauss_blur(src: [f32], w: u64, h: u64, sigma: f64) -> Vec<f32> {
     let r = (3.0 * sigma).ceil().to_i64()
     let raw: Vec<f32> = []
@@ -64,27 +81,24 @@ priv fn gauss_blur(src: [f32], w: u64, h: u64, sigma: f64) -> Vec<f32> {
     let k: Vec<f32> = Vec.with_capacity(raw.len())
     for x in raw { k.push(x / s) }
     let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
-    let wi = w.to_i64()
-    let hi = h.to_i64()
+    // A row with its end pixels repeated as far as the kernel reaches.
+    let side = r.to_u64()
+    let wide: Vec<f32> = Vec.filled(w + 2 * side, 0.0f32)
     for y in 0..h {
-        for x in 0..w {
-            let a: f32 = 0.0
-            for j in 0..k.len() {
-                let xx = std.num.clamp(x.to_i64() + j.to_i64() - r, 0, wi - 1).to_u64()
-                a += k[j] * src[y * w + xx]
-            }
-            tmp[y * w + x] = a
+        let row = src[y * w..(y + 1) * w]
+        for x in 0..side {
+            wide[x] = row[0]
+            wide[side + w + x] = row[w - 1]
         }
+        for x in 0..w { wide[side + x] = row[x] }
+        for j in 0..k.len() { add_scaled(mut tmp[y * w..(y + 1) * w], wide[j..j + w], k[j]) }
     }
     let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let hi = h.to_i64()
     for y in 0..h {
-        for x in 0..w {
-            let a: f32 = 0.0
-            for j in 0..k.len() {
-                let yy = std.num.clamp(y.to_i64() + j.to_i64() - r, 0, hi - 1).to_u64()
-                a += k[j] * tmp[yy * w + x]
-            }
-            out[y * w + x] = a
+        for j in 0..k.len() {
+            let yy = std.num.clamp(y.to_i64() + j.to_i64() - r, 0, hi - 1).to_u64()
+            add_scaled(mut out[y * w..(y + 1) * w], tmp[yy * w..(yy + 1) * w], k[j])
         }
     }
     out

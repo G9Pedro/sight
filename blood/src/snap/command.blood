@@ -35,14 +35,24 @@ priv fn sheet(img: sight.image.Img, snaps: Vec<Snapped>, radius: f64) -> sight.i
         let cy = from[1].round().to_i64()
         let ox = 6 + (i % cols) * (tile + 6)
         let oy = 6 + (i / cols) * (tile + 6)
-        for v in 0..tile {
-            for u in 0..tile {
-                let sx = cx - half + (u.to_f64() / scale).to_i64()
-                let sy = cy - half + (v.to_f64() / scale).to_i64()
-                if sx >= 0 && sy >= 0 && sx.to_u64() < img.w && sy.to_u64() < img.h {
-                    out.set((ox + u).to_i64(), (oy + v).to_i64(), img.get(sx.to_u64(), sy.to_u64()))
+        // The scale is whole, so every source pixel becomes a square block.
+        let block = scale.to_u64()
+        for v in 0..(2 * half + 1).to_u64() {
+            let sy = cy - half + v.to_i64()
+            if sy < 0 || sy.to_u64() >= img.h { continue }
+            let row = ((oy + v * block) * out.w + ox) * 3
+            for u in 0..(2 * half + 1).to_u64() {
+                let sx = cx - half + u.to_i64()
+                if sx < 0 || sx.to_u64() >= img.w { continue }
+                let c = img.get(sx.to_u64(), sy.to_u64())
+                let at = row + u * block * 3
+                for k in 0..block {
+                    out.px[at + 3 * k] = c[0]
+                    out.px[at + 3 * k + 1] = c[1]
+                    out.px[at + 3 * k + 2] = c[2]
                 }
             }
+            for k in 1..block { out.px.copy_within(row + k * out.w * 3, row, tile * 3) }
         }
         let corner: [f64; 2] = [ox.to_f64(), oy.to_f64()]
         let base: [f64; 2] = [(cx - half).to_f64(), (cy - half).to_f64()]
