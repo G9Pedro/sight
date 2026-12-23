@@ -25,23 +25,19 @@ pub fn mirror_upper(mut m: [Vec<f64>]) {
     for i in 1..m.len() { for j in 0..i { m[i][j] = m[j][i] } }
 }
 
-/// Four running sums, added pairwise: the grouping is part of the result.
+/// Four running sums, added pairwise: the grouping is part of the result. The sums are the lanes of
+/// one vector.
 @inline
 pub fn dot(a: [f64], b: [f64]) -> f64 {
     let n = a.len()
-    let s0: f64 = 0.0
-    let s1: f64 = 0.0
-    let s2: f64 = 0.0
-    let s3: f64 = 0.0
+    let sums = std.simd.f64x4.splat(0.0)
     let k: u64 = 0
     while k + 4 <= n {
-        s0 += a[k] * b[k]
-        s1 += a[k + 1] * b[k + 1]
-        s2 += a[k + 2] * b[k + 2]
-        s3 += a[k + 3] * b[k + 3]
+        sums = sums + std.simd.f64x4.load_slice(a, k) * std.simd.f64x4.load_slice(b, k)
         k += 4
     }
-    let s = (s0 + s1) + (s2 + s3)
+    let l = std.simd.f64x4.to_array(sums)
+    let s = (l[0] + l[1]) + (l[2] + l[3])
     while k < n {
         s += a[k] * b[k]
         k += 1

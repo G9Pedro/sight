@@ -94,6 +94,98 @@ test "schur solve and covariance match dense cholesky" {
     }
 }
 
+priv fn same_value(x: f64, y: f64) -> bool { x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()) }
+
+test "dot keeps its four sums for every tail and for values that are not finite" {
+    let r = Lcg { s: 99 }
+    let odd: [f64; 5] = [0.0, -0.0, std.f64.INFINITY, std.f64.NAN, 1e300]
+    for n in 0..14u64 { for special in 0..6u64 {
+        let a: Vec<f64> = []
+        let b: Vec<f64> = []
+        for _ in 0..n {
+            a.push(r.next() * 1e3)
+            b.push(r.next())
+        }
+        if special < 5 && n > 0 { a[(special * 7) % n] = odd[special] }
+        let sums: [f64; 4] = [0.0; 4]
+        let whole = n / 4 * 4
+        for k in 0..whole { sums[k % 4] += a[k] * b[k] }
+        let want = (sums[0] + sums[1]) + (sums[2] + sums[3])
+        for k in whole..n { want += a[k] * b[k] }
+        assert same_value(dot(a, b), want)
+    } }
+}
+
+priv fn one_of(t: [u64; 3], k: u64) -> bool { k == t[0] || k == t[1] || k == t[2] }
+
+/// The normal matrix with every product written to both halves, in the order of the Rust release:
+/// a landmark's column goes over all the other ones, whose value comes first in the product.
+fn full_normal(p: u64, landmark: [u64; 3], rows: [SparseRow]) -> Mat {
+    let m = Mat.zeros(p)
+    for row in rows {
+        let w2 = row.weight * row.weight
+        for i in 0..row.entries.len() { for j in i..row.entries.len() {
+            let (a, va) = row.entries[i]
+            let (b, vb) = row.entries[j]
+            if one_of(landmark, a) != one_of(landmark, b) { continue }
+            let product = w2 * va * vb
+            m.add(a, b, product)
+            if i != j { m.add(b, a, product) }
+        } }
+        for (l, vl) in row.entries { if one_of(landmark, l) {
+            for (g, vg) in row.entries { if !one_of(landmark, g) {
+                m.add(g, l, w2 * vg * vl)
+                m.add(l, g, w2 * vg * vl)
+            } }
+        } }
+    }
+    m
+}
+
+test "filling one half of the normal matrix loses nothing, whatever order a row names its columns in" {
+    let r = Lcg { s: 4242 }
+    let triples: Vec<[u64; 3]> = [[5, 1, 8]]
+    let rows: Vec<SparseRow> = []
+    let orders: [[u64; 6]; 4] = [[9, 0, 4, 1, 8, 5], [0, 9, 0, 5, 1, 8], [4, 4, 4, 8, 8, 1], [7, 6, 2, 3, 0, 9]]
+    for k in 0..40u64 {
+        let entries: Vec<(u64, f64)> = []
+        for c in orders[k % 4] { entries.push((c, r.next())) }
+        rows.push(SparseRow { res: r.next(), weight: 0.7, entries: move entries })
+    }
+    let want = full_normal(10, triples[0], rows)
+    let got = SchurSystem.assemble(SchurPartition.new(10, triples), rows).to_dense_normal()
+    for i in 0..100u64 { assert got.a[i].to_bits() == want.a[i].to_bits() }
+}
+
+test "a covariance diagonal entry is the unit vector's own" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let (triples, rows, _) = schur_rows()
+        // A landmark nothing measures goes through the pseudoinverse.
+        triples.push([29, 30, 31])
+        let .Some(cov) = SchurCov.build(SchurSystem.assemble(SchurPartition.new(32, triples), rows), false) else { assert false; return }
+        for k in 0..32u64 {
+            let e = unit(32, k)
+            assert cov.diag_at(k).to_bits() == cov.mul_vec(e)[k].to_bits()
+            assert cov.quad_form(e).to_bits() == dot_in_order(e, cov.mul_vec(e)).to_bits()
+        }
+    }
+}
+
+test "a system of landmarks alone, or of nothing, still solves" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rows: Vec<SparseRow> = []
+        for k in 0..3u64 { rows.push(SparseRow { res: 2.0, weight: 1.0, entries: [(k, 4.0)] }) }
+        let triples: Vec<[u64; 3]> = [[0, 1, 2]]
+        let sys = SchurSystem.assemble(SchurPartition.new(3, triples), rows)
+        let .Some(step) = sys.solve_damped(0.0) else { assert false; return }
+        for k in 0..3u64 { assert close(step[k], -0.5, 1e-9) }
+        let none: Vec<SparseRow> = []
+        let empty = SchurSystem.assemble(SchurPartition.dense_only(0), none)
+        let .Some(nothing) = empty.solve_damped(0.0) else { assert false; return }
+        assert nothing.len() == 0
+    }
+}
+
 fn block_chain() -> (SparseBlockSym, Mat) {
     let sp = SparseBlockSym.new(Vec.filled(20, 6u64))
     let dense = Mat.zeros(120)

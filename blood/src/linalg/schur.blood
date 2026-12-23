@@ -87,17 +87,27 @@ priv fn pinv3_sym(m: [f64; 9], rel_tol: f64) -> ([f64; 9], bool) {
 priv fn SchurBlock.eliminate(b: SchurBlock, inverse: [f64; 9], mut s: Mat) {
     let inv = sight.linalg.landmark.Inverse { m: inverse }
     let n = b.w.len()
+    let width = s.n
     for i in 0..n {
         let column = b.w[i].column
         let row = inv.weight(b.w[i].w)
         for k in i..n {
             let other = b.w[k].column
-            let value = sight.linalg.landmark.dot3(row, b.w[k].w)
-            s.add(column, other, -value)
-            if column != other { s.add(other, column, -value) }
+            let at = if column <= other { column * width + other } else { other * width + column }
+            // Written out: the call to `dot3` is not inlined here.
+            let x = b.w[k].w
+            s.a[at] -= row[0] * x[0] + row[1] * x[1] + row[2] * x[2]
         }
     }
 }
+
+/// Copy the upper triangle of a matrix filled only there onto the lower one. Both halves of a
+/// symmetric sum receive the same terms in the same order, so filling one and copying is exact.
+priv fn Mat.fill_lower(mut m: Mat) {
+    let n = m.n
+    for i in 1..n { for j in 0..i { m.a[i * n + j] = m.a[j * n + i] } }
+}
+
 /// Subtract W V⁻¹ g from `rhs`.
 priv fn SchurBlock.reduce_gradient(b: SchurBlock, inverse: [f64; 9], mut rhs: [f64]) {
     let inv = sight.linalg.landmark.Inverse { m: inverse }
@@ -130,8 +140,9 @@ pub fn SchurSystem.assemble(move part: SchurPartition, rows: [SparseRow]) -> Sch
             for j in i..ga.len() {
                 let (ja, vb) = ga[j]
                 let prod = w2 * va * vb
-                h_aa.a[ia * n_a + ja] += prod
-                if i != j { h_aa.a[ja * n_a + ia] += prod }
+                let at = if ia <= ja { ia * n_a + ja } else { ja * n_a + ia }
+                h_aa.a[at] += prod
+                if i != j && ia == ja { h_aa.a[at] += prod }
             }
         }
         for i in 0..gb.len() {
@@ -144,19 +155,26 @@ pub fn SchurSystem.assemble(move part: SchurPartition, rows: [SparseRow]) -> Sch
                 blocks[bi].v[3 * ci + cj] += prod
                 if i != j { blocks[bi].v[3 * cj + ci] += prod }
             }
+            // One view's rows touch the same columns in the same order, so the next coupling is
+            // usually the one after the last.
+            let at: u64 = 0
             for (ia, va) in ga {
                 let prod = w2 * va * vi
-                let at: u64 = 0
-                while at < blocks[bi].w.len() && blocks[bi].w[at].column != ia { at += 1 }
+                if !(at < blocks[bi].w.len() && blocks[bi].w[at].column == ia) {
+                    at = 0
+                    while at < blocks[bi].w.len() && blocks[bi].w[at].column != ia { at += 1 }
+                }
                 if at == blocks[bi].w.len() {
                     blocks[bi].w.push(sight.linalg.landmark.Coupling { column: ia, w: [0.0; 3] })
                     blocks[bi].w[at].w[ci] = prod
                 } else {
                     blocks[bi].w[at].w[ci] += prod
                 }
+                at += 1
             }
         }
     }
+    h_aa.fill_lower()
     SchurSystem { part: move part, h_aa: move h_aa, g_a: move g_a, blocks: move blocks }
 }
 
@@ -176,6 +194,7 @@ pub fn SchurSystem.solve_damped(sys: SchurSystem, lambda: f64) -> Option<Vec<f64
         blk.eliminate(vi, mut s)
         inverses.push(vi)
     }
+    s.fill_lower()
     for i in 0..n_a {
         let d = std.f64.max(sys.h_aa.at(i, i), 1e-12)
         s.a[i * n_a + i] += lambda * d + 1e-12
@@ -248,6 +267,7 @@ pub fn SchurCov.build(sys: SchurSystem, with_rank: bool) -> Option<SchurCov> nee
         v_invs.push(vi)
         w_blocks.push(sys.blocks[b].w.clone())
     }
+    s.fill_lower()
     let rank_diag: Option<RankDiag> = if with_rank && n_a <= 260 { .Some(analyze_normalized_rank(s, 1e-8)) } else { .None }
     let sigma_aa = Mat.zeros(0)
     let ridge: f64 = 0.0
@@ -271,7 +291,11 @@ pub fn SchurCov.build(sys: SchurSystem, with_rank: bool) -> Option<SchurCov> nee
     })
 }
 
-pub fn SchurCov.mul_vec(cov: SchurCov, g: [f64]) -> Vec<f64> {
+pub fn SchurCov.mul_vec(cov: SchurCov, g: [f64]) -> Vec<f64> { cov.times(g, true) }
+
+/// The covariance times `g`. Without `everywhere`, the entries of landmarks where `g` is zero are
+/// left at zero.
+fn SchurCov.times(cov: SchurCov, g: [f64], everywhere: bool) -> Vec<f64> {
     let part = cov.part
     let r_a: Vec<f64> = Vec.with_capacity(part.n_a)
     for k in part.global_of { r_a.push(g[k]) }
@@ -288,6 +312,7 @@ pub fn SchurCov.mul_vec(cov: SchurCov, g: [f64]) -> Vec<f64> {
     for b in 0..part.n_b {
         let tri = part.block_of[b]
         let r: [f64; 3] = [g[tri[0]], g[tri[1]], g[tri[2]]]
+        if !everywhere && r[0] == 0.0 && r[1] == 0.0 && r[2] == 0.0 { continue }
         for c in cov.w_blocks[b] {
             let delta = u_a[c.column]
             if delta != 0.0 { for k in 0..3 { r[k] -= c.w[k] * delta } }
@@ -298,7 +323,31 @@ pub fn SchurCov.mul_vec(cov: SchurCov, g: [f64]) -> Vec<f64> {
     u
 }
 
-pub fn SchurCov.quad_form(cov: SchurCov, g: [f64]) -> f64 { dot_in_order(g, cov.mul_vec(g)) }
+/// Entry `k` of the diagonal, without solving for the other landmarks. Bit for bit what `mul_vec`
+/// of that unit vector gives there, as long as the covariance is finite.
+pub fn SchurCov.diag_at(cov: SchurCov, k: u64) -> f64 {
+    match cov.part.slots[k] {
+        .Global(ia) => 0.0 + cov.sigma_aa.at(ia, ia),
+        .Block { blk, comp } => {
+            let e: [f64; 3] = [0.0; 3]
+            e[comp] = 1.0
+            let inv = sight.linalg.landmark.Inverse { m: cov.v_invs[blk] }
+            let vb = inv.apply(e)
+            let n_a = cov.part.n_a
+            let r_a: Vec<f64> = Vec.filled(n_a, 0.0)
+            for c in cov.w_blocks[blk] { r_a[c.column] -= sight.linalg.landmark.dot3(c.w, vb) }
+            let r = e
+            for c in cov.w_blocks[blk] {
+                let delta = dot(cov.sigma_aa.a[c.column * n_a..(c.column + 1) * n_a], r_a)
+                if delta != 0.0 { for i in 0..3 { r[i] -= c.w[i] * delta } }
+            }
+            inv.apply(r)[comp]
+        },
+    }
+}
+
+/// gᵀ Σ g. The skipped entries would only be multiplied by zero.
+pub fn SchurCov.quad_form(cov: SchurCov, g: [f64]) -> f64 { dot_in_order(g, cov.times(g, false)) }
 
 pub fn SchurCov.to_dense(cov: SchurCov) -> Mat needs { sight.Par } {
     let p = cov.part.p
