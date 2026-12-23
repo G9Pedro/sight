@@ -42,9 +42,17 @@ pub fn Fit.gradient_error(fit: Fit, g: [f64]) -> f64 {
 
 pub fn Fit.parameter_error(fit: Fit, parameter: u64) -> f64 {
     if parameter >= fit.p.len() { return std.f64.NAN }
-    let g: Vec<f64> = Vec.filled(fit.p.len(), 0.0)
-    g[parameter] = 1.0
-    fit.gradient_error(g)
+    // The variance of one parameter is a diagonal entry: the rest of the covariance times the unit
+    // vector is never read.
+    let entry = if fit.scov is .Some(s) {
+        s.diag_at(parameter)
+    } else if fit.cov is .Some(m) {
+        0.0 + m.at(parameter, parameter)
+    } else {
+        return std.f64.NAN
+    }
+    let variance = fit.vf * entry
+    if variance.is_finite() && variance >= 0.0 { variance.sqrt() } else { std.f64.NAN }
 }
 
 /// Where point `r` lands in view `v`, when it is in front of that camera.
