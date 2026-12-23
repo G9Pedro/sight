@@ -116,6 +116,54 @@ test "dot keeps its four sums for every tail and for values that are not finite"
     } }
 }
 
+test "rows taken four at a time give the sums, factors and solutions of one at a time" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(1) } {
+        let r = Lcg { s: 7 }
+        for n in 1..19u64 {
+            let m = toeplitz(n, 0.5)
+            for i in 0..n { for j in 0..n { m.add(i, j, 0.01 * (i * j).to_f64() / n.to_f64()) } }
+            let x: Vec<f64> = []
+            for _ in 0..n { x.push(r.next()) }
+            let y = m.mul_vec(x)
+            for i in 0..n { assert same_value(y[i], dot(m.a[i * n..(i + 1) * n], x)) }
+            let l = Mat.zeros(n)
+            for j in 0..n {
+                let d = (m.at(j, j) - dot(l.a[j * n..j * n + j], l.a[j * n..j * n + j])).sqrt()
+                l.set(j, j, d)
+                for i in j + 1..n {
+                    l.set(i, j, (m.at(i, j) - dot(l.a[i * n..i * n + j], l.a[j * n..j * n + j])) * (1.0 / d))
+                }
+            }
+            let .Some(got) = cholesky(m) else { assert false; return }
+            for i in 0..n * n { assert same_value(got.a[i], l.a[i]) }
+            let z = x.clone()
+            for i in 0..n { z[i] = (z[i] - dot(l.a[i * n..i * n + i], z[0..i])) / l.at(i, i) }
+            for back in 0..n {
+                let k = n - 1 - back
+                z[k] = z[k] / l.at(k, k)
+                for i in 0..k { z[i] -= l.at(k, i) * z[k] }
+            }
+            let solved = chol_solve(got, x)
+            for i in 0..n { assert same_value(solved[i], z[i]) }
+        }
+    }
+}
+
+test "a system that is not positive definite is solved from both halves" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(1) } {
+        let (triples, rows, _) = schur_rows()
+        let sys = SchurSystem.assemble(SchurPartition.new(29, triples), rows)
+        let normal = sys.to_dense_normal()
+        let g: Vec<f64> = Vec.filled(29, 0.0)
+        for row in rows { for (k, v) in row.entries { g[k] += row.weight * row.weight * v * row.res } }
+        let lambda = -1.5
+        let .Some(step) = sys.solve_damped(lambda) else { assert false; return }
+        for k in 0..29u64 { normal.add(k, k, lambda * normal.at(k, k) + 1e-12) }
+        let left = normal.mul_vec(step)
+        for k in 0..29u64 { assert close(left[k], -g[k], 1e-8) }
+    }
+}
+
 priv fn one_of(t: [u64; 3], k: u64) -> bool { k == t[0] || k == t[1] || k == t[2] }
 
 /// The normal matrix with every product written to both halves, in the order of the Rust release:
@@ -142,7 +190,8 @@ fn full_normal(p: u64, landmark: [u64; 3], rows: [SparseRow]) -> Mat {
     m
 }
 
-test "filling one half of the normal matrix loses nothing, whatever order a row names its columns in" {
+/// One landmark and seven other columns, which the rows name in every order and more than once.
+fn shuffled_rows() -> (Vec<[u64; 3]>, Vec<SparseRow>) {
     let r = Lcg { s: 4242 }
     let triples: Vec<[u64; 3]> = [[5, 1, 8]]
     let rows: Vec<SparseRow> = []
@@ -152,6 +201,56 @@ test "filling one half of the normal matrix loses nothing, whatever order a row 
         for c in orders[k % 4] { entries.push((c, r.next())) }
         rows.push(SparseRow { res: r.next(), weight: 0.7, entries: move entries })
     }
+    (move triples, move rows)
+}
+
+test "eliminating a landmark weighs each pair by the coupling met first" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(1) } {
+        let (triples, rows) = shuffled_rows()
+        let sys = SchurSystem.assemble(SchurPartition.new(10, triples), rows)
+        let blk = sys.blocks[0]
+        let met: Vec<u64> = []
+        for c in blk.w { met.push(c.column) }
+        assert met == [6, 0, 3]
+        for step in 0..40u64 {
+            let lambda = 0.1 * step.to_f64()
+            let v = blk.v
+            for c in 0..3 { v[4 * c] += lambda * v[4 * c] + 1e-12 }
+            let .Some(m) = inv3_sym(v) else { assert false; return }
+            let inv = sight.linalg.landmark.Inverse { m }
+            let s = Mat.zeros(7)
+            let rhs: Vec<f64> = []
+            for i in 0..7u64 {
+                rhs.push(sys.g_a[i])
+                for j in 0..i + 1 {
+                    s.set(i, j, sys.h_aa.at(i, j))
+                    s.set(j, i, sys.h_aa.at(i, j))
+                }
+            }
+            // The order of the Rust release.
+            for i in 0..3u64 {
+                let row = inv.weight(blk.w[i].w)
+                rhs[blk.w[i].column] -= sight.linalg.landmark.dot3(row, blk.g)
+                for k in i..3u64 {
+                    let product = sight.linalg.landmark.dot3(row, blk.w[k].w)
+                    s.add(blk.w[i].column, blk.w[k].column, -product)
+                    if i != k { s.add(blk.w[k].column, blk.w[i].column, -product) }
+                }
+            }
+            for i in 0..7u64 {
+                s.add(i, i, lambda * sys.h_aa.at(i, i) + 1e-12)
+                rhs[i] = -rhs[i]
+            }
+            let .Some(l) = cholesky(s) else { assert false; return }
+            let want = chol_solve(l, rhs)
+            let .Some(got) = sys.solve_damped(lambda) else { assert false; return }
+            for i in 0..7u64 { assert got[sys.part.global_of[i]].to_bits() == want[i].to_bits() }
+        }
+    }
+}
+
+test "filling one half of the normal matrix loses nothing, whatever order a row names its columns in" {
+    let (triples, rows) = shuffled_rows()
     let want = full_normal(10, triples[0], rows)
     let got = SchurSystem.assemble(SchurPartition.new(10, triples), rows).to_dense_normal()
     for i in 0..100u64 { assert got.a[i].to_bits() == want.a[i].to_bits() }

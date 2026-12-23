@@ -37,6 +37,7 @@ pub struct SparseRow { res: f64, weight: f64, entries: Vec<(u64, f64)> }
 
 pub struct SchurBlock { v: [f64; 9], g: [f64; 3], w: Vec<sight.linalg.landmark.Coupling> }
 
+/// `h_aa` holds its lower triangle only.
 pub struct SchurSystem { part: SchurPartition, h_aa: Mat, g_a: Vec<f64>, blocks: Vec<SchurBlock> }
 
 pub fn inv3_sym(m: [f64; 9]) -> Option<[f64; 9]> {
@@ -83,35 +84,86 @@ priv fn pinv3_sym(m: [f64; 9], rel_tol: f64) -> ([f64; 9], bool) {
     (out, true)
 }
 
-/// Subtract W V⁻¹ Wᵀ from `s`.
-priv fn SchurBlock.eliminate(b: SchurBlock, inverse: [f64; 9], mut s: Mat) {
+/// Whether `columns` rise, none named twice.
+priv fn rising(columns: [u64]) -> bool {
+    for i in 1..columns.len() { if columns[i] <= columns[i - 1] { return false } }
+    true
+}
+
+/// Add the outer product of a row's `left` values and `values` to the lower triangle; `columns` rise.
+priv fn add_products(mut h: [f64], n: u64, columns: [u64], left: [f64], values: [f64]) {
+    for j in 0..columns.len() {
+        let from = columns[j] * n
+        let right = values[j]
+        for i in 0..j + 1 { h[from + columns[i]] += left[i] * right }
+    }
+}
+
+/// The rows of W V⁻¹, in the order of the couplings, in place of those that `rows` held.
+priv fn SchurBlock.weigh(b: SchurBlock, inverse: [f64; 9], mut rows: Vec<[f64; 3]>) {
     let inv = sight.linalg.landmark.Inverse { m: inverse }
-    let n = b.w.len()
+    rows.clear()
+    for c in b.w { rows.push(inv.weight(c.w)) }
+}
+
+/// Subtract W V⁻¹ Wᵀ from the lower triangle of `s`. Each cell takes the weight of the coupling
+/// that comes first in the list; the other's would round differently.
+priv fn SchurBlock.eliminate(b: SchurBlock, weights: [[f64; 3]], mut s: Mat) {
+    let couplings = b.w[..]
     let width = s.n
-    for i in 0..n {
-        let column = b.w[i].column
-        let row = inv.weight(b.w[i].w)
-        for k in i..n {
-            let other = b.w[k].column
-            let at = if column <= other { column * width + other } else { other * width + column }
+    for i in 0..couplings.len() {
+        let column = couplings[i].column
+        let x = couplings[i].w
+        for k in 0..i + 1 {
+            let other = couplings[k].column
+            let at = if column >= other { column * width + other } else { other * width + column }
             // Written out: the call to `dot3` is not inlined here.
-            let x = b.w[k].w
+            let row = weights[k]
             s.a[at] -= row[0] * x[0] + row[1] * x[1] + row[2] * x[2]
         }
     }
 }
 
-/// Copy the upper triangle of a matrix filled only there onto the lower one. Both halves of a
+/// Copy the lower triangle of a matrix filled only there onto the upper one. Both halves of a
 /// symmetric sum receive the same terms in the same order, so filling one and copying is exact.
-priv fn Mat.fill_lower(mut m: Mat) {
+priv fn Mat.fill_upper(mut m: Mat) {
     let n = m.n
-    for i in 1..n { for j in 0..i { m.a[i * n + j] = m.a[j * n + i] } }
+    for i in 1..n { for j in 0..i { m.a[j * n + i] = m.a[i * n + j] } }
+}
+
+priv fn add_at(mut sums: [f64], columns: [u64], x: [f64], factor: f64) {
+    for i in 0..columns.len() { sums[columns[i]] += x[i] * factor }
 }
 
 /// Subtract W V⁻¹ g from `rhs`.
-priv fn SchurBlock.reduce_gradient(b: SchurBlock, inverse: [f64; 9], mut rhs: [f64]) {
-    let inv = sight.linalg.landmark.Inverse { m: inverse }
-    for c in b.w { rhs[c.column] -= sight.linalg.landmark.dot3(inv.weight(c.w), b.g) }
+priv fn SchurBlock.reduce_gradient(b: SchurBlock, weights: [[f64; 3]], mut rhs: [f64]) {
+    for i in 0..b.w.len() { rhs[b.w[i].column] -= sight.linalg.landmark.dot3(weights[i], b.g) }
+}
+
+/// Add the products of a landmark's component `ci`, whose derivative is `vi`, with the global ones.
+/// `left` holds the latter times the squared weight.
+priv fn couple(mut w: Vec<sight.linalg.landmark.Coupling>, columns: [u64], left: [f64], ci: u64, vi: f64) {
+    // Two views' worth, so that most landmarks grow their list once.
+    if w.is_empty() { w.reserve(16) }
+    // One view's rows touch the same columns in the same order, so the next coupling is usually
+    // the one after the last.
+    let at: u64 = 0
+    for i in 0..columns.len() {
+        let ia = columns[i]
+        let prod = left[i] * vi
+        if !(at < w.len() && w[at].column == ia) {
+            at = 0
+            while at < w.len() && w[at].column != ia { at += 1 }
+        }
+        if at == w.len() {
+            let fresh: [f64; 3] = [0.0; 3]
+            fresh[ci] = prod
+            w.push(sight.linalg.landmark.Coupling { column: ia, w: fresh })
+        } else {
+            w[at].w[ci] += prod
+        }
+        at += 1
+    }
 }
 
 pub fn SchurSystem.assemble(move part: SchurPartition, rows: [SparseRow]) -> SchurSystem {
@@ -120,30 +172,39 @@ pub fn SchurSystem.assemble(move part: SchurPartition, rows: [SparseRow]) -> Sch
     let g_a: Vec<f64> = Vec.filled(n_a, 0.0)
     let blocks: Vec<SchurBlock> = Vec.with_capacity(part.n_b)
     for _ in 0..part.n_b { blocks.push(SchurBlock { v: [0.0; 9], g: [0.0; 3], w: [] }) }
-    let ga: Vec<(u64, f64)> = Vec.with_capacity(16)
+    // The global columns of a row, their values, and those times the squared weight.
+    let columns: Vec<u64> = Vec.with_capacity(16)
+    let values: Vec<f64> = Vec.with_capacity(16)
+    let left: Vec<f64> = Vec.with_capacity(16)
     let gb: Vec<(u64, u64, f64)> = Vec.with_capacity(12)
     for row in rows {
         let w2 = row.weight * row.weight
         if w2 <= 0.0 || !w2.is_finite() || !row.res.is_finite() { continue }
-        ga.clear()
+        columns.clear()
+        values.clear()
+        left.clear()
         gb.clear()
         for (k, val) in row.entries {
             if val == 0.0 || !val.is_finite() { continue }
             match part.slots[k] {
-                .Global(ia) => ga.push((ia, val)),
+                .Global(ia) => {
+                    columns.push(ia)
+                    values.push(val)
+                    left.push(w2 * val)
+                },
                 .Block { blk, comp } => gb.push((blk, comp, val)),
             }
         }
-        for i in 0..ga.len() {
-            let (ia, va) = ga[i]
-            g_a[ia] += w2 * va * row.res
-            for j in i..ga.len() {
-                let (ja, vb) = ga[j]
-                let prod = w2 * va * vb
-                let at = if ia <= ja { ia * n_a + ja } else { ja * n_a + ia }
+        add_at(mut g_a, columns, left, row.res)
+        if rising(columns) {
+            add_products(mut h_aa.a[..], n_a, columns, left, values)
+        } else {
+            for i in 0..columns.len() { for j in i..columns.len() {
+                let prod = left[i] * values[j]
+                let at = std.num.max(columns[i], columns[j]) * n_a + std.num.min(columns[i], columns[j])
                 h_aa.a[at] += prod
-                if i != j && ia == ja { h_aa.a[at] += prod }
-            }
+                if i != j && columns[i] == columns[j] { h_aa.a[at] += prod }
+            } }
         }
         for i in 0..gb.len() {
             let (bi, ci, vi) = gb[i]
@@ -155,34 +216,21 @@ pub fn SchurSystem.assemble(move part: SchurPartition, rows: [SparseRow]) -> Sch
                 blocks[bi].v[3 * ci + cj] += prod
                 if i != j { blocks[bi].v[3 * cj + ci] += prod }
             }
-            // One view's rows touch the same columns in the same order, so the next coupling is
-            // usually the one after the last.
-            let at: u64 = 0
-            for (ia, va) in ga {
-                let prod = w2 * va * vi
-                if !(at < blocks[bi].w.len() && blocks[bi].w[at].column == ia) {
-                    at = 0
-                    while at < blocks[bi].w.len() && blocks[bi].w[at].column != ia { at += 1 }
-                }
-                if at == blocks[bi].w.len() {
-                    blocks[bi].w.push(sight.linalg.landmark.Coupling { column: ia, w: [0.0; 3] })
-                    blocks[bi].w[at].w[ci] = prod
-                } else {
-                    blocks[bi].w[at].w[ci] += prod
-                }
-                at += 1
-            }
+            couple(mut blocks[bi].w, columns, left, ci, vi)
         }
     }
-    h_aa.fill_lower()
     SchurSystem { part: move part, h_aa: move h_aa, g_a: move g_a, blocks: move blocks }
 }
 
-pub fn SchurSystem.solve_damped(sys: SchurSystem, lambda: f64) -> Option<Vec<f64>> needs { sight.Par } {
+/// The damped system with the landmarks taken out, lower triangle only, and their inverses.
+priv struct Reduced { s: Mat, rhs: Vec<f64>, inverses: Vec<[f64; 9]> }
+
+priv fn SchurSystem.reduced(sys: SchurSystem, lambda: f64) -> Option<Reduced> {
     let n_a = sys.part.n_a
     let s = sys.h_aa.clone()
     let rhs = sys.g_a.clone()
     let inverses: Vec<[f64; 9]> = Vec.with_capacity(sys.blocks.len())
+    let weights: Vec<[f64; 3]> = []
     for blk in sys.blocks {
         let vd = blk.v
         for c in 0..3 {
@@ -190,19 +238,29 @@ pub fn SchurSystem.solve_damped(sys: SchurSystem, lambda: f64) -> Option<Vec<f64
             vd[4 * c] += lambda * d + 1e-12
         }
         let .Some(vi) = inv3_sym(vd) else { return .None }
-        blk.reduce_gradient(vi, mut rhs)
-        blk.eliminate(vi, mut s)
+        blk.weigh(vi, mut weights)
+        blk.reduce_gradient(weights, mut rhs)
+        blk.eliminate(weights, mut s)
         inverses.push(vi)
     }
-    s.fill_lower()
     for i in 0..n_a {
         let d = std.f64.max(sys.h_aa.at(i, i), 1e-12)
         s.a[i * n_a + i] += lambda * d + 1e-12
         rhs[i] = -rhs[i]
     }
-    let solved: Option<Vec<f64>> = match cholesky(s) {
-        .Some(l) => .Some(chol_solve(l, rhs)),
-        .None => qr_solve_square(s, rhs),
+    .Some(Reduced { s: move s, rhs: move rhs, inverses: move inverses })
+}
+
+pub fn SchurSystem.solve_damped(sys: SchurSystem, lambda: f64) -> Option<Vec<f64>> needs { sight.Par } {
+    let n_a = sys.part.n_a
+    let .Some(r) = sys.reduced(lambda) else { return .None }
+    let solved: Option<Vec<f64>> = if cholesky_lower_inplace(n_a, mut r.s.a) {
+        .Some(chol_solve_lower(n_a, r.s.a, r.rhs))
+    } else {
+        // The factorization overwrote the matrix; it seldom fails, so make it again only then.
+        let .Some(again) = sys.reduced(lambda) else { return .None }
+        again.s.fill_upper()
+        qr_solve_square(again.s, r.rhs)
     }
     let .Some(dx_a) = solved else { return .None }
     if !all_finite(dx_a) { return .None }
@@ -210,7 +268,7 @@ pub fn SchurSystem.solve_damped(sys: SchurSystem, lambda: f64) -> Option<Vec<f64
     for ia in 0..n_a { dx[sys.part.global_of[ia]] = dx_a[ia] }
     for b in 0..sys.blocks.len() {
         let blk = sys.blocks[b]
-        let inv = sight.linalg.landmark.Inverse { m: inverses[b] }
+        let inv = sight.linalg.landmark.Inverse { m: r.inverses[b] }
         let step = inv.recover([-blk.g[0], -blk.g[1], -blk.g[2]], blk.w, dx_a)
         if !all_finite(step) { return .None }
         for c in 0..3 { dx[sys.part.block_of[b][c]] = step[c] }
@@ -225,7 +283,7 @@ pub fn SchurSystem.to_dense_normal(sys: SchurSystem) -> Mat {
         let gi = sys.part.global_of[ia]
         for ja in ia..sys.part.n_a {
             let gj = sys.part.global_of[ja]
-            let v = sys.h_aa.at(ia, ja)
+            let v = sys.h_aa.at(ja, ia)
             m.set(gi, gj, v)
             m.set(gj, gi, v)
         }
@@ -260,14 +318,16 @@ pub fn SchurCov.build(sys: SchurSystem, with_rank: bool) -> Option<SchurCov> nee
     let v_invs: Vec<[f64; 9]> = Vec.with_capacity(sys.blocks.len())
     let w_blocks: Vec<Vec<sight.linalg.landmark.Coupling>> = Vec.with_capacity(sys.blocks.len())
     let degenerate: Vec<u64> = []
+    let weights: Vec<[f64; 3]> = []
     for b in 0..sys.blocks.len() {
         let (vi, singular) = pinv3_sym(sys.blocks[b].v, 1e-11)
         if singular { degenerate.push(b) }
-        sys.blocks[b].eliminate(vi, mut s)
+        sys.blocks[b].weigh(vi, mut weights)
+        sys.blocks[b].eliminate(weights, mut s)
         v_invs.push(vi)
         w_blocks.push(sys.blocks[b].w.clone())
     }
-    s.fill_lower()
+    s.fill_upper()
     let rank_diag: Option<RankDiag> = if with_rank && n_a <= 260 { .Some(analyze_normalized_rank(s, 1e-8)) } else { .None }
     let sigma_aa = Mat.zeros(0)
     let ridge: f64 = 0.0

@@ -16,7 +16,12 @@ pub fn Mat.diag_max(m: Mat) -> f64 {
 }
 pub fn Mat.mul_vec(m: Mat, x: [f64]) -> Vec<f64> {
     let out: Vec<f64> = Vec.with_capacity(m.n)
-    for i in 0..m.n { out.push(dot(m.a[i * m.n..(i + 1) * m.n], x)) }
+    let i: u64 = 0
+    while i + 4 <= m.n {
+        for s in dot_rows(m.a, i * m.n, m.n, x[0..m.n]) { out.push(s) }
+        i += 4
+    }
+    for r in i..m.n { out.push(dot(m.a[r * m.n..(r + 1) * m.n], x)) }
     out
 }
 
@@ -36,14 +41,54 @@ pub fn dot(a: [f64], b: [f64]) -> f64 {
         sums = sums + std.simd.f64x4.load_slice(a, k) * std.simd.f64x4.load_slice(b, k)
         k += 4
     }
-    let l = std.simd.f64x4.to_array(sums)
-    let s = (l[0] + l[1]) + (l[2] + l[3])
+    let s = pairwise(std.simd.f64x4.to_array(sums))
     while k < n {
         s += a[k] * b[k]
         k += 1
     }
     s
 }
+
+/// `dot` of `b` with four rows of `a` that start at `at` and lie `stride` apart. Each sum is the one
+/// `dot` gives; four at a time keep the adders busy while each waits for its last sum.
+@inline
+fn dot_rows(a: [f64], at: u64, stride: u64, b: [f64]) -> [f64; 4] {
+    let n = b.len()
+    let r0 = a[at..at + n]
+    let r1 = a[at + stride..at + stride + n]
+    let r2 = a[at + 2 * stride..at + 2 * stride + n]
+    let r3 = a[at + 3 * stride..at + 3 * stride + n]
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let k: u64 = 0
+    while k + 4 <= n {
+        let y = std.simd.f64x4.load_slice(b, k)
+        s0 = s0 + std.simd.f64x4.load_slice(r0, k) * y
+        s1 = s1 + std.simd.f64x4.load_slice(r1, k) * y
+        s2 = s2 + std.simd.f64x4.load_slice(r2, k) * y
+        s3 = s3 + std.simd.f64x4.load_slice(r3, k) * y
+        k += 4
+    }
+    let out: [f64; 4] = [
+        pairwise(std.simd.f64x4.to_array(s0)),
+        pairwise(std.simd.f64x4.to_array(s1)),
+        pairwise(std.simd.f64x4.to_array(s2)),
+        pairwise(std.simd.f64x4.to_array(s3)),
+    ]
+    while k < n {
+        out[0] += r0[k] * b[k]
+        out[1] += r1[k] * b[k]
+        out[2] += r2[k] * b[k]
+        out[3] += r3[k] * b[k]
+        k += 1
+    }
+    out
+}
+
+@inline
+priv fn pairwise(l: [f64; 4]) -> f64 { (l[0] + l[1]) + (l[2] + l[3]) }
 
 /// Left-to-right sum of products. Starts at -0.0, as Rust's `Iterator::sum` does.
 @inline
@@ -81,9 +126,19 @@ pub fn cholesky_lower_inplace(n: u64, mut l: [f64]) -> bool needs { sight.Par } 
                 row[j] = (row[j] - dot(row[0..j], pivot)) * inv
             })
         } else {
-            for i in j + 1..n {
+            let i = j + 1
+            while i + 4 <= n {
+                let sums = dot_rows(l, i * n, n, l[j * n..di])
+                for r in 0..4u64 {
+                    let at = (i + r) * n + j
+                    l[at] = (l[at] - sums[r]) * inv
+                }
+                i += 4
+            }
+            while i < n {
                 let s = l[i * n + j] - dot(l[i * n..i * n + j], l[j * n..di])
                 l[i * n + j] = s * inv
+                i += 1
             }
         }
     }
@@ -122,7 +177,18 @@ pub fn chol_solve_lower(n: u64, l: [f64], b: [f64]) -> Vec<f64> {
         k -= 1
         let yk = y[k] / l[k * n + k]
         y[k] = yk
-        for i in 0..k { y[i] -= l[k * n + i] * yk }
+        let row = l[k * n..k * n + k]
+        let factor = std.simd.f64x4.splat(yk)
+        let i: u64 = 0
+        while i + 4 <= k {
+            let rest = std.simd.f64x4.load_slice(y, i) - std.simd.f64x4.load_slice(row, i) * factor
+            std.simd.f64x4.store_slice(rest, mut y, i)
+            i += 4
+        }
+        while i < k {
+            y[i] -= row[i] * yk
+            i += 1
+        }
     }
     y
 }
@@ -333,6 +399,7 @@ pub fn qr_solve_square(m: Mat, b: [f64]) -> Option<Vec<f64>> { qr_least_squares(
 pub fn mat_sym_eig(m: Mat) -> (Vec<f64>, Vec<Vec<f64>>) {
     let n = m.n
     let a = m.a.clone()
+    // Vector `i` is row `i`, and `a` keeps both halves: a rotation then runs along rows.
     let v = Mat.zeros(n).a
     for i in 0..n { v[i * n + i] = 1.0 }
     let scale = std.f64.max(abs_max(a), 1e-300)
@@ -349,27 +416,16 @@ pub fn mat_sym_eig(m: Mat) -> (Vec<f64>, Vec<Vec<f64>>) {
                 let aqq = a[q * n + q]
                 let (t, c, s) = rotation(aqq - app, apq)
                 let tau = s / (1.0 + c)
+                turn_rows(mut a, p * n, q * n, n, s, tau)
                 a[p * n + p] = app - t * apq
                 a[q * n + q] = aqq + t * apq
                 a[p * n + q] = 0.0
                 a[q * n + p] = 0.0
                 for k in 0..n {
-                    if k == p || k == q { continue }
-                    let akp = a[k * n + p]
-                    let akq = a[k * n + q]
-                    let nkp = akp - s * (akq + tau * akp)
-                    let nkq = akq + s * (akp - tau * akq)
-                    a[k * n + p] = nkp
-                    a[p * n + k] = nkp
-                    a[k * n + q] = nkq
-                    a[q * n + k] = nkq
+                    a[k * n + p] = a[p * n + k]
+                    a[k * n + q] = a[q * n + k]
                 }
-                for k in 0..n {
-                    let vkp = v[k * n + p]
-                    let vkq = v[k * n + q]
-                    v[k * n + p] = vkp - s * (vkq + tau * vkp)
-                    v[k * n + q] = vkq + s * (vkp - tau * vkq)
-                }
+                turn_rows(mut v, p * n, q * n, n, s, tau)
             }
         }
     }
@@ -381,11 +437,31 @@ pub fn mat_sym_eig(m: Mat) -> (Vec<f64>, Vec<Vec<f64>>) {
     let vecs: Vec<Vec<f64>> = Vec.with_capacity(n)
     for i in order {
         vals.push(diag[i])
-        let u: Vec<f64> = Vec.with_capacity(n)
-        for k in 0..n { u.push(v[k * n + i]) }
-        vecs.push(move u)
+        vecs.push(v[i * n..(i + 1) * n].to_vec())
     }
     (move vals, move vecs)
+}
+
+/// Rotate the `n` numbers that start at `p` against those that start at `q`.
+@inline
+priv fn turn_rows(mut m: [f64], p: u64, q: u64, n: u64, s: f64, tau: f64) {
+    let s4 = std.simd.f64x4.splat(s)
+    let tau4 = std.simd.f64x4.splat(tau)
+    let k: u64 = 0
+    while k + 4 <= n {
+        let x = std.simd.f64x4.load_slice(m, p + k)
+        let y = std.simd.f64x4.load_slice(m, q + k)
+        std.simd.f64x4.store_slice(x - s4 * (y + tau4 * x), mut m, p + k)
+        std.simd.f64x4.store_slice(y + s4 * (x - tau4 * y), mut m, q + k)
+        k += 4
+    }
+    while k < n {
+        let x = m[p + k]
+        let y = m[q + k]
+        m[p + k] = x - s * (y + tau * x)
+        m[q + k] = y + s * (x - tau * y)
+        k += 1
+    }
 }
 
 pub struct RankDiag {
