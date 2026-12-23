@@ -48,9 +48,15 @@ priv fn Camera.distorted_radius(c: Camera, ri: f64) -> f64 {
 
 pub fn Camera.distort(c: Camera, q: [f64; 2]) -> [f64; 2] {
     if c.k1 == 0.0 { return q }
+    c.distort_within(q, c.half_diag())
+}
+
+/// [[Camera.distort]] for a caller that already holds [[Camera.half_diag]].
+pub fn Camera.distort_within(c: Camera, q: [f64; 2], half_diag: f64) -> [f64; 2] {
+    if c.k1 == 0.0 { return q }
     let dx = q[0] - c.cx
     let dy = q[1] - c.cy
-    let ri = dx.hypot(dy) / c.half_diag()
+    let ri = dx.hypot(dy) / half_diag
     if ri.is_nan() || ri <= 1e-12 { return q }
     let k = c.distorted_radius(ri) / ri
     [c.cx + dx * k, c.cy + dy * k]
