@@ -10,7 +10,7 @@ dir="dev/sight-blood/work/$1"; run="$2"; shift 2
 tree=.
 if [ $# -gt 0 ]; then
     tree=$(mktemp -d); trap 'rm -rf "$tree"' EXIT
-    git archive HEAD . | tar -xf - -C "$tree"
+    git -c core.autocrlf=false archive HEAD . | tar -xf - -C "$tree"
     tar -cf - "$@" | tar -xf - -C "$tree"
 fi
 tar -C "$tree" --exclude=.blood -cf - . |
