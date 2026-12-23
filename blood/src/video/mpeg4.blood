@@ -66,19 +66,12 @@ pub struct Picture {
     rows: u64,
 }
 
-pub fn zeroed(n: u64) -> Vec<u8> {
-    let v: Vec<u8> = Vec.with_capacity(n)
-    for _ in 0..n { v.push(0) }
-    v
-}
-
 pub fn Picture.new(l: Layer, time: i64) -> Picture {
     let stride = (l.width + 15) / 16 * 16
     let rows = (l.height + 15) / 16 * 16
     let size = stride * rows
-    let motion: Vec<Motion> = []
-    for _ in 0..size / 256 { motion.push(Motion.still()) }
-    Picture { time, planes: [zeroed(size), zeroed(size / 4), zeroed(size / 4)], motion: move motion, stride, rows }
+    let planes = [Vec.filled(size, 0u8), Vec.filled(size / 4, 0u8), Vec.filled(size / 4, 0u8)]
+    Picture { time, planes: move planes, motion: Vec.filled(size / 256, Motion.still()), stride, rows }
 }
 
 pub fn Picture.raster(p: Picture, l: Layer) -> sight.video.Yuv420 {
@@ -98,7 +91,7 @@ pub fn Picture.cropped(p: Picture, c: u64, l: Layer) -> Vec<u8> {
     let stride = p.stride >> shift
     let out: Vec<u8> = Vec.with_capacity(w * h)
     for y in 0..h {
-        for x in 0..w { out.push(p.planes[c][y * stride + x]) }
+        out.push_bytes(p.planes[c][y * stride..y * stride + w])
     }
     out
 }
@@ -148,7 +141,7 @@ pub fn Decoder.headers(mut d: Decoder, data: [u8]) -> Option<u64> fails { sight.
 
 pub fn copied(data: [u8], from: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(data.len() - from)
-    for i in from..data.len() { out.push(data[i]) }
+    out.push_bytes(data[from..])
     out
 }
 
