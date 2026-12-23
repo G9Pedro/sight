@@ -74,17 +74,102 @@ priv fn partition(mut v: [Scored], lo: u64, hi: u64, pivot: u64, reversed: bool)
     count
 }
 
-/// Moves the element of rank `index` to `index`, smaller ones before it. The median-of-medians
-/// fallback, reached after sixteen unlucky pivots, is a plain sort here.
+priv fn median_idx(v: [Scored], from: u64, b: u64, to: u64) -> u64 {
+    let (a, c) = if closer(v[to], v[from]) { (to, from) } else { (from, to) }
+    if closer(v[c], v[b]) { return c }
+    if closer(v[b], v[a]) { return a }
+    b
+}
+
+/// Moves the median of nine elements to `at[4]` and swaps others around it as Rust does.
+priv fn ninther(mut v: [Scored], at: [u64; 9]) {
+    let low = median_idx(v, at[0], at[1], at[2])
+    let high = median_idx(v, at[6], at[7], at[8])
+    let (b, h) = if closer(v[high], v[low]) { (high, low) } else { (low, high) }
+    let e = at[4]
+    let (d, f) = if closer(v[at[5]], v[at[3]]) { (at[5], at[3]) } else { (at[3], at[5]) }
+    if !closer(v[e], v[d]) {
+        if !closer(v[f], v[e]) {
+            if closer(v[e], v[b]) {
+                exchange(mut v, e, b)
+            } else if closer(v[h], v[e]) {
+                exchange(mut v, e, h)
+            }
+            return
+        }
+        d = f
+    }
+    if closer(v[d], v[b]) {
+        d = b
+    } else if closer(v[h], v[d]) {
+        d = h
+    }
+    exchange(mut v, d, e)
+}
+
+/// Partitions `v[lo..hi]` around a pivot near its median and returns the pivot's offset.
+priv fn median_of_ninthers(mut v: [Scored], lo: u64, hi: u64) -> u64 {
+    let len = hi - lo
+    let frac = if len <= 1024 { len / 12 } else if len <= 128 * 1024 { len / 64 } else { len / 1024 }
+    let pivot = frac / 2
+    let from = lo + len / 2 - pivot
+    let to = from + frac
+    let gap = (len - 9 * frac) / 4
+    let a = from - 4 * frac - gap
+    let b = to + gap
+    for i in from..to {
+        ninther(mut v, [a, i - frac, b, a + 1, i, b + 1, a + 2, i + frac, b + 2])
+        a += 3
+        b += 3
+    }
+    median_of_medians(mut v, from, to, pivot)
+    partition(mut v, lo, hi, from + pivot, false)
+}
+
+/// The selection Rust falls back to after sixteen pivots, which a few million points reach.
+priv fn median_of_medians(mut v: [Scored], from: u64, to: u64, index: u64) {
+    let (lo, hi, want) = (from, to, index)
+    loop {
+        let len = hi - lo
+        if len <= 16 {
+            insertion_sort(mut v, lo, hi)
+            return
+        }
+        if want + 1 == len {
+            exchange(mut v, first_most(v, lo, hi), lo + want)
+            return
+        }
+        if want == 0 {
+            let least = lo
+            for i in lo + 1..hi { if closer(v[i], v[least]) { least = i } }
+            exchange(mut v, least, lo)
+            return
+        }
+        let p = median_of_ninthers(mut v, lo, hi)
+        if p == want { return }
+        if p > want {
+            hi = lo + p
+        } else {
+            lo += p + 1
+            want -= p + 1
+        }
+    }
+}
+
+/// The first of the largest elements of `v[lo..hi]`.
+priv fn first_most(v: [Scored], lo: u64, hi: u64) -> u64 {
+    let best = lo
+    for i in lo + 1..hi { if closer(v[best], v[i]) { best = i } }
+    best
+}
+
+/// Moves the element of rank `index`, which is not 0, to `index`, smaller ones before it.
 priv fn select_nth(mut v: [Scored], index: u64) {
     let lo: u64 = 0
     let hi = v.len()
     let want = index
     if want + 1 == hi {
-        // The last rank is a search for the maximum, the later of equals.
-        let best: u64 = 0
-        for i in 1..hi { if !closer(v[i], v[best]) { best = i } }
-        exchange(mut v, best, want)
+        exchange(mut v, first_most(v, 0, hi), want)
         return
     }
     let ancestor: Option<Scored> = .None
@@ -96,7 +181,7 @@ priv fn select_nth(mut v: [Scored], index: u64) {
             return
         }
         if limit == 0 {
-            insertion_sort(mut v, lo, hi)
+            median_of_medians(mut v, lo, hi, want)
             return
         }
         limit -= 1
