@@ -50,12 +50,16 @@ pub fn map_min<U: std.Portable>(n: u64, grain: u64, f: |u64| -> U from {}) -> Ve
     std.tasks.par_map_dynamic(indexes(n), (n - 1) / lanes + 1, f)
 }
 
-/// `map` for uneven bodies: an idle lane takes the next block of `grain` indexes. A budget below
-/// the pool's width falls back to one block per lane.
+/// `map` for uneven bodies: an idle lane takes the next block of `grain` indexes.
 pub fn map_dynamic<U: std.Portable>(n: u64, grain: u64, f: |u64| -> U from {}) -> Vec<U> needs { sight.Par } {
     if lanes_for(n, 1) <= 1 { return each_of<U>(n, f) }
-    if Lanes.count() < std.tasks.Tasks.width() { return map<U>(n, f) }
-    std.tasks.par_map_dynamic(indexes(n), std.num.max(grain, 1), f)
+    provide { Budgeted } { std.tasks.par_map_dynamic(indexes(n), std.num.max(grain, 1), f) }
+}
+
+/// The surrounding `Tasks` cut down to the lane budget, for the std loops that ask `width()`.
+priv layer Budgeted: std.tasks.Tasks needs { std.tasks.Tasks, Lanes } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), Lanes.count()) }
+    ..
 }
 
 /// One call per lane, each returning any number of results; joined in index order. Scratch buffers
