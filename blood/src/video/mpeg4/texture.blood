@@ -117,26 +117,34 @@ pub fn dc_scale(q: i32, is_chroma: bool) -> i32 {
     }
 }
 
+/// The orthonormal inverse DCT in `f64`, rows then columns, each sum added in frequency order.
+/// A zero coefficient adds nothing to a sum that starts at zero, so it is skipped, and most
+/// blocks hold only a few of the 64.
 pub fn idct(v: [i32; 64]) -> [i32; 64] {
     let flat = true
     for i in 1..64u64 { if v[i] != 0 { flat = false } }
     if flat { return [(v[0] + 4) >> 3; 64] }
-    // `rows[x * 8 + i]` is row `i` transformed at position `x`.
-    let rows: [f64; 64] = [0.0; 64]
+    // `rows[i]` is coefficient row `i` transformed; `used` marks the rows that are not zero.
+    let rows: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    let used = 0u32
     for i in 0..8u64 {
-        for x in 0..8u64 {
-            let sum = 0.0
-            for k in 0..8u64 { sum += v[i * 8 + k].to_f64() * BASIS[x][k] }
-            rows[x * 8 + i] = sum
+        for k in 0..8u64 {
+            let c = v[i * 8 + k]
+            if c == 0 { continue }
+            used = used | (1u32 << i.to_u32())
+            let f = c.to_f64()
+            for x in 0..8u64 { rows[i][x] += f * BASIS[k][x] }
         }
     }
     let out: [i32; 64] = [0; 64]
-    for i in 0..64u64 {
-        let x = i % 8
-        let y = i / 8
-        let sum = 0.0
-        for k in 0..8u64 { sum += rows[x * 8 + k] * BASIS[y][k] }
-        out[i] = std.f64.floor(sum + 0.5).to_i32()
+    for y in 0..8u64 {
+        let sum: [f64; 8] = [0.0; 8]
+        for k in 0..8u64 {
+            if used & (1u32 << k.to_u32()) == 0 { continue }
+            let f = BASIS[k][y]
+            for x in 0..8u64 { sum[x] += rows[k][x] * f }
+        }
+        for x in 0..8u64 { out[y * 8 + x] = std.f64.floor(sum[x] + 0.5).to_i32() }
     }
     out
 }

@@ -1,0 +1,27 @@
+/// The inverse DCT against the digest `oracle/mpeg4_idct.rs` prints.
+namespace sight.video.mpeg4
+
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed
+}
+
+test "the inverse DCT of sparse and dense blocks is Rust's" {
+    let seed = 88172645463325252u64
+    let h = 14695981039346656037u64
+    for n in 0..20000u64 {
+        let v: [i32; 64] = [0; 64]
+        for _ in 0..1 + n % 64 {
+            // Rust draws the value before the index it is assigned to
+            let x = (next(mut seed) % 4096).to_i32() - 2048
+            v[next(mut seed) % 64] = x
+        }
+        for x in idct(v) {
+            let bits = (x.to_i64() & 4294967295).to_u64()
+            for k in 0..4u64 { h = (h ^ ((bits >> (8 * k)) & 255)).wrapping_mul(1099511628211) }
+        }
+    }
+    assert h == 576514568343212044
+}
