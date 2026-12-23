@@ -6,7 +6,7 @@ priv fn io_error(path: str, e: std.sys.IoError) -> sight.Error {
 }
 
 priv fn write_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sight.Error } {
-    try { std.sys.Fs.write(path, bytes)? } catch { e => fail io_error(path, e) }
+    try { sight.cli.write_file(path, bytes.view_of())? } catch { e => fail io_error(path, e) }
 }
 
 /// The finite vertex positions of a binary PLY whose x, y, z are floats.
@@ -217,7 +217,7 @@ pub fn run_engine(bin: BinSpec, frames: str, out: str, extra: [str]) -> EngineRu
     sight.bench.metrics.put(mut run.m, "harnessSeconds", (std.sys.Clock.now() - t0).to_f64() / 1e9)
     let log = sight.video.owned_bytes(done.stdout)
     for b in sight.video.owned_bytes(done.stderr) { log.push(b) }
-    let _ = try std.sys.Fs.write(std.path.join(out, "engine.log"), log)
+    let _ = try sight.cli.write_file(std.path.join(out, "engine.log"), log.view_of())
     let result = std.path.join(out, "result.json")
     let text = try { sight.ingest.read_text_file(result)? } catch {
         _ => {
@@ -266,7 +266,7 @@ priv fn prepare_one(p: str, dest: str, divisor: u64, crop: Option<[u64; 2]>) nee
         let name = name_of(p)
         if name.is_empty() { fail sight.invalid("frame without a name") }
         let bytes = try { std.sys.Fs.read(p)? } catch { e => fail io_error(p, e) }
-        try { std.sys.Fs.write(std.path.join(dest, name), bytes)? } catch { e => fail io_error(p, e) }
+        try { sight.cli.write_file(std.path.join(dest, name), bytes.view_of())? } catch { e => fail io_error(p, e) }
         return
     }
     let img = sight.image.load(p)?

@@ -133,7 +133,10 @@ pub fn Scene.distance(s: Scene, p: [f64; 3]) -> f64 { surface_distance(s.prims, 
 /// The distance from `p` to the nearest surface of `prims`.
 pub fn surface_distance(prims: [Prim], p: [f64; 3]) -> f64 {
     let best = std.f64.INFINITY
-    for pr in prims { best = std.f64.min(best, pr.shape.sdf(p).abs()) }
+    for i in 0..prims.len() {
+        let d = prims[i].shape.sdf(p).abs()
+        best = if d < best { d } else { best }
+    }
     best
 }
 

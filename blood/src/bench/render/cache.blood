@@ -6,7 +6,7 @@ priv fn io_error(path: str, e: std.sys.IoError) -> sight.Error {
 }
 
 priv fn write_bytes(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { sight.Error } {
-    try { std.sys.Fs.write(path, bytes)? } catch { e => fail io_error(path, e) }
+    try { sight.cli.write_file(path, bytes.view_of())? } catch { e => fail io_error(path, e) }
 }
 
 priv fn make_dir(dir: str) needs { std.sys.Fs } fails { sight.Error } {

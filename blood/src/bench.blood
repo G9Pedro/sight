@@ -53,7 +53,7 @@ priv fn tidy(o: Opts, dir: str) needs { std.sys.Fs } {
 }
 
 fn write_text(path: str, text: str) needs { std.sys.Fs } fails { sight.Error } {
-    try { std.sys.Fs.write(path, sight.video.owned_bytes(text))? } catch {
+    try { sight.cli.write_file(path, std.bytes.of_str(text))? } catch {
         e => {
             let why = sight.codec.os_text(e)
             fail sight.invalid("$path: $why")

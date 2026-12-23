@@ -88,12 +88,13 @@ pub fn umeyama(src: [[f64; 3]], dst: [[f64; 3]]) -> Option<Sim> {
 @derive(Copy)
 struct KdPoint {
     p: [f32; 3],
-    i: u64,
+    i: u32,
 }
 
 /// A static 3-d tree over the finite points, laid out in place around each range's median.
 pub struct KdTree {
-    priv pts: Vec<KdPoint>
+    priv pts: Vec<[f32; 3]>
+    priv ids: Vec<u32>
     priv axis: Vec<u8>
     priv bounds: [[f32; 2]; 3]
 }
@@ -103,14 +104,18 @@ const LEAF: u64 = 12
 /// Ranges this deep are built on separate workers.
 const SPLIT_DEPTH: u64 = 4
 
+const NO_GUESS: u64 = 0xffff_ffff_ffff_ffffu64
+
 /// The widest axis of `pts[lo..hi]`; the last one wins a tie.
 priv fn widest(pts: [KdPoint], lo: u64, hi: u64) -> u64 {
-    let least: [f32; 3] = [std.f32.INFINITY; 3]
-    let most: [f32; 3] = [std.f32.NEG_INFINITY; 3]
-    for i in lo..hi {
-        for k in 0..3 {
-            least[k] = std.f32.min(least[k], pts[i].p[k])
-            most[k] = std.f32.max(most[k], pts[i].p[k])
+    // The points are finite, so plain comparisons find the extremes.
+    let least = pts[lo].p
+    let most = pts[lo].p
+    for i in lo + 1..hi {
+        let p = pts[i].p
+        for k in 0..3u64 {
+            least[k] = if p[k] < least[k] { p[k] } else { least[k] }
+            most[k] = if p[k] > most[k] { p[k] } else { most[k] }
         }
     }
     let ax: u64 = 0
@@ -122,38 +127,37 @@ priv fn widest(pts: [KdPoint], lo: u64, hi: u64) -> u64 {
 
 priv fn median3(a: f32, b: f32, c: f32) -> f32 { std.f32.max(std.f32.min(a, b), std.f32.min(std.f32.max(a, b), c)) }
 
+/// Moves the points below `pivot` to the front of `pts[lo..hi]` (with `equal`, those not above
+/// it) and returns where they end. Every step does the same work, so there is no branch to miss.
+priv fn partition(mut pts: [KdPoint], lo: u64, hi: u64, ax: u64, pivot: f32, equal: bool) -> u64 {
+    let store = lo
+    for j in lo..hi {
+        let x = pts[j]
+        let v = x.p[ax]
+        let front = v < pivot || (equal && v == pivot)
+        pts[j] = pts[store]
+        pts[store] = x
+        store += if front { 1u64 } else { 0u64 }
+    }
+    store
+}
+
 /// Reorders `pts[lo..hi]` so that `pts[mid]` splits it along `ax`.
 priv fn select(mut pts: [KdPoint], lo: u64, hi: u64, mid: u64, ax: u64) {
     let (left, right) = (lo, hi)
     while right - left > 1 {
         let pivot = median3(pts[left].p[ax], pts[left + (right - left) / 2].p[ax], pts[right - 1].p[ax])
-        // Three-way partition: below the pivot, equal to it, above it.
-        let below = left
-        let at = left
-        let above = right
-        while at < above {
-            let v = pts[at].p[ax]
-            if v < pivot {
-                let t = pts[at]
-                pts[at] = pts[below]
-                pts[below] = t
-                below += 1
-                at += 1
-            } else if v > pivot {
-                above -= 1
-                let t = pts[at]
-                pts[at] = pts[above]
-                pts[above] = t
-            } else {
-                at += 1
-            }
-        }
+        let below = partition(mut pts, left, right, ax, pivot, false)
         if mid < below {
             right = below
-        } else if mid >= above {
-            left = above
+        } else if below > left {
+            left = below
         } else {
-            return
+            // The pivot is the least value left: step over its whole run, or many equal
+            // coordinates would be peeled off one at a time.
+            let through = partition(mut pts, left, right, ax, pivot, true)
+            if mid < through { return }
+            left = through
         }
     }
 }
@@ -173,56 +177,83 @@ priv fn build_range(mut pts: [KdPoint], mut axis: [u8], lo: u64, hi: u64) {
     build_range(mut pts, mut axis, mid + 1, hi)
 }
 
-/// Splits the top of the tree and records the ranges left to build.
-priv fn build_top(mut pts: [KdPoint], mut axis: [u8], lo: u64, hi: u64, depth: u64, mut rest: Vec<(u64, u64)>) {
-    if hi - lo <= LEAF { return }
-    if depth == SPLIT_DEPTH {
-        rest.push((lo, hi))
-        return
-    }
-    let mid = split(mut pts, mut axis, lo, hi)
-    build_top(mut pts, mut axis, lo, mid, depth + 1, mut rest)
-    build_top(mut pts, mut axis, mid + 1, hi, depth + 1, mut rest)
-}
-
+/// A range built on its own copy, to be written back.
 priv struct Branch {
     pts: Vec<KdPoint>,
     axis: Vec<u8>,
 }
 
-priv fn build_branch(pts: [KdPoint], lo: u64, hi: u64) -> Branch {
-    let own: Vec<KdPoint> = []
-    for i in lo..hi { own.push(pts[i]) }
+/// Splits `pts[lo..hi]` once, or builds it to the leaves when `whole`.
+priv fn build_branch(pts: [KdPoint], lo: u64, hi: u64, whole: bool) -> Branch {
+    let own: Vec<KdPoint> = pts[lo..hi].to_vec()
     let axis: Vec<u8> = Vec.filled(hi - lo, 0u8)
-    build_range(mut own, mut axis, 0, hi - lo)
+    if whole {
+        build_range(mut own, mut axis, 0, hi - lo)
+    } else {
+        let _ = split(mut own, mut axis, 0, hi - lo)
+    }
     Branch { pts: move own, axis: move axis }
+}
+
+/// Level by level, so that sibling ranges are split on separate workers.
+priv fn build(mut pts: [KdPoint], mut axis: [u8]) needs { sight.Par } {
+    let total = pts.len()
+    if total <= LEAF { return }
+    if sight.scheduler.Lanes.count() == 1 {
+        build_range(mut pts, mut axis, 0, total)
+        return
+    }
+    let ranges: Vec<(u64, u64)> = [(0u64, total)]
+    for depth in 0..SPLIT_DEPTH + 1 {
+        let whole = depth == SPLIT_DEPTH
+        if depth == 0 && !whole {
+            let mid = split(mut pts, mut axis, 0, total)
+            ranges = [(0u64, mid), (mid + 1, total)]
+            continue
+        }
+        let branches = sight.scheduler.map<Branch>(ranges.len(), |k| build_branch(pts, ranges[k].0, ranges[k].1, whole))
+        let next: Vec<(u64, u64)> = []
+        for k in 0..branches.len() {
+            let (lo, hi) = ranges[k]
+            for j in 0..branches[k].pts.len() {
+                pts[lo + j] = branches[k].pts[j]
+            }
+            // A split marks only its own middle; the ranges below are marked later.
+            if whole {
+                for j in 0..branches[k].axis.len() { axis[lo + j] = branches[k].axis[j] }
+            } else {
+                let mid = lo + (hi - lo) / 2
+                axis[mid] = branches[k].axis[mid - lo]
+                for half in [(lo, mid), (mid + 1, hi)] {
+                    if half.1 - half.0 > LEAF { next.push(half) }
+                }
+            }
+        }
+        if !whole { ranges = move next }
+    }
 }
 
 pub fn KdTree.new(points: [[f32; 3]]) -> KdTree needs { sight.Par } {
     let pts: Vec<KdPoint> = []
     for i in 0..points.len() {
         let p = points[i]
-        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() { pts.push(KdPoint { p, i }) }
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() { pts.push(KdPoint { p, i: i.to_u32() }) }
     }
     let axis: Vec<u8> = Vec.filled(pts.len(), 0u8)
-    let rest: Vec<(u64, u64)> = []
-    let total = pts.len()
-    build_top(mut pts, mut axis, 0, total, 0, mut rest)
-    let branches = sight.scheduler.map<Branch>(rest.len(), |k| build_branch(pts, rest[k].0, rest[k].1))
-    for k in 0..branches.len() {
-        let lo = rest[k].0
-        for j in 0..branches[k].pts.len() {
-            pts[lo + j] = branches[k].pts[j]
-            axis[lo + j] = branches[k].axis[j]
-        }
-    }
+    build(mut pts, mut axis)
     let bounds: [[f32; 2]; 3] = [[std.f32.INFINITY, std.f32.NEG_INFINITY]; 3]
     for q in pts {
         for k in 0..3 {
             bounds[k] = [std.f32.min(bounds[k][0], q.p[k]), std.f32.max(bounds[k][1], q.p[k])]
         }
     }
-    KdTree { pts: move pts, axis: move axis, bounds }
+    let xyz: Vec<[f32; 3]> = Vec.with_capacity(pts.len())
+    let ids: Vec<u32> = Vec.with_capacity(pts.len())
+    for q in pts {
+        xyz.push(q.p)
+        ids.push(q.i)
+    }
+    KdTree { pts: move xyz, ids: move ids, axis: move axis, bounds }
 }
 
 pub fn KdTree.len(t: KdTree) -> u64 { t.pts.len() }
@@ -240,27 +271,34 @@ priv struct Best {
     at: u64,
 }
 
-priv fn KdTree.search(t: KdTree, q: [f32; 3], lo: u64, hi: u64, closest: [f32; 3], mut best: Best) {
-    if hi - lo <= LEAF {
-        for i in lo..hi {
-            let d = squared(t.pts[i].p, q)
-            if d < best.d { best = Best { d, at: i } }
+priv fn KdTree.search(t: KdTree, q: [f32; 3], from: u64, to: u64, within: [f32; 3], mut best: Best) {
+    let (lo, hi, closest) = (from, to, within)
+    // The near child is a call and the far child is this loop again, in Rust's order.
+    loop {
+        if hi - lo <= LEAF {
+            let (d, at) = (best.d, best.at)
+            for i in lo..hi {
+                let e = squared(t.pts[i], q)
+                if e < d {
+                    d = e
+                    at = i
+                }
+            }
+            best = Best { d, at }
+            return
         }
-        return
-    }
-    let mid = lo + (hi - lo) / 2
-    let d = squared(t.pts[mid].p, q)
-    if d < best.d { best = Best { d, at: mid } }
-    let ax = t.axis[mid].to_u64()
-    let delta = q[ax] - t.pts[mid].p[ax]
-    let below = delta < 0.0
-    if below { t.search(q, lo, mid, closest, mut best) } else { t.search(q, mid + 1, hi, closest, mut best) }
-    // The near child's box holds the projection onto the parent's box, and only one coordinate
-    // changes for the far child. The distance operation order and tie-breaking are Rust's.
-    let far = closest
-    far[ax] = t.pts[mid].p[ax]
-    if squared(far, q) < best.d {
-        if below { t.search(q, mid + 1, hi, far, mut best) } else { t.search(q, lo, mid, far, mut best) }
+        let mid = lo + (hi - lo) / 2
+        let split = t.pts[mid]
+        let d = squared(split, q)
+        if d < best.d { best = Best { d, at: mid } }
+        let ax = t.axis[mid].to_u64()
+        let below = q[ax] - split[ax] < 0.0
+        if below { t.search(q, lo, mid, closest, mut best) } else { t.search(q, mid + 1, hi, closest, mut best) }
+        // The near child's box holds the projection onto the parent's box, and only one
+        // coordinate changes for the far child.
+        closest[ax] = split[ax]
+        if !(squared(closest, q) < best.d) { return }
+        if below { lo = mid + 1 } else { hi = mid }
     }
 }
 
@@ -270,16 +308,28 @@ pub struct Nearest {
     pub index: u64,
 }
 
-pub fn KdTree.nearest(t: KdTree, q: [f32; 3]) -> Option<Nearest> {
+/// The closest point and its squared distance, as the search finds them. `guess` names a point
+/// likely to be close (`NO_GUESS` for none) and only speeds the search: starting just above its
+/// distance, the first point in traversal order to reach the minimum still wins.
+priv fn KdTree.closest(t: KdTree, q: [f32; 3], guess: u64) -> Option<Best> {
     if t.pts.len() == 0 || !(q[0].is_finite() && q[1].is_finite() && q[2].is_finite()) { return .None }
     let best = Best { d: std.f32.INFINITY, at: 0 }
+    if guess < t.pts.len() {
+        let d = squared(t.pts[guess], q)
+        if d.is_finite() { best = Best { d: std.f32.from_bits(d.to_bits() + 1u32), at: guess } }
+    }
     let closest: [f32; 3] = [
         std.num.clamp(q[0], t.bounds[0][0], t.bounds[0][1]),
         std.num.clamp(q[1], t.bounds[1][0], t.bounds[1][1]),
         std.num.clamp(q[2], t.bounds[2][0], t.bounds[2][1]),
     ]
     t.search(q, 0, t.pts.len(), closest, mut best)
-    .Some(Nearest { distance: best.d.to_f64().sqrt(), point: t.pts[best.at].p, index: t.pts[best.at].i })
+    .Some(best)
+}
+
+pub fn KdTree.nearest(t: KdTree, q: [f32; 3]) -> Option<Nearest> {
+    let .Some(best) = t.closest(q, NO_GUESS) else { return .None }
+    .Some(Nearest { distance: best.d.to_f64().sqrt(), point: t.pts[best.at], index: t.ids[best.at].to_u64() })
 }
 
 priv fn KdTree.distance_to(t: KdTree, q: [f32; 3]) -> f64 {
@@ -289,8 +339,29 @@ priv fn KdTree.distance_to(t: KdTree, q: [f32; 3]) -> f64 {
     }
 }
 
+/// [[KdTree.closest]] of every query; one that has none gets `at == t.len()`. Neighbouring
+/// queries tend to be near each other, so each starts from the answer before it.
+priv fn KdTree.walk(t: KdTree, queries: [[f32; 3]]) -> Vec<Best> needs { sight.Par } {
+    sight.scheduler.map_spans<Best>(queries.len(), 256, |span| {
+        let out: Vec<Best> = Vec.with_capacity(span.hi - span.lo)
+        let guess = NO_GUESS
+        for i in span.lo..span.hi {
+            match t.closest(queries[i], guess) {
+                .Some(best) => {
+                    guess = best.at
+                    out.push(best)
+                },
+                .None => out.push(Best { d: std.f32.INFINITY, at: t.pts.len() }),
+            }
+        }
+        out
+    })
+}
+
 pub fn KdTree.distances(t: KdTree, queries: [[f32; 3]]) -> Vec<f64> needs { sight.Par } {
-    sight.scheduler.map_min<f64>(queries.len(), 256, |i| t.distance_to(queries[i]))
+    let out: Vec<f64> = Vec.with_capacity(queries.len())
+    for best in t.walk(queries) { out.push(best.d.to_f64().sqrt()) }
+    out
 }
 
 priv fn mean_of(v: [f64]) -> f64 {
@@ -308,7 +379,8 @@ pub fn spread_stats(v: [f64]) -> [f64; 3] {
 
 pub fn sorted_copy(v: [f64]) -> Vec<f64> {
     let s: Vec<f64> = v.to_vec()
-    std.slice.sort_by(mut s, |a, b| sight.linalg.total_order(a, b))
+    // Distances are never -0.0 or NaN, where this order and `total_cmp` would part.
+    std.slice.sort_f64(mut s)
     s
 }
 
@@ -330,7 +402,8 @@ pub fn thin(v: [[f32; 3]], n: u64) -> Vec<[f32; 3]> {
 
 @derive(Copy)
 priv struct Pair {
-    d: f64,
+    d: f32,
+    at: u64,
     moved: [f64; 3],
     hit: [f64; 3],
 }
@@ -342,23 +415,43 @@ pub fn icp(points: [[f32; 3]], dst: KdTree, init: Sim, keep: f64, rounds: u64) -
     let sim = init
     let src = thin(points, 40_000)
     if src.len() < 10 || dst.is_empty() { return sim }
+    // Where each source point landed last round, which is where to start looking now.
+    let seen: Vec<u64> = Vec.filled(src.len(), NO_GUESS)
     for _ in 0..rounds {
-        let found = sight.scheduler.map_min<Option<Pair>>(src.len(), 256, |i| {
-            let q = sim.apply32(src[i])
-            let .Some(near) = dst.nearest(q) else { return .None }
-            .Some(Pair { d: near.distance, moved: widen(q), hit: widen(near.point) })
+        let found = sight.scheduler.map_spans<Option<Pair>>(src.len(), 256, |span| {
+            let out: Vec<Option<Pair>> = Vec.with_capacity(span.hi - span.lo)
+            let last = NO_GUESS
+            for i in span.lo..span.hi {
+                let q = sim.apply32(src[i])
+                match dst.closest(q, if seen[i] == NO_GUESS { last } else { seen[i] }) {
+                    .Some(near) => {
+                        last = near.at
+                        out.push(.Some(Pair { d: near.d, at: near.at, moved: widen(q), hit: widen(dst.pts[near.at]) }))
+                    },
+                    .None => out.push(.None),
+                }
+            }
+            out
         })
         let pairs: Vec<Pair> = []
-        for f in found {
-            if f is .Some(pair) { pairs.push(pair) }
+        for i in 0..found.len() {
+            if found[i] is .Some(pair) {
+                seen[i] = pair.at
+                pairs.push(pair)
+            }
         }
-        std.slice.sort_by(mut pairs, |a, b| sight.linalg.total_order(a.d, b.d))
-        pairs.truncate(std.num.max((pairs.len().to_f64() * keep).to_u64(), 10))
+        // A squared distance is never negative, so its bits order it; the low half keeps the
+        // source order among equals, as a stable sort would.
+        let order: Vec<u64> = []
+        for i in 0..pairs.len() { order.push((pairs[i].d.to_bits().to_u64() << 32) | i) }
+        std.slice.sort_u64(mut order)
+        order.truncate(std.num.max((pairs.len().to_f64() * keep).to_u64(), 10))
         let a: Vec<[f64; 3]> = []
         let b: Vec<[f64; 3]> = []
-        for p in pairs {
-            a.push(p.moved)
-            b.push(p.hit)
+        for key in order {
+            let i = key & 0xffff_ffffu64
+            a.push(pairs[i].moved)
+            b.push(pairs[i].hit)
         }
         let .Some(step) = umeyama(a, b) else { break }
         sim = sim.then(step)
@@ -551,12 +644,6 @@ priv fn Truth.raw_distance(t: Truth, p: [f32; 3]) -> f64 {
     if !(d <= t.outlier_m) && !t.observed.sees(q) { std.f64.INFINITY } else { d }
 }
 
-priv fn owner_of(sample_tree: KdTree, regions: [sight.bench.render.Region], p: [f32; 3], d: f64) -> Option<sight.bench.render.Region> {
-    if !d.is_finite() { return .None }
-    let .Some(n) = sample_tree.nearest(p) else { return .None }
-    .Some(regions[n.index])
-}
-
 priv fn cloud_core(truth: Truth, cloud: [[f32; 3]], sample_tree: KdTree, pre: str, full: bool, mut out: sight.json.Map) -> Vec<f64> needs { sight.Par } {
     let raw = sight.scheduler.map_min<f64>(cloud.len(), 256, |i| truth.raw_distance(cloud[i]))
     let dist: Vec<f64> = []
@@ -568,7 +655,8 @@ priv fn cloud_core(truth: Truth, cloud: [[f32; 3]], sample_tree: KdTree, pre: st
         }
     }
     let sorted = sorted_copy(mm)
-    put(mut out, "${pre}accMeanMm", spread_stats(mm)[0])
+    let mean = if sorted.len() == 0 { std.f64.NAN } else { mean_of(sorted) }
+    put(mut out, "${pre}accMeanMm", mean)
     put(mut out, "${pre}accMedianMm", quantile_sorted(sorted, 0.5))
     put(mut out, "${pre}accP90Mm", quantile_sorted(sorted, 0.9))
     put(mut out, "${pre}accP95Mm", quantile_sorted(sorted, 0.95))
@@ -589,7 +677,7 @@ priv fn cloud_core(truth: Truth, cloud: [[f32; 3]], sample_tree: KdTree, pre: st
     put(mut out, "outlierRate", if dist.len() == 0 { std.f64.NAN } else { 1.0 - share(dist, truth.outlier_m) })
     put(mut out, "outlierThresholdMm", 1000.0 * truth.outlier_m)
     let px = truth.px_m
-    put(mut out, "accMeanPx", spread_stats(mm)[0] / (1000.0 * px))
+    put(mut out, "accMeanPx", mean / (1000.0 * px))
     put(mut out, "accMedianPx", quantile_sorted(sorted, 0.5) / (1000.0 * px))
     put(mut out, "accP90Px", quantile_sorted(sorted, 0.9) / (1000.0 * px))
     put(mut out, "accMedianPermille", quantile_sorted(sorted, 0.5) / path_radius(truth.cams))
@@ -602,8 +690,16 @@ priv fn cloud_core(truth: Truth, cloud: [[f32; 3]], sample_tree: KdTree, pre: st
         put(mut out, "fscore@${at}px", fscore(precision, recall))
     }
     if truth.regions is .Some(regions) {
-        let owner = sight.scheduler.map_min<Option<sight.bench.render.Region>>(
-            cloud.len(), 256, |i| owner_of(sample_tree, regions, cloud[i], raw[i]))
+        // The region of a cloud point is that of the truth sample nearest to it.
+        let owner: Vec<Option<sight.bench.render.Region>> = Vec.with_capacity(cloud.len())
+        let hits = sample_tree.walk(cloud)
+        for i in 0..cloud.len() {
+            owner.push(if raw[i].is_finite() && hits[i].at < sample_tree.len() {
+                .Some(regions[sample_tree.ids[hits[i].at].to_u64()])
+            } else {
+                .None
+            })
+        }
         for area in sight.bench.render.Region.all() {
             let d: Vec<f64> = []
             for i in 0..std.num.min(regions.len(), near.len()) {
@@ -621,7 +717,7 @@ priv fn cloud_core(truth: Truth, cloud: [[f32; 3]], sample_tree: KdTree, pre: st
             for i in 0..raw.len() {
                 if owner[i] is .Some(o) && o == area { e.push(1000.0 * raw[i]) }
             }
-            std.slice.sort_by(mut e, |a, b| sight.linalg.total_order(a, b))
+            std.slice.sort_f64(mut e)
             put(mut out, "points.$key", e.len().to_f64())
             put(mut out, "within25.4mm.$key", share(e, INCH_MM))
             put(mut out, "accMedianMm.$key", quantile_sorted(e, 0.5))
@@ -636,12 +732,10 @@ pub fn score_cloud(truth: Truth, cloud: [[f32; 3]], mut out: sight.json.Map) nee
     let sample_tree = KdTree.new(truth.samples)
     let _ = cloud_core(truth, cloud, sample_tree, "", true, mut out)
     let some = thin(cloud, 400_000)
-    let close = sight.scheduler.map_min<bool>(some.len(), 256, |i| {
-        sample_tree.distance_to(some[i]) <= 0.5 * truth.outlier_m
-    })
+    let close = sample_tree.distances(some)
     let inliers: Vec<[f32; 3]> = []
     for i in 0..some.len() {
-        if close[i] { inliers.push(some[i]) }
+        if close[i] <= 0.5 * truth.outlier_m { inliers.push(some[i]) }
     }
     if inliers.len() < 100 { return }
     let refit = icp(inliers, sample_tree, Sim.identity(), 0.8, 30)
