@@ -611,7 +611,7 @@ priv fn inspect_json(target: str, ctx: sight.cli.Ctx) -> sight.json.Value needs 
     if (try sight.cli.load(target)).ok() is .Some(sc) { return inspect_scene(target, sc, ctx) }
     let keys: Vec<str> = []
     if v.as_object() is .Some(members) {
-        for k in members.keys() { keys.push(k.clone()) }
+        for i in 0..members.len() { keys.push(members.key_at(i).to_owned()) }
     }
     let m = object()
     m.put("ok", true)

@@ -17,19 +17,27 @@ pub enum Value {
 /// Members in insertion order. A repeated key keeps its place and takes the last value.
 /// Small objects are scanned; larger ones carry an index.
 pub struct Map {
-    priv keys: Vec<str>
-    priv vals: Vec<Value>
+    priv entries: Vec<Entry>
     priv index: Vec<std.Map<str, u64>>
+}
+
+priv struct Entry {
+    key: str
+    val: Value
 }
 
 const INDEX_FROM: u64 = 17
 
-pub fn Map.new() -> Map { Map { keys: [], vals: [], index: [] } }
-pub fn Map.len(m: Map) -> u64 { m.keys.len() }
-pub fn Map.is_empty(m: Map) -> bool { m.keys.len() == 0 }
-pub fn Map.key_at(m: Map, i: u64) -> view str { m.keys[i] }
-pub fn Map.value_at(m: Map, i: u64) -> view Value { m.vals[i] }
-pub fn Map.keys(m: Map) -> [str] { m.keys }
+pub fn Map.new() -> Map { Map { entries: [], index: [] } }
+pub fn Map.len(m: Map) -> u64 { m.entries.len() }
+pub fn Map.is_empty(m: Map) -> bool { m.entries.len() == 0 }
+pub fn Map.key_at(m: Map, i: u64) -> view str { m.entries[i].key }
+pub fn Map.value_at(m: Map, i: u64) -> view Value { m.entries[i].val }
+pub fn Map.keys(m: Map) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(m.len())
+    for i in 0..m.len() { out.push(m.key_at(i).to_owned()) }
+    out
+}
 
 pub fn Map.position(m: Map, k: str) -> Option<u64> {
     if m.index.len() == 1 {
@@ -38,8 +46,8 @@ pub fn Map.position(m: Map, k: str) -> Option<u64> {
             .None => .None,
         }
     }
-    for i in 0..m.keys.len() {
-        if m.keys[i] == k { return .Some(i) }
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == k { return .Some(i) }
     }
     .None
 }
@@ -48,16 +56,16 @@ pub fn Map.contains(m: Map, k: str) -> bool { m.position(k) is .Some(_) }
 
 pub fn Map.get(m: Map, k: str) -> Option<view Value> from { m } {
     match m.position(k) {
-        .Some(i) => .Some(m.vals[i]),
+        .Some(i) => .Some(m.entries[i].val),
         .None => .None,
     }
 }
 
 priv fn reindex(mut m: Map) {
     m.index = []
-    if m.keys.len() >= INDEX_FROM {
+    if m.entries.len() >= INDEX_FROM {
         let ix: std.Map<str, u64> = std.Map.new()
-        for i in 0..m.keys.len() { ix.insert(m.keys[i].clone(), i) }
+        for i in 0..m.entries.len() { ix.insert(m.entries[i].key.clone(), i) }
         m.index.push(move ix)
     }
 }
@@ -65,15 +73,24 @@ priv fn reindex(mut m: Map) {
 /// Stores an owned value under `k`.
 pub fn Map.set(mut m: Map, k: str, move v: Value) {
     match m.position(k) {
-        .Some(i) => { m.vals[i] = move v },
-        .None => {
-            let i = m.keys.len()
-            if m.index.len() == 1 { m.index[0].insert(k.clone(), i) }
-            m.keys.push(k.clone())
-            m.vals.push(move v)
-            if i + 1 == INDEX_FROM { reindex(mut m) }
-        },
+        .Some(i) => { m.entries[i].val = move v },
+        .None => append(mut m, k.clone(), move v),
     }
+}
+
+/// [[Map.set]] for a key the caller gives up.
+priv fn insert(mut m: Map, move k: str, move v: Value) {
+    match m.position(k) {
+        .Some(i) => { m.entries[i].val = move v },
+        .None => append(mut m, move k, move v),
+    }
+}
+
+priv fn append(mut m: Map, move k: str, move v: Value) {
+    let i = m.entries.len()
+    if m.index.len() == 1 { m.index[0].insert(k.clone(), i) }
+    m.entries.push(Entry { key: move k, val: move v })
+    if i + 1 == INDEX_FROM { reindex(mut m) }
 }
 
 /// Encodes `v` and stores it under `k`.
@@ -82,25 +99,10 @@ pub fn Map.put<T: Encode>(mut m: Map, k: str, v: T) { m.set(k, Encode.encode(v))
 /// Removes `k`, closing the gap so the rest keep their order.
 pub fn Map.remove(mut m: Map, k: str) -> Option<Value> {
     let .Some(at) = m.position(k) else { return .None }
-    let keys: Vec<str> = []
-    let vals: Vec<Value> = []
-    let out: Option<Value> = .None
-    let i: u64 = 0
-    let old_keys = std.mem.replace(mut m.keys, [])
-    let old_vals = std.mem.replace(mut m.vals, [])
-    for key in move old_keys {
-        if i != at { keys.push(key) }
-        i += 1
-    }
-    i = 0
-    for v in move old_vals {
-        if i == at { out = .Some(v) } else { vals.push(v) }
-        i += 1
-    }
-    m.keys = move keys
-    m.vals = move vals
+    let .Some(found) = m.entries.try_remove(at) else { return .None }
     reindex(mut m)
-    out
+    let Entry { val, .. } = move found
+    .Some(move val)
 }
 
 /// Equal when both hold the same members, in any order.
@@ -108,8 +110,8 @@ impl Eq for Map {
     fn eq(a: Self, b: Self) -> bool {
         if a.len() != b.len() { return false }
         for i in 0..a.len() {
-            match b.get(a.keys[i]) {
-                .Some(v) => if !Eq.eq(a.vals[i], v) { return false },
+            match b.get(a.key_at(i)) {
+                .Some(v) => if !Eq.eq(a.value_at(i), v) { return false },
                 .None => return false,
             }
         }
@@ -181,7 +183,7 @@ pub fn Value.is_f64(v: Value) -> bool { v is .Float(_) }
 
 pub fn Value.get(v: Value, k: str) -> Option<view Value> from { v } {
     match v {
-        .Object(m) => match m.position(k) { .Some(i) => .Some(m.vals[i]), .None => .None },
+        .Object(m) => match m.position(k) { .Some(i) => .Some(m.entries[i].val), .None => .None },
         _ => .None,
     }
 }
@@ -274,7 +276,8 @@ priv fn value(s: [u8], mut p: Parser, d: u64) -> Value fails { sight.Error } {
             let key = string(s, mut p)?
             space(s, mut p)
             if !eat(s, mut p, ':') { fail stop(p, "expected colon") }
-            m.set(key, value(s, mut p, d + 1)?)
+            let val = value(s, mut p, d + 1)?
+            insert(mut m, move key, move val)
             space(s, mut p)
             if eat(s, mut p, '}') { break }
             if !eat(s, mut p, ',') { fail stop(p, "expected comma or closing delimiter") }
@@ -466,9 +469,9 @@ priv fn write(v: Value, mut w: std.bytes.Bytes, pretty: bool, d: u64) -> bool {
             for i in 0..m.len() {
                 if i > 0 { w.push_byte(',') }
                 if pretty { indent(mut w, 2 * d + 2) }
-                quote(m.keys[i], mut w)
+                quote(m.key_at(i), mut w)
                 w.push_str(if pretty { ": " } else { ":" })
-                if !write(m.vals[i], mut w, pretty, d + 1) { return false }
+                if !write(m.value_at(i), mut w, pretty, d + 1) { return false }
             }
             if pretty && m.len() > 0 { indent(mut w, 2 * d) }
             w.push_byte('}')
