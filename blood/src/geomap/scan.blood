@@ -115,6 +115,13 @@ priv struct Parts {
     columns: Vec<ColumnSpec>,
 }
 
+priv fn at(v: sight.json.Value, k: str) -> sight.json.Value {
+    match v.get(k) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
 priv fn box_vector(data: sight.json.Value, id: str) -> [f64; 3] fails { sight.Error } {
     try {
         decode_vec3(data)?
@@ -185,8 +192,8 @@ priv fn add_cylinder(mut parts: Parts, pr: sight.json.Value, id: str, up: Uprigh
     let .Some(base) = list(pr, "base") else { return }
     let .Some(top) = list(pr, "top") else { return }
     if base.len() < 3 || top.len() < 3 { fail sight.invalid("invalid cylinder $id: base and top need three numbers") }
-    let b = up.plan(loose3(base))
-    let t = up.plan(loose3(top))
+    let b = up.plan(loose3(base[..]))
+    let t = up.plan(loose3(top[..]))
     let r: f64 = num(pr, "radius") ?? 0.5
     let bz = std.f64.max(std.f64.min(b[2], t[2]) - ground_z, 0.0)
     let h = std.f64.max((t[2] - b[2]).abs(), num(pr, "height") ?? 1.0)
@@ -205,14 +212,11 @@ priv fn add_plane(mut parts: Parts, pr: sight.json.Value, id: str, up: Upright, 
     if text(pr, "partOf").is_some() { return }
     let .Some(normal) = list(pr, "normal") else { return }
     if normal.len() < 3 { fail sight.invalid("invalid plane $id: normal needs three numbers") }
-    let n = up.direction(loose3(normal))
-    let outer: Option<Vec<sight.json.Value>> = match pr.pointer("/outline3d/outer") {
-        .Some(o) => items(o.clone()),
-        .None => .None,
-    }
-    let .Some(ring) = outer else { return }
+    let n = up.direction(loose3(normal[..]))
+    let .Some(outer) = pr.pointer("/outline3d/outer") else { return }
+    let .Some(ring) = outer.as_array() else { return }
     let pts: Vec<[f64; 3]> = []
-    for q in ring {
+    for q in ring[..] {
         if vec3(q) is .Some(p) { pts.push(up.plan(p)) }
     }
     if pts.len() < 3 { return }
@@ -334,8 +338,17 @@ priv fn ground_height(pts: [[f64; 3]]) -> f64 {
     let zs: Vec<f64> = Vec.with_capacity(pts.len())
     for p in pts { zs.push(p[2]) }
     let idx = ((zs.len() - 1).to_f64() * 0.02).to_u64()
-    zs.sort_unstable_by(|a, b| sight.linalg.total_order(a, b))
-    zs[idx]
+    std.slice.sort_f64(mut zs)
+    let low = zs[idx]
+    if low != 0.0 { return low }
+    // `sort_f64` leaves zeros of either sign mixed; Rust's order puts the negative ones first.
+    let below: u64 = 0
+    let negative: u64 = 0
+    for z in zs {
+        if z < 0.0 { below += 1 }
+        if z == 0.0 && z.to_bits() != 0 { negative += 1 }
+    }
+    if idx - below < negative { -0.0 } else { 0.0 }
 }
 
 /// An architectural `GeoModelPlan` from a `sight auto` run, a `cad.json` or a cloud.
@@ -350,7 +363,7 @@ pub fn plan_from_scan(input: str) -> GeoModelPlan needs { std.sys.Fs } fails { s
     let parts = Parts { footprints: [], walls: [], columns: [] }
 
     if cad is .Some(cj) && list(cj, "primitives") is .Some(prims) {
-        for pr in prims { add_primitive(mut parts, pr, up, ground_z)? }
+        for pr in prims[..] { add_primitive(mut parts, pr, up, ground_z)? }
     }
     // With no box, roof or wall to go on, mass what stands above the ground.
     if parts.footprints.is_empty() && parts.walls.is_empty() { add_massing(mut parts, pts, ground_z) }

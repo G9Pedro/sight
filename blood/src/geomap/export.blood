@@ -107,10 +107,10 @@ priv fn to_out(origin: Option<GeoOrigin>, p: [f64; 2]) -> [f64; 2] {
     }
 }
 
-priv fn geometry(kind: str, coordinates: sight.json.Value) -> sight.json.Value {
+priv fn geometry(kind: str, move coordinates: sight.json.Value) -> sight.json.Value {
     let m = sight.json.Map.new()
     m.put("type", kind)
-    m.set("coordinates", coordinates.clone())
+    m.set("coordinates", move coordinates)
     .Object(move m)
 }
 

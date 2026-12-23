@@ -20,11 +20,10 @@ priv fn looks_like_wgs84(coords: [[f64; 2]]) -> bool {
     in_range && small_span && non_origin
 }
 
-/// `v[k]`, null when `v` is not an object or lacks it.
-priv fn at(v: sight.json.Value, k: str) -> sight.json.Value {
+priv fn at_point(v: sight.json.Value, k: str) -> Option<[f64; 2]> {
     match v.get(k) {
-        .Some(x) => x.to_owned(),
-        .None => .Null,
+        .Some(x) => point2(x),
+        .None => .None,
     }
 }
 
@@ -45,19 +44,10 @@ priv fn text(v: sight.json.Value, k: str) -> Option<str> {
     }
 }
 
-priv fn items(v: sight.json.Value) -> Option<Vec<sight.json.Value>> {
-    match v.as_array() {
-        .Some(a) => .Some(a.to_owned()),
+priv fn list(v: sight.json.Value, k: str) -> Option<view Vec<sight.json.Value>> from { v } {
+    match v.get(k) {
+        .Some(x) => x.as_array(),
         .None => .None,
-    }
-}
-
-priv fn list(v: sight.json.Value, k: str) -> Option<Vec<sight.json.Value>> { items(at(v, k)) }
-
-priv fn first(v: sight.json.Value) -> sight.json.Value {
-    match v.at(0) {
-        .Some(x) => x.to_owned(),
-        .None => .Null,
     }
 }
 
@@ -97,17 +87,16 @@ priv fn loose_number(v: sight.json.Value, meters: bool) -> Option<f64> {
 }
 
 priv fn parse_height_prop(props: sight.json.Value, default_h: f64) -> f64 {
-    let height = match props.get("height") {
-        .Some(v) => v.to_owned(),
-        .None => at(props, "heightM"),
-    }
-    if loose_number(height, true) is .Some(h) && h.is_finite() && h > 0.05 { return h }
-    let levels = match props.get("building:levels") {
-        .Some(v) => v.to_owned(),
-        .None => at(props, "levels"),
-    }
-    if loose_number(levels, false) is .Some(lv) && lv.is_finite() && lv > 0.0 { return lv * 3.2 }
+    if either_number(props, "height", "heightM", true) is .Some(h) && h.is_finite() && h > 0.05 { return h }
+    if either_number(props, "building:levels", "levels", false) is .Some(lv) && lv.is_finite() && lv > 0.0 { return lv * 3.2 }
     default_h
+}
+
+/// The number under `key`, or under `other` when `key` is absent.
+priv fn either_number(props: sight.json.Value, key: str, other: str, meters: bool) -> Option<f64> {
+    if props.get(key) is .Some(v) { return loose_number(v, meters) }
+    if props.get(other) is .Some(v) { return loose_number(v, meters) }
+    .None
 }
 
 priv fn read_document(path: str) -> sight.json.Value needs { std.sys.Fs } fails { sight.Error } {
@@ -140,7 +129,7 @@ pub fn load_plan_or_geojson(path: str) -> GeoModelPlan needs { std.sys.Fs } fail
 
 priv fn native_footprint(r: sight.json.Value, idx: u64, def_h: f64) -> Option<Footprint> {
     let poly = match list(r, "polygon") {
-        .Some(a) => parse_ring_coords(a),
+        .Some(a) => parse_ring_coords(a[..]),
         .None => [],
     }
     if poly.len() < 3 { return .None }
@@ -175,12 +164,12 @@ priv fn opening(o: sight.json.Value) -> Option<Opening> {
 }
 
 priv fn native_wall(w: sight.json.Value, idx: u64, def_h: f64, def_t: f64) -> Option<WallSeg> {
-    let .Some(a) = point2(at(w, "a")) else { return .None }
-    let .Some(b) = point2(at(w, "b")) else { return .None }
+    let .Some(a) = at_point(w, "a") else { return .None }
+    let .Some(b) = at_point(w, "b") else { return .None }
     let openings: Vec<Opening> = []
     if list(w, "openings") is .Some(oa) {
-        for o in oa {
-            if opening(o) is .Some(op) { openings.push(op.clone()) }
+        for o in oa[..] {
+            if opening(o) is .Some(op) { openings.push(move op) }
         }
     }
     .Some(WallSeg {
@@ -195,7 +184,7 @@ priv fn native_wall(w: sight.json.Value, idx: u64, def_h: f64, def_t: f64) -> Op
 }
 
 priv fn native_column(c: sight.json.Value, idx: u64, def_h: f64) -> Option<ColumnSpec> {
-    let .Some(center) = point2(at(c, "center")) else { return .None }
+    let .Some(center) = at_point(c, "center") else { return .None }
     .Some(ColumnSpec {
         id: text(c, "id") ?? "col-${idx + 1}",
         center,
@@ -213,23 +202,20 @@ priv fn native_plan(v: sight.json.Value, name: str) -> GeoModelPlan {
     let columns: Vec<ColumnSpec> = []
     let def_h: f64 = num(v, "defaultHeightM") ?? 3.0
     let def_t: f64 = num(v, "defaultWallThicknessM") ?? 0.20
-    let spaces: Option<Vec<sight.json.Value>> = match list(v, "footprints") {
-        .Some(a) => .Some(a.clone()),
-        .None => list(v, "rooms"),
-    }
-    if spaces is .Some(arr) {
+    let spaces: str = if list(v, "footprints").is_some() { "footprints" } else { "rooms" }
+    if list(v, spaces) is .Some(arr) {
         for idx in 0..arr.len() {
-            if native_footprint(arr[idx], idx, def_h) is .Some(f) { footprints.push(f.clone()) }
+            if native_footprint(arr[idx], idx, def_h) is .Some(f) { footprints.push(move f) }
         }
     }
     if list(v, "walls") is .Some(arr) {
         for idx in 0..arr.len() {
-            if native_wall(arr[idx], idx, def_h, def_t) is .Some(w) { walls.push(w.clone()) }
+            if native_wall(arr[idx], idx, def_h, def_t) is .Some(w) { walls.push(move w) }
         }
     }
     if list(v, "columns") is .Some(arr) {
         for idx in 0..arr.len() {
-            if native_column(arr[idx], idx, def_h) is .Some(c) { columns.push(c.clone()) }
+            if native_column(arr[idx], idx, def_h) is .Some(c) { columns.push(move c) }
         }
     }
     let origin: Option<GeoOrigin> = match v.get("origin") {
@@ -278,43 +264,46 @@ priv struct Raw {
     coords: Vec<[f64; 2]>,
 }
 
-priv fn Raw.add_ring(mut raw: Raw, outer: sight.json.Value, id: str, name: str, kind: str, base_z: f64, height: f64) {
-    let .Some(arr) = items(outer) else { return }
-    let ring = parse_ring_coords(arr)
+/// Adds the outer ring of a polygon's coordinates.
+priv fn Raw.add_ring(mut raw: Raw, rings: sight.json.Value, id: str, name: str, kind: str, base_z: f64, height: f64) {
+    let .Some(outer) = rings.at(0) else { return }
+    let .Some(arr) = outer.as_array() else { return }
+    let ring = parse_ring_coords(arr[..])
     if ring.len() < 3 { return }
     for p in ring { raw.coords.push(p) }
     raw.rings.push(Ring { id: id.clone(), name: name.clone(), kind: kind.clone(), pts: move ring, base_z, height })
 }
 
 priv fn Raw.add_feature(mut raw: Raw, feat: sight.json.Value, fi: u64) {
-    let props = at(feat, "properties")
-    let geom = at(feat, "geometry")
+    let .Some(geom) = feat.get("geometry") else { return }
+    let id: Option<str> = text(feat, "id")
+    match feat.get("properties") {
+        .Some(props) => raw.add_shape(geom, props, id, fi),
+        .None => raw.add_shape(geom, .Null, id, fi),
+    }
+}
+
+priv fn Raw.add_shape(mut raw: Raw, geom: sight.json.Value, props: sight.json.Value, feature_id: Option<str>, fi: u64) {
     let gtype: str = text(geom, "type") ?? ""
-    let id: str = match text(props, "id") {
-        .Some(s) => s.clone(),
-        .None => text(feat, "id") ?? "feat-${fi + 1}",
-    }
+    let id: str = text(props, "id") ?? (feature_id.clone() ?? "feat-${fi + 1}")
     let fname: str = text(props, "name") ?? id.clone()
-    let kind: str = match text(props, "kind") {
-        .Some(k) => k.clone(),
-        .None => "building",
-    }
+    let kind: str = text(props, "kind") ?? "building"
     let h = parse_height_prop(props, 6.0)
     let bz: f64 = match num(props, "min_height") {
         .Some(x) => x,
         .None => num(props, "baseZ") ?? 0.0,
     }
     if gtype == "Polygon" {
-        raw.add_ring(first(at(geom, "coordinates")), id, fname, kind, bz, h)
+        if geom.get("coordinates") is .Some(rings) { raw.add_ring(rings, id, fname, kind, bz, h) }
     } else if gtype == "MultiPolygon" {
         if list(geom, "coordinates") is .Some(polys) {
             for pi in 0..polys.len() {
-                raw.add_ring(first(polys[pi]), "$id-$pi", fname, kind, bz, h)
+                raw.add_ring(polys[pi], "$id-$pi", fname, kind, bz, h)
             }
         }
     } else if gtype == "LineString" {
         if list(geom, "coordinates") is .Some(arr) {
-            let pts = parse_ring_coords(arr)
+            let pts = parse_ring_coords(arr[..])
             if pts.len() >= 2 {
                 for p in pts { raw.coords.push(p) }
                 raw.lines.push(Line { id: id.clone(), pts: move pts, thickness: num(props, "thickness") ?? 0.25, height: h })
@@ -323,20 +312,21 @@ priv fn Raw.add_feature(mut raw: Raw, feat: sight.json.Value, fi: u64) {
     }
 }
 
-priv fn features_of(path: str, v: sight.json.Value) -> Vec<sight.json.Value> fails { sight.Error } {
+priv fn raw_shapes(path: str, v: sight.json.Value) -> Raw fails { sight.Error } {
+    let raw = Raw { rings: [], lines: [], coords: [] }
     let kind: str = text(v, "type") ?? ""
     if kind == "FeatureCollection" {
-        return list(v, "features") ?? []
+        if list(v, "features") is .Some(features) {
+            for fi in 0..features.len() { raw.add_feature(features[fi], fi) }
+        }
+    } else if kind == "Feature" {
+        raw.add_feature(v, 0)
+    } else if kind == "Polygon" || kind == "MultiPolygon" || kind == "LineString" {
+        raw.add_shape(v, .Null, .None, 0)
+    } else {
+        fail sight.invalid("$path: not a recognized GeoJSON or Floor Plan JSON")
     }
-    if kind == "Feature" { return [v.clone()] }
-    if kind == "Polygon" || kind == "MultiPolygon" || kind == "LineString" {
-        let m = sight.json.Map.new()
-        m.put("type", "Feature")
-        m.set("properties", .Object(sight.json.Map.new()))
-        m.set("geometry", v.clone())
-        return [.Object(move m)]
-    }
-    fail sight.invalid("$path: not a recognized GeoJSON or Floor Plan JSON")
+    raw
 }
 
 priv fn project(origin: Option<GeoOrigin>, pts: [[f64; 2]]) -> Vec<[f64; 2]> {
@@ -369,9 +359,7 @@ priv fn origin_of(coords: [[f64; 2]]) -> Option<GeoOrigin> {
 }
 
 priv fn geojson_plan(path: str, v: sight.json.Value, name: str) -> GeoModelPlan fails { sight.Error } {
-    let features = features_of(path, v)?
-    let raw = Raw { rings: [], lines: [], coords: [] }
-    for fi in 0..features.len() { raw.add_feature(features[fi], fi) }
+    let raw = raw_shapes(path, v)?
     let origin = origin_of(raw.coords)
 
     let footprints: Vec<Footprint> = []
