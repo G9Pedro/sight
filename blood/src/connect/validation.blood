@@ -152,19 +152,28 @@ priv fn agreement(agree: u64, flip: u64) -> f64 {
 /// The picks two views share, in the scene's order.
 priv struct Shared { va: str, vb: str, names: Vec<str>, pa: Vec<[f64; 2]>, pb: Vec<[f64; 2]> }
 
-priv fn shared_picks(sc: sight.scene.Scene, va: str, vb: str) -> Shared {
+priv fn shared_picks(sc: sight.scene.Scene, va: str, vb: str, a: [Option<[f64; 2]>], b: [Option<[f64; 2]>]) -> Shared {
     let names: Vec<str> = []
     let pa: Vec<[f64; 2]> = []
     let pb: Vec<[f64; 2]> = []
-    for i in 0..sc.points.len() {
-        let .Some(name) = sc.points.key_view_at(i) else { continue }
-        if sc.point_pixel(name, va) is .Some(qa) && sc.point_pixel(name, vb) is .Some(qb) {
+    for i in 0..a.len() {
+        if a[i] is .Some(qa) && b[i] is .Some(qb) && sc.points.key_view_at(i) is .Some(name) {
             names.push(name.to_owned())
             pa.push(qa)
             pb.push(qb)
         }
     }
     Shared { va: va.clone(), vb: vb.clone(), names: move names, pa: move pa, pb: move pb }
+}
+
+/// Where each point, in the scene's order, was picked in the view `v`.
+priv fn picks_in(sc: sight.scene.Scene, v: str) -> Vec<Option<[f64; 2]>> {
+    let out: Vec<Option<[f64; 2]>> = Vec.with_capacity(sc.points.len())
+    for i in 0..sc.points.len() {
+        let .Some(marks) = sc.points.value_view_at(i) else { break }
+        out.push(sight.scene.pixel_of(marks, v))
+    }
+    out
 }
 
 /// Numbered runs of names, by prefix in byte order, each in the order of its numbers.
@@ -222,6 +231,8 @@ priv fn check_order(s: Shared, all_idx: [u64], all: Handedness, mut issues: Vec<
         let rev = triple_handedness_stats(s.pa, pb_rev, all_idx)
         let orig_ratio = agreement(all.agree, all.flip)
         let rev_ratio = agreement(rev.agree, rev.flip)
+        // Every sign of a reversed run below asks for this, and the fits are the slow part.
+        if rev_ratio < orig_ratio { continue }
         let h_orig = homography_median_err(s.pa, s.pb)
         let h_rev = homography_median_err(s.pa, pb_rev)
         let f_orig = epipolar_median_err(s.pa, s.pb)
@@ -339,9 +350,11 @@ pub fn validate_scene_correspondences(sc: sight.scene.Scene) -> ValidationReport
     let views: Vec<str> = sc.views.keys()
     let issues: Vec<ValidationIssue> = []
     let groups = planar_groups_of(sc)
+    let picks: Vec<Vec<Option<[f64; 2]>>> = []
+    for v in views { picks.push(picks_in(sc, v)) }
     for vi in 0..views.len() {
         for vj in vi + 1..views.len() {
-            let s = shared_picks(sc, views[vi], views[vj])
+            let s = shared_picks(sc, views[vi], views[vj], picks[vi], picks[vj])
             let n = s.names.len()
             if n < 4 { continue }
             let all_idx: Vec<u64> = []

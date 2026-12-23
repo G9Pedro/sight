@@ -548,7 +548,7 @@ priv struct Seed {
 }
 
 priv fn pair_maps(sc: sight.scene.Scene, a: str, b: str) -> PairMaps {
-    let s = shared_picks(sc, a, b)
+    let s = shared_picks(sc, a, b, picks_in(sc, a), picks_in(sc, b))
     let h: Option<[f64; 9]> = .None
     if s.pa.len() >= 4 && ransac_homography(s.pa, s.pb, 6.0, 0x42, 600) is .Some(x) { h = .Some(x.h) }
     let f: Option<[f64; 9]> = .None
