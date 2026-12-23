@@ -268,8 +268,8 @@ priv fn detect_inner(
     let blur_s = std.f32.max(SIGMA0 * SIGMA0 - init_sigma * init_sigma, 0.01).sqrt()
     let base = if up { blur(upsample_bicubic(eq), blur_s) } else { blur(eq, blur_s) }
     let raw_base = if up { blur(upsample_bicubic(gray), blur_s) } else { blur(gray, blur_s) }
-    let octaves = build_pyramid(base, 24)
-    let raw_octaves = build_pyramid(raw_base, 24)
+    let octaves = build_pyramid(move base, 24)
+    let raw_octaves = build_pyramid(move raw_base, 24)
     let cands = candidates(octaves, raw_octaves, coord_scale, mask.is_some())
     if mask is .Some(m) { cands = foreground_only(cands, m, gray.w, gray.h, coord_scale) }
     let (chosen, score_of) = select(cands, gray.w, gray.h, coord_scale, cap)
@@ -289,10 +289,10 @@ priv fn detect_inner(
         out
     })
     let kps: Vec<sight.auto_types.Keypoint> = []
-    for part in parts {
-        for kp in part {
+    for part in move parts {
+        for kp in move part {
             if kps.len() >= cap { return kps }
-            if inside(kp.x, kp.y, gray.w, gray.h) && described(kp.descriptor) { kps.push(kp.clone()) }
+            if inside(kp.x, kp.y, gray.w, gray.h) && described(kp.descriptor) { kps.push(move kp) }
         }
     }
     kps
@@ -335,8 +335,8 @@ pub fn detect(
             let ox = x0.to_f32()
             let oy = y0.to_f32()
             let kps: Vec<sight.auto_types.Keypoint> = []
-            for kp in found {
-                let moved = kp.clone()
+            for kp in move found {
+                let moved = move kp
                 moved.x += ox
                 moved.y += oy
                 if inside(moved.x, moved.y, gray.w, gray.h) { kps.push(move moved) }

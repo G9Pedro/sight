@@ -139,7 +139,8 @@ pub fn sight.auto_types.IngestedPacket.remember_samples(mut p: sight.auto_types.
 pub fn sight.auto_types.IngestedPacket.frame_rgb(
     p: sight.auto_types.IngestedPacket, idx: u64,
 ) -> Option<sight.image.Img> needs { std.sys.Fs } {
-    if p.source_image(idx) is .Some(img) { return .Some(img.clone()) }
+    let held = p.source_image(idx)
+    if held.is_some() { return held }
     if idx >= p.frames.len() { return .None }
     try { .Some(sight.image.load(p.frames[idx].path)?) } catch { _ => .None }
 }
@@ -150,7 +151,8 @@ pub fn sight.auto_types.IngestedPacket.frame_gray(
     p: sight.auto_types.IngestedPacket, idx: u64,
 ) -> Option<Gray> needs { std.sys.Fs } {
     if idx >= p.frames.len() { return .None }
-    if p.feature_cache.gray(idx, p.frames[idx].path) is .Some(g) { return .Some(g.clone()) }
+    let held = p.feature_cache.gray(idx, p.frames[idx].path)
+    if held.is_some() { return held }
     if p.source_image(idx) is .Some(img) { return .Some(video_gray(img)) }
     try {
         let (_, g) = load_gray(p.frames[idx].path)?

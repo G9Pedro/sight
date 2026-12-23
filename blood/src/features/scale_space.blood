@@ -22,11 +22,11 @@ pub struct Cand {
     from_raw: bool,
 }
 
-/// `2^e` rounded once to `f32`.
+/// `2^e` as glibc's `powf(2, e)` rounds it.
 @inline
-priv fn pow2(e: f32) -> f32 { std.f64.pow(2.0, e.to_f64()).to_f32() }
+priv fn pow2(e: f32) -> f32 { exp_turns(e.to_f64() * 32.0) }
 
-pub fn build_pyramid(base: Gray, min_dim: u64) -> Vec<Octave> {
+pub fn build_pyramid(move base: Gray, min_dim: u64) -> Vec<Octave> {
     let sig: Vec<f32> = [SIGMA0]
     for k in 1..SCALES + 3 {
         let prev = SIGMA0 * pow2((k - 1).to_f32() / SCALES.to_f32())
@@ -34,9 +34,9 @@ pub fn build_pyramid(base: Gray, min_dim: u64) -> Vec<Octave> {
         sig.push((total * total - prev * prev).sqrt())
     }
     let octaves: Vec<Octave> = []
-    let cur = base.clone()
+    let cur = move base
     loop {
-        let gauss: Vec<Gray> = [cur.clone()]
+        let gauss: Vec<Gray> = [move cur]
         for k in 1..SCALES + 3 {
             let g = blur(gauss[k - 1], sig[k])
             gauss.push(move g)
@@ -54,9 +54,23 @@ pub fn build_pyramid(base: Gray, min_dim: u64) -> Vec<Octave> {
 
 priv fn difference(a: Gray, b: Gray) -> Gray {
     let n = std.num.min(a.v.len(), b.v.len())
-    let v: Vec<f32> = Vec.with_capacity(n)
-    for i in 0..n { v.push(a.v[i] - b.v[i]) }
+    let v: Vec<f32> = Vec.filled(n, 0.0f32)
+    let i: u64 = 0
+    while i < n {
+        store8(load8(a.v, i) - load8(b.v, i), mut v, i, n - i)
+        i += 8
+    }
     Gray { w: b.w, h: b.h, v }
+}
+
+/// Which of the eight pixels from `i` on rise above their four neighbours, or lie below all.
+@inline
+priv fn peaks8(m: [f32], v: simd<f32, 8>, i: u64, w: u64) -> simd<bool, 8> {
+    let east = load8(m, i + 1)
+    let west = load8(m, i - 1)
+    let south = load8(m, i + w)
+    let north = load8(m, i - w)
+    ((v > east) & (v > west) & (v > south) & (v > north)) | ((v < east) & (v < west) & (v < south) & (v < north))
 }
 
 /// Whether none of the 27 samples of `img` around `i` reaches `v`, leaving out the center of
@@ -82,15 +96,28 @@ pub fn dog_extrema(oct: Octave, o: u64, threshold: f32, mut out: Vec<Cand>) {
     if w <= 2 * border || h <= 2 * border { return }
     let pre = 0.5 * threshold
     for s in 1..SCALES + 1 {
+        let below = oct.dog[s - 1].v[0..]
+        let m = oct.dog[s].v[0..]
+        let above = oct.dog[s + 1].v[0..]
         for y in border..h - border {
-            for x in border..w - border {
-                let i = y * w + x
-                let v = oct.dog[s].v[i]
-                if v.abs() < pre { continue }
-                if !exceeds(v, oct.dog[s - 1].v, i, w, false) { continue }
-                if !exceeds(v, oct.dog[s].v, i, w, true) { continue }
-                if !exceeds(v, oct.dog[s + 1].v, i, w, false) { continue }
-                if refine_dog(oct, o, x, y, s, threshold) is .Some(c) { out.push(c) }
+            let x0 = border
+            while x0 < w - border {
+                let at = y * w + x0
+                let vs = load8(m, at)
+                let strong: simd<bool, 8> = (vs >= f8(pre)) | (vs <= f8(-pre))
+                let left = tail_mask(w - border - x0) & strong.bitmask()
+                if left != 0 { left = left & peaks8(m, vs, at, w).bitmask() }
+                while left != 0 {
+                    let x = x0 + left.trailing_zeros().to_u64()
+                    left = left & (left - 1)
+                    let i = y * w + x
+                    let v = m[i]
+                    if !exceeds(v, below, i, w, false) { continue }
+                    if !exceeds(v, m, i, w, true) { continue }
+                    if !exceeds(v, above, i, w, false) { continue }
+                    if refine_dog(oct, o, x, y, s, threshold) is .Some(c) { out.push(c) }
+                }
+                x0 += 8
             }
         }
     }
@@ -278,6 +305,28 @@ pub fn forstner_polish(g: Gray, x0: f32, y0: f32) -> (f32, f32, bool) {
     if e_cur < 0.28 { (qx.to_f32(), qy.to_f32(), true) } else { (x0, y0, false) }
 }
 
+/// The first `n` of eight lanes, as bits.
+@inline
+priv fn tail_mask(n: u64) -> u32 { if n >= 8 { 0xff } else { (1u32 << n.to_u32()) - 1 } }
+
+/// The columns of row `y` that reach `thr` and stand out from the pixels beside, above and below.
+priv fn corners(resp: [f32], y: u64, w: u64, border: u64, thr: f32) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let x = border
+    while x < w - border {
+        let i = y * w + x
+        let r = load8(resp, i)
+        let left = tail_mask(w - border - x) & (r >= f8(thr)).bitmask()
+        if left != 0 { left = left & peaks8(resp, r, i, w).bitmask() }
+        while left != 0 {
+            found.push(x + left.trailing_zeros().to_u64())
+            left = left & (left - 1)
+        }
+        x += 8
+    }
+    found
+}
+
 /// Corners of the two finest octaves: Harris maxima over scale, polished on the raw layer.
 pub fn harris_laplace(oct: Octave, o: u64, mut out: Vec<Cand>) {
     if o > 1 { return }
@@ -288,15 +337,19 @@ pub fn harris_laplace(oct: Octave, o: u64, mut out: Vec<Cand>) {
     for s in 1..3 {
         let sigma = SIGMA0 * pow2(s.to_f32() / 3.0)
         let resp = harris_response(oct.gauss[s], sigma)
-        let maxr: f32 = 0.0
-        for i in 0..resp.len() { maxr = std.f32.max(maxr, resp[i]) }
+        let tops = f8(0.0)
+        let done: u64 = 0
+        while done < resp.len() {
+            tops = std.simd.f32x8.max(load8(resp, done), tops)
+            done += 8
+        }
+        let maxr = tops.reduce_max()
         if !(maxr > 0.0) { continue }
         let thr = std.f32.max(0.005 * maxr, 2e-8)
         for y in border..h - border {
-            for x in border..w - border {
+            for x in corners(resp, y, w, border, thr) {
                 let i = y * w + x
                 let r = resp[i]
-                if r < thr { continue }
                 if !strict_maximum(resp, i, w) { continue }
                 let lap = oct.dog[s].v[i].abs()
                 if lap < 0.5 * CONTRAST || lap < oct.dog[s - 1].v[i].abs() || lap < oct.dog[s + 1].v[i].abs() {
@@ -340,13 +393,15 @@ priv fn harris_response(g: Gray, sigma: f32) -> Vec<f32> {
     let iyy = Gray.new(w, h)
     let ixy = Gray.new(w, h)
     for y in 1..h - 1 {
-        for x in 1..w - 1 {
+        let x: u64 = 1
+        while x < w - 1 {
             let i = y * w + x
-            let gx = 0.5 * (g.v[i + 1] - g.v[i - 1])
-            let gy = 0.5 * (g.v[i + w] - g.v[i - w])
-            ixx.v[i] = gx * gx
-            iyy.v[i] = gy * gy
-            ixy.v[i] = gx * gy
+            let gx = f8(0.5) * (load8(g.v, i + 1) - load8(g.v, i - 1))
+            let gy = f8(0.5) * (load8(g.v, i + w) - load8(g.v, i - w))
+            store8(gx * gx, mut ixx.v, i, w - 1 - x)
+            store8(gy * gy, mut iyy.v, i, w - 1 - x)
+            store8(gx * gy, mut ixy.v, i, w - 1 - x)
+            x += 8
         }
     }
     let si = 1.4 * sigma
@@ -355,11 +410,16 @@ priv fn harris_response(g: Gray, sigma: f32) -> Vec<f32> {
     let c = blur(ixy, si)
     let sigma2 = sigma * sigma
     let sigma4 = sigma2 * sigma2
-    let resp: Vec<f32> = Vec.with_capacity(w * h)
-    for i in 0..w * h {
-        let det = a.v[i] * b.v[i] - c.v[i] * c.v[i]
-        let tr = a.v[i] + b.v[i]
-        resp.push((det - 0.04 * tr * tr) * sigma4)
+    let resp: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let i: u64 = 0
+    while i < w * h {
+        let xx = load8(a.v, i)
+        let yy = load8(b.v, i)
+        let xy = load8(c.v, i)
+        let det = xx * yy - xy * xy
+        let tr = xx + yy
+        store8((det - f8(0.04) * tr * tr) * f8(sigma4), mut resp, i, w * h - i)
+        i += 8
     }
     resp
 }
