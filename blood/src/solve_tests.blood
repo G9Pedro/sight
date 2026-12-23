@@ -182,7 +182,7 @@ priv fn loose_rules() -> Rules {
     }
 }
 
-/// The unconverged scenes: the verdict, the fit, every measure and the views' residuals are
+/// The unconverged scenes: the verdict, the fit, every measure and the worst residual are
 /// compared; where the points and cameras stopped is not.
 priv fn valley_rules() -> Rules {
     let drifting: Vec<str> = [

@@ -1,0 +1,1003 @@
+/// The tests of `tests/constraint_graph.rs` that need only the problem and the solve. The thresholds are
+/// the Rust ones.
+namespace sight.solve
+
+priv const SW: f64 = 1920.0
+priv const SH: f64 = 1080.0
+
+priv fn gt_make_pick_map(obs: [(str, [f64; 2])], sigma: Option<f64>) -> std.OrderedMap<str, sight.json.Value> {
+    let m: std.OrderedMap<str, sight.json.Value> = std.OrderedMap.new()
+    for i in 0..obs.len() { m.insert(obs[i].0.clone(), sight.json.Encode.encode(obs[i].1)) }
+    if sigma is .Some(s) { m.insert("sigmaPx", sight.json.Encode.encode(s)) }
+    m
+}
+
+priv fn focal_from_fov(w: f64, fov_deg: f64) -> f64 { w / 2.0 / (fov_deg / 2.0 * std.f64.PI / 180.0).tan() }
+
+priv fn gt_aim(eye: [f64; 3], target: [f64; 3], f: f64) -> sight.geom.Camera {
+    sight.geom.Camera.look_at(eye, target, f, SW / 2.0, SH / 2.0)
+}
+
+priv fn gt_seen(cam: sight.geom.Camera, p: [f64; 3]) -> [f64; 2] {
+    let (q, _) = cam.project(p)
+    q
+}
+
+priv fn gt_noisy(mut rng: sight.geom.Rng, cam: sight.geom.Camera, p: [f64; 3], s: f64) -> [f64; 2] {
+    let q = gt_seen(cam, p)
+    let a = q[0] + s * rng.gauss()
+    let b = q[1] + s * rng.gauss()
+    [a, b]
+}
+
+priv fn pick_both(
+    mut sc: sight.scene.Scene,
+    name: str,
+    mut rng: sight.geom.Rng,
+    names: [str; 2],
+    cams: [sight.geom.Camera; 2],
+    p: [f64; 3],
+    noise: f64,
+    sigma: f64,
+) {
+    let a = gt_noisy(mut rng, cams[0], p, noise)
+    let b = gt_noisy(mut rng, cams[1], p, noise)
+    sc.points.insert(name.clone(), gt_make_pick_map([(names[0].clone(), a), (names[1].clone(), b)], .Some(sigma)))
+}
+
+priv fn exact_both(mut sc: sight.scene.Scene, name: str, names: [str; 2], cams: [sight.geom.Camera; 2], p: [f64; 3], sigma: f64) {
+    let picks = [(names[0].clone(), gt_seen(cams[0], p)), (names[1].clone(), gt_seen(cams[1], p))]
+    sc.points.insert(name.clone(), gt_make_pick_map(picks, .Some(sigma)))
+}
+
+priv fn gt_add_view(
+    mut sc: sight.scene.Scene,
+    mut sizes: std.OrderedMap<str, [f64; 2]>,
+    name: str,
+    cam: sight.geom.Camera,
+    fov_sigma: f64,
+) {
+    sc.views.insert(name.clone(), sight.scene.ViewSpec {
+        size: .Some([SW, SH]),
+        fov_deg: .Some(cam.hfov_deg(SW)),
+        fov_sigma_deg: .Some(fov_sigma),
+        ..sight.scene.ViewSpec.default()
+    })
+    sizes.insert(name.clone(), [SW, SH])
+}
+
+priv fn gt_base(click: f64) -> sight.scene.Scene {
+    sight.scene.Scene {
+        version: .Some(1),
+        click_px: .Some(click),
+        robust: .Some("none"),
+        ..sight.scene.Scene.default()
+    }
+}
+
+priv fn gt_framed(click: f64, origin: str, move x_axis: Option<str>) -> sight.scene.Scene {
+    let sc = gt_base(click)
+    sc.origin = .Some(origin.clone())
+    sc.datum = .Some("ground")
+    sc.x_axis = x_axis
+    sc
+}
+
+priv fn gt_names(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push(list[i].clone()) }
+    out
+}
+
+priv fn gt_rect(name: str, points: [str; 4], w: f64, h: f64, orientation: str, sigma: f64) -> sight.scene.RectSpec {
+    sight.scene.RectSpec {
+        name: .Some(name.clone()),
+        points: [points[0].clone(), points[1].clone(), points[2].clone(), points[3].clone()],
+        width: sight.json.Encode.encode(w),
+        height: sight.json.Encode.encode(h),
+        orientation: .Some(orientation.clone()),
+        sigma: .Some(sigma),
+    }
+}
+
+priv fn gt_upright(mut sc: sight.scene.Scene, a: str, b: str, sigma: f64) {
+    sc.vertical.push(.Full { points: [a.clone(), b.clone()], sigma: .Some(sigma) })
+}
+
+priv fn gt_bar(mut sc: sight.scene.Scene, name: str, a: str, b: str, length: f64, sigma: f64) {
+    sc.bars.push(sight.scene.BarSpec {
+        name: .Some(name.clone()),
+        a: a.clone(),
+        b: b.clone(),
+        length: sight.json.Encode.encode(length),
+        sigma: .Some(sigma),
+    })
+}
+
+priv fn gt_shadow(mut sc: sight.scene.Scene, top: str, tip: str, shot: str, sigma: f64, move group: Option<str>) {
+    sc.shadows.push(sight.scene.ShadowSpec {
+        top: top.clone(),
+        tip: tip.clone(),
+        view: shot.clone(),
+        sigma_deg: .Some(sigma),
+        group,
+    })
+}
+
+priv fn gt_measure(mut sc: sight.scene.Scene, name: str, kind: str, a: str, move b: Option<str>, truth: f64) {
+    sc.measures.push(sight.scene.MeasureSpec {
+        name: .Some(name.clone()),
+        kind: kind.clone(),
+        a: a.clone(),
+        b,
+        c: .None,
+        truth: .Some(truth),
+    })
+}
+
+priv fn gt_solved(
+    sc: sight.scene.Scene,
+    sizes: std.OrderedMap<str, [f64; 2]>,
+    full: bool,
+) -> Report needs { sight.Par } fails { sight.Error } {
+    let priors = sight.priors.Priors.builtin()?
+    let issues: Vec<str> = []
+    report(sc, sizes, priors, issues, full)?
+}
+
+/// The number at a JSON pointer, NaN when there is none.
+priv fn gt_at(v: sight.json.Value, path: str) -> f64 {
+    match v.pointer(path) {
+        .Some(x) => x.as_f64() ?? std.f64.NAN,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn gt_pair_at(v: sight.json.Value, path: str) -> [f64; 2] { [gt_at(v, "$path/0"), gt_at(v, "$path/1")] }
+
+priv fn gt_text_at(v: sight.json.Value, path: str) -> str {
+    let .Some(x) = v.pointer(path) else { return "" }
+    let .Some(s) = x.as_str() else { return "" }
+    s.to_owned()
+}
+
+priv fn gt_finite(x: f64) -> bool { x - x == 0.0 }
+
+priv fn gt_position(rep: Report, name: str) -> [f64; 3] {
+    rep.state.positions.get_cloned(name) ?? [std.f64.NAN, std.f64.NAN, std.f64.NAN]
+}
+
+priv fn occluded_scene(
+    explicit_b: bool,
+    cam_a: sight.geom.Camera,
+    cam_b: sight.geom.Camera,
+    mut sizes: std.OrderedMap<str, [f64; 2]>,
+) -> sight.scene.Scene {
+    let sc = gt_framed(0.25, "g0", move .Some("g1"))
+    gt_add_view(mut sc, mut sizes, "va", cam_a, 0.2)
+    gt_add_view(mut sc, mut sizes, "vb", cam_b, 0.2)
+    let rng = sight.geom.Rng.new(1001)
+    let pts: [(str, [f64; 3]); 8] = [
+        ("g0", [0.0, 0.0, 0.0]),
+        ("g1", [8.0, 0.0, 0.0]),
+        ("g2", [8.0, 6.0, 0.0]),
+        ("g3", [0.0, 6.0, 0.0]),
+        ("w0", [1.0, 4.5, 0.0]),
+        ("w1", [7.5, 4.5, 0.0]),
+        ("w2", [2.5, 4.5, 4.2]),
+        ("T", [5.2, 4.5, 8.75]),
+    ]
+    for i in 0..8 { pick_both(mut sc, pts[i].0, mut rng, ["va", "vb"], [cam_a, cam_b], pts[i].1, 0.08, 0.25) }
+    if explicit_b {
+        let none: std.OrderedMap<str, sight.json.Value> = std.OrderedMap.new()
+        sc.points.insert("B", move none)
+    }
+    sc.level.insert("ground", .Full {
+        points: gt_names(["g0", "g1", "g2", "g3", "w0", "w1", "B"]),
+        sigma: .Some(0.005),
+        z: .Some(0.0),
+        z_sigma: .Some(0.01),
+    })
+    gt_upright(mut sc, "B", "T", 0.005)
+    sc.planes.push(sight.scene.PlaneSpec {
+        name: .Some("wall"),
+        through: "w0",
+        along: ["w0", "w1"],
+        points: gt_names(["w2", "B", "T"]),
+        sigma: .Some(0.01),
+    })
+    sc.rects.push(gt_rect("pad", ["g0", "g1", "g2", "g3"], 8.0, 6.0, "horizontal", 0.004))
+    gt_measure(mut sc, "tower_rise", "rise", "B", .Some("T"), 8.75)
+    sc
+}
+
+test "occluded 3d point is solved with calibrated error and backprojections" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let cam_a = gt_aim([-10.0, -12.0, 6.0], [4.0, 3.0, 3.0], focal_from_fov(SW, 50.0))
+        let cam_b = gt_aim([16.0, -9.0, 7.5], [4.0, 3.0, 3.0], focal_from_fov(SW, 48.0))
+        let b_true: [f64; 3] = [5.2, 4.5, 0.0]
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        let sc = occluded_scene(true, cam_a, cam_b, mut sizes)
+        let done = (try gt_solved(sc, sizes, true)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert sight.geom.norm(sight.geom.sub(gt_position(rep, "B"), b_true)) * 1000.0 < 5.0
+            let rise_err = gt_at(j, "/measures/0/errorM")
+            assert gt_finite(rise_err) && rise_err > 1e-4 && rise_err < 0.05
+            assert (gt_at(j, "/measures/0/value") - 8.75).abs() * 1000.0 < 5.0
+            assert sight.geom.dist2(gt_pair_at(j, "/backprojections/B/va"), gt_seen(cam_a, b_true)) < 0.5
+            assert sight.geom.dist2(gt_pair_at(j, "/backprojections/B/vb"), gt_seen(cam_b, b_true)) < 0.5
+            assert j.pointer("/occluded/B/xyz") is .Some(x) && x.is_array()
+            assert j.pointer("/points/B/occluded") is .Some(o) && o.as_bool() == .Some(true)
+            assert j.pointer("/points/B/backprojections/va") is .Some(b) && b.is_array()
+        }
+        let sizes2: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        let implicit = occluded_scene(false, cam_a, cam_b, mut sizes2)
+        let done2 = (try gt_solved(implicit, sizes2, false)).ok()
+        assert done2 is .Some(_)
+        if done2 is .Some(rep2) {
+            assert sight.geom.norm(sight.geom.sub(gt_position(rep2, "B"), b_true)) * 1000.0 < 5.0
+            assert rep2.json.pointer("/backprojections/B/va") is .Some(b) && b.is_array()
+        }
+    }
+}
+
+/// Where the shadow of `top` lands on the ground, with the sun at azimuth 132 and elevation 34 degrees.
+priv fn gt_shadow_tip(top: [f64; 3]) -> [f64; 3] {
+    let tan_el = (34.0f64 / sight.geom.RAD).tan()
+    let az = 132.0f64 / sight.geom.RAD
+    let l = (top[2] - 0.0) / tan_el
+    [top[0] - l * az.cos(), top[1] - l * az.sin(), 0.0]
+}
+
+priv fn single_view_picks(mut sc: sight.scene.Scene, shot: str, cam: sight.geom.Camera, pts: [(str, [f64; 3])], sigma: f64) {
+    for i in 0..pts.len() {
+        sc.points.insert(pts[i].0.clone(), gt_make_pick_map([(shot.clone(), gt_seen(cam, pts[i].1))], .Some(sigma)))
+    }
+}
+
+test "shadows under an oblique view give the sun and a second height" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let cam = gt_aim([-25.0, -35.0, 18.0], [8.0, 4.0, 8.0], focal_from_fov(SW, 48.0))
+        let t1: [f64; 3] = [0.0, 0.0, 18.0]
+        let t2: [f64; 3] = [14.0, 5.0, 27.5]
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        let sc = gt_framed(0.2, "g0", move .Some("g1"))
+        gt_add_view(mut sc, mut sizes, "oblique", cam, 0.1)
+        let pts: [(str, [f64; 3]); 9] = [
+            ("g0", [0.0, 0.0, 0.0]),
+            ("g1", [14.0, 0.0, 0.0]),
+            ("g2", [14.0, 10.0, 0.0]),
+            ("g3", [0.0, 10.0, 0.0]),
+            ("t1", t1),
+            ("s1", gt_shadow_tip(t1)),
+            ("b2", [14.0, 5.0, 0.0]),
+            ("t2", t2),
+            ("s2", gt_shadow_tip(t2)),
+        ]
+        single_view_picks(mut sc, "oblique", cam, pts, 0.2)
+        sc.level.insert("ground", .List(gt_names(["g0", "g1", "g2", "g3", "s1", "b2", "s2"])))
+        sc.rects.push(gt_rect("pad", ["g0", "g1", "g2", "g3"], 14.0, 10.0, "horizontal", 0.005))
+        gt_upright(mut sc, "g0", "t1", 0.005)
+        gt_upright(mut sc, "b2", "t2", 0.005)
+        gt_bar(mut sc, "rocket1", "g0", "t1", 18.0, 0.01)
+        gt_shadow(mut sc, "t1", "s1", "oblique", 0.05, .None)
+        gt_shadow(mut sc, "t2", "s2", "oblique", 0.05, .None)
+        gt_measure(mut sc, "rocket2_h", "rise", "b2", .Some("t2"), 27.5)
+
+        let done = (try gt_solved(sc, sizes, false)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert (gt_at(j, "/sun/oblique/elevationDeg") - 34.0).abs() < 0.05
+            assert (gt_at(j, "/sun/oblique/azimuthDeg") - 132.0).abs() < 0.05
+            assert gt_finite(gt_at(j, "/sun/oblique/elevationErrorDeg")) && gt_finite(gt_at(j, "/sun/oblique/azimuthErrorDeg"))
+            assert (gt_at(j, "/measures/0/value") - 27.5).abs() < 0.05
+            assert gt_finite(gt_at(j, "/measures/0/errorM"))
+        }
+    }
+}
+
+test "shadows under a nadir view give a building height" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let cam = gt_aim([15.0, 5.0, 320.0], [15.0, 5.0, 0.0], focal_from_fov(SW, 42.0))
+        let b1: [f64; 3] = [0.0, 0.0, 0.0]
+        let t1: [f64; 3] = [0.0, 0.0, 24.0]
+        let b2: [f64; 3] = [35.0, 12.0, 0.0]
+        let t2: [f64; 3] = [35.0, 12.0, 39.6]
+        let sc = gt_framed(0.25, "b1", .None)
+        sc.views.insert("nadir", sight.scene.ViewSpec {
+            size: .Some([SW, SH]),
+            fov_deg: .Some(cam.hfov_deg(SW)),
+            fov_sigma_deg: .Some(0.2),
+            tilt_deg: .Some(0.0),
+            tilt_sigma_deg: .Some(0.1),
+            ..sight.scene.ViewSpec.default()
+        })
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        sizes.insert("nadir", [SW, SH])
+        let rng = sight.geom.Rng.new(2025)
+        let pts: [(str, [f64; 3]); 4] = [("b1", b1), ("s1", gt_shadow_tip(t1)), ("b2", b2), ("s2", gt_shadow_tip(t2))]
+        for i in 0..4 {
+            let q = gt_noisy(mut rng, cam, pts[i].1, 0.1)
+            sc.points.insert(pts[i].0.clone(), gt_make_pick_map([("nadir", q)], .Some(0.25)))
+        }
+        sc.level.insert("ground", .Full {
+            points: gt_names(["b1", "s1", "b2", "s2"]),
+            sigma: .Some(0.01),
+            z: .Some(0.0),
+            z_sigma: .Some(0.01),
+        })
+        gt_upright(mut sc, "b1", "t1", 0.01)
+        gt_upright(mut sc, "b2", "t2", 0.01)
+        gt_bar(mut sc, "bldg1_h", "b1", "t1", 24.0, 0.02)
+        gt_shadow(mut sc, "t1", "s1", "nadir", 0.05, .Some("noon"))
+        gt_shadow(mut sc, "t2", "s2", "nadir", 0.05, .Some("noon"))
+        gt_measure(mut sc, "bldg2_h", "rise", "b2", .Some("t2"), 39.6)
+
+        let done = (try gt_solved(sc, sizes, false)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert (gt_at(j, "/measures/0/value") - 39.6).abs() / 39.6 * 100.0 < 1.0
+            let err = gt_at(j, "/measures/0/errorM")
+            assert gt_finite(err) && err > 0.0
+            assert gt_finite(gt_at(j, "/sun/noon/elevationDeg"))
+        }
+    }
+}
+
+test "views taken at one instant share a sun and place an unpicked top" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let f = focal_from_fov(SW, 50.0)
+        let cam1 = gt_aim([-22.0, -28.0, 16.0], [6.0, 4.0, 6.0], f)
+        let cam2 = gt_aim([30.0, -24.0, 18.0], [6.0, 4.0, 6.0], f)
+        let t1: [f64; 3] = [0.0, 0.0, 12.0]
+        let t2: [f64; 3] = [12.0, 5.0, 18.0]
+        let sc = gt_framed(0.25, "g0", move .Some("g1"))
+        let utc = "2026-06-15T16:30:00Z"
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        gt_add_view(mut sc, mut sizes, "v1", cam1, 0.2)
+        gt_add_view(mut sc, mut sizes, "v2", cam2, 0.2)
+        let shots: [str; 2] = ["v1", "v2"]
+        for i in 0..2 {
+            let spec = sc.views.get_cloned(shots[i]) ?? sight.scene.ViewSpec.default()
+            spec.utc = .Some(utc.clone())
+            sc.views.insert(shots[i].clone(), move spec)
+        }
+        let pts: [(str, [f64; 3]); 8] = [
+            ("g0", [0.0, 0.0, 0.0]),
+            ("g1", [12.0, 0.0, 0.0]),
+            ("g2", [12.0, 8.0, 0.0]),
+            ("g3", [0.0, 8.0, 0.0]),
+            ("t1", t1),
+            ("s1", gt_shadow_tip(t1)),
+            ("b2", [12.0, 5.0, 0.0]),
+            ("s2", gt_shadow_tip(t2)),
+        ]
+        for i in 0..8 { exact_both(mut sc, pts[i].0, ["v1", "v2"], [cam1, cam2], pts[i].1, 0.25) }
+        sc.level.insert("ground", .List(gt_names(["g0", "g1", "g2", "g3", "s1", "b2", "s2"])))
+        sc.rects.push(gt_rect("pad", ["g0", "g1", "g2", "g3"], 12.0, 8.0, "horizontal", 0.005))
+        gt_upright(mut sc, "g0", "t1", 0.005)
+        gt_upright(mut sc, "b2", "t2", 0.005)
+        gt_shadow(mut sc, "t1", "s1", "v1", 0.05, .None)
+        gt_shadow(mut sc, "t2", "s2", "v2", 0.05, .None)
+        gt_measure(mut sc, "t2_h", "rise", "b2", .Some("t2"), 18.0)
+
+        let done = (try gt_solved(sc, sizes, false)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert j.pointer("/sun") is .Some(sun) && sun.as_object() is .Some(m) && m.len() == 1
+            assert (gt_at(j, "/sun/$utc/elevationDeg") - 34.0).abs() < 0.05
+            assert (gt_at(j, "/measures/0/value") - 18.0).abs() < 0.05
+        }
+    }
+}
+
+/// An arch seen twice: 0 a parabola rib, 1 a circular rib besides it, 2 a catenary.
+priv fn arch_scene(variant: u64, mut sizes: std.OrderedMap<str, [f64; 2]>) -> sight.scene.Scene {
+    let f = focal_from_fov(SW, 50.0)
+    let cams = [gt_aim([-14.0, -18.0, 6.0], [8.0, 4.0, 3.0], f), gt_aim([22.0, -14.0, 8.0], [8.0, 4.0, 3.0], f)]
+    let phi = 25.0 * (std.f64.PI / 180.0)
+    let sp = phi.sin()
+    let cp = phi.cos()
+    let anchor: [f64; 2] = [8.0, 5.0]
+    let span_true = 16.0
+    let apex_true = 4.8
+    let half = span_true / 2.0
+    let sc = gt_framed(0.35, "g0", move .Some("g1"))
+    gt_add_view(mut sc, mut sizes, "a", cams[0], 0.3)
+    gt_add_view(mut sc, mut sizes, "b", cams[1], 0.3)
+    let rng = sight.geom.Rng.new(3003)
+    let ground: [(str, [f64; 3]); 4] = [
+        ("g0", [0.0, 0.0, 0.0]),
+        ("g1", [12.0, 0.0, 0.0]),
+        ("g2", [12.0, 8.0, 0.0]),
+        ("g3", [0.0, 8.0, 0.0]),
+    ]
+    for i in 0..4 { pick_both(mut sc, ground[i].0, mut rng, ["a", "b"], cams, ground[i].1, 0.15, 0.35) }
+    let rib: Vec<str> = []
+    for k in 0..7u64 {
+        let u = -half + k.to_f64() * (span_true / 6.0)
+        let z = apex_true * (1.0 - (u / half) * (u / half))
+        let name = "rib$k"
+        pick_both(mut sc, name, mut rng, ["a", "b"], cams, [anchor[0] + u * cp, anchor[1] + u * sp, z], 0.35, 0.35)
+        rib.push(move name)
+    }
+    sc.level.insert("ground", .List(gt_names(["g0", "g1", "g2", "g3", "rib0", "rib6"])))
+    sc.rects.push(gt_rect("base_rect", ["g0", "g1", "g2", "g3"], 12.0, 8.0, "horizontal", 0.005))
+    if variant == 0 {
+        sc.curves.push(sight.scene.CurveSpec {
+            name: .Some("arch_parabola"),
+            kind: "parabola",
+            points: move rib,
+            plane: .None,
+            sigma: .Some(0.015),
+        })
+        return sc
+    }
+    let circle: Vec<str> = []
+    for k in 0..7u64 {
+        let u = -6.0 + k.to_f64() * 2.0
+        let z = -4.0 + (10.0 * 10.0 - u * u).sqrt()
+        let name = "carc$k"
+        pick_both(mut sc, name, mut rng, ["a", "b"], cams, [anchor[0] + u * cp, anchor[1] + u * sp, z], 0.30, 0.35)
+        circle.push(move name)
+    }
+    if variant == 1 {
+        sc.curves.push(sight.scene.CurveSpec {
+            name: .Some("arch_circle"),
+            kind: "circle",
+            points: move circle,
+            plane: .None,
+            sigma: .Some(0.015),
+        })
+        return sc
+    }
+    // The catenary scene has the parabola's points only, drawn after the circle's noise.
+    for k in 0..7u64 { let _gone = sc.points.remove("carc$k") }
+    let catenary: Vec<str> = []
+    for k in 0..7u64 {
+        let u = -6.0 + k.to_f64() * 2.0
+        let z = 5.5 - 10.0 * ((u / 10.0).cosh() - 1.0)
+        let name = "karc$k"
+        pick_both(mut sc, name, mut rng, ["a", "b"], cams, [anchor[0] + u * cp, anchor[1] + u * sp, z], 0.25, 0.35)
+        catenary.push(move name)
+    }
+    sc.curves.push(sight.scene.CurveSpec {
+        name: .Some("arch_catenary"),
+        kind: "catenary",
+        points: move catenary,
+        plane: .None,
+        sigma: .Some(0.015),
+    })
+    sc
+}
+
+priv fn arch_curve(variant: u64) -> sight.json.Value needs { sight.Par } fails { sight.Error } {
+    let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    let sc = arch_scene(variant, mut sizes)
+    let rep = gt_solved(sc, sizes, false)?
+    let .Some(c) = rep.json.pointer("/curves/0") else { fail sight.invalid("no curve in the report") }
+    c.to_owned()
+}
+
+test "a parabolic rib recovers its span and apex" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let done = (try arch_curve(0)).ok()
+        assert done is .Some(_)
+        if done is .Some(cv) {
+            assert gt_text_at(cv, "/kind") == "parabola"
+            assert (gt_at(cv, "/spanM") - 16.0).abs() * 100.0 < 1.0
+            assert (gt_at(cv, "/apexZ") - 4.8).abs() * 100.0 < 1.0
+            assert (gt_at(cv, "/sagM") - 4.8).abs() < 0.015
+            assert gt_at(cv, "/rmsM") < 0.02
+        }
+    }
+}
+
+test "a circular rib recovers its span, apex and radius" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let done = (try arch_curve(1)).ok()
+        assert done is .Some(_)
+        if done is .Some(cv) {
+            assert gt_text_at(cv, "/kind") == "circle"
+            assert (gt_at(cv, "/spanM") - 12.0).abs() < 0.01
+            assert (gt_at(cv, "/apexZ") - 6.0).abs() < 0.01
+            assert (gt_at(cv, "/radiusM") - 10.0).abs() < 0.08
+        }
+    }
+}
+
+test "a catenary rib recovers its span, apex and radius" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let done = (try arch_curve(2)).ok()
+        assert done is .Some(_)
+        if done is .Some(cv) {
+            assert gt_text_at(cv, "/kind") == "catenary"
+            assert (gt_at(cv, "/spanM") - 12.0).abs() < 0.01
+            assert (gt_at(cv, "/apexZ") - 5.5).abs() < 0.01
+            assert (gt_at(cv, "/radiusM") - 10.0).abs() < 0.25
+        }
+    }
+}
+
+test "a periodic lattice of eleven bays recovers its pitch" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let f = focal_from_fov(SW, 52.0)
+        let cams = [gt_aim([-10.0, -24.0, 9.0], [15.0, 4.0, 2.0], f), gt_aim([42.0, -22.0, 11.0], [15.0, 4.0, 2.0], f)]
+        let pitch_true = 2.750
+        let sc = gt_framed(0.4, "g0", move .Some("g1"))
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        gt_add_view(mut sc, mut sizes, "a", cams[0], 0.3)
+        gt_add_view(mut sc, mut sizes, "b", cams[1], 0.3)
+        let rng = sight.geom.Rng.new(4004)
+        let ground: [(str, [f64; 3]); 4] = [
+            ("g0", [0.0, 0.0, 0.0]),
+            ("g1", [12.0, 0.0, 0.0]),
+            ("g2", [12.0, 6.0, 0.0]),
+            ("g3", [0.0, 6.0, 0.0]),
+        ]
+        for i in 0..4 { pick_both(mut sc, ground[i].0, mut rng, ["a", "b"], cams, ground[i].1, 0.15, 0.4) }
+        let cols: Vec<str> = []
+        for k in 0..12u64 {
+            let name = "col$k"
+            pick_both(mut sc, name, mut rng, ["a", "b"], cams, [1.0 + k.to_f64() * pitch_true, 8.0, 3.5], 0.4, 0.4)
+            cols.push(move name)
+        }
+        sc.level.insert("ground", .List(gt_names(["g0", "g1", "g2", "g3"])))
+        sc.rects.push(gt_rect("scale_pad", ["g0", "g1", "g2", "g3"], 12.0, 6.0, "horizontal", 0.005))
+        sc.bays.push(sight.scene.BaySpec {
+            name: .Some("rack_11bay"),
+            points: move cols,
+            indices: .None,
+            pitch: .None,
+            sigma: .Some(0.02),
+        })
+
+        let done = (try gt_solved(sc, sizes, false)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert gt_at(j, "/bays/0/count") == 12.0
+            assert (gt_at(j, "/bays/0/pitchM") - pitch_true).abs() * 1000.0 < 5.0
+            let err = gt_at(j, "/bays/0/pitchErrorM")
+            assert gt_finite(err) && err > 1e-5 && err < 0.015
+            assert (gt_at(j, "/bays/0/totalSpanM") - 11.0 * pitch_true).abs() < 0.06
+            assert gt_finite(gt_at(j, "/bays/0/rmsM"))
+        }
+    }
+}
+
+priv fn limb_edge(
+    cam: sight.geom.Camera,
+    at_xy: [f64; 2],
+    rad: f64,
+    z: [f64; 2],
+    u: [f64; 2],
+    v: [f64; 2],
+    sc: [f64; 2],
+    sgn: f64,
+) -> [[f64; 2]; 2] {
+    let nx = sc[0] * u[0] + sgn * sc[1] * v[0]
+    let ny = sc[0] * u[1] + sgn * sc[1] * v[1]
+    let p0: [f64; 3] = [at_xy[0] - rad * nx, at_xy[1] - rad * ny, z[0]]
+    let p1: [f64; 3] = [at_xy[0] - rad * nx, at_xy[1] - rad * ny, z[1]]
+    [gt_seen(cam, p0), gt_seen(cam, p1)]
+}
+
+/// The silhouette lines of a vertical cylinder, left one first.
+priv fn cylinder_true_limbs(
+    cam: sight.geom.Camera,
+    cx: f64,
+    cy: f64,
+    rad: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> [[[f64; 2]; 2]; 2] {
+    let eye = cam.center()
+    let dx = cx - eye[0]
+    let dy = cy - eye[1]
+    let d = dx.hypot(dy)
+    let ux = dx / d
+    let uy = dy / d
+    let vx = -uy
+    let vy = ux
+    let s = rad / d
+    let c = (1.0 - s * s).sqrt()
+    let neg = limb_edge(cam, [cx, cy], rad, [z_lo, z_hi], [ux, uy], [vx, vy], [s, c], -1.0)
+    let pos = limb_edge(cam, [cx, cy], rad, [z_lo, z_hi], [ux, uy], [vx, vy], [s, c], 1.0)
+    let mx_neg = 0.5 * (neg[0][0] + neg[1][0])
+    let mx_pos = 0.5 * (pos[0][0] + pos[1][0])
+    if mx_neg <= mx_pos { [neg, pos] } else { [pos, neg] }
+}
+
+priv const CX: f64 = 10.0
+priv const CY: f64 = 12.0
+priv const DIAM: f64 = 9.0
+
+priv fn cyl_cam_a() -> sight.geom.Camera { gt_aim([-18.0, -24.0, 18.0], [CX, CY, 12.0], focal_from_fov(SW, 48.0)) }
+priv fn cyl_cam_b() -> sight.geom.Camera { gt_aim([38.0, -20.0, 20.0], [CX, CY, 12.0], focal_from_fov(SW, 48.0)) }
+priv fn true_range_a() -> f64 {
+    let c = cyl_cam_a().center()
+    (CX - c[0]).hypot(CY - c[1])
+}
+
+priv fn ref_points() -> [(str, [f64; 3]); 7] {
+    [
+        ("g0", [0.0, 0.0, 0.0]),
+        ("g1", [18.0, 0.0, 0.0]),
+        ("g2", [18.0, 14.0, 0.0]),
+        ("g3", [0.0, 14.0, 0.0]),
+        ("m0", [0.0, 0.0, 14.0]),
+        ("m1", [18.0, 0.0, 14.0]),
+        ("hull_base", [10.0, 12.0, 0.0]),
+    ]
+}
+
+test "a vertical cylinder's limbs recover its diameter and range" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let rad_true = DIAM / 2.0
+        let cam_a = cyl_cam_a()
+        let cam_b = cyl_cam_b()
+        let cams = [cam_a, cam_b]
+        let exact = cylinder_true_limbs(cam_a, CX, CY, rad_true, 2.0, 28.0)
+        let limb = sight.problem.CylLimb { v: 0, left: exact[0], right: exact[1] }
+        let residual = sight.problem.eval_cylinder_limb(cam_a, CX, CY, rad_true, limb, false, 1.0)
+        for i in 0..residual.len() { assert residual[i].abs() < 1e-10 }
+
+        let sc = gt_framed(0.3, "g0", move .Some("g1"))
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        gt_add_view(mut sc, mut sizes, "a", cam_a, 0.2)
+        gt_add_view(mut sc, mut sizes, "b", cam_b, 0.2)
+        let rng = sight.geom.Rng.new(5005)
+        let pts = ref_points()
+        for i in 0..7 { pick_both(mut sc, pts[i].0, mut rng, ["a", "b"], cams, pts[i].1, 0.15, 0.3) }
+        sc.level.insert("ground", .List(gt_names(["g0", "g1", "g2", "g3", "hull_base"])))
+        sc.rects.push(gt_rect("pad", ["g0", "g1", "g2", "g3"], 18.0, 14.0, "horizontal", 0.005))
+        sc.rects.push(gt_rect("front_frame", ["g0", "g1", "m1", "m0"], 18.0, 14.0, "vertical", 0.005))
+        let limbs: std.OrderedMap<str, [[[f64; 2]; 2]; 2]> = std.OrderedMap.new()
+        let shots: [str; 2] = ["a", "b"]
+        for v in 0..2 {
+            let e = cylinder_true_limbs(cams[v], CX, CY, rad_true, 2.0, 28.0)
+            for side in 0..2 {
+                for pt in 0..2 {
+                    e[side][pt][0] += 0.15 * rng.gauss()
+                    e[side][pt][1] += 0.15 * rng.gauss()
+                }
+            }
+            limbs.insert(shots[v].clone(), e)
+        }
+        sc.cylinders.insert("booster", sight.scene.CylinderSpec {
+            limbs: move limbs,
+            diameter: .None,
+            sigma: .None,
+            axis_point: .None,
+        })
+        gt_measure(mut sc, "hull_diam", "diameter", "booster", .None, DIAM)
+
+        let done = (try gt_solved(sc, sizes, false)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert (gt_at(j, "/measures/0/value") - DIAM).abs() / DIAM * 100.0 < 0.5
+            assert (gt_at(j, "/cylinders/0/rangeM/a") - true_range_a()).abs() / true_range_a() * 100.0 < 0.5
+            let err = gt_at(j, "/measures/0/errorM")
+            assert gt_finite(err) && err > 0.0
+            assert gt_finite(gt_at(j, "/cylinders/0/rmsPx"))
+        }
+    }
+}
+
+priv fn known_cylinder(mut sc: sight.scene.Scene, move limbs: std.OrderedMap<str, [[[f64; 2]; 2]; 2]>) {
+    sc.cylinders.insert("booster", sight.scene.CylinderSpec {
+        limbs: move limbs,
+        diameter: .Some(sight.json.Encode.encode(DIAM)),
+        sigma: .Some(0.01),
+        axis_point: .Some("hull_base"),
+    })
+}
+
+test "a cylinder of known diameter alone locks scale and range" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let cam_a = cyl_cam_a()
+        let cam_b = cyl_cam_b()
+        let sc = gt_framed(0.3, "g0", move .Some("g1"))
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        gt_add_view(mut sc, mut sizes, "a", cam_a, 0.15)
+        gt_add_view(mut sc, mut sizes, "b", cam_b, 0.15)
+        let pts = ref_points()
+        for i in 0..7 { exact_both(mut sc, pts[i].0, ["a", "b"], [cam_a, cam_b], pts[i].1, 0.3) }
+        sc.level.insert("ground", .List(gt_names(["g0", "g1", "g2", "g3", "hull_base"])))
+        sc.vertical.push(.Pair(["g0", "m0"]))
+        sc.vertical.push(.Pair(["g1", "m1"]))
+        let limbs: std.OrderedMap<str, [[[f64; 2]; 2]; 2]> = std.OrderedMap.new()
+        limbs.insert("a", cylinder_true_limbs(cam_a, CX, CY, DIAM / 2.0, 2.0, 28.0))
+        limbs.insert("b", cylinder_true_limbs(cam_b, CX, CY, DIAM / 2.0, 2.0, 28.0))
+        known_cylinder(mut sc, move limbs)
+        gt_measure(mut sc, "pad_width", "distance", "g0", .Some("g1"), 18.0)
+
+        let done = (try gt_solved(sc, sizes, false)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert (gt_at(j, "/measures/0/value") - 18.0).abs() / 18.0 * 100.0 < 0.5
+            assert (gt_at(j, "/cylinders/0/rangeM/a") - true_range_a()).abs() / true_range_a() * 100.0 < 0.5
+        }
+    }
+}
+
+test "a cylinder of known diameter locks scale in a single view" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let cam_a = cyl_cam_a()
+        let sc = gt_framed(0.3, "g0", move .Some("g1"))
+        sc.views.insert("single", sight.scene.ViewSpec {
+            size: .Some([SW, SH]),
+            fov_deg: .Some(cam_a.hfov_deg(SW)),
+            fov_sigma_deg: .Some(0.1),
+            tilt_deg: .Some(cam_a.tilt_from_nadir_deg()),
+            tilt_sigma_deg: .Some(0.1),
+            ..sight.scene.ViewSpec.default()
+        })
+        let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+        sizes.insert("single", [SW, SH])
+        let pts: [(str, [f64; 3]); 3] = [
+            ("g0", [0.0, 0.0, 0.0]),
+            ("g1", [18.0, 0.0, 0.0]),
+            ("hull_base", [10.0, 12.0, 0.0]),
+        ]
+        single_view_picks(mut sc, "single", cam_a, pts, 0.3)
+        sc.level.insert("ground", .List(gt_names(["g0", "g1", "hull_base"])))
+        let limbs: std.OrderedMap<str, [[[f64; 2]; 2]; 2]> = std.OrderedMap.new()
+        limbs.insert("single", cylinder_true_limbs(cam_a, CX, CY, DIAM / 2.0, 2.0, 28.0))
+        known_cylinder(mut sc, move limbs)
+        gt_measure(mut sc, "span", "distance", "g0", .Some("g1"), 18.0)
+
+        let done = (try gt_solved(sc, sizes, false)).ok()
+        assert done is .Some(_)
+        if done is .Some(rep) {
+            let j = rep.json.clone()
+            assert (gt_at(j, "/measures/0/value") - 18.0).abs() / 18.0 * 100.0 < 0.5
+            assert (gt_at(j, "/cylinders/0/rangeM/single") - true_range_a()).abs() / true_range_a() * 100.0 < 0.5
+        }
+    }
+}
+
+priv fn tank_scene(tied: bool, mut sizes: std.OrderedMap<str, [f64; 2]>) -> sight.scene.Scene {
+    let cam = gt_aim([-10.0, -14.0, 8.0], [3.0, 3.0, 0.5], focal_from_fov(SW, 50.0))
+    let sc = gt_base(0.4)
+    gt_add_view(mut sc, mut sizes, "a", cam, 0.5)
+    let pts: [(str, [f64; 3]); 4] = [
+        ("g0", [0.0, 0.0, 0.0]),
+        ("g1", [6.0, 0.0, 0.0]),
+        ("g2", [6.0, 4.0, 0.0]),
+        ("g3", [0.0, 4.0, 0.0]),
+    ]
+    single_view_picks(mut sc, "a", cam, pts, 0.4)
+    let rim: Vec<[f64; 2]> = []
+    for k in 0..12u64 {
+        let t = k.to_f64() / 12.0 * (2.0 * std.f64.PI)
+        rim.push(gt_seen(cam, [3.0 + 1.5 * t.cos(), 7.0 + 1.5 * t.sin(), 0.0]))
+    }
+    let rims: std.OrderedMap<str, Vec<[f64; 2]>> = std.OrderedMap.new()
+    rims.insert("a", move rim)
+    sc.circles.insert("tank", sight.scene.CircleSpec {
+        rim: move rims,
+        diameter: .Some(sight.json.Encode.encode(3.0f64)),
+        sigma: .Some(0.02),
+        orientation: .None,
+    })
+    let level = gt_names(["g0", "g1", "g2", "g3"])
+    if tied { level.push("tank.center") }
+    sc.level.insert("ground", .List(move level))
+    sc.rects.push(gt_rect("pad", ["g0", "g1", "g2", "g3"], 6.0, 4.0, "horizontal", 0.01))
+    sc
+}
+
+priv fn tank_warnings(tied: bool) -> Vec<str> needs { sight.Par } fails { sight.Error } {
+    let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    let sc = tank_scene(tied, mut sizes)
+    let rep = gt_solved(sc, sizes, false)?
+    let out: Vec<str> = []
+    if rep.json.get("warnings") is .Some(w) && w.as_array() is .Some(list) {
+        for i in 0..list.len() {
+            if list[i].as_str() is .Some(s) { out.push(s.to_owned()) }
+        }
+    }
+    out
+}
+
+test "a floating circle is warned about by its centre and cleared once levelled" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        let loose = (try tank_warnings(false)).ok()
+        assert loose is .Some(_)
+        if loose is .Some(w) {
+            let found = false
+            for i in 0..w.len() {
+                if w[i].contains("tank.center") && w[i].contains("level group") { found = true }
+            }
+            assert found
+        }
+        let tied = (try tank_warnings(true)).ok()
+        assert tied is .Some(_)
+        if tied is .Some(w) {
+            for i in 0..w.len() { assert !w[i].contains("circle \"tank\" is tied to nothing") }
+        }
+    }
+}
+
+priv struct Graph {
+    c: sight.problem.Compiled,
+    prob: sight.problem.Problem,
+}
+
+/// Every new factor at once, linearized away from the truth.
+priv fn graph_scene() -> Graph fails { sight.Error } {
+    let f = focal_from_fov(SW, 52.0)
+    let cams = [gt_aim([-14.0, -18.0, 9.0], [5.0, 4.0, 3.0], f), gt_aim([22.0, -15.0, 11.0], [5.0, 4.0, 3.0], f)]
+    let pts: Vec<(str, [f64; 3])> = [
+        ("g0", [0.0, 0.0, 0.0]),
+        ("g1", [8.0, 0.0, 0.0]),
+        ("g2", [8.0, 6.0, 0.0]),
+        ("g3", [0.0, 6.0, 0.0]),
+        ("top1", [2.0, 2.0, 6.0]),
+        ("tip1", [6.0, 5.0, 0.0]),
+        ("top2", [4.0, 1.0, 4.5]),
+        ("tip2", [7.0, 3.25, 0.0]),
+        ("ax0", [10.0, 8.0, 0.0]),
+    ]
+    let par: Vec<str> = []
+    let cir: Vec<str> = []
+    let cat: Vec<str> = []
+    let bay: Vec<str> = []
+    for k in 0..5u64 {
+        let u = -4.0 + k.to_f64() * 2.0
+        pts.push(("par$k", [4.0 + u, 5.0, 3.5 - 0.15 * u * u]))
+        par.push("par$k")
+        pts.push(("cir$k", [4.0 + u, 7.0, -2.0 + (36.0 - u * u).sqrt()]))
+        cir.push("cir$k")
+        pts.push(("cat$k", [4.0 + u, 9.0, 5.0 - 6.0 * ((u / 6.0).cosh() - 1.0)]))
+        cat.push("cat$k")
+        pts.push(("bay$k", [1.0 + k.to_f64() * 2.2, 3.0, 2.0 + 0.1 * k.to_f64()]))
+        bay.push("bay$k")
+    }
+    let sc = gt_base(0.5)
+    let sizes: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
+    let shots: [str; 2] = ["a", "b"]
+    for v in 0..2 {
+        gt_add_view(mut sc, mut sizes, shots[v], cams[v], 1.0)
+        let spec = sc.views.get_cloned(shots[v]) ?? sight.scene.ViewSpec.default()
+        spec.k1 = .Some(sight.json.Encode.encode("auto"))
+        sc.views.insert(shots[v].clone(), move spec)
+    }
+    for i in 0..pts.len() { exact_both(mut sc, pts[i].0, ["a", "b"], cams, pts[i].1, 0.5) }
+    // The first pick is an edge pick: sharp across the edge.
+    let marks: std.OrderedMap<str, sight.json.Value> = std.OrderedMap.new()
+    let edge = sight.scene.EdgePick { xy: gt_seen(cams[0], pts[0].1), normal: [0.6, 0.8], sigma_normal_px: 0.04 }
+    marks.insert("a", sight.json.Encode.encode(edge))
+    marks.insert("b", sight.json.Encode.encode(gt_seen(cams[1], pts[0].1)))
+    marks.insert("sigmaPx", sight.json.Encode.encode(0.5f64))
+    sc.points.insert("g0", move marks)
+    sc.level.insert("ground", .List(gt_names(["g0", "g1", "g2", "g3", "occ0"])))
+    sc.vertical.push(.Pair(["occ0", "top1"]))
+    gt_bar(mut sc, "scale", "g0", "g1", 8.0, 0.01)
+    gt_shadow(mut sc, "top1", "tip1", "a", 0.5, .Some("g1"))
+    gt_shadow(mut sc, "top2", "tip2", "b", 0.5, .Some("g1"))
+    sc.curves.push(sight.scene.CurveSpec {
+        name: .Some("par"), kind: "parabola", points: move par, plane: .None, sigma: .Some(0.03),
+    })
+    sc.curves.push(sight.scene.CurveSpec {
+        name: .Some("cir"), kind: "circle", points: move cir, plane: .Some(["g0", "g0", "g1"]), sigma: .Some(0.03),
+    })
+    sc.curves.push(sight.scene.CurveSpec {
+        name: .Some("cat"), kind: "catenary", points: move cat, plane: .None, sigma: .Some(0.03),
+    })
+    sc.bays.push(sight.scene.BaySpec {
+        name: .Some("rack"),
+        points: move bay,
+        indices: .Some([0.0, 1.0, 2.5, 4.0, 5.0]),
+        pitch: .Some(sight.json.Encode.encode(2.2f64)),
+        sigma: .Some(0.03),
+    })
+    let free: std.OrderedMap<str, [[[f64; 2]; 2]; 2]> = std.OrderedMap.new()
+    let tied: std.OrderedMap<str, [[[f64; 2]; 2]; 2]> = std.OrderedMap.new()
+    for v in 0..2 {
+        free.insert(shots[v].clone(), cylinder_true_limbs(cams[v], 12.0, 2.0, 2.5, 0.5, 10.0))
+        tied.insert(shots[v].clone(), cylinder_true_limbs(cams[v], 10.0, 8.0, 1.8, 0.5, 10.0))
+    }
+    sc.cylinders.insert("cyl_free", sight.scene.CylinderSpec {
+        limbs: move free,
+        diameter: .Some(sight.json.Encode.encode(5.0f64)),
+        sigma: .Some(0.02),
+        axis_point: .None,
+    })
+    sc.cylinders.insert("cyl_tied", sight.scene.CylinderSpec {
+        limbs: move tied,
+        diameter: .Some(sight.json.Encode.encode(3.6f64)),
+        sigma: .Some(0.02),
+        axis_point: .Some("ax0"),
+    })
+
+    let priors = sight.priors.Priors.builtin()?
+    let c = sight.problem.Compiled.new(sc, sizes, priors)?
+    let x: Vec<[f64; 3]> = Vec.filled(c.n(), [0.0, 0.0, 0.0])
+    for i in 0..pts.len() {
+        let name: view str = pts[i].0
+        if c.ref_index.get_cloned(name) is .Some(r) { x[r] = pts[i].1 }
+    }
+    if c.ref_index.get_cloned("occ0") is .Some(r) { x[r] = [2.0, 2.0, 0.0] }
+    let st = sight.problem.Start {
+        wps: [],
+        x: move x,
+        radii: [],
+        orphans: [],
+        loose: [],
+        notes: [],
+        ranges: .None,
+        cams: .Some([cams[0], cams[1]]),
+    }
+    let prob = sight.problem.Problem.build(c, st, .None)
+    Graph { c: move c, prob: move prob }
+}
+
+priv fn check_edge_whitening(c: sight.problem.Compiled) {
+    let g0 = c.ref_index.get_cloned("g0") ?? c.n()
+    let found: u64 = 0
+    for i in 0..c.obs.len() {
+        let o = c.obs[i]
+        if o.r != g0 { continue }
+        if o.v == 0 {
+            assert (o.whiten([0.6, 0.8])[0] - 25.0).abs() < 1e-10
+            assert (o.whiten([-0.8, 0.6])[1] - 2.0).abs() < 1e-10
+        } else {
+            let w = o.whiten([1.0, 1.0])
+            assert w[0] == 2.0 && w[1] == 2.0
+        }
+        found += 1
+    }
+    assert found == 2
+}
+
+test "new constraints' jacobian matches central finite differences" {
+    let done = (try graph_scene()).ok()
+    assert done is .Some(_)
+    if done is .Some(g) {
+        check_edge_whitening(g.c)
+        let p: Vec<f64> = []
+        for i in 0..g.prob.start.len() { p.push(g.prob.start[i]) }
+        let rng = sight.geom.Rng.new(9009)
+        for i in 0..p.len() {
+            if i < g.prob.xo && i % 7 < 3 {
+                p[i] += 0.02 * rng.gauss()
+            } else {
+                p[i] += 0.008 * rng.gauss()
+            }
+        }
+        let (rows, _, _) = g.prob.linearize_sparse(g.c, p, true)
+        let at_p = g.prob.residuals(g.c, p)
+        assert rows.len() == at_p.len()
+        for i in 0..rows.len() { assert (rows[i].res - at_p[i]).abs() < 1e-8 }
+        let worst = 0.0
+        for k in 0..g.prob.p {
+            let saved = p[k]
+            let h = 1e-6 * std.f64.max(saved.abs(), 1.0)
+            p[k] = saved + h
+            let above = g.prob.residuals(g.c, p)
+            p[k] = saved - h
+            let below = g.prob.residuals(g.c, p)
+            p[k] = saved
+            for i in 0..rows.len() {
+                let numeric = (above[i] - below[i]) / (2.0 * h)
+                let exact: f64 = -0.0
+                for e in 0..rows[i].entries.len() {
+                    if rows[i].entries[e].0 == k { exact += rows[i].entries[e].1 }
+                }
+                let scale = std.f64.max(std.f64.max(numeric.abs(), exact.abs()), 1.0)
+                worst = std.f64.max(worst, (numeric - exact).abs() / scale)
+            }
+        }
+        assert worst < 1e-5
+    }
+}

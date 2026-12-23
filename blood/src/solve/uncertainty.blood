@@ -180,10 +180,11 @@ pub struct Diagnostics {
     pub rank: sight.json.Value,
 }
 
-/// `{x:.2e}`: three significant digits of the exact value, ties to even. For `x >= 1`.
+/// `{x:.2e}`: three significant digits of the exact value, ties to even. For `x >= 1`, where 18 decimal
+/// places, the most `fixed` gives, cannot move a value onto or off a tie.
 fn scientific2(x: f64) -> str {
     if !x.is_finite() { return sight.fmt.display(x) }
-    let exact = std.bytes.of_str(sight.fmt.fixed(x, 60))
+    let exact = std.bytes.of_str(sight.fmt.fixed(x, 18))
     let digits: Vec<u64> = []
     let point = exact.len()
     for i in 0..exact.len() {

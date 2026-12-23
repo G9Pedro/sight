@@ -153,6 +153,12 @@ fn main() {
     let only = std::env::args().nth(1);
     let priors = Priors::load(&[]).expect("priors");
     let mine = [("oneview", one_view()), ("surveyed", surveyed())];
+    if only.as_deref() == Some("sci") {
+        for x in [1.0, 1.005, 1.125, 1.375, 9.995, 9.996, 1234.5, 12450.0, 99950.0, 1048576.5, 6.02214076e23, 1e300] {
+            println!("sci\t{x:e}\t{x:.2e}");
+        }
+        return;
+    }
     let shared = SCENES.iter().map(|(n, t)| (*n, t.to_string())).filter(|(n, _)| !n.ends_with("dry"));
     for (name, text) in shared.chain(mine) {
         if only.as_deref().is_none_or(|o| o == name) {
