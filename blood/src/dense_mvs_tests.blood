@@ -1,0 +1,773 @@
+/// The ports of `tests/dense_mvs.rs`. Run with `--release`; several scenes are large.
+namespace sight.dense
+
+priv const MVS_CENTER: [f64; 3] = [0.0, 0.0, 2.7]
+priv const MVS_RADIUS: f64 = 0.83
+priv const MVS_TAU: f64 = 6.283185307179586
+
+priv struct MvsScene { packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel }
+
+priv struct MvsRig {
+    frames: Vec<sight.auto_types.FrameEntry>,
+    masks: Vec<Option<sight.auto_types.MaskImage>>,
+    poses: Vec<sight.auto_types.CameraPose>,
+}
+
+priv fn MvsRig.new() -> MvsRig { MvsRig { frames: [], masks: [], poses: [] } }
+
+/// Saves the picture and adds its frame, mask and pose.
+priv fn MvsRig.add(
+    mut r: MvsRig, move pose: sight.auto_types.CameraPose, image: sight.image.Img, tag: str,
+    move mask: Option<sight.auto_types.MaskImage>,
+) needs { std.sys.Fs } {
+    let path = "scratch/mvs/$tag-${r.poses.len()}.png"
+    try { sight.image.save_png(image, path)? } catch { _ => assert(false) }
+    r.frames.push(sight.auto_types.FrameEntry {
+        id: pose.id.clone(), path, width: image.w.to_u32(), height: image.h.to_u32(),
+    })
+    r.masks.push(move mask)
+    r.poses.push(move pose)
+}
+
+priv fn MvsRig.finish(
+    move r: MvsRig, has_masks: bool, move tracks: Vec<sight.auto_types.Track3D>,
+) -> MvsScene {
+    MvsScene {
+        packet: sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(), frames: r.frames.clone(),
+            masks: r.masks.clone(), has_masks,
+        },
+        model: sight.auto_types.SparseModel { poses: r.poses.clone(), tracks: move tracks },
+    }
+}
+
+priv fn mvs_mask(w: u64, h: u64, move foreground: Vec<u8>) -> sight.auto_types.MaskImage {
+    sight.auto_types.MaskImage { width: w.to_u32(), height: h.to_u32(), foreground: move foreground }
+}
+
+priv fn mvs_pose(
+    idx: u64, move id: str, center: [f64; 3], right: [f64; 3], down: [f64; 3], forward: [f64; 3],
+    focal: f64, w: u64, h: u64,
+) -> sight.auto_types.CameraPose {
+    let r: [f64; 9] = [
+        right[0], right[1], right[2], down[0], down[1], down[2], forward[0], forward[1], forward[2],
+    ]
+    let m = sight.geom.mv3(r, center)
+    sight.auto_types.CameraPose {
+        frame_idx: idx,
+        id,
+        r_w2c: r,
+        t_w2c: [-m[0], -m[1], -m[2]],
+        focal,
+        cx: (w - 1).to_f64() * 0.5,
+        cy: (h - 1).to_f64() * 0.5,
+        registered: true,
+    }
+}
+
+/// A level camera at `center` looking at `target`.
+priv fn mvs_look(
+    idx: u64, center: [f64; 3], target: [f64; 3], focal: f64, w: u64, h: u64,
+) -> sight.auto_types.CameraPose {
+    let forward = sight.geom.unit(sight.geom.sub(target, center))
+    let right = sight.geom.unit(sight.geom.cross([0.0, 1.0, 0.0], forward))
+    let down = sight.geom.cross(forward, right)
+    mvs_pose(idx, "$idx", center, right, down, forward, focal, w, h)
+}
+
+/// A camera one unit from the origin, looking at it.
+priv fn mvs_dome(idx: u64, az: f64, elev: f64, w: u64, h: u64, focal: f64) -> sight.auto_types.CameraPose {
+    let sa = std.f64.sin(az)
+    let ca = std.f64.cos(az)
+    let se = std.f64.sin(elev)
+    let ce = std.f64.cos(elev)
+    let center: [f64; 3] = [ce * sa, se, ce * ca]
+    let forward = sight.geom.unit(sight.geom.sub([0.0, 0.0, 0.0], center))
+    let right = sight.geom.unit(sight.geom.cross(forward, [0.0, 1.0, 0.0]))
+    let down = sight.geom.cross(forward, right)
+    let id = if idx < 10 { "00$idx" } else if idx < 100 { "0$idx" } else { "$idx" }
+    mvs_pose(idx, move id, center, right, down, forward, focal, w, h)
+}
+
+priv fn mvs_ray(inverse: [f64; 9], cam: sight.auto_types.CameraPose, x: u64, y: u64) -> [f64; 3] {
+    sight.geom.mv3(inverse, [(x.to_f64() - cam.cx) / cam.focal, (y.to_f64() - cam.cy) / cam.focal, 1.0])
+}
+
+priv fn mvs_at(center: [f64; 3], depth: f64, ray: [f64; 3]) -> [f64; 3] {
+    [center[0] + depth * ray[0], center[1] + depth * ray[1], center[2] + depth * ray[2]]
+}
+
+priv fn mvs_byte(v: f64, lo: f64, hi: f64) -> u8 { std.f64.min(std.f64.max(v, lo), hi).to_u8() }
+
+priv fn mvs_texture(p: [f64; 3]) -> [u8; 3] {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let value = 125.0
+        + 24.0 * std.f64.sin(51.0 * x + 12.0 * y + 48.0 * z)
+        + 30.0 * std.f64.cos(17.0 * x - 34.0 * y + 32.0 * z)
+        + 23.0 * std.f64.sin(38.0 * x - 56.0 * y + 28.0 * z)
+        + 22.0 * std.f64.cos(19.0 * x + 11.0 * y - 13.0 * z)
+        + 14.0 * std.f64.sin(124.0 * (x * x + 0.6 * y * y + 0.1 * z * z))
+    let v = mvs_byte(value, 0.0, 255.0)
+    [v, v, v]
+}
+
+priv fn mvs_rgb_texture(p: [f64; 3]) -> [u8; 3] {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let lum = 126.0
+        + 22.0 * std.f64.sin(47.0 * x + 19.0 * y + 41.0 * z)
+        + 24.0 * std.f64.cos(21.0 * x - 37.0 * y + 29.0 * z)
+        + 14.0 * std.f64.sin(97.0 * (x * x + 0.7 * y * y + 0.3 * z * z))
+    let r = lum + 34.0 * std.f64.sin(31.0 * x - 53.0 * y + 17.0 * z)
+        + 18.0 * std.f64.cos(63.0 * x + 23.0 * y - 11.0 * z)
+    let g = lum + 32.0 * std.f64.cos(27.0 * x + 43.0 * y - 35.0 * z)
+        + 16.0 * std.f64.sin(-41.0 * x + 59.0 * y + 19.0 * z)
+    let b = lum - 30.0 * std.f64.sin(37.0 * x + 13.0 * y + 49.0 * z)
+        + 20.0 * std.f64.cos(53.0 * x - 29.0 * y + 31.0 * z)
+    [mvs_byte(r, 8.0, 248.0), mvs_byte(g, 8.0, 248.0), mvs_byte(b, 8.0, 248.0)]
+}
+
+priv fn mvs_tracks(xs: [f64; 8], reach: f64, z0: f64, sx: f64, sy: f64, views: u64) -> Vec<sight.auto_types.Track3D> {
+    let tracks: Vec<sight.auto_types.Track3D> = []
+    for i in 0..8u64 {
+        let x = xs[i]
+        let y = reach * (if i % 2 == 0 { 1.0 } else { -1.0 })
+        let obs: Vec<(u64, u64)> = []
+        for v in 0..views { obs.push((v, i)) }
+        tracks.push(sight.auto_types.Track3D { xyz: [x, y, z0 + sx * x + sy * y], obs: move obs })
+    }
+    tracks
+}
+
+/// The textured slanted plane with sparse tracks, or the masked sphere without them.
+priv fn mvs_render(sphere: bool, w: u64, h: u64) -> MvsScene needs { std.sys.Fs } {
+    let spots: [[f64; 2]; 7] = [
+        [-0.63, 0.09], [-0.41, -0.10], [-0.19, 0.07], [0.02, -0.13], [0.22, 0.11], [0.45, -0.08],
+        [0.66, 0.06],
+    ]
+    let scale = (w - 1).to_f64() / 479.0
+    let rig = MvsRig.new()
+    for i in 0..7u64 {
+        let center: [f64; 3] = [spots[i][0], spots[i][1], 0.0]
+        let cam = mvs_look(i, center, MVS_CENTER, 520.0 * scale, w, h)
+        let inverse = sight.geom.tr3(cam.r_w2c)
+        let image = sight.image.Img.new(w, h, [12, 54, 120])
+        let foreground: Vec<u8> = Vec.filled(w * h, 0u8)
+        for y in 0..h {
+            for x in 0..w {
+                let ray = mvs_ray(inverse, cam, x, y)
+                let depth: f64 = 0.0
+                if sphere {
+                    let offset = sight.geom.sub(center, MVS_CENTER)
+                    let b = sight.geom.dot(offset, ray)
+                    let a = sight.geom.dot(ray, ray)
+                    let d = b * b - a * (sight.geom.dot(offset, offset) - MVS_RADIUS * MVS_RADIUS)
+                    if d <= 0.0 { continue }
+                    depth = (-b - d.sqrt()) / a
+                } else {
+                    depth = (2.7 + 0.23 * center[0] - 0.13 * center[1] - center[2])
+                        / (ray[2] - 0.23 * ray[0] + 0.13 * ray[1])
+                }
+                if depth > 0.0 {
+                    image.set(x.to_i64(), y.to_i64(), mvs_texture(mvs_at(center, depth, ray)))
+                    foreground[y * w + x] = 1
+                }
+            }
+        }
+        let mask: Option<sight.auto_types.MaskImage> = if sphere { .Some(mvs_mask(w, h, move foreground)) } else { .None }
+        rig.add(move cam, image, "r$w-$sphere", move mask)
+    }
+    let tracks: Vec<sight.auto_types.Track3D> = []
+    if !sphere {
+        tracks = mvs_tracks([-0.76, -0.58, -0.31, -0.13, 0.14, 0.34, 0.58, 0.76], 0.26, 2.7, 0.23, -0.13, 7)
+    }
+    (move rig).finish(sphere, move tracks)
+}
+
+priv fn mvs_sorted(move v: Vec<f64>) -> Vec<f64> {
+    v.sort_by { a, b => sight.linalg.total_order(a, b) }
+    v
+}
+
+priv fn mvs_wide(p: [f32; 3]) -> [f64; 3] { [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()] }
+
+/// Median and 90th percentile surface error of the plane or the sphere, after the point checks.
+priv fn mvs_accuracy(
+    cloud: sight.auto_types.DenseCloud, sphere: bool, s: MvsScene,
+) -> (f64, f64) needs { std.test.Asserts } {
+    assert cloud.points.len() > 500
+    let errors: Vec<f64> = []
+    for i in 0..cloud.points.len() {
+        let p = cloud.points[i]
+        assert p.sigma_m.is_finite() && p.sigma_m > 0.0
+        assert (sight.geom.norm(mvs_wide(p.normal)) - 1.0).abs() < 1e-5
+        let xyz = mvs_wide(p.xyz)
+        if s.packet.has_masks {
+            for k in 0..s.model.poses.len() {
+                if s.packet.masks[k] is .Some(mask) && s.model.poses[k].project(xyz) is .Some(at) {
+                    let x = at[0].round().to_i64()
+                    let y = at[1].round().to_i64()
+                    if x >= 0 && x < mask.width.to_i64() && y >= 0 && y < mask.height.to_i64() {
+                        assert mask.is_foreground(x, y)
+                    }
+                }
+            }
+        }
+        errors.push(if sphere {
+            (sight.geom.norm(sight.geom.sub(xyz, MVS_CENTER)) - MVS_RADIUS).abs()
+        } else {
+            (xyz[2] - 2.7 - 0.23 * xyz[0] + 0.13 * xyz[1]).abs() / (1.0f64 + 0.23 * 0.23 + 0.13 * 0.13).sqrt()
+        })
+    }
+    let sorted = mvs_sorted(move errors)
+    (sorted[sorted.len() / 2], sorted[sorted.len() * 9 / 10])
+}
+
+priv fn mvs_dense(s: MvsScene, quality: DenseQuality) -> sight.auto_types.DenseCloud
+    needs { std.sys.Fs, sight.Par, sight.gpu.Gpu, std.test.Asserts } {
+    try { reconstruct_dense(s.packet, s.model, quality)? } catch { e => {
+        std.test.assert_eq(e.message(), 1u64, 0u64)
+        sight.auto_types.DenseCloud {}
+    } }
+}
+
+priv fn mvs_compare(sphere: bool, p90_limit: f64)
+    needs { std.sys.Fs, sight.Par, sight.gpu.Gpu, std.test.Asserts } {
+    let small = mvs_render(sphere, 160, 128)
+    let coarse = mvs_dense(small, .Standard)
+    let large = mvs_render(sphere, 480, 384)
+    let full = mvs_dense(large, .Standard)
+    let a = mvs_accuracy(coarse, sphere, small)
+    let b = mvs_accuracy(full, sphere, large)
+    assert full.points.len() > coarse.points.len() * 2
+    assert b.0 < a.0 && b.1 < a.1 && b.1 < p90_limit
+}
+
+test "quality presets trade detail for work" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let s = mvs_render(false, 960, 768)
+        let presets: [DenseQuality; 3] = [.Draft, .Standard, .High]
+        let counts: Vec<u64> = []
+        let p90: Vec<f64> = []
+        for q in presets {
+            let cloud = mvs_dense(s, q)
+            counts.push(cloud.points.len())
+            p90.push(mvs_accuracy(cloud, false, s).1)
+        }
+        assert counts[0] * 5 < counts[1] * 4 && counts[1] * 5 < counts[2] * 4
+        for e in p90 { assert e < 0.012 }
+        assert p90[2] <= p90[0]
+    }
+}
+
+test "finer levels improve a textured plane" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        mvs_compare(false, 0.012)
+    }
+}
+
+test "finer levels improve a masked sphere without sparse tracks" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        mvs_compare(true, 0.015)
+    }
+}
+
+/// Where a ray meets the bowl: a ball cut at the rim with a spherical cavity.
+priv fn mvs_bowl_hit(center: [f64; 3], ray: [f64; 3]) -> Option<[f64; 3]> {
+    let r_out = 0.24
+    let rim_y = 0.06
+    let cav_center: [f64; 3] = [0.0, 0.20, 0.0]
+    let cav_r = 0.26
+    let aa = sight.geom.dot(ray, ray)
+    let b = sight.geom.dot(center, ray)
+    let c = sight.geom.dot(center, center) - r_out * r_out
+    let disc = b * b - aa * c
+    if disc <= 0.0 { return .None }
+    let sd = disc.sqrt()
+    let t0 = (-b - sd) / aa
+    let t1 = (-b + sd) / aa
+    if t1 <= 0.0 { return .None }
+    let best = std.f64.INFINITY
+    let outer: [f64; 2] = [t0, t1]
+    for t in outer {
+        if t > 0.0 {
+            let p = mvs_at(center, t, ray)
+            if p[1] <= rim_y + 1e-6 && sight.geom.norm(sight.geom.sub(p, cav_center)) >= cav_r - 1e-6 && t < best {
+                best = t
+            }
+        }
+    }
+    let oc = sight.geom.sub(center, cav_center)
+    let bc = sight.geom.dot(oc, ray)
+    let cc = sight.geom.dot(oc, oc) - cav_r * cav_r
+    let dc = bc * bc - aa * cc
+    if dc > 0.0 {
+        let sdc = dc.sqrt()
+        let inner: [f64; 2] = [(-bc - sdc) / aa, (-bc + sdc) / aa]
+        for t in inner {
+            if t > 0.0 {
+                let p = mvs_at(center, t, ray)
+                if p[1] <= rim_y + 1e-6 && sight.geom.norm(p) <= r_out + 1e-6 && t < best { best = t }
+            }
+        }
+    }
+    if best.is_finite() { .Some(mvs_at(center, best, ray)) } else { .None }
+}
+
+struct MvsBox { lo: [f64; 3], hi: [f64; 3] }
+
+priv fn mvs_box_hit(b: MvsBox, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
+    let tmin = 0.0
+    let tmax = std.f64.INFINITY
+    for k in 0..3 {
+        if d[k].abs() < 1e-12 {
+            if o[k] < b.lo[k] || o[k] > b.hi[k] { return .None }
+        } else {
+            let inv = 1.0 / d[k]
+            let t0 = (b.lo[k] - o[k]) * inv
+            let t1 = (b.hi[k] - o[k]) * inv
+            if t0 > t1 {
+                let t = t0
+                t0 = t1
+                t1 = t
+            }
+            tmin = std.f64.max(tmin, t0)
+            tmax = std.f64.min(tmax, t1)
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin > 1e-6 { .Some(tmin) } else { .None }
+}
+
+/// The twelve edges and four inner bars of an open lattice cube.
+priv fn mvs_lattice() -> Vec<MvsBox> {
+    let l = 0.21
+    let t = 0.028
+    let m = 0.011
+    let boxes: Vec<MvsBox> = []
+    let signs: [f64; 2] = [-1.0, 1.0]
+    for sy in signs {
+        for sz in signs {
+            let y0 = if sy < 0.0 { -l } else { l - t }
+            let y1 = if sy < 0.0 { -l + t } else { l }
+            let z0 = if sz < 0.0 { -l } else { l - t }
+            let z1 = if sz < 0.0 { -l + t } else { l }
+            boxes.push(MvsBox { lo: [-l, y0, z0], hi: [l, y1, z1] })
+        }
+    }
+    for sx in signs {
+        for sz in signs {
+            let x0 = if sx < 0.0 { -l } else { l - t }
+            let x1 = if sx < 0.0 { -l + t } else { l }
+            let z0 = if sz < 0.0 { -l } else { l - t }
+            let z1 = if sz < 0.0 { -l + t } else { l }
+            boxes.push(MvsBox { lo: [x0, -l, z0], hi: [x1, l, z1] })
+        }
+    }
+    for sx in signs {
+        for sy in signs {
+            let x0 = if sx < 0.0 { -l } else { l - t }
+            let x1 = if sx < 0.0 { -l + t } else { l }
+            let y0 = if sy < 0.0 { -l } else { l - t }
+            let y1 = if sy < 0.0 { -l + t } else { l }
+            boxes.push(MvsBox { lo: [x0, y0, -l], hi: [x1, y1, l] })
+        }
+    }
+    for s in signs {
+        let a0 = if s < 0.0 { -l } else { l - t }
+        let a1 = if s < 0.0 { -l + t } else { l }
+        boxes.push(MvsBox { lo: [-m, -l, a0], hi: [m, l, a1] })
+        boxes.push(MvsBox { lo: [a0, -l, -m], hi: [a1, l, m] })
+    }
+    boxes
+}
+
+priv fn mvs_outside(b: MvsBox, p: [f64; 3]) -> f64 {
+    let dx = std.f64.max(std.f64.max(b.lo[0] - p[0], 0.0), p[0] - b.hi[0])
+    let dy = std.f64.max(std.f64.max(b.lo[1] - p[1], 0.0), p[1] - b.hi[1])
+    let dz = std.f64.max(std.f64.max(b.lo[2] - p[2], 0.0), p[2] - b.hi[2])
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+priv fn mvs_lattice_error(p: [f64; 3], boxes: [MvsBox]) -> f64 {
+    let min_out = std.f64.INFINITY
+    let inside = false
+    for i in 0..boxes.len() {
+        let d = mvs_outside(boxes[i], p)
+        if d == 0.0 {
+            inside = true
+            break
+        }
+        if d < min_out { min_out = d }
+    }
+    if !inside { return min_out }
+    let best = std.f64.INFINITY
+    for idx in 0..boxes.len() {
+        if mvs_outside(boxes[idx], p) > 0.0 { continue }
+        for axis in 0..3 {
+            let faces: [f64; 2] = [boxes[idx].lo[axis], boxes[idx].hi[axis]]
+            for face in faces {
+                let d = (p[axis] - face).abs()
+                if d >= best { continue }
+                let q = p
+                q[axis] = face
+                let occluded = false
+                for j in 0..boxes.len() {
+                    if j == idx { continue }
+                    let o = boxes[j]
+                    let strict = true
+                    for k in 0..3 {
+                        if !(q[k] > o.lo[k] + 1e-6 && q[k] < o.hi[k] - 1e-6) { strict = false }
+                    }
+                    if strict {
+                        occluded = true
+                        break
+                    }
+                }
+                if !occluded { best = d }
+            }
+        }
+    }
+    best
+}
+
+/// Two rings of fourteen views around the bowl (`kind` 0 grey, 1 textured, 2 colored) or the
+/// lattice (`kind` 3).
+priv fn mvs_specimen(kind: u64, w: u64, h: u64, focal: f64) -> MvsScene needs { std.sys.Fs } {
+    let elevations: [f64; 2] = if kind == 3 { [0.28, 0.78] } else { [0.35, 0.85] }
+    let turn: f64 = if kind == 3 { 0.11 } else { 0.12 }
+    let boxes = mvs_lattice()
+    let rig = MvsRig.new()
+    let idx: u64 = 0
+    for e in 0..2u64 {
+        let elev: f64 = elevations[e]
+        for k in 0..14u64 {
+            let az = k.to_f64() * MVS_TAU / 14.0 + (if elev > 0.5 { turn } else { 0.0 })
+            let cam = mvs_dome(idx, az, elev, w, h, focal)
+            let center = cam.center()
+            let inverse = sight.geom.tr3(cam.r_w2c)
+            let image = sight.image.Img.new(w, h, [0, 0, 0])
+            let foreground: Vec<u8> = Vec.filled(w * h, 0u8)
+            for y in 0..h {
+                for x in 0..w {
+                    let ray = mvs_ray(inverse, cam, x, y)
+                    let hit: Option<[f64; 3]> = .None
+                    if kind == 3 {
+                        let best = std.f64.INFINITY
+                        for b in 0..boxes.len() {
+                            if mvs_box_hit(boxes[b], center, ray) is .Some(t) && t < best { best = t }
+                        }
+                        if best.is_finite() { hit = .Some(mvs_at(center, best, ray)) }
+                    } else {
+                        hit = mvs_bowl_hit(center, ray)
+                    }
+                    let .Some(p) = hit else { continue }
+                    let color: [u8; 3] = if kind == 0 {
+                        [110, 110, 110]
+                    } else if kind == 1 {
+                        mvs_texture([p[0] * 3.0, p[1] * 3.0, p[2] * 3.0])
+                    } else {
+                        let s = if kind == 2 { 3.2 } else { 3.5 }
+                        mvs_rgb_texture([p[0] * s, p[1] * s, p[2] * s])
+                    }
+                    image.set(x.to_i64(), y.to_i64(), color)
+                    foreground[y * w + x] = 1
+                }
+            }
+            rig.add(move cam, image, "s$kind", .Some(mvs_mask(w, h, move foreground)))
+            idx += 1
+        }
+    }
+    (move rig).finish(true, [])
+}
+
+/// The hull of the scene and the dense run guided by it.
+priv struct MvsGuided { hull: sight.auto_types.VisualHull, made: HullReconstruction }
+
+priv fn mvs_guided(mut s: MvsScene) -> MvsGuided
+    needs { std.sys.Fs, sight.Par, sight.gpu.Gpu, std.test.Asserts } {
+    let none: Option<sight.auto_types.DenseCloud> = .None
+    let .Some(hull) = sight.hull.solve_silhouette_poses_and_hull(s.packet, mut s.model, none) else {
+        std.test.assert_eq("no hull", 1u64, 0u64)
+        return mvs_guided(mut s)
+    }
+    try {
+        let made = reconstruct_dense_with_hull(s.packet, s.model, hull, .Standard)?
+        MvsGuided { hull: move hull, made: move made }
+    } catch { e => {
+        std.test.assert_eq(e.message(), 1u64, 0u64)
+        MvsGuided {
+            hull: move hull,
+            made: HullReconstruction { cloud: sight.auto_types.DenseCloud {}, note: "" },
+        }
+    } }
+}
+
+/// The count of hull vertices a specimen note says it fell back to.
+priv fn mvs_fallback(note: str) -> u64 {
+    let halves = note.split(" + ")
+    let k: u64 = 0
+    for half in halves {
+        if k == 1 {
+            for word in half.split(" ") {
+                return try { word.parse_u64()? } catch { _ => std.u64.MAX }
+            }
+        }
+        k += 1
+    }
+    std.u64.MAX
+}
+
+/// The share of points that land within two pixels of the mask in 95% of the views they are in.
+priv fn mvs_silhouette(cloud: sight.auto_types.DenseCloud, s: MvsScene) -> f64 {
+    let ok: u64 = 0
+    for i in 0..cloud.points.len() {
+        let xyz = mvs_wide(cloud.points[i].xyz)
+        let in_frame: u64 = 0
+        let in_mask: u64 = 0
+        for k in 0..s.model.poses.len() {
+            let .Some(mask) = s.packet.masks[k] else { continue }
+            let .Some(at) = s.model.poses[k].project(xyz) else { continue }
+            let x = at[0].round().to_i64()
+            let y = at[1].round().to_i64()
+            if x >= 0 && y >= 0 && x < mask.width.to_i64() && y < mask.height.to_i64() {
+                in_frame += 1
+                let hit = false
+                for dy in -2..3i64 {
+                    for dx in -2..3i64 {
+                        if mask.is_foreground(x + dx, y + dy) { hit = true }
+                    }
+                }
+                if hit { in_mask += 1 }
+            }
+        }
+        if in_frame > 0 && in_mask * 100 >= in_frame * 95 { ok += 1 }
+    }
+    ok.to_f64() / std.num.max(cloud.points.len(), 1).to_f64()
+}
+
+priv fn mvs_in_cavity(xyz: [f64; 3]) -> bool {
+    xyz[0].hypot(xyz[2]) < 0.16 && xyz[1] < 0.06 - 0.02 && xyz[1] > -0.10
+}
+
+test "specimen hull guided matching recovers a textured concavity" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let s = mvs_specimen(1, 360, 300, 520.0)
+        let run = mvs_guided(mut s)
+        let cloud: view sight.auto_types.DenseCloud = run.made.cloud
+        assert run.made.note.len() > 0
+        assert cloud.points.len() > 2000
+        assert cloud.kind == "dense MVS"
+        let interior: u64 = 0
+        let errors: Vec<f64> = []
+        for i in 0..cloud.points.len() {
+            let p = cloud.points[i]
+            assert p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite()
+            assert p.sigma_m.is_finite() && p.sigma_m > 0.0
+            assert (sight.geom.norm(mvs_wide(p.normal)) - 1.0).abs() < 1e-3
+            let xyz = mvs_wide(p.xyz)
+            if mvs_in_cavity(xyz) {
+                interior += 1
+                errors.push((sight.geom.norm(sight.geom.sub(xyz, [0.0, 0.20, 0.0])) - 0.26).abs())
+            }
+        }
+        assert mvs_silhouette(cloud, s) >= 0.99
+        assert interior > cloud.points.len() / 20
+        let sorted = mvs_sorted(move errors)
+        assert sorted[sorted.len() / 2] < 0.015
+    }
+}
+
+test "specimen hull guided matching falls back on a textureless object" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let s = mvs_specimen(0, 360, 300, 520.0)
+        let run = mvs_guided(mut s)
+        assert mvs_fallback(run.made.note) == run.hull.cloud.points.len()
+        assert run.hull.cloud.kind == "visual hull"
+        assert run.made.cloud.kind == "visual hull"
+        assert run.made.cloud.points.len() == run.hull.cloud.points.len()
+        assert run.made.cloud.faces == run.hull.cloud.faces
+    }
+}
+
+test "a steep slanted plane is reconstructed to sub inch precision" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let w: u64 = 480
+        let h: u64 = 384
+        let sx = 0.58
+        let sy = -0.36
+        let z0 = 2.5
+        let inv_norm = 1.0 / (1.0 + sx * sx + sy * sy).sqrt()
+        let n_true: [f64; 3] = [-sx * inv_norm, -sy * inv_norm, inv_norm]
+        let spots: [[f64; 2]; 7] = [
+            [-0.62, 0.10], [-0.40, -0.09], [-0.18, 0.08], [0.01, -0.11], [0.21, 0.09], [0.43, -0.07],
+            [0.64, 0.07],
+        ]
+        let rig = MvsRig.new()
+        for i in 0..7u64 {
+            let center: [f64; 3] = [spots[i][0], spots[i][1], 0.0]
+            let cam = mvs_look(i, center, [0.0, 0.0, z0], 520.0, w, h)
+            let inverse = sight.geom.tr3(cam.r_w2c)
+            let image = sight.image.Img.new(w, h, [16, 24, 32])
+            for y in 0..h {
+                for x in 0..w {
+                    let ray = mvs_ray(inverse, cam, x, y)
+                    let denom = ray[2] - sx * ray[0] - sy * ray[1]
+                    if denom.abs() > 1e-9 {
+                        let depth = (z0 + sx * center[0] + sy * center[1] - center[2]) / denom
+                        if depth > 0.2 {
+                            image.set(x.to_i64(), y.to_i64(), mvs_rgb_texture(mvs_at(center, depth, ray)))
+                        }
+                    }
+                }
+            }
+            let none: Option<sight.auto_types.MaskImage> = .None
+            rig.add(move cam, image, "p", move none)
+        }
+        let tracks = mvs_tracks([-0.72, -0.52, -0.32, -0.12, 0.12, 0.32, 0.52, 0.72], 0.28, z0, sx, sy, 7)
+        let s = (move rig).finish(false, move tracks)
+        let cloud = mvs_dense(s, .Standard)
+        assert cloud.points.len() > 80_000
+        let lo: [f64; 3] = [std.f64.INFINITY; 3]
+        let hi: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+        let dists: Vec<f64> = []
+        let angles: Vec<f64> = []
+        for i in 0..cloud.points.len() {
+            let xyz = mvs_wide(cloud.points[i].xyz)
+            let n = mvs_wide(cloud.points[i].normal)
+            for k in 0..3 {
+                lo[k] = std.f64.min(lo[k], xyz[k])
+                hi[k] = std.f64.max(hi[k], xyz[k])
+            }
+            assert (sight.geom.norm(n) - 1.0).abs() < 1e-5
+            dists.push((xyz[2] - z0 - sx * xyz[0] - sy * xyz[1]).abs() * inv_norm)
+            angles.push(std.num.clamp(sight.geom.dot(n, n_true).abs(), 0.0, 1.0).acos() * 180.0 / std.f64.PI)
+        }
+        let diag = sight.geom.norm(sight.geom.sub(hi, lo))
+        let d = mvs_sorted(move dists)
+        let a = mvs_sorted(move angles)
+        let med_d = d[d.len() / 2]
+        assert med_d / diag < 0.0002
+        assert med_d < 0.0005
+        assert d[d.len() * 9 / 10] < 0.0012
+        assert a[a.len() / 2] < 2.0
+    }
+}
+
+test "a curved surface does not shrink" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let w: u64 = 480
+        let h: u64 = 384
+        let s_center: [f64; 3] = [0.0, 0.0, 2.6]
+        let s_radius = 0.80
+        let spots: [[f64; 2]; 7] = [
+            [-0.62, 0.09], [-0.40, -0.10], [-0.18, 0.07], [0.02, -0.12], [0.22, 0.10], [0.44, -0.08],
+            [0.65, 0.06],
+        ]
+        let rig = MvsRig.new()
+        for i in 0..7u64 {
+            let center: [f64; 3] = [spots[i][0], spots[i][1], 0.0]
+            let cam = mvs_look(i, center, s_center, 520.0, w, h)
+            let inverse = sight.geom.tr3(cam.r_w2c)
+            let image = sight.image.Img.new(w, h, [10, 30, 80])
+            let foreground: Vec<u8> = Vec.filled(w * h, 0u8)
+            for y in 0..h {
+                for x in 0..w {
+                    let ray = mvs_ray(inverse, cam, x, y)
+                    let off = sight.geom.sub(center, s_center)
+                    let a = sight.geom.dot(ray, ray)
+                    let b = sight.geom.dot(off, ray)
+                    let disc = b * b - a * (sight.geom.dot(off, off) - s_radius * s_radius)
+                    if disc > 0.0 {
+                        let t = (-b - disc.sqrt()) / a
+                        if t > 0.0 {
+                            image.set(x.to_i64(), y.to_i64(), mvs_rgb_texture(mvs_at(center, t, ray)))
+                            foreground[y * w + x] = 1
+                        }
+                    }
+                }
+            }
+            rig.add(move cam, image, "c", .Some(mvs_mask(w, h, move foreground)))
+        }
+        let s = (move rig).finish(true, [])
+        let cloud = mvs_dense(s, .Standard)
+        assert cloud.points.len() > 60_000
+        let abs_errs: Vec<f64> = []
+        let signed: Vec<f64> = []
+        let angles: Vec<f64> = []
+        for i in 0..cloud.points.len() {
+            let xyz = mvs_wide(cloud.points[i].xyz)
+            let n = mvs_wide(cloud.points[i].normal)
+            assert (sight.geom.norm(n) - 1.0).abs() < 1e-5
+            let rel = sight.geom.sub(xyz, s_center)
+            let err = sight.geom.norm(rel) - s_radius
+            abs_errs.push(err.abs())
+            signed.push(err)
+            angles.push(std.num.clamp(sight.geom.dot(n, sight.geom.unit(rel)).abs(), 0.0, 1.0).acos() * 180.0 / std.f64.PI)
+        }
+        let e = mvs_sorted(move abs_errs)
+        let sg = mvs_sorted(move signed)
+        let an = mvs_sorted(move angles)
+        let med_abs = e[e.len() / 2]
+        assert med_abs / (2.0 * s_radius) < 0.0003
+        assert med_abs < 0.0005
+        assert e[e.len() * 9 / 10] < 0.0012
+        assert sg[sg.len() / 2].abs() < 0.00035
+        assert an[an.len() / 2] < 2.0
+    }
+}
+
+test "a concave bowl is reconstructed to sub inch precision" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let s = mvs_specimen(2, 420, 350, 620.0)
+        let run = mvs_guided(mut s)
+        let cloud: view sight.auto_types.DenseCloud = run.made.cloud
+        let all: Vec<f64> = []
+        let cav: Vec<f64> = []
+        for i in 0..cloud.points.len() {
+            let xyz = mvs_wide(cloud.points[i].xyz)
+            let d_out = (sight.geom.norm(xyz) - 0.24).abs()
+            let d_cav = (sight.geom.norm(sight.geom.sub(xyz, [0.0, 0.20, 0.0])) - 0.26).abs()
+            all.push(std.f64.min(d_out, d_cav))
+            if mvs_in_cavity(xyz) { cav.push(d_cav) }
+        }
+        let a = mvs_sorted(move all)
+        let c = mvs_sorted(move cav)
+        let count = cloud.points.len()
+        assert count > 20_000
+        assert c.len() > count / 12
+        assert mvs_silhouette(cloud, s) >= 0.99
+        assert a[a.len() / 2] < 0.0005
+        assert c[c.len() / 2] < 0.0005
+        assert c[c.len() * 9 / 10] < 0.0010
+        assert mvs_fallback(run.made.note).to_f64() / std.num.max(count, 1).to_f64() < 0.12
+    }
+}
+
+test "a thin open lattice is reconstructed to sub inch precision" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let boxes = mvs_lattice()
+        let s = mvs_specimen(3, 420, 350, 620.0)
+        let run = mvs_guided(mut s)
+        let cloud: view sight.auto_types.DenseCloud = run.made.cloud
+        let errs: Vec<f64> = []
+        let void_pts: u64 = 0
+        for i in 0..cloud.points.len() {
+            let xyz = mvs_wide(cloud.points[i].xyz)
+            errs.push(mvs_lattice_error(xyz, boxes[..]))
+            if xyz[0].abs() < 0.145 && xyz[1].abs() < 0.145 && xyz[2].abs() < 0.145 { void_pts += 1 }
+        }
+        let e = mvs_sorted(move errs)
+        let count = cloud.points.len()
+        let total = std.num.max(count, 1).to_f64()
+        assert count > 8000
+        assert mvs_silhouette(cloud, s) >= 0.99
+        assert e[e.len() / 2] < 0.0008
+        assert e[e.len() * 9 / 10] < 0.0025
+        assert void_pts.to_f64() / total < 0.002
+        assert mvs_fallback(run.made.note).to_f64() / total < 0.10
+    }
+}

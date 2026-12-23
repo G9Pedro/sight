@@ -1,0 +1,470 @@
+/// The ports of `tests/dense_hull.rs`. Run with `--release`.
+namespace sight.dense
+
+priv const HULL_TAU: f64 = 6.283185307179586
+
+@derive(Copy)
+priv enum HullShape {
+    Ball(f64)
+    Block([f64; 3])
+}
+
+priv struct HullRing { packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel }
+
+priv fn hull_pose(
+    frame: u64, center: [f64; 3], target: [f64; 3], f: f64, cx: f64, cy: f64,
+) -> sight.auto_types.CameraPose {
+    let look = sight.geom.unit(sight.geom.sub(target, center))
+    let right = sight.geom.unit(sight.geom.cross(look, [0.0, 1.0, 0.0]))
+    let down = sight.geom.cross(look, right)
+    let r: [f64; 9] = [
+        right[0], right[1], right[2], down[0], down[1], down[2], look[0], look[1], look[2],
+    ]
+    let m = sight.geom.mv3(r, center)
+    sight.auto_types.CameraPose {
+        frame_idx: frame, id: "$frame", r_w2c: r, t_w2c: [-m[0], -m[1], -m[2]], focal: f, cx, cy,
+        registered: true,
+    }
+}
+
+priv fn hull_frame(camera: sight.auto_types.CameraPose, width: u32, height: u32, move path: str)
+    -> sight.auto_types.FrameEntry {
+    sight.auto_types.FrameEntry { id: camera.id.clone(), path: move path, width, height }
+}
+
+priv fn hull_ray(camera: sight.auto_types.CameraPose, x: u64, y: u64) -> [f64; 3] {
+    sight.geom.mv3(
+        sight.geom.tr3(camera.r_w2c),
+        [(x.to_f64() - camera.cx) / camera.focal, (y.to_f64() - camera.cy) / camera.focal, 1.0],
+    )
+}
+
+priv fn hull_hit(shape: HullShape, center: [f64; 3], ray: [f64; 3]) -> bool {
+    match shape {
+        .Ball(radius) => {
+            let c = sight.geom.dot(center, center) - radius * radius
+            let b = sight.geom.dot(center, ray)
+            b < 0.0 && b * b >= sight.geom.dot(ray, ray) * c
+        }
+        .Block(half) => {
+            let first = 0.0
+            let last = std.f64.INFINITY
+            for k in 0..3 {
+                if ray[k].abs() < 1e-12 {
+                    if center[k].abs() > half[k] { return false }
+                    continue
+                }
+                let a = (-half[k] - center[k]) / ray[k]
+                let b = (half[k] - center[k]) / ray[k]
+                first = std.f64.max(first, std.f64.min(a, b))
+                last = std.f64.min(last, std.f64.max(a, b))
+            }
+            first <= last
+        }
+    }
+}
+
+/// Masks of the shape seen from a ring of cameras, camera `i` at `elevations[i % len]`.
+priv fn hull_ring(count: u64, elevations: [f64], shape: HullShape) -> HullRing {
+    let w: u32 = 670
+    let h: u32 = 590
+    let cameras: Vec<sight.auto_types.CameraPose> = []
+    for i in 0..count {
+        let angle = i.to_f64() * HULL_TAU / count.to_f64()
+        let s = std.f64.sin(angle)
+        let c = std.f64.cos(angle)
+        let elevation = elevations[i % elevations.len()]
+        let center: [f64; 3] = [s * std.f64.cos(elevation), std.f64.sin(elevation), c * std.f64.cos(elevation)]
+        cameras.push(hull_pose(i, center, [0.0; 3], 860.0, 333.2, 292.8))
+    }
+    let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    for i in 0..cameras.len() {
+        let center = cameras[i].center()
+        let foreground: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64(), 0u8)
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                if hull_hit(shape, center, hull_ray(cameras[i], x, y)) { foreground[y * w.to_u64() + x] = 1 }
+            }
+        }
+        masks.push(.Some(sight.auto_types.MaskImage { width: w, height: h, foreground: move foreground }))
+        frames.push(hull_frame(cameras[i], w, h, ""))
+    }
+    HullRing {
+        packet: sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(), frames: move frames, masks: move masks,
+            has_masks: true,
+        },
+        model: sight.auto_types.SparseModel { poses: move cameras },
+    }
+}
+
+/// The poses with everything but the frame and the intrinsics of `intrinsics` forgotten.
+priv fn hull_unposed(
+    poses: [sight.auto_types.CameraPose], shared_lens: bool,
+) -> Vec<sight.auto_types.CameraPose> {
+    let out: Vec<sight.auto_types.CameraPose> = []
+    for i in 0..poses.len() {
+        let lens = if shared_lens { 0 } else { i }
+        out.push(sight.auto_types.CameraPose {
+            frame_idx: poses[i].frame_idx, id: poses[i].id.clone(), focal: poses[lens].focal,
+            cx: poses[lens].cx, cy: poses[lens].cy,
+        })
+    }
+    out
+}
+
+priv fn hull_sorted(move v: Vec<f64>) -> Vec<f64> {
+    v.sort_by { a, b => sight.linalg.total_order(a, b) }
+    v
+}
+
+priv fn hull_wide(p: [f32; 3]) -> [f64; 3] { [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()] }
+
+/// Robust height and widest horizontal span.
+priv fn hull_envelope(cloud: sight.auto_types.DenseCloud) -> (f64, f64) {
+    let ys: Vec<f64> = []
+    for i in 0..cloud.points.len() { ys.push(cloud.points[i].xyz[1].to_f64()) }
+    let y = hull_sorted(move ys)
+    let h = y[y.len() - 1 - y.len() / 1000] - y[y.len() / 1000]
+    let span = 0.0
+    for i in 0..180u64 {
+        let angle = i.to_f64() * HULL_TAU / 360.0
+        let s = std.f64.sin(angle)
+        let c = std.f64.cos(angle)
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for k in 0..cloud.points.len() {
+            let p = cloud.points[k].xyz
+            let x = c * p[0].to_f64() + s * p[2].to_f64()
+            lo = std.f64.min(lo, x)
+            hi = std.f64.max(hi, x)
+        }
+        span = std.f64.max(span, hi - lo)
+    }
+    (h, span)
+}
+
+priv fn hull_solve(packet: sight.auto_types.IngestedPacket, mut model: sight.auto_types.SparseModel)
+    -> sight.auto_types.VisualHull needs { sight.Par, std.sys.Fs, sight.gpu.Gpu, std.test.Asserts } {
+    let none: Option<sight.auto_types.DenseCloud> = .None
+    let .Some(hull) = sight.hull.solve_silhouette_poses_and_hull(packet, mut model, none) else {
+        std.test.assert_eq("no hull", 1u64, 0u64)
+        return sight.auto_types.VisualHull { cloud: sight.auto_types.DenseCloud {} }
+    }
+    hull
+}
+
+priv fn hull_degrees(a: sight.auto_types.CameraPose, b: sight.auto_types.CameraPose) -> f64 {
+    let trace = -0.0
+    for k in 0..9 { trace += a.r_w2c[k] * b.r_w2c[k] }
+    std.num.clamp((trace - 1.0) * 0.5, -1.0, 1.0).acos() * 180.0 / std.f64.PI
+}
+
+test "silhouette only orbit recovers a sphere" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let radius = 0.115
+        let level: [f64; 1] = [0.0]
+        let ring = hull_ring(36, level[..], .Ball(radius))
+        let expected: view Vec<sight.auto_types.CameraPose> = ring.model.poses
+        let estimated = sight.auto_types.SparseModel { poses: hull_unposed(expected[..], true) }
+        let hull = hull_solve(ring.packet, mut estimated)
+        assert estimated.registered_count() == expected.len()
+        let origin = expected[0].center()
+        assert sight.geom.norm(estimated.poses[0].center()) < 1e-9
+        for i in 0..expected.len() {
+            let truth = sight.geom.sub(expected[i].center(), origin)
+            assert sight.geom.norm(sight.geom.sub(estimated.poses[i].center(), truth)) < 0.012
+            assert hull_degrees(estimated.poses[i], expected[i]) < 1.0
+        }
+        let size = hull_envelope(hull.cloud)
+        assert (size.0 / (radius * 2.0) - 1.0).abs() < 0.01
+        assert (size.1 / (radius * 2.0) - 1.0).abs() < 0.01
+        assert hull.silhouette_iou > 0.95
+        assert hull.cloud.points.len() >= 50_000
+        let center: [f64; 3] = [0.0, 0.0, -1.0]
+        let outward: u64 = 0
+        for i in 0..hull.cloud.points.len() {
+            let p = hull.cloud.points[i]
+            if sight.geom.dot(sight.geom.sub(hull_wide(p.xyz), center), hull_wide(p.normal)) > 0.0 { outward += 1 }
+        }
+        assert outward > hull.cloud.points.len() * 98 / 100
+    }
+}
+
+test "a calibrated box with small mask damage keeps crisp dimensions" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let half: [f64; 3] = [0.195, 0.225, 0.147]
+        let tilts: [f64; 2] = [std.f64.asin(half[1]), -std.f64.asin(half[1])]
+        let ring = hull_ring(24, tilts[..], .Block(half))
+        if ring.packet.masks[3] is .Some(mask) {
+            let damaged = mask.clone()
+            for y in 285..290u64 {
+                for x in 330..335u64 { damaged.foreground[y * damaged.width.to_u64() + x] = 0 }
+            }
+            ring.packet.masks[3] = .Some(move damaged)
+        }
+        let before = ring.model.poses.clone()
+        let hull = hull_solve(ring.packet, mut ring.model)
+        for i in 0..before.len() {
+            assert ring.model.poses[i].r_w2c == before[i].r_w2c
+            assert ring.model.poses[i].center() == before[i].center()
+        }
+        let size = hull_envelope(hull.cloud)
+        assert (size.0 / (2.0 * half[1]) - 1.0).abs() < 0.01
+        assert (size.1 / (2.0 * half[0].hypot(half[2])) - 1.0).abs() < 0.01
+        assert hull.silhouette_iou > 0.95
+        assert hull.cloud.points.len() >= 50_000
+    }
+}
+
+test "a partially registered orbit aligns recovered views to the sfm frame" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let level: [f64; 1] = [0.0]
+        let ring = hull_ring(36, level[..], .Ball(0.115))
+        let scale = 2.3
+        let turn = sight.geom.rodrigues([0.31, -0.82, 0.47])
+        let shift: [f64; 3] = [0.4, -1.1, 2.7]
+        let moved: Vec<sight.auto_types.CameraPose> = []
+        for p in ring.model.poses {
+            let center = sight.geom.add(shift, sight.geom.mv3(turn, p.center()), scale)
+            let q = p.clone()
+            q.r_w2c = sight.geom.mul3(p.r_w2c, sight.geom.tr3(turn))
+            let m = sight.geom.mv3(q.r_w2c, center)
+            q.t_w2c = [-m[0], -m[1], -m[2]]
+            moved.push(move q)
+        }
+        let missing: [u64; 7] = [5, 6, 7, 19, 20, 31, 32]
+        let start: Vec<sight.auto_types.CameraPose> = []
+        for p in moved {
+            let lost = false
+            for m in missing { if m == p.frame_idx { lost = true } }
+            start.push(if lost {
+                sight.auto_types.CameraPose {
+                    frame_idx: p.frame_idx, id: p.id.clone(), focal: p.focal, cx: p.cx, cy: p.cy,
+                }
+            } else {
+                p.clone()
+            })
+        }
+        let estimated = sight.auto_types.SparseModel { poses: move start }
+        let hull = hull_solve(ring.packet, mut estimated)
+        assert estimated.registered_count() == moved.len()
+        for i in 0..moved.len() {
+            let error = sight.geom.norm(sight.geom.sub(estimated.poses[i].center(), moved[i].center())) / scale
+            let degrees = hull_degrees(estimated.poses[i], moved[i])
+            let lost = false
+            for m in missing { if m == moved[i].frame_idx { lost = true } }
+            if lost {
+                assert error < 0.02 && degrees < 1.5
+            } else {
+                assert error < 1e-9 && degrees < 1e-6
+            }
+        }
+        assert hull.silhouette_iou > 0.95
+        let audited = false
+        for n in estimated.notes { if n.starts_with("hull audit: 100.0%") { audited = true } }
+        assert audited
+    }
+}
+
+test "a silhouette only tilted orbit keeps its elevation" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let tilt = 0.55
+        let tilts: [f64; 1] = [tilt]
+        let ring = hull_ring(36, tilts[..], .Block([0.07, 0.13, 0.05]))
+        let estimated = sight.auto_types.SparseModel { poses: hull_unposed(ring.model.poses[..], false) }
+        let hull = hull_solve(ring.packet, mut estimated)
+        assert estimated.registered_count() == ring.model.poses.len()
+        let centers: Vec<[f64; 3]> = []
+        for p in estimated.poses { centers.push(p.center()) }
+        let normal: [f64; 3] = [0.0; 3]
+        for k in 0..centers.len() {
+            let a = sight.geom.sub(centers[k], centers[0])
+            let b = sight.geom.sub(centers[(k + 9) % centers.len()], centers[0])
+            let n = sight.geom.cross(a, b)
+            let sign = if sight.geom.dot(n, normal) < 0.0 { -1.0 } else { 1.0 }
+            normal = sight.geom.add(normal, [sign * n[0], sign * n[1], sign * n[2]], 1.0)
+        }
+        normal = sight.geom.unit(normal)
+        let elevations: Vec<f64> = []
+        for p in estimated.poses {
+            let row: [f64; 3] = [p.r_w2c[6], p.r_w2c[7], p.r_w2c[8]]
+            elevations.push(std.f64.asin(sight.geom.dot(row, normal).abs()))
+        }
+        let sorted = hull_sorted(move elevations)
+        assert (sorted[sorted.len() / 2] - tilt).abs() < 0.1
+        assert hull.silhouette_iou > 0.9
+    }
+}
+
+test "patchmatch recovers a masked slanted plane" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu, std.sys.MemFs } {
+        let w: u64 = 150
+        let h: u64 = 116
+        let frames: Vec<sight.auto_types.FrameEntry> = []
+        let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+        let poses: Vec<sight.auto_types.CameraPose> = []
+        let offsets: [f64; 3] = [-0.38, 0.0, 0.41]
+        for i in 0..3u64 {
+            let center_x = offsets[i]
+            let camera = hull_pose(i, [center_x, 0.0, 0.0], [center_x, 0.0, 1.0], 160.0, 75.3, 55.2)
+            let center = camera.center()
+            let image = sight.image.Img.new(w, h, [90, 90, 90])
+            let foreground: Vec<u8> = Vec.filled(w * h, 0u8)
+            for y in 0..h {
+                for x in 0..w {
+                    let d = hull_ray(camera, x, y)
+                    let t = (3.0 + 0.16 * center[0]) / (d[2] - 0.16 * d[0])
+                    let u = center[0] + d[0] * t
+                    let v = center[1] + d[1] * t
+                    if u.abs() < 0.88 && v.abs() < 0.72 {
+                        let luminance = 125.0
+                            + 34.0 * std.f64.sin(u * 52.0 + v * 17.0)
+                            + 28.0 * std.f64.cos(v * 38.0 - u * 10.0)
+                            + 40.0 * std.f64.sin(u * 14.0 + v * 22.0)
+                            + 24.0 * std.f64.cos((u * u + v * v) * 90.0)
+                        let g = std.num.clamp(luminance, 0.0, 255.0).to_u8()
+                        image.set(x.to_i64(), y.to_i64(), [g, g, g])
+                        foreground[y * w + x] = 1
+                    }
+                }
+            }
+            let path = "scratch/stereo/$i.png"
+            try { sight.image.save_png(image, path)? } catch { _ => assert(false) }
+            frames.push(hull_frame(camera, w.to_u32(), h.to_u32(), move path))
+            masks.push(.Some(sight.auto_types.MaskImage {
+                width: w.to_u32(), height: h.to_u32(), foreground: move foreground,
+            }))
+            poses.push(move camera)
+        }
+        let tracks: Vec<sight.auto_types.Track3D> = []
+        for j in 0..8u64 {
+            let x = j.to_f64() * 0.16 - 0.5
+            tracks.push(sight.auto_types.Track3D { xyz: [x, 0.0, 3.0 + 0.16 * x], obs: [(0, j), (1, j), (2, j)] })
+        }
+        let packet = sight.auto_types.IngestedPacket {
+            feature_cache: sight.features.FeatureCache.new(), frames: move frames, masks: move masks,
+            has_masks: true,
+        }
+        let model = sight.auto_types.SparseModel { poses: move poses, tracks: move tracks }
+        let cloud = try { reconstruct_dense(packet, model, .Standard)? } catch { _ => sight.auto_types.DenseCloud {} }
+        assert cloud.points.len() > 900
+        let errors: Vec<f64> = []
+        for i in 0..cloud.points.len() {
+            let p = cloud.points[i]
+            assert p.sigma_m.is_finite() && p.sigma_m > 0.0
+            for k in 0..model.poses.len() {
+                let .Some(at) = model.poses[k].project(hull_wide(p.xyz)) else {
+                    assert(false)
+                    continue
+                }
+                if packet.masks[k] is .Some(mask) {
+                    assert mask.is_foreground(at[0].round().to_i64(), at[1].round().to_i64())
+                }
+            }
+            errors.push((p.xyz[2].to_f64() - 3.0 - 0.16 * p.xyz[0].to_f64()).abs())
+        }
+        let sorted = hull_sorted(move errors)
+        assert sorted[sorted.len() / 2] < 0.012
+        assert sorted[sorted.len() * 9 / 10] < 0.035
+    }
+}
+
+priv fn hull_read(path: str) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    try { std.sys.Fs.read(path)? } catch { _ => {
+        std.test.assert_eq("cannot read $path", 1u64, 0u64)
+        []
+    } }
+}
+
+priv fn hull_intrinsics(root: str) -> sight.auto_types.Intrinsics needs { std.sys.Fs, std.test.Asserts } {
+    let raw = hull_read("$root/intrinsics.json")
+    try { sight.auto_types.Intrinsics.from_contract_json(sight.json.parse_bytes(raw[..])?)? } catch { e => {
+        std.test.assert_eq(e.message(), 1u64, 0u64)
+        sight.auto_types.Intrinsics {}
+    } }
+}
+
+/// The names of the pictures in `dir`, sorted.
+priv fn hull_pictures(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list(dir)? {
+            let lower: view str = entry.name
+            if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                names.push(entry.name.clone())
+            }
+        }
+    } catch { _ => assert(false) }
+    names.sort()
+    names
+}
+
+priv fn hull_mask(root: str, path: str) -> Option<sight.auto_types.MaskImage> needs { std.sys.Fs } {
+    for candidate in sight.auto_types.mask_candidates("$root/masks", path) {
+        let img = try { sight.image.load(candidate)? } catch { _ => continue }
+        let foreground: Vec<u8> = []
+        for i in 0..img.w * img.h {
+            let lit = img.px[3 * i] > 0 || img.px[3 * i + 1] > 0 || img.px[3 * i + 2] > 0
+            foreground.push(if lit { 1 } else { 0 })
+        }
+        return .Some(sight.auto_types.MaskImage {
+            width: img.w.to_u32(), height: img.h.to_u32(), foreground: move foreground,
+        })
+    }
+    .None
+}
+
+priv fn hull_specimen(root: str, stereo: bool)
+    needs { sight.Par, std.sys.Fs, sight.gpu.Gpu, std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let intrinsics = hull_intrinsics(root)
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    let masks: Vec<Option<sight.auto_types.MaskImage>> = []
+    let poses: Vec<sight.auto_types.CameraPose> = []
+    let masked: u64 = 0
+    for name in hull_pictures("$root/frames") {
+        let path = "$root/frames/$name"
+        let id = name.clone()
+        if std.path.extension_view_in(std.path.host_flavor(), name) is .Some(ext) {
+            id = name[0..name.len() - ext.len() - 1].clone()
+        }
+        let mask = hull_mask(root, path)
+        if mask is .Some(_) { masked += 1 }
+        frames.push(sight.auto_types.FrameEntry {
+            id: id.clone(), path: move path, width: intrinsics.width, height: intrinsics.height,
+        })
+        masks.push(move mask)
+        poses.push(sight.auto_types.CameraPose { frame_idx: poses.len(), id: move id })
+    }
+    let packet = sight.auto_types.IngestedPacket {
+        feature_cache: sight.features.FeatureCache.new(), frames: move frames, masks: move masks,
+        has_masks: true, intrinsics: .Some(intrinsics),
+    }
+    let model = sight.auto_types.SparseModel { poses: move poses }
+    let start = std.sys.Clock.now()
+    let hull = hull_solve(packet, mut model)
+    let wall = (std.sys.Clock.now() - start).to_f64() / 1e9
+    let size = hull_envelope(hull.cloud)
+    std.sys.Stdio.eprintln("$root registered ${model.registered_count()}/${packet.frames.len()}; IoU ${hull.silhouette_iou}; vertices ${hull.cloud.points.len()}; wall $wall s; height ${size.0}; span ${size.1}")
+    assert model.registered_count() == masked
+    assert hull.cloud.points.len() >= 50_000
+    if stereo {
+        let began = std.sys.Clock.now()
+        let cloud = try { reconstruct_dense(packet, model, .Standard)? } catch { _ => sight.auto_types.DenseCloud {} }
+        let took = (std.sys.Clock.now() - began).to_f64() / 1e9
+        std.sys.Stdio.eprintln("stereo after silhouette registration, ${cloud.points.len()} points in $took s")
+    }
+}
+
+/// Needs optical packet directories in `SIGHT_DEV_PACKET`, separated by `:`; does nothing without.
+test "dev specimen" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
+            if std.sys.Env.var("SIGHT_DEV_PACKET") is .Some(paths) {
+                let stereo = std.sys.Env.var("SIGHT_DEV_STEREO") is .Some(_)
+                for root in paths.split(":") { hull_specimen(root, stereo) }
+            }
+        }
+    }
+}
