@@ -20,5 +20,13 @@ fn main() {
         eat(format!("{y} {y:.3} {y:.7}"));
     }
     println!("FMT {h}");
+    // Dyadic fractions of 15 to 19 digits, many of which stop half way above their shortest form.
+    let mut h = 14695981039346656037u64;
+    for i in 0..60000u32 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let x = (s >> (11 + i % 32)) as f64 / 2f64.powi((i % 41) as i32);
+        format!("{x:?} {:?}", -x).bytes().chain([10]).for_each(|b| h = (h ^ b as u64).wrapping_mul(1099511628211));
+    }
+    println!("DEBUG {h}");
     for x in [9007199254740993.0f64, 5e-324, 2f64.powi(60), 2f64.powi(-24), 1.5e300] { println!("{x:?} {x:.2}"); }
 }

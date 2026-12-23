@@ -35,4 +35,11 @@ test "floats print as Rust prints them, exact ties included" {
         eat(mut h, "${display(y)} ${fixed(y, 3)} ${fixed(y, 7)}")
     }
     assert h == 17487281598246772992
+    let ties: u64 = 14695981039346656037
+    for i in 0..60000u64 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let x = (s >> (11 + i % 32)).to_f64() / (1u64 << (i % 41)).to_f64()
+        eat(mut ties, "${debug(x)} ${debug(-x)}")
+    }
+    assert ties == 12598320744132004441
 }

@@ -16,14 +16,14 @@ pub fn debug(x: f64) -> str {
     if !x.is_finite() { return display(x) }
     let a = x.abs()
     if a >= 1e-4 && a < 1e16 {
-        // Most numbers are short and already laid out as wanted. Below 15 digits nothing can
-        // stop half way, so the general path below would only allocate its way to the same text.
+        // Nearly every number is already laid out as wanted: only one that stops exactly half way
+        // above its digits, which takes 15 of them, needs the general path.
         let short: str = ""
         short.push_f64_shortest(x)
-        if short.len() <= 15 && !short.contains("e") {
-            if !short.contains(".") { short.push(".0") }
-            return short
-        }
+        if short.len() <= 15 { return short }
+        let dot = 1u64
+        while short.byte(dot) != '.' { dot += 1 }
+        if !odd_at(x, short.len() - dot) { return short }
     }
     let (neg, digits, point) = decimal(x)
     let out: str = if neg { "-" } else { "" }
@@ -94,6 +94,15 @@ priv fn decimal(x: f64) -> (bool, str, i64) {
     let kept: str = ""
     kept.push_u64(if n >= 15 && stops_half_way(x, whole, n.to_i64() - point + 1) { whole + 1 } else { whole })
     (neg, kept, point)
+}
+
+/// Whether `x` is an odd number over `2^places`, as every number whose last decimal is a 5
+/// `places` down is.
+@inline priv fn odd_at(x: f64, places: u64) -> bool {
+    let bits = x.to_bits()
+    let zeros = (bits & 0xF_FFFF_FFFF_FFFF | 1 << 52).trailing_zeros()
+    // The lowest set bit weighs 2^(exponent - 1075 + zeros); `x` is normal here.
+    (bits >> 52 & 0x7FF) + zeros + places == 1075
 }
 
 /// Whether `x` lies exactly half way above its shortest digits, which is when the odd number
