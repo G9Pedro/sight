@@ -2,16 +2,26 @@
 // Sample adaptive offset (8.7.3) of a deblocked CTB row, and the publication of the row.
 namespace sight.video.hevc
 
-// SAO of CTB row `r` from the deblocked planes into `dst` (component `c`)
-priv fn sao_plane(pic: PicState, c: u64, r: u64, mut dst: [i16]) {
+// SAO of CTB row `r` of component `c` in its plane `dst`. `src` gets the deblocked lines of the row
+// and one more on either side; `above` holds the last deblocked line of the row before.
+priv fn sao_plane(pic: PicState, c: u64, r: u64, mut dst: [i16], mut src: Vec<i16>, mut above: Vec<i16>) {
     let ctb = 1u64 << pic.log2_ctb
     let w = if c == 0 { pic.width } else { pic.cwidth }
     let h = if c == 0 { pic.height } else { pic.cheight }
     let cs = if c == 0 { ctb } else { ctb / 2 }
     let y0 = r * cs
     let y1 = std.num.min(y0 + cs, h)
-    let src = pic.planes[c]
-    copy_row(mut dst, y0 * w, src, y0 * w, (y1 - y0) * w)
+    let any = false
+    for rx in 0..pic.wctb { any = any || pic.sao[r * pic.wctb + rx].type_idx[c] != 0 }
+    if any {
+        if src.len() != (cs + 2) * w { src = Vec.filled((cs + 2) * w, 0i16) }
+        if r > 0 { copy_row(mut src, 0, above, 0, w) }
+        copy_row(mut src, w, dst, y0 * w, (std.num.min(y1 + 1, h) - y0) * w)
+    }
+    if r + 1 < pic.hctb {
+        if above.len() != w { above = Vec.filled(w, 0i16) }
+        copy_row(mut above, 0, dst, (y1 - 1) * w, w)
+    }
     for rx in 0..pic.wctb {
         let rs = r * pic.wctb + rx
         let si = pic.ctb_slice[rs]
@@ -28,9 +38,9 @@ priv fn sao_plane(pic: PicState, c: u64, r: u64, mut dst: [i16]) {
         let x0 = rx * cs
         let block = SaoBlock { c, rs, x0, x1: std.num.min(x0 + cs, w), y0, y1, w, h }
         if pic.sao[rs].type_idx[c] == 1 {
-            sao_band(pic, block, mut dst)
+            sao_band(pic, block, src, mut dst)
         } else {
-            sao_edge(pic, block, mut dst)
+            sao_edge(pic, block, src, mut dst)
         }
     }
 }
@@ -48,6 +58,10 @@ priv struct SaoBlock {
     h: u64,
 }
 
+// where the line `y` starts in the copy of the lines from `y0 - 1`
+@inline
+priv fn SaoBlock.line(b: SaoBlock, y: u64) -> u64 { (y + 1 - b.y0) * b.w }
+
 // whether the sample (x, y) of component `c` belongs to a CU that must not be modified
 priv fn unfiltered(pic: PicState, c: u64, x: u64, y: u64) -> bool {
     let sc: u64 = if c == 0 { 0 } else { 1 }
@@ -64,7 +78,7 @@ priv fn any_unfiltered(pic: PicState, b: SaoBlock) -> bool {
     false
 }
 
-priv fn sao_band(pic: PicState, b: SaoBlock, mut dst: [i16]) {
+priv fn sao_band(pic: PicState, b: SaoBlock, src: [i16], mut dst: [i16]) {
     let bd = if b.c == 0 { pic.bd_y } else { pic.bd_c }
     let max = (1i32 << bd) - 1
     let shift = bd - 5
@@ -72,15 +86,15 @@ priv fn sao_band(pic: PicState, b: SaoBlock, mut dst: [i16]) {
     let p = pic.sao[b.rs]
     for k in 0..4u64 { table[(k + p.band_pos[b.c].to_u64()) & 31] = p.offsets[b.c][k].to_i32() }
     let skip = any_unfiltered(pic, b)
-    let src = pic.planes[b.c]
     let n = b.x1 - b.x0
     if !skip && n >= 16 {
         for y in b.y0..b.y1 {
             let at = y * b.w + b.x0
+            let from = b.line(y) + b.x0
             let i: u64 = 0
             while i < n {
                 let x = std.num.min(i, n - 16)
-                band_offset_16(mut dst, src, at + x, p.band_pos[b.c].to_u64(), p.offsets[b.c], shift.to_i16(), max.to_i16())
+                band_offset_16(mut dst, at + x, src, from + x, p.band_pos[b.c].to_u64(), p.offsets[b.c], shift.to_i16(), max.to_i16())
                 i += 16
             }
         }
@@ -89,7 +103,7 @@ priv fn sao_band(pic: PicState, b: SaoBlock, mut dst: [i16]) {
     for y in b.y0..b.y1 {
         for x in b.x0..b.x1 {
             if skip && unfiltered(pic, b.c, x, y) { continue }
-            let v = src[y * b.w + x].to_i32()
+            let v = src[b.line(y) + x].to_i32()
             dst[y * b.w + x] = std.num.clamp(v + table[(v >> shift).to_u64()], 0, max).to_i16()
         }
     }
@@ -128,7 +142,7 @@ priv fn edge_class(p: SaoParams, c: u64) -> EdgeClass {
     EdgeClass { dx, dy, by_sum }
 }
 
-priv fn sao_edge(pic: PicState, b: SaoBlock, mut dst: [i16]) {
+priv fn sao_edge(pic: PicState, b: SaoBlock, src: [i16], mut dst: [i16]) {
     let e = edge_class(pic.sao[b.rs], b.c)
     let bd = if b.c == 0 { pic.bd_y } else { pic.bd_c }
     let max = (1i32 << bd) - 1
@@ -136,29 +150,29 @@ priv fn sao_edge(pic: PicState, b: SaoBlock, mut dst: [i16]) {
     let mx: u64 = if e.dx[0] != 0 { 1 } else { 0 }
     let my: u64 = if e.dy[0] != 0 { 1 } else { 0 }
     let w = b.w
-    let src = pic.planes[b.c]
     for y in b.y0..b.y1 {
         // samples whose neighbours lie inside this CTB need no availability checks
         let inner_row = !skip && y >= b.y0 + my && y + my < b.y1 && b.x1 - b.x0 > 2 * mx
         if !inner_row {
-            for x in b.x0..b.x1 { sao_edge_sample(pic, b, e, skip, x, y, max, mut dst) }
+            for x in b.x0..b.x1 { sao_edge_sample(pic, b, e, skip, x, y, max, src, mut dst) }
             continue
         }
-        for x in b.x0..b.x0 + mx { sao_edge_sample(pic, b, e, skip, x, y, max, mut dst) }
-        for x in b.x1 - mx..b.x1 { sao_edge_sample(pic, b, e, skip, x, y, max, mut dst) }
+        for x in b.x0..b.x0 + mx { sao_edge_sample(pic, b, e, skip, x, y, max, src, mut dst) }
+        for x in b.x1 - mx..b.x1 { sao_edge_sample(pic, b, e, skip, x, y, max, src, mut dst) }
         let n = b.x1 - b.x0 - 2 * mx
         let start = b.x0 + mx
         let at = y * w + start
-        let a0 = (y.to_i32() + e.dy[0]).to_u64() * w + (start.to_i32() + e.dx[0]).to_u64()
-        let a1 = (y.to_i32() + e.dy[1]).to_u64() * w + (start.to_i32() + e.dx[1]).to_u64()
+        let from = b.line(y) + start
+        let a0 = b.line((y.to_i32() + e.dy[0]).to_u64()) + (start.to_i32() + e.dx[0]).to_u64()
+        let a1 = b.line((y.to_i32() + e.dy[1]).to_u64()) + (start.to_i32() + e.dx[1]).to_u64()
         if n < 16 {
-            sao_edge_run(src[at..at + n], src[a0..a0 + n], src[a1..a1 + n], e.by_sum, max, mut dst[at..at + n])
+            sao_edge_run(src[from..from + n], src[a0..a0 + n], src[a1..a1 + n], e.by_sum, max, mut dst[at..at + n])
             continue
         }
         let i: u64 = 0
         while i < n {
             let k = std.num.min(i, n - 16)
-            edge_offset_16(mut dst, src, at + k, a0 + k, a1 + k, e.by_sum, max.to_i16())
+            edge_offset_16(mut dst, at + k, src, from + k, a0 + k, a1 + k, e.by_sum, max.to_i16())
             i += 16
         }
     }
@@ -175,10 +189,10 @@ priv fn sao_edge_run(cur: [i16], na: [i16], nb: [i16], by_sum: [i32; 5], max: i3
 priv fn sign(a: i16, b: i16) -> i32 { if a > b { 1 } else if a < b { -1 } else { 0 } }
 
 // any sample: neighbours outside the picture or in a CTB that may not be used leave it as is
-priv fn sao_edge_sample(pic: PicState, b: SaoBlock, e: EdgeClass, skip: bool, x: u64, y: u64, max: i32, mut dst: [i16]) {
+priv fn sao_edge_sample(pic: PicState, b: SaoBlock, e: EdgeClass, skip: bool, x: u64, y: u64, max: i32, src: [i16], mut dst: [i16]) {
     if skip && unfiltered(pic, b.c, x, y) { return }
     let s = pic.log2_ctb - (if b.c == 0 { 0u64 } else { 1u64 })
-    let v = pic.planes[b.c][y * b.w + x]
+    let v = src[b.line(y) + x]
     let sum: i32 = 0
     for k in 0..2u64 {
         let xn = x.to_i32() + e.dx[k]
@@ -187,7 +201,7 @@ priv fn sao_edge_sample(pic: PicState, b: SaoBlock, e: EdgeClass, skip: bool, x:
         let xu = xn.to_u64()
         let yu = yn.to_u64()
         if (xu < b.x0 || xu >= b.x1 || yu < b.y0 || yu >= b.y1) && !cross_ok(pic, b.rs, xu, yu, s) { return }
-        sum += sign(v, pic.planes[b.c][yu * b.w + xu])
+        sum += sign(v, src[b.line(yu) + xu])
     }
     dst[y * b.w + x] = std.num.clamp(v.to_i32() + e.by_sum[(2 + sum).to_u64()], 0, max).to_i16()
 }
@@ -204,9 +218,13 @@ pub fn publish_row(mut pic: PicState, r: u64) {
         }
     }
     for c in 0..3u64 {
-        let dst = std.mem.take(mut pic.out[c])
-        sao_plane(pic, c, r, mut dst[0..dst.len()])
-        pic.out[c] = move dst
+        let dst = std.mem.take(mut pic.planes[c])
+        let src = std.mem.take(mut pic.deblocked[c])
+        let above = std.mem.take(mut pic.above[c])
+        sao_plane(pic, c, r, mut dst[0..dst.len()], mut src, mut above)
+        pic.planes[c] = move dst
+        pic.deblocked[c] = move src
+        pic.above[c] = move above
     }
 }
 

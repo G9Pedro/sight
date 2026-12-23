@@ -202,9 +202,9 @@ priv fn Decoder.picture(mut d: Decoder, sps: Sps, pps: Pps, jobs: [SliceJob], po
     let out: Option<sight.video.Yuv420> = .None
     if export {
         let shift = pic.bd_y - 8
-        let luma = cropped(pic.out[0][0..pic.out[0].len()], pic.width, crop.x, crop.y, crop.width, crop.height, shift)
-        let cb = cropped(pic.out[1][0..pic.out[1].len()], pic.cwidth, crop.x / 2, crop.y / 2, crop.width / 2, crop.height / 2, shift)
-        let cr = cropped(pic.out[2][0..pic.out[2].len()], pic.cwidth, crop.x / 2, crop.y / 2, crop.width / 2, crop.height / 2, shift)
+        let luma = cropped(pic.planes[0][0..pic.planes[0].len()], pic.width, crop.x, crop.y, crop.width, crop.height, shift)
+        let cb = cropped(pic.planes[1][0..pic.planes[1].len()], pic.cwidth, crop.x / 2, crop.y / 2, crop.width / 2, crop.height / 2, shift)
+        let cr = cropped(pic.planes[2][0..pic.planes[2].len()], pic.cwidth, crop.x / 2, crop.y / 2, crop.width / 2, crop.height / 2, shift)
         ensure(luma.len() == crop.width * crop.height && cb.len() == crop.width * crop.height / 4 && cr.len() == cb.len(), "incomplete HEVC raster")?
         out = .Some(sight.video.Yuv420 {
             width: crop.width,
@@ -226,7 +226,7 @@ priv fn Decoder.picture(mut d: Decoder, sps: Sps, pps: Pps, jobs: [SliceJob], po
             cheight: pic.cheight,
             bit_depth: pic.bd_y,
             bit_depth_c: pic.bd_c,
-            planes: [std.mem.take(mut pic.out[0]), std.mem.take(mut pic.out[1]), std.mem.take(mut pic.out[2])],
+            planes: [std.mem.take(mut pic.planes[0]), std.mem.take(mut pic.planes[1]), std.mem.take(mut pic.planes[2])],
             col: std.mem.take(mut pic.col),
         }
         if slot == d.frames.len() {
@@ -236,9 +236,6 @@ priv fn Decoder.picture(mut d: Decoder, sps: Sps, pps: Pps, jobs: [SliceJob], po
             for c in 0..3u64 { keep_plane(mut d.spare, std.mem.take(mut old.planes[c])) }
         }
     }
-    for c in 0..3u64 {
-        keep_plane(mut d.spare, std.mem.take(mut pic.planes[c]))
-        keep_plane(mut d.spare, std.mem.take(mut pic.out[c]))
-    }
+    for c in 0..3u64 { keep_plane(mut d.spare, std.mem.take(mut pic.planes[c])) }
     out
 }

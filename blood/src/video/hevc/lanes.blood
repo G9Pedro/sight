@@ -99,11 +99,11 @@ priv fn sign_16(v: simd<i16, 16>, w: simd<i16, 16>) -> simd<i16, 16> {
     std.simd.i16x16.select(v > w, std.simd.i16x16.splat(1), std.simd.i16x16.select(v < w, std.simd.i16x16.splat(-1), zero))
 }
 
-/// The edge offset of 16 samples at `at` from their neighbours at `a` and `b`: `by_sum[2 + s]`
+/// The edge offset of 16 samples at `from`, written to `to`, from their neighbours at `a` and `b`: `by_sum[2 + s]`
 /// for the sum `s` of the signs of the differences to the two.
 @inline(always)
-pub fn edge_offset_16(mut dst: [i16], src: [i16], at: u64, a: u64, b: u64, by_sum: [i32; 5], max: i16) {
-    let v = std.simd.i16x16.load_slice(src, at)
+pub fn edge_offset_16(mut dst: [i16], to: u64, src: [i16], from: u64, a: u64, b: u64, by_sum: [i32; 5], max: i16) {
+    let v = std.simd.i16x16.load_slice(src, from)
     let s = std.simd.i16x16.wrapping_add(
         sign_16(v, std.simd.i16x16.load_slice(src, a)),
         sign_16(v, std.simd.i16x16.load_slice(src, b)),
@@ -113,20 +113,20 @@ pub fn edge_offset_16(mut dst: [i16], src: [i16], at: u64, a: u64, b: u64, by_su
         let sum = std.simd.i16x16.splat(k.to_i16() - 2)
         off = std.simd.i16x16.select(s == sum, std.simd.i16x16.splat(by_sum[k].to_i16()), off)
     }
-    std.simd.i16x16.store_slice(held_16(std.simd.i16x16.wrapping_add(v, off), max), mut dst, at)
+    std.simd.i16x16.store_slice(held_16(std.simd.i16x16.wrapping_add(v, off), max), mut dst, to)
 }
 
-/// The band offset of 16 samples at `at`: `offsets[k]` for the band `first + k`, modulo 32.
+/// The band offset of 16 samples at `from`, written to `to`: `offsets[k]` for the band `first + k`, modulo 32.
 @inline(always)
-pub fn band_offset_16(mut dst: [i16], src: [i16], at: u64, first: u64, offsets: [i16; 4], shift: i16, max: i16) {
-    let v = std.simd.i16x16.load_slice(src, at)
+pub fn band_offset_16(mut dst: [i16], to: u64, src: [i16], from: u64, first: u64, offsets: [i16; 4], shift: i16, max: i16) {
+    let v = std.simd.i16x16.load_slice(src, from)
     let band = v >> std.simd.i16x16.splat(shift)
     let off = std.simd.i16x16.splat(0)
     for k in 0..4u64 {
         let here = std.simd.i16x16.splat(((first + k) & 31).to_i16())
         off = std.simd.i16x16.select(band == here, std.simd.i16x16.splat(offsets[k]), off)
     }
-    std.simd.i16x16.store_slice(held_16(std.simd.i16x16.wrapping_add(v, off), max), mut dst, at)
+    std.simd.i16x16.store_slice(held_16(std.simd.i16x16.wrapping_add(v, off), max), mut dst, to)
 }
 
 /// `d = min((s + round) >> shift, 255)` of samples in `0..4096`.

@@ -172,15 +172,49 @@ priv fn SliceState.motion_compensate(mut d: SliceState, mut pic: PicState, job: 
     }
 }
 
+/// Whether list `l` moves component `c` by whole samples.
+@inline
+priv fn MvField.full_sample(f: MvField, l: u64, c: u64) -> bool {
+    let frac: i16 = if c == 0 { 3 } else { 7 }
+    ((f.mv[l][0] | f.mv[l][1]) & frac) == 0
+}
+
+/// Where the w x h block at (x, y), moved by list `l`, starts in plane `c` if it lies inside.
+priv fn Frame.inside(r: Frame, f: MvField, l: u64, c: u64, x: i32, y: i32, w: u64, h: u64) -> Option<u64> {
+    let s: i32 = if c == 0 { 2 } else { 3 }
+    let pw = if c == 0 { r.width } else { r.cwidth }
+    let ph = if c == 0 { r.height } else { r.cheight }
+    let x0 = x + (f.mv[l][0].to_i32() >> s)
+    let y0 = y + (f.mv[l][1].to_i32() >> s)
+    if x0 < 0 || y0 < 0 || x0.to_u64() + w > pw || y0.to_u64() + h > ph { return .None }
+    .Some(y0.to_u64() * pw + x0.to_u64())
+}
+
 priv fn SliceState.unweighted(mut d: SliceState, frames: [Frame], job: SliceJob, f: MvField, c: u64, x: i32, y: i32, w: u64, h: u64, bd: i32, mut dst: [i16], stride: u64) {
     let bi = f.uses(0) && f.uses(1)
+    // Bi-prediction from two full-sample positions: the mean of the reference samples (8-228, 8-263).
+    if bi && f.full_sample(0, c) && f.full_sample(1, c) {
+        let s0 = job.refs[0][f.ref_idx[0].to_u64()].slot
+        let s1 = job.refs[1][f.ref_idx[1].to_u64()].slot
+        let at0 = frames[s0].inside(f, 0, c, x, y, w, h)
+        let at1 = frames[s1].inside(f, 1, c, x, y, w, h)
+        if at0 is .Some(a) && at1 is .Some(b) {
+            let pw = if c == 0 { frames[s0].width } else { frames[s0].cwidth }
+            let max = ((1i32 << bd) - 1).to_i16()
+            for r in 0..h {
+                let p0 = a + r * pw
+                let p1 = b + r * pw
+                average_row(mut dst[r * stride..r * stride + w], frames[s0].planes[c][p0..p0 + w], frames[s1].planes[c][p1..p1 + w], 1, 1, max)
+            }
+            return
+        }
+    }
     // Uni-prediction at a full-sample position: the prediction (8-228, 8-262) is the reference
     // sample itself.
     if !bi {
         let l: u64 = if f.uses(0) { 0 } else { 1 }
-        let frac: i16 = if c == 0 { 3 } else { 7 }
         let mv = f.mv[l]
-        if f.uses(l) && (mv[0] & frac) == 0 && (mv[1] & frac) == 0 {
+        if f.uses(l) && f.full_sample(l, c) {
             let s: i32 = if c == 0 { 2 } else { 3 }
             let slot = job.refs[l][f.ref_idx[l].to_u64()].slot
             let pw = if c == 0 { frames[slot].width } else { frames[slot].cwidth }

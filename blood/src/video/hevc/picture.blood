@@ -133,10 +133,12 @@ pub struct PicState {
     pub hctb: u64,
     pub bd_y: i32,
     pub bd_c: i32,
-    /// Reconstructed (pre-SAO) planes.
+    /// The planes, final up to row `rows_published`.
     pub planes: [Vec<i16>; 3],
-    /// Final planes and compressed motion, filled row by row behind the decoding.
-    pub out: [Vec<i16>; 3],
+    /// The deblocked lines [[sao_plane]] reads while it writes the planes.
+    pub deblocked: [Vec<i16>; 3],
+    pub above: [Vec<i16>; 3],
+    /// Compressed motion, filled row by row behind the decoding.
     pub col: Vec<ColMv>,
     pub blk: Vec<Blk>,
     pub mvf: Vec<MvField>,
@@ -227,7 +229,8 @@ pub fn PicState.new(
         bd_y,
         bd_c,
         planes: [spare_plane(mut spare, n), spare_plane(mut spare, nc), spare_plane(mut spare, nc)],
-        out: [spare_plane(mut spare, n), spare_plane(mut spare, nc), spare_plane(mut spare, nc)],
+        deblocked: [[], [], []],
+        above: [[], [], []],
         col: Vec.filled((width + 15) / 16 * ((height + 15) / 16), ColMv.none()),
         blk: Vec.filled(w4 * h4, Blk { flags: 0, depth: 0, qp: 0, ipm: 0, edges: 0 }),
         mvf: Vec.filled(w4 * h4, MvField.unused()),
