@@ -44,6 +44,9 @@ priv fn direction(v: [f64; 3], length: f64) -> [f64; 3] {
     if length > 1e-300 { [v[0] / length, v[1] / length, v[2] / length] } else { [0.0, 0.0, 1.0] }
 }
 
+@inline
+pub fn Shape.distance(s: Shape, p: [f64; 3]) -> f64 { s.distance_and_axis(p).0 }
+
 /// The signed distance of `p` and the surface normal there.
 pub fn Shape.at(s: Shape, p: [f64; 3]) -> (f64, [f64; 3]) {
     let (d, v, length) = s.distance_and_axis(p)
@@ -170,10 +173,15 @@ priv fn invert(m: [Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     .Some(move out)
 }
 
-priv fn zero_matrix(n: u64) -> Vec<Vec<f64>> {
-    let m: Vec<Vec<f64>> = []
-    for _ in 0..n { m.push(Vec.filled(n, 0.0f64)) }
-    m
+/// The symmetric matrix whose upper triangle is `m`.
+priv fn mirrored(n: u64, m: [[f64; 5]; 5]) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for i in 0..n {
+        let row: Vec<f64> = Vec.with_capacity(n)
+        for j in 0..n { row.push(if i <= j { m[i][j] } else { m[j][i] }) }
+        out.push(move row)
+    }
+    out
 }
 
 pub fn fit_sphere(points: [[f64; 3]], start: Option<([f64; 3], f64)>) -> Option<Fit> {
@@ -186,29 +194,29 @@ pub fn fit_sphere(points: [[f64; 3]], start: Option<([f64; 3], f64)>) -> Option<
         r = s.1
     } else {
         let mean = pca(points).mean
-        let m = zero_matrix(4)
-        let b: Vec<f64> = Vec.filled(4, 0.0f64)
+        let m: [[f64; 5]; 5] = [[0.0; 5]; 5]
+        let b: [f64; 4] = [0.0; 4]
         for p in points {
             let q = sight.geom.sub(p, mean)
             let row: [f64; 4] = [2.0 * q[0], 2.0 * q[1], 2.0 * q[2], 1.0]
             let rhs = sight.geom.dot(q, q)
             for i in 0..4u64 {
                 b[i] += row[i] * rhs
-                for j in 0..4u64 { m[i][j] += row[i] * row[j] }
+                for j in i..4u64 { m[i][j] += row[i] * row[j] }
             }
         }
-        let x = sight.linalg.solve_small(m, b)?
+        let x = sight.linalg.solve_small(mirrored(4, m), b)?
         let centre: [f64; 3] = [x[0], x[1], x[2]]
         let r2 = x[3] + sight.geom.dot(centre, centre)
         if r2.is_nan() || r2 <= 0.0 { return .None }
         c = sight.geom.add(mean, centre, 1.0)
         r = r2.sqrt()
     }
-    let normal = zero_matrix(4)
+    let normal: Vec<Vec<f64>> = []
     let sse: f64 = 0.0
     for it in 0..12u64 {
-        let m = zero_matrix(4)
-        let g: Vec<f64> = Vec.filled(4, 0.0f64)
+        let m: [[f64; 5]; 5] = [[0.0; 5]; 5]
+        let g: [f64; 4] = [0.0; 4]
         sse = 0.0
         for p in points {
             let v = sight.geom.sub(p, c)
@@ -218,10 +226,10 @@ pub fn fit_sphere(points: [[f64; 3]], start: Option<([f64; 3], f64)>) -> Option<
             sse += res * res
             for i in 0..4u64 {
                 g[i] -= row[i] * res
-                for j in 0..4u64 { m[i][j] += row[i] * row[j] }
+                for j in i..4u64 { m[i][j] += row[i] * row[j] }
             }
         }
-        normal = move m
+        normal = mirrored(4, m)
         if it == 11 { break }
         let step = sight.linalg.solve_small(normal, g)?
         c = [c[0] + step[0], c[1] + step[1], c[2] + step[2]]
@@ -249,7 +257,7 @@ pub fn fit_cylinder(points: [[f64; 3]], start: ([f64; 3], [f64; 3], f64)) -> Opt
     let c = start.0
     let a = sight.geom.unit(start.1)
     let r = start.2
-    let normal = zero_matrix(5)
+    let normal: Vec<Vec<f64>> = []
     let sse: f64 = 0.0
     let e = frame(a)
     for it in 0..16u64 {
@@ -258,8 +266,8 @@ pub fn fit_cylinder(points: [[f64; 3]], start: ([f64; 3], [f64; 3], f64)) -> Opt
         let mean_s = along / n.to_f64()
         c = sight.geom.add(c, a, mean_s)
         e = frame(a)
-        let m = zero_matrix(5)
-        let g: Vec<f64> = Vec.filled(5, 0.0f64)
+        let m: [[f64; 5]; 5] = [[0.0; 5]; 5]
+        let g: [f64; 5] = [0.0; 5]
         sse = 0.0
         for p in points {
             let q = sight.geom.sub(p, c)
@@ -274,10 +282,10 @@ pub fn fit_cylinder(points: [[f64; 3]], start: ([f64; 3], [f64; 3], f64)) -> Opt
             sse += res * res
             for i in 0..5u64 {
                 g[i] -= row[i] * res
-                for j in 0..5u64 { m[i][j] += row[i] * row[j] }
+                for j in i..5u64 { m[i][j] += row[i] * row[j] }
             }
         }
-        normal = move m
+        normal = mirrored(5, m)
         if it == 15 { break }
         let step = sight.linalg.solve_small(normal, g)?
         let squares: f64 = -0.0

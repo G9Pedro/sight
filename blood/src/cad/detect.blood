@@ -40,14 +40,11 @@ pub struct Rejected {
 /// Why a patch is not the surface it was fitted with.
 struct Refusal { reason: str, inliers: u64, rms: f64 }
 
-@inline
-priv fn coarse(c: [i32; 3]) -> [i32; 3] { [c[0] >> 1, c[1] >> 1, c[2] >> 1] }
-
-priv fn root(mut parent: [u64], x: u64) -> u64 {
+priv fn root(mut parent: [u32], x: u32) -> u32 {
     let at = x
-    while parent[at] != at {
-        parent[at] = parent[parent[at]]
-        at = parent[at]
+    while parent[at.to_u64()] != at {
+        parent[at.to_u64()] = parent[parent[at.to_u64()].to_u64()]
+        at = parent[at.to_u64()]
     }
     at
 }
@@ -55,50 +52,37 @@ priv fn root(mut parent: [u64], x: u64) -> u64 {
 /// The voxels of the largest group whose coarse cells touch.
 pub fn largest_component(w: Work, idx: [u64]) -> Vec<u64> {
     if idx.len() == 0 { return [] }
-    let cells: std.Map<u64, u64> = std.Map.new()
-    let coords: Vec<[i32; 3]> = []
-    let of_point: Vec<u64> = Vec.with_capacity(idx.len())
+    // Coarse cells are numbered in the order the points reach them.
+    let number: Vec<u32> = Vec.filled(w.coarse.around.len(), NONE)
+    let cells: Vec<u32> = []
     for i in idx {
-        let c = coarse(w.ijk[i])
-        let key = morton(c)
-        let id: u64 = coords.len()
-        if cells.get_view(key) is .Some(seen) {
-            id = seen.to_owned()
-        } else {
-            cells.insert(key, id)
-            coords.push(c)
-        }
-        of_point.push(id)
-    }
-    let parent: Vec<u64> = []
-    for i in 0..coords.len() { parent.push(i) }
-    for id in 0..coords.len() {
-        let c = coords[id]
-        for dx in -1i32..2i32 {
-            for dy in -1i32..2i32 {
-                for dz in -1i32..2i32 {
-                    // Each pair of cells is joined from one side only.
-                    let ahead = dx > 0 || (dx == 0 && (dy > 0 || (dy == 0 && dz > 0)))
-                    if !ahead { continue }
-                    let q: [i32; 3] = [c[0] + dx, c[1] + dy, c[2] + dz]
-                    if !in_grid(q) { continue }
-                    if cells.get_view(morton(q)) is .Some(other) {
-                        let a = root(mut parent, id)
-                        let b = root(mut parent, other.to_owned())
-                        if a != b { parent[a] = b }
-                    }
-                }
-            }
+        let cell = w.coarse.cell[i]
+        if number[cell.to_u64()] == NONE {
+            number[cell.to_u64()] = cells.len().to_u32()
+            cells.push(cell)
         }
     }
-    let size: Vec<u64> = Vec.filled(coords.len(), 0u64)
-    let roots: Vec<u64> = Vec.with_capacity(of_point.len())
-    for id in of_point { roots.push(root(mut parent, id)) }
-    for r in roots { size[r] += 1 }
+    let parent: Vec<u32> = Vec.with_capacity(cells.len())
+    for i in 0..cells.len() { parent.push(i.to_u32()) }
+    for id in 0..cells.len() {
+        let around = w.coarse.around[cells[id].to_u64()]
+        // Each pair of cells is joined from one side only.
+        for k in 14..27u64 {
+            if around[k] == NONE { continue }
+            let other = number[around[k].to_u64()]
+            if other == NONE { continue }
+            let a = root(mut parent, id.to_u32())
+            let b = root(mut parent, other)
+            if a != b { parent[a.to_u64()] = b }
+        }
+    }
+    let size: Vec<u64> = Vec.filled(cells.len(), 0u64)
+    for id in 0..cells.len() { parent[id] = root(mut parent, id.to_u32()) }
+    for i in idx { size[parent[number[w.coarse.cell[i].to_u64()].to_u64()].to_u64()] += 1 }
     let best: u64 = 0
     for i in 0..size.len() { if size[i] >= size[best] { best = i } }
-    let out: Vec<u64> = []
-    for k in 0..idx.len() { if roots[k] == best { out.push(idx[k]) } }
+    let out: Vec<u64> = Vec.with_capacity(size[best])
+    for i in idx { if parent[number[w.coarse.cell[i].to_u64()].to_u64()].to_u64() == best { out.push(i) } }
     out
 }
 
@@ -112,35 +96,40 @@ pub fn positions(w: Work, idx: [u64]) -> Vec<[f64; 3]> {
 priv fn inflation_of(rho: f64, n: u64) -> f64 {
     if rho.is_nan() || rho <= 0.0 { return 1.0 }
     let rho = std.f64.min(rho, 0.985)
+    // By |i| and |j|, the smaller first: the grid repeats each power eight times.
+    let power: Vec<f64> = Vec.filled(61 * 61, 0.0f64)
+    for i in 0..61u64 {
+        for j in i..61u64 { power[i * 61 + j] = std.f64.pow(rho, (i * i + j * j).to_f64().sqrt()) }
+    }
     let sum: f64 = 0.0
     for i in -60i64..61i64 {
-        for j in -60i64..61i64 { sum += std.f64.pow(rho, (i * i + j * j).to_f64().sqrt()) }
+        for j in -60i64..61i64 {
+            let a = i.abs().to_u64()
+            let b = j.abs().to_u64()
+            sum += power[std.num.min(a, b) * 61 + std.num.max(a, b)]
+        }
     }
     std.f64.min(sum, std.f64.max(n.to_f64() / 8.0, 1.0)).sqrt()
 }
 
 priv fn lag_correlation(w: Work, idx: [u64], shape: Shape) -> f64 {
-    let res: std.Map<u64, f64> = std.Map.with_capacity(idx.len())
+    let res: Vec<f64> = Vec.filled(w.len(), 0.0f64)
+    let member: Vec<bool> = Vec.filled(w.len(), false)
     let total: f64 = 0.0
     for i in idx {
-        let r = shape.at(w.p[i]).0
+        let r = shape.distance(w.p[i])
         total += r * r
-        res.insert(w.key[i], r)
+        res[i] = r
+        member[i] = true
     }
     let cross: f64 = 0.0
     let pairs: u64 = 0
-    let steps: [[i32; 3]; 3] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
     for i in idx {
-        let c = w.ijk[i]
-        let r: f64 = 0.0
-        if res.get_view(w.key[i]) is .Some(own) { r = own.to_owned() }
-        for d in steps {
-            let q: [i32; 3] = [c[0] + d[0], c[1] + d[1], c[2] + d[2]]
-            if !in_grid(q) { continue }
-            if res.get_view(morton(q)) is .Some(other) {
-                cross += r * other.to_owned()
-                pairs += 1
-            }
+        let next = w.next[i]
+        for k in 0..3u64 {
+            if next[k] == NONE || !member[next[k].to_u64()] { continue }
+            cross += res[i] * res[next[k].to_u64()]
+            pairs += 1
         }
     }
     if pairs < 20 || total.is_nan() || total <= 0.0 { return 0.0 }
@@ -148,30 +137,23 @@ priv fn lag_correlation(w: Work, idx: [u64], shape: Shape) -> f64 {
 }
 
 /// Of the points around the patch within three tolerances of the surface, the share within one.
-priv fn contrast_of(w: Work, idx: [u64], shape: Shape, tol: f64) -> f64 needs { sight.Par } {
-    let near: std.Map<u64, bool> = std.Map.new()
+priv fn contrast_of(w: Work, idx: [u64], shape: Shape, tol: f64) -> f64 {
+    let near: Vec<bool> = Vec.filled(w.coarse.around.len(), false)
+    let last = NONE
     for i in idx {
-        let c = coarse(w.ijk[i])
-        for dx in -1i32..2i32 {
-            for dy in -1i32..2i32 {
-                for dz in -1i32..2i32 {
-                    let q: [i32; 3] = [c[0] + dx, c[1] + dy, c[2] + dz]
-                    if in_grid(q) { near.insert(morton(q), true) }
-                }
-            }
-        }
+        let cell = w.coarse.cell[i]
+        if cell == last { continue }
+        last = cell
+        let around = w.coarse.around[cell.to_u64()]
+        for k in 0..27u64 { if around[k] != NONE { near[around[k].to_u64()] = true } }
     }
-    // 0 is outside the three tolerances, 1 inside them, 2 inside one.
-    let classes = sight.scheduler.map<u8>(w.len(), |i| {
-        if near.get_view(morton(coarse(w.ijk[i]))).is_none() { return 0u8 }
-        let d = shape.at(w.p[i]).0.abs()
-        if d <= tol { 2u8 } else if d <= 3.0 * tol { 1u8 } else { 0u8 }
-    })
     let inner: u64 = 0
     let wide: u64 = 0
-    for class in classes {
-        if class > 0 { wide += 1 }
-        if class == 2 { inner += 1 }
+    for i in 0..w.len() {
+        if !near[w.coarse.cell[i].to_u64()] { continue }
+        let d = shape.distance(w.p[i]).abs()
+        if d <= tol { inner += 1 }
+        if d <= 3.0 * tol { wide += 1 }
     }
     if wide == 0 { 0.0 } else { inner.to_f64() / wide.to_f64() }
 }
@@ -330,6 +312,21 @@ priv fn collect(w: Work, pool: [u64], banned: [bool], shape: Shape, tol: f64, co
     })
 }
 
+/// [[collect]] over every voxel that is `active` and not `banned`, passing over the runs whose
+/// ball cannot reach the surface.
+priv fn gather(w: Work, active: [bool], banned: [bool], shape: Shape, tol: f64, cos_min: f64) -> Vec<u64> needs { sight.Par } {
+    sight.scheduler.map_spans<u64>(w.balls.len(), 1024, |span| {
+        let out: Vec<u64> = []
+        for b in span.lo..span.hi {
+            if w.balls[b].misses(shape, tol) { continue }
+            for i in b * RUN..std.num.min(b * RUN + RUN, w.len()) {
+                if active[i] && !banned[i] && shape.fits(w.p[i], w.n[i], tol, cos_min) { out.push(i) }
+            }
+        }
+        out
+    })
+}
+
 /// How the tolerance was chosen: an automatic one may be widened once for a warped panel.
 @derive(Copy, Eq)
 enum ToleranceMode {
@@ -354,19 +351,107 @@ priv fn pick(mut rng: sight.geom.Rng, len: u64) -> u64 {
     std.num.min((rng.next_f64() * len.to_f64()).to_u64(), len - 1)
 }
 
-priv fn support(points: [Draw], shape: Shape, tol: f64, cos_min: f64) -> u64 {
-    let score: u64 = 0
-    match shape {
-        .Plane { n, d } => {
-            for q in points {
-                if (sight.geom.dot(n, q.p) - d).abs() <= tol && sight.geom.dot(n, q.n).abs() >= cos_min { score += 1 }
-            }
-        },
-        _ => {
-            for q in points { if shape.fits(q.p, q.n, tol, cos_min) { score += 1 } }
-        },
+/// The sampled points a kind of surface may use, in voxel order so that each run is compact.
+struct Sample { points: Vec<Draw>, balls: Vec<Ball> }
+
+priv fn Sample.of(w: Work, sample: [u64], banned: [bool]) -> Sample {
+    let points: Vec<Draw> = Vec.with_capacity(sample.len())
+    for i in sample { if !banned[i] { points.push(Draw { p: w.p[i], n: w.n[i] }) } }
+    let balls: Vec<Ball> = Vec.with_capacity(points.len() / RUN + 1)
+    let at: u64 = 0
+    while at < points.len() {
+        balls.push(ball_of(std.num.min(RUN, points.len() - at), w.slack, |k| points[at + k].p))
+        at += RUN
     }
-    score
+    Sample { points: move points, balls: move balls }
+}
+
+/// How many points lie in runs the surface may reach, at least as many as [[Sample.support]].
+priv fn Sample.reach(s: Sample, shape: Shape, tol: f64) -> u64 {
+    let hit: u64 = 0
+    for b in s.balls { if !b.misses(shape, tol) { hit += 1 } }
+    std.num.min(hit * RUN, s.points.len())
+}
+
+/// How many points lie on the surface, or 0 once fewer than `least` are certain.
+priv fn Sample.support(s: Sample, shape: Shape, tol: f64, cos_min: f64, reach: u64, least: u64) -> u64 {
+    let score: u64 = 0
+    let left = reach
+    let n = s.points.len()
+    for b in 0..s.balls.len() {
+        if s.balls[b].misses(shape, tol) { continue }
+        let lo = b * RUN
+        let hi = std.num.min(lo + RUN, n)
+        for i in lo..hi {
+            let q = s.points[i]
+            if shape.fits(q.p, q.n, tol, cos_min) { score += 1 }
+        }
+        left -= std.num.min(RUN, left)
+        if score + left < least { return 0 }
+    }
+    if score < least { 0 } else { score }
+}
+
+/// How many hypotheses of a kind go on to a fit.
+const SHORTLIST: u64 = 6
+
+/// The best supported candidates of each kind, best first and later ones first among equals. A
+/// score needs `least` points. Those that reach the most points are counted first, so the
+/// sixth best of a kind soon rules out most of the rest.
+priv fn shortlisted(samples: [Sample], candidates: [Shape], par: Params, least: u64) -> Vec<Shape> needs { sight.Par } {
+    let reach = sight.scheduler.map<u64>(candidates.len(), |c| samples[candidates[c].kind()].reach(candidates[c], par.tol))
+    let order: Vec<u64> = Vec.with_capacity(candidates.len())
+    for c in 0..candidates.len() { if reach[c] >= least { order.push((reach[c] << 32) | c) } }
+    std.slice.sort_u64(mut order)
+    let bar: [u64; 3] = [least; 3]
+    // Of each kind, the scores so far as `score << 32 | candidate`, so greater is better.
+    let best: Vec<Vec<u64>> = [[], [], []]
+    let end = order.len()
+    while end > 0 {
+        let batch = std.num.min(end, 48u64)
+        let at = end - batch
+        let scores = sight.scheduler.map<u64>(batch, |k| {
+            let c = order[at + k] & 0xFFFF_FFFF
+            let kind = candidates[c].kind()
+            if reach[c] < bar[kind] { return 0 }
+            samples[kind].support(candidates[c], par.tol, par.cos_strict, reach[c], bar[kind])
+        })
+        for k in 0..batch {
+            if scores[k] == 0 { continue }
+            let c = order[at + k] & 0xFFFF_FFFF
+            best[candidates[c].kind()].push((scores[k] << 32) | c)
+        }
+        for kind in 0..3u64 {
+            std.slice.sort_u64(mut best[kind])
+            let n = best[kind].len()
+            if n < SHORTLIST { continue }
+            best[kind] = best[kind].slice(n - SHORTLIST, n)
+            bar[kind] = best[kind][0] >> 32
+        }
+        end = at
+    }
+    let all: Vec<u64> = []
+    for kind in 0..3u64 { for s in best[kind] { all.push(s) } }
+    std.slice.sort_u64(mut all)
+    let out: Vec<Shape> = []
+    for k in 0..all.len() { out.push(candidates[all[all.len() - 1 - k] & 0xFFFF_FFFF]) }
+    out
+}
+
+/// For each voxel and level, the voxels whose keys agree above `3 * level` bits, as a range.
+priv fn key_ranges(key: [u64], levels: u64) -> Vec<[u32; 2]> {
+    let out: Vec<[u32; 2]> = Vec.filled(key.len() * levels, [0u32; 2])
+    for level in 0..levels {
+        let shift = 3 * (1 + level)
+        let lo: u64 = 0
+        while lo < key.len() {
+            let hi = lo + 1
+            while hi < key.len() && key[hi] >> shift == key[lo] >> shift { hi += 1 }
+            for i in lo..hi { out[i * levels + level] = [lo.to_u32(), hi.to_u32()] }
+            lo = hi
+        }
+    }
+    out
 }
 
 /// A shortlisted shape with the connected patch it gathers, empty when too small.
@@ -401,6 +486,7 @@ priv fn detect_inner(w: Work, par: Params, mode: ToleranceMode) -> (Vec<Found>, 
     let found: Vec<Found> = []
     let rejected: Vec<Rejected> = []
     let stall: u64 = 0
+    let ranges = key_ranges(w.key, levels)
     for _round in 0..240u64 {
         let pool: Vec<u64> = []
         for i in 0..n { if active[i] { pool.push(i) } }
@@ -410,15 +496,16 @@ priv fn detect_inner(w: Work, par: Params, mode: ToleranceMode) -> (Vec<Found>, 
             sample = pool.clone()
         } else {
             for _ in 0..12000u64 { sample.push(pool[pick(mut rng, pool.len())]) }
+            // Only counts are taken from the sample, so its order is free.
+            std.slice.sort_u64(mut sample)
         }
         let scale = pool.len().to_f64() / sample.len().to_f64()
         let candidates: Vec<Shape> = []
         for _ in 0..2500 * (1 + stall) {
             let i = pool[pick(mut rng, pool.len())]
-            let shift = 3 * (1 + pick(mut rng, levels))
-            let prefix = w.key[i] >> shift
-            let lo = std.slice.partition_point(w.key, |k| (k >> shift) < prefix)
-            let hi = std.slice.partition_point(w.key, |k| (k >> shift) <= prefix)
+            let range = ranges[i * levels + pick(mut rng, levels)]
+            let lo = range[0].to_u64()
+            let hi = range[1].to_u64()
             let other: [u64; 2] = [i, i]
             for slot in 0..2u64 {
                 for _ in 0..6u64 {
@@ -439,42 +526,22 @@ priv fn detect_inner(w: Work, par: Params, mode: ToleranceMode) -> (Vec<Found>, 
         // Gather each random sample once per round instead of chasing two
         // indices and a ban mask for every hypothesis. Repeated draws retain
         // their weight. The original sample length still sets the threshold.
-        let draws: Vec<Vec<Draw>> = []
+        let samples: Vec<Sample> = []
         for kind in 0..3u64 {
             let wanted = false
             for s in candidates { if s.kind() == kind { wanted = true } }
-            let points: Vec<Draw> = []
-            if wanted {
-                for i in sample { if !banned[kind][i] { points.push(Draw { p: w.p[i], n: w.n[i] }) } }
-            }
-            draws.push(move points)
+            samples.push(Sample.of(w, sample[0..if wanted { sample.len() } else { 0 }], banned[kind]))
         }
-        let scores = sight.scheduler.map<u64>(candidates.len(), |c| {
-            support(draws[candidates[c].kind()], candidates[c], par.tol, par.cos_strict)
-        })
-        let scored: Vec<(u64, u64)> = []
-        for c in 0..scores.len() {
-            if scores[c].to_f64() * scale >= 0.4 * par.min_inliers.to_f64() && scores[c] >= 6 { scored.push((scores[c], c)) }
-        }
-        scored.sort_unstable_by(|a, b| {
-            if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal }
-        })
-        let shortlist: Vec<Shape> = []
-        let taken: [u64; 3] = [0; 3]
-        for entry in scored {
-            let kind = candidates[entry.1].kind()
-            if taken[kind] < 6 {
-                taken[kind] += 1
-                shortlist.push(candidates[entry.1])
-            }
-        }
+        let least: u64 = 6
+        while least.to_f64() * scale < 0.4 * par.min_inliers.to_f64() { least += 1 }
+        let shortlist = shortlisted(samples, candidates, par, least)
         let measured = sight.scheduler.map<Measured>(shortlist.len(), |s| {
             let shape = shortlist[s]
             let kind = shape.kind()
-            let first = collect(w, pool, banned[kind], shape, par.tol, par.cos_strict)
+            let first = gather(w, active, banned[kind], shape, par.tol, par.cos_strict)
             let better = shape
             if refit(shape, positions(w, first)) is .Some(f) { better = f.shape }
-            let patch = largest_component(w, collect(w, pool, banned[kind], better, par.tol, par.cos_strict))
+            let patch = largest_component(w, gather(w, active, banned[kind], better, par.tol, par.cos_strict))
             if patch.len() < par.min_inliers { patch = [] }
             Measured { shape: better, patch: patch }
         })
@@ -496,7 +563,7 @@ priv fn detect_inner(w: Work, par: Params, mode: ToleranceMode) -> (Vec<Found>, 
         for _ in 0..4u64 {
             let .Some(fit) = refit(shape, positions(w, patch)) else { break }
             shape = fit.shape
-            let next = largest_component(w, collect(w, pool, banned[kind], shape, par.tol, par.cos_loose))
+            let next = largest_component(w, gather(w, active, banned[kind], shape, par.tol, par.cos_loose))
             if next.len() < 10 { break }
             patch = move next
             last = refit(shape, positions(w, patch))
@@ -505,7 +572,7 @@ priv fn detect_inner(w: Work, par: Params, mode: ToleranceMode) -> (Vec<Found>, 
         let verdict: Option<Found> = .None
         let why = refuse("least-squares refinement failed", patch.len(), 0.0)
         if last is .Some(fit) {
-            let final_patch = largest_component(w, collect(w, pool, banned[kind], fit.shape, par.tol, par.cos_loose))
+            let final_patch = largest_component(w, gather(w, active, banned[kind], fit.shape, par.tol, par.cos_loose))
             if refit(fit.shape, positions(w, final_patch)) is .Some(f) {
                 patch = move final_patch
                 try {

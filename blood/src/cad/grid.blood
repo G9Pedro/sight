@@ -1,0 +1,176 @@
+/// The occupied cells of the voxel grid, in Morton order, and the lookups that replace hashing
+/// one cell at a time.
+namespace sight.cad
+
+/// Marks an absent cell.
+const NONE: u32 = 0xFFFF_FFFF
+
+/// Marks an unused slot; no block has this key.
+const UNUSED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Four cells on a side: bit `b` of `mask` is the cell whose key ends in `b`. Sorted cells of a
+/// block are consecutive, so the ones below a bit count its offset from `start`.
+@derive(Copy)
+struct Block { key: u64, mask: u64, start: u64 }
+
+/// An open-addressed table of the blocks that hold any cell.
+pub struct Grid {
+    slots: Vec<Block>
+    shift: u64
+}
+
+/// The bits of 0..4, spaced for a key.
+const LOW: [u64; 4] = [0, 1, 8, 9]
+
+/// The grid of `keys`, which must ascend without repeats.
+pub fn Grid.of(keys: [u64]) -> Grid {
+    let blocks: u64 = 0
+    for i in 0..keys.len() { if i == 0 || keys[i] >> 6 != keys[i - 1] >> 6 { blocks += 1 } }
+    let bits: u64 = 4
+    while (1u64 << bits) < 2 * blocks { bits += 1 }
+    let g = Grid { slots: Vec.filled(1u64 << bits, Block { key: UNUSED, mask: 0, start: 0 }), shift: 64 - bits }
+    let at: u64 = 0
+    while at < keys.len() {
+        let b = Block { key: keys[at] >> 6, mask: 0, start: at }
+        while at < keys.len() && keys[at] >> 6 == b.key {
+            b.mask |= 1u64 << (keys[at] & 63)
+            at += 1
+        }
+        let slot = g.slot_of(b.key)
+        while g.slots[slot].key != UNUSED { slot = (slot + 1) & (g.slots.len() - 1) }
+        g.slots[slot] = b
+    }
+    g
+}
+
+@inline
+priv fn Grid.slot_of(g: Grid, key: u64) -> u64 { std.u64.wrapping_mul(key, 0x9E37_79B9_7F4A_7C15) >> g.shift }
+
+/// The block with this key; its mask is 0 when it holds nothing.
+@inline
+priv fn Grid.block(g: Grid, key: u64) -> Block {
+    let slot = g.slot_of(key)
+    loop {
+        let b = g.slots[slot]
+        if b.key == key { return b }
+        if b.key == UNUSED { return Block { key: key, mask: 0, start: 0 } }
+        slot = (slot + 1) & (g.slots.len() - 1)
+    }
+}
+
+@inline
+priv fn Block.cell(b: Block, bit: u64) -> Option<u64> {
+    if (b.mask >> bit) & 1 == 0 { return .None }
+    .Some(b.start + std.u64.popcount(b.mask & ((1u64 << bit) - 1)))
+}
+
+/// The position in the sorted keys of cell `c`, which must lie in the grid.
+@inline
+pub fn Grid.find(g: Grid, c: [i32; 3]) -> Option<u64> {
+    let key = morton(c)
+    g.block(key >> 6).cell(key & 63)
+}
+
+/// Fills `near` with the cells at most `reach` (1 or 2) away on every axis from `c`, x slowest,
+/// and returns how many there are and how many touch `c`.
+pub fn Grid.around(g: Grid, c: [i32; 3], reach: i32, mut near: [u64; 125]) -> (u64, u64) {
+    // Five cells in a row span two blocks at most.
+    let lo: [i32; 3] = [c[0] - reach, c[1] - reach, c[2] - reach]
+    let hi: [i32; 3] = [c[0] + reach, c[1] + reach, c[2] + reach]
+    let first: [i32; 3] = [lo[0] >> 2, lo[1] >> 2, lo[2] >> 2]
+    let blocks: [Block; 8] = [Block { key: 0, mask: 0, start: 0 }; 8]
+    for x in first[0]..=(hi[0] >> 2) {
+        for y in first[1]..=(hi[1] >> 2) {
+            for z in first[2]..=(hi[2] >> 2) {
+                let slot = ((x - first[0]) * 4 + (y - first[1]) * 2 + (z - first[2])).to_u64()
+                blocks[slot] = g.block(morton([x, y, z]))
+            }
+        }
+    }
+    let count: u64 = 0
+    let close: u64 = 0
+    for x in lo[0]..=hi[0] {
+        let bx = ((x >> 2) - first[0]).to_u64() * 4
+        let kx = LOW[(x & 3).to_u64()]
+        let x_close = (x - c[0]).abs() <= 1
+        for y in lo[1]..=hi[1] {
+            let by = bx + ((y >> 2) - first[1]).to_u64() * 2
+            let ky = kx | (LOW[(y & 3).to_u64()] << 1)
+            let y_close = x_close && (y - c[1]).abs() <= 1
+            for z in lo[2]..=hi[2] {
+                let b = blocks[by + ((z >> 2) - first[2]).to_u64()]
+                if b.cell(ky | (LOW[(z & 3).to_u64()] << 2)) is .Some(at) {
+                    near[count] = at
+                    count += 1
+                    if y_close && (z - c[2]).abs() <= 1 { close += 1 }
+                }
+            }
+        }
+    }
+    (count, close)
+}
+
+/// The coarse cells, two voxels on a side, that decide what is connected.
+pub struct Coarse {
+    /// The coarse cell of each voxel.
+    cell: Vec<u32>
+    /// The cells around each coarse cell, x slowest with itself in the middle; [[NONE]] where
+    /// there is none or it is outside the grid.
+    around: Vec<[u32; 27]>
+}
+
+pub fn Coarse.of(key: [u64], ijk: [[i32; 3]]) -> Coarse needs { sight.Par } {
+    let of: Vec<u32> = Vec.with_capacity(key.len())
+    let keys: Vec<u64> = []
+    let cells: Vec<[i32; 3]> = []
+    for i in 0..key.len() {
+        // Halving a cell drops the last bit of each axis.
+        let k = key[i] >> 3
+        if keys.len() == 0 || keys[keys.len() - 1] != k {
+            keys.push(k)
+            cells.push([ijk[i][0] >> 1, ijk[i][1] >> 1, ijk[i][2] >> 1])
+        }
+        of.push((keys.len() - 1).to_u32())
+    }
+    let g = Grid.of(keys)
+    let around = sight.scheduler.map<[u32; 27]>(cells.len(), |id| {
+        let out: [u32; 27] = [NONE; 27]
+        let c = cells[id]
+        let at: u64 = 0
+        for dx in -1i32..2i32 {
+            for dy in -1i32..2i32 {
+                for dz in -1i32..2i32 {
+                    let q: [i32; 3] = [c[0] + dx, c[1] + dy, c[2] + dz]
+                    if in_grid(q) && g.find(q) is .Some(other) { out[at] = other.to_u32() }
+                    at += 1
+                }
+            }
+        }
+        out
+    })
+    Coarse { cell: move of, around: move around }
+}
+
+/// A sphere around a run of points.
+@derive(Copy)
+struct Ball { c: [f64; 3], r: f64 }
+
+/// The ball of `points[lo..hi]`, widened by `slack` for rounding.
+priv fn ball_of(n: u64, slack: f64, point: |u64| -> [f64; 3] from {}) -> Ball {
+    let lo = point(0)
+    let hi = lo
+    for i in 1..n {
+        let p = point(i)
+        for k in 0..3u64 {
+            lo[k] = std.f64.min(lo[k], p[k])
+            hi[k] = std.f64.max(hi[k], p[k])
+        }
+    }
+    let c: [f64; 3] = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]
+    Ball { c: c, r: sight.geom.norm(sight.geom.sub(hi, c)) + slack }
+}
+
+/// Whether every point in the ball is certainly further than `tol` from the surface. A distance
+/// changes no faster than the point moves.
+@inline
+pub fn Ball.misses(b: Ball, s: Shape, tol: f64) -> bool { s.distance(b.c).abs() > tol + b.r }
