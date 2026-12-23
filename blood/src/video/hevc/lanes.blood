@@ -1,0 +1,143 @@
+/// Operations on rows of samples, 8 or 16 at a time. A row that is not a multiple of that long ends
+/// with a load that overlaps the one before: no operation here reads what it writes.
+namespace sight.video.hevc
+
+/// `count` samples from `src[from..]` to `dst[to..]`.
+@inline
+pub fn copy_row(mut dst: [i16], to: u64, src: [i16], from: u64, count: u64) {
+    if count < 8 {
+        for i in 0..count { dst[to + i] = src[from + i] }
+    } else if count <= 16 {
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(src, from), mut dst, to)
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(src, from + count - 8), mut dst, to + count - 8)
+    } else {
+        let _ = std.slice.copy_from(mut dst[to..to + count], src[from..from + count])
+    }
+}
+
+/// `d = s << up`.
+@overflow(wrap)
+pub fn shift_up_row(mut d: [i16], s: [i16], up: i16) {
+    let n = d.len()
+    let s = s[0..n]
+    if n < 8 {
+        for i in 0..n { d[i] = s[i] << up }
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let at = std.num.min(i, n - 8)
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(s, at) << std.simd.i16x8.splat(up), mut d, at)
+        i += 8
+    }
+}
+
+/// `d = clamp((a + b + off) >> shift, 0, max)`. The sums saturate at 16 bits, which is beyond what
+/// `>> shift` brings back into `0..=max`.
+@overflow(wrap)
+pub fn average_row(mut d: [i16], a: [i16], b: [i16], off: i16, shift: i16, max: i16) {
+    let n = d.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    if n < 8 {
+        for i in 0..n {
+            let v = (a[i].to_i32() + b[i].to_i32() + off.to_i32()) >> shift.to_i32()
+            d[i] = std.num.clamp(v, 0, max.to_i32()).to_i16()
+        }
+        return
+    }
+    let i: u64 = 0
+    if n < 16 {
+        while i < n {
+            let at = std.num.min(i, n - 8)
+            let sum = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(a, at), std.simd.i16x8.load_slice(b, at))
+            let v = std.simd.i16x8.sat_add(sum, std.simd.i16x8.splat(off)) >> std.simd.i16x8.splat(shift)
+            let held = std.simd.i16x8.min(std.simd.i16x8.max(v, std.simd.i16x8.splat(0)), std.simd.i16x8.splat(max))
+            std.simd.i16x8.store_slice(held, mut d, at)
+            i += 8
+        }
+        return
+    }
+    while i < n {
+        let at = std.num.min(i, n - 16)
+        let sum = std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(a, at), std.simd.i16x16.load_slice(b, at))
+        let v = std.simd.i16x16.sat_add(sum, std.simd.i16x16.splat(off)) >> std.simd.i16x16.splat(shift)
+        std.simd.i16x16.store_slice(held_16(v, max), mut d, at)
+        i += 16
+    }
+}
+
+/// `d = clamp((s + off) >> shift, 0, max)`, saturating like [[average_row]].
+@overflow(wrap)
+pub fn round_row(mut d: [i16], s: [i16], off: i16, shift: i16, max: i16) {
+    let n = d.len()
+    let s = s[0..n]
+    if n < 8 {
+        for i in 0..n { d[i] = std.num.clamp((s[i].to_i32() + off.to_i32()) >> shift.to_i32(), 0, max.to_i32()).to_i16() }
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let at = std.num.min(i, n - 8)
+        let v = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(s, at), std.simd.i16x8.splat(off)) >> std.simd.i16x8.splat(shift)
+        let held = std.simd.i16x8.min(std.simd.i16x8.max(v, std.simd.i16x8.splat(0)), std.simd.i16x8.splat(max))
+        std.simd.i16x8.store_slice(held, mut d, at)
+        i += 8
+    }
+}
+
+/// `v` held within `0..=max`.
+@inline(always)
+priv fn held_16(v: simd<i16, 16>, max: i16) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(max))
+}
+
+/// 1, 0 or -1 as `v` is above, at or below `w`.
+@inline(always)
+priv fn sign_16(v: simd<i16, 16>, w: simd<i16, 16>) -> simd<i16, 16> {
+    let zero = std.simd.i16x16.splat(0)
+    std.simd.i16x16.select(v > w, std.simd.i16x16.splat(1), std.simd.i16x16.select(v < w, std.simd.i16x16.splat(-1), zero))
+}
+
+/// The edge offset of 16 samples at `at` from their neighbours at `a` and `b`: `by_sum[2 + s]`
+/// for the sum `s` of the signs of the differences to the two.
+@inline(always)
+pub fn edge_offset_16(mut dst: [i16], src: [i16], at: u64, a: u64, b: u64, by_sum: [i32; 5], max: i16) {
+    let v = std.simd.i16x16.load_slice(src, at)
+    let s = std.simd.i16x16.wrapping_add(
+        sign_16(v, std.simd.i16x16.load_slice(src, a)),
+        sign_16(v, std.simd.i16x16.load_slice(src, b)),
+    )
+    let off = std.simd.i16x16.splat(0)
+    for k in 0..5u64 {
+        let sum = std.simd.i16x16.splat(k.to_i16() - 2)
+        off = std.simd.i16x16.select(s == sum, std.simd.i16x16.splat(by_sum[k].to_i16()), off)
+    }
+    std.simd.i16x16.store_slice(held_16(std.simd.i16x16.wrapping_add(v, off), max), mut dst, at)
+}
+
+/// The band offset of 16 samples at `at`: `offsets[k]` for the band `first + k`, modulo 32.
+@inline(always)
+pub fn band_offset_16(mut dst: [i16], src: [i16], at: u64, first: u64, offsets: [i16; 4], shift: i16, max: i16) {
+    let v = std.simd.i16x16.load_slice(src, at)
+    let band = v >> std.simd.i16x16.splat(shift)
+    let off = std.simd.i16x16.splat(0)
+    for k in 0..4u64 {
+        let here = std.simd.i16x16.splat(((first + k) & 31).to_i16())
+        off = std.simd.i16x16.select(band == here, std.simd.i16x16.splat(offsets[k]), off)
+    }
+    std.simd.i16x16.store_slice(held_16(std.simd.i16x16.wrapping_add(v, off), max), mut dst, at)
+}
+
+/// `d = min((s + round) >> shift, 255)` of samples in `0..4096`.
+pub fn narrow_row(mut d: [u8], s: [i16], shift: i32) {
+    let n = d.len()
+    let s = s[0..n]
+    if shift == 0 {
+        for i in 0..n { d[i] = s[i].to_u8() }
+        return
+    }
+    let by = shift.to_i16()
+    let round = (1i16 << by) >> 1
+    for i in 0..n { d[i] = std.num.min((s[i] + round) >> by, 255).to_u8() }
+}

@@ -19,6 +19,8 @@ pub struct Decoder {
     /// Pictures since the start of the coded video sequence.
     pictures: u32,
     skip_rasl: bool,
+    /// Planes of pictures no longer needed, for the next ones. Emptied slots are kept.
+    spare: Vec<Vec<i16>>,
 }
 
 /// What every slice of a picture shares.
@@ -40,6 +42,7 @@ pub fn Decoder.new(config: [u8]) -> Decoder fails { sight.Error } {
         frames: [],
         pictures: 0,
         skip_rasl: false,
+        spare: [],
     }
     ensure(d.length != 3, "reserved NAL length size")?
     let p: u64 = 23
@@ -162,11 +165,10 @@ priv fn scaling_factors(sps: Sps, pps: Pps) -> Vec<Vec<u8>> fails { sight.Error 
 /// The `width` x `height` window at (x, y) of a plane, rounded to 8 bits.
 priv fn cropped(plane: [i16], stride: u64, x: u64, y: u64, width: u64, height: u64, shift: i32) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(width * height)
-    let round = (1i32 << shift) >> 1
+    let line = Vec.filled(width, 0u8)
     for row in y..y + height {
-        for v in plane[row * stride + x..row * stride + x + width] {
-            out.push(std.num.min((v.to_i32() + round) >> shift, 255).to_u8())
-        }
+        narrow_row(mut line[0..width], plane[row * stride + x..row * stride + x + width], shift)
+        out.push_bytes(line[0..width])
     }
     out
 }
@@ -193,7 +195,7 @@ priv fn Decoder.picture(mut d: Decoder, sps: Sps, pps: Pps, jobs: [SliceJob], po
         full_range = v.full_range
         matrix = v.matrix_coefficients
     }
-    let pic = PicState.new(sps.clone(), pps.clone(), move layout, move scaling, d.pictures, poc)
+    let pic = PicState.new(sps.clone(), pps.clone(), move layout, move scaling, d.pictures, poc, mut d.spare)
     for i in 0..jobs.len() { decode_slice(mut pic, jobs[i], d.frames[0..d.frames.len()])? }
     sight.video.check(pic.rows_complete == pic.hctb, "incomplete HEVC picture")?
     finish_filters(mut pic)
@@ -227,7 +229,16 @@ priv fn Decoder.picture(mut d: Decoder, sps: Sps, pps: Pps, jobs: [SliceJob], po
             planes: [std.mem.take(mut pic.out[0]), std.mem.take(mut pic.out[1]), std.mem.take(mut pic.out[2])],
             col: std.mem.take(mut pic.col),
         }
-        if slot == d.frames.len() { d.frames.push(move frame) } else { d.frames[slot] = move frame }
+        if slot == d.frames.len() {
+            d.frames.push(move frame)
+        } else {
+            let old = std.mem.replace(mut d.frames[slot], move frame)
+            for c in 0..3u64 { keep_plane(mut d.spare, std.mem.take(mut old.planes[c])) }
+        }
+    }
+    for c in 0..3u64 {
+        keep_plane(mut d.spare, std.mem.take(mut pic.planes[c]))
+        keep_plane(mut d.spare, std.mem.take(mut pic.out[c]))
     }
     out
 }

@@ -18,36 +18,76 @@ pub fn inverse_transform(
     bd_shift: i32,
     mut col: [i32],
 ) {
-    let step = 32 / n
     let columns = std.num.min(max_x, n - 1) + 1
     let rows = std.num.min(max_y, n - 1) + 1
+    let used = Coefficients { at: [0u64; 32], value: [0i32; 32], count: 0 }
     // columns first, stored transposed (col[x][y]) so each coefficient adds one basis row
     for x in 0..columns {
-        for y in x * n..x * n + n { col[y] = 0 }
-        for j in 0..rows {
-            let d = c[j * n + x]
-            if d != 0 { add_basis(mut col[x * n..x * n + n], dst, j, step, d) }
-        }
-        for y in x * n..x * n + n { col[y] = std.num.clamp((col[y] + 64) >> 7, -32768, 32767) }
+        used.gather(c, x, n, rows, n, dst)
+        used.sums(mut col[x * n..x * n + n], 64, 7, -32768, 32767)
     }
     let round = 1i32 << (bd_shift - 1)
     for y in 0..n {
-        for x in y * n..y * n + n { c[x] = round }
-        for j in 0..columns {
-            let g = col[j * n + y]
-            if g != 0 { add_basis(mut c[y * n..y * n + n], dst, j, step, g) }
-        }
-        for x in y * n..y * n + n { c[x] = c[x] >> bd_shift }
+        used.gather(col, y, n, columns, n, dst)
+        used.sums(mut c[y * n..y * n + n], round, bd_shift, std.i32.MIN, std.i32.MAX)
     }
 }
 
-// acc += d * (basis function of coefficient index j)
-priv fn add_basis(mut acc: [i32], dst: bool, j: u64, step: u64, d: i32) {
-    if dst {
-        for i in 0..acc.len() { acc[i] += DST_MATRIX[j][i].to_i32() * d }
-    } else {
-        let row = j * step
-        for i in 0..acc.len() { acc[i] += TRANS_MATRIX[row][i].to_i32() * d }
+// The basis functions, 32 entries apart: the DCT matrix, then the DST-VII one.
+priv const DST_AT: u64 = 1024
+priv const BASIS: [i32; 1152] = basis()
+
+priv fn basis() -> [i32; 1152] {
+    let out = [0i32; 1152]
+    for j in 0..32u64 {
+        for i in 0..32u64 { out[j * 32 + i] = TRANS_MATRIX[j][i].to_i32() }
+    }
+    for j in 0..4u64 {
+        for i in 0..4u64 { out[DST_AT + j * 32 + i] = DST_MATRIX[j][i].to_i32() }
+    }
+    out
+}
+
+// The non-zero coefficients of one row or column, and where the basis function of each starts.
+priv struct Coefficients {
+    at: [u64; 32],
+    value: [i32; 32],
+    count: u64,
+}
+
+// `count` coefficients of an `n` point transform from `from[start]`, `stride` apart
+@inline @overflow(wrap)
+priv fn Coefficients.gather(mut u: Coefficients, from: [i32], start: u64, stride: u64, count: u64, n: u64, dst: bool) {
+    let first: u64 = if dst { DST_AT } else { 0 }
+    let apart: u64 = if dst { 32 } else { 32 / n * 32 }
+    let k: u64 = 0
+    for j in 0..count {
+        let v = from[start + j * stride]
+        if v != 0 {
+            u.at[k] = first + j * apart
+            u.value[k] = v
+            k += 1
+        }
+    }
+    u.count = k
+}
+
+// out = clamp((round + sum of the basis functions scaled by their coefficients) >> shift, lo, hi)
+@inline @overflow(wrap)
+priv fn Coefficients.sums(u: Coefficients, mut out: [i32], round: i32, shift: i32, lo: i32, hi: i32) {
+    let n = out.len()
+    if n == 4 {
+        let sum = std.simd.i32x4.splat(round)
+        for k in 0..u.count { sum += std.simd.i32x4.load_slice(BASIS, u.at[k]) * std.simd.i32x4.splat(u.value[k]) }
+        std.simd.i32x4.store_slice(std.simd.i32x4.clamp(sum >> std.simd.i32x4.splat(shift), lo, hi), mut out, 0)
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let sum = std.simd.i32x8.splat(round)
+        for k in 0..u.count { sum += std.simd.i32x8.load_slice(BASIS, u.at[k] + i) * std.simd.i32x8.splat(u.value[k]) }
+        std.simd.i32x8.store_slice(std.simd.i32x8.clamp(sum >> std.simd.i32x8.splat(shift), lo, hi), mut out, i)
+        i += 8
     }
 }
 

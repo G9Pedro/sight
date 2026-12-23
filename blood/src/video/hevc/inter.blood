@@ -37,8 +37,8 @@ pub fn mc_chroma(f: Frame, c: u64, x: i32, y: i32, mv: [i16; 2], w: u64, h: u64,
     predict_block(f.planes[c + 1], f.cwidth, f.cheight, x0, y0, fx, fy, false, w, h, shift1, shift3, mut out, mut sc)
 }
 
-// Prediction from the filter window starting at (x0, y0): read straight from the reference lines
-// when the window is inside the picture horizontally, else from an edge-replicated copy.
+// Prediction from the filter window starting at (x0, y0): read straight from the reference when
+// the window is inside the picture, else from an edge-replicated copy.
 priv fn predict_block(
     plane: [i16],
     pw: u64,
@@ -58,29 +58,24 @@ priv fn predict_block(
     let taps: u64 = if luma { 8 } else { 4 }
     let ww = w + taps - 1
     let wh = h + taps - 1
-    let rows = [0u64; 71]
-    let max_y = ph.to_i32() - 1
-    if x0 >= 0 && x0.to_u64() + ww <= pw {
-        for r in 0..wh {
-            let yy = std.num.clamp(y0 + r.to_i32(), 0, max_y).to_u64()
-            rows[r] = yy * pw + x0.to_u64()
-        }
-        interpolate(plane, rows, fx, fy, luma, w, h, shift1, shift3, mut out, mut sc.tmp)
+    if x0 >= 0 && y0 >= 0 && x0.to_u64() + ww <= pw && y0.to_u64() + wh <= ph {
+        interpolate(plane, y0.to_u64() * pw + x0.to_u64(), pw, fx, fy, luma, w, h, shift1, shift3, mut out, mut sc.tmp)
     } else {
+        let max_y = ph.to_i32() - 1
         for r in 0..wh {
             let yy = std.num.clamp(y0 + r.to_i32(), 0, max_y).to_u64()
             copy_line(plane[yy * pw..yy * pw + pw], x0, mut sc.win[r * WIN..r * WIN + ww])
-            rows[r] = r * WIN
         }
-        interpolate(sc.win, rows, fx, fy, luma, w, h, shift1, shift3, mut out, mut sc.tmp)
+        interpolate(sc.win, 0, WIN, fx, fy, luma, w, h, shift1, shift3, mut out, mut sc.tmp)
     }
 }
 
-// Separable sub-sample interpolation of a w x h block from the window rows of `src` starting at
-// the offsets `rows`; the block's top-left sample is at (m, m) with m = taps / 2 - 1.
+// Separable sub-sample interpolation of a w x h block from the window at `at` of `src`, whose
+// lines are `stride` apart; the block's top-left sample is at (m, m) with m = taps / 2 - 1.
 priv fn interpolate(
     src: [i16],
-    rows: [u64],
+    at: u64,
+    stride: u64,
     fx: u64,
     fy: u64,
     luma: bool,
@@ -96,102 +91,29 @@ priv fn interpolate(
     if fx == 0 && fy == 0 {
         let up = shift3.to_i16()
         for r in 0..h {
-            let s = rows[r + m] + m
-            let line = src[s..s + w]
-            shift_up(line, up, mut out[r * w..r * w + w])
+            let s = at + (r + m) * stride + m
+            shift_up_row(mut out[r * w..r * w + w], src[s..s + w], up)
         }
     } else if fy == 0 {
-        for r in 0..h {
-            let s = rows[r + m]
-            filter_row(src[s..s + w + taps - 1], luma, fx, shift1, mut out[r * w..r * w + w])
-        }
+        filter_block(src, at + m * stride, stride, 1, luma, fx, shift1, w, h, mut out, w)
     } else if fx == 0 {
-        for r in 0..h {
-            filter_column(src, rows[r..r + taps], m, luma, fy, shift1, mut out[r * w..r * w + w])
-        }
+        filter_block(src, at + m, stride, stride, luma, fy, shift1, w, h, mut out, w)
     } else {
-        for r in 0..h + taps - 1 {
-            let s = rows[r]
-            filter_row(src[s..s + w + taps - 1], luma, fx, shift1, mut tmp[r * WIN..r * WIN + w])
-        }
-        let second = [0u64; 71]
-        for r in 0..h + taps - 1 { second[r] = r * WIN }
-        for r in 0..h {
-            filter_column(tmp, second[r..r + taps], 0, luma, fy, 6, mut out[r * w..r * w + w])
-        }
-    }
-}
-
-// out[j] = (sum_k f[k] * row[j + k]) >> shift
-priv fn filter_row(row: [i16], luma: bool, frac: u64, shift: i32, mut out: [i16]) {
-    let w = out.len()
-    if luma {
-        let c0 = LUMA_FILTER[frac][0].to_i32()
-        let c1 = LUMA_FILTER[frac][1].to_i32()
-        let c2 = LUMA_FILTER[frac][2].to_i32()
-        let c3 = LUMA_FILTER[frac][3].to_i32()
-        let c4 = LUMA_FILTER[frac][4].to_i32()
-        let c5 = LUMA_FILTER[frac][5].to_i32()
-        let c6 = LUMA_FILTER[frac][6].to_i32()
-        let c7 = LUMA_FILTER[frac][7].to_i32()
-        for j in 0..w {
-            let s = row[j..j + 8]
-            let v = c0 * s[0].to_i32() + c1 * s[1].to_i32() + c2 * s[2].to_i32() + c3 * s[3].to_i32() + c4 * s[4].to_i32() + c5 * s[5].to_i32() + c6 * s[6].to_i32() + c7 * s[7].to_i32()
-            out[j] = (v >> shift).to_i16()
-        }
-    } else {
-        let c0 = CHROMA_FILTER[frac][0].to_i32()
-        let c1 = CHROMA_FILTER[frac][1].to_i32()
-        let c2 = CHROMA_FILTER[frac][2].to_i32()
-        let c3 = CHROMA_FILTER[frac][3].to_i32()
-        for j in 0..w {
-            let s = row[j..j + 4]
-            let v = c0 * s[0].to_i32() + c1 * s[1].to_i32() + c2 * s[2].to_i32() + c3 * s[3].to_i32()
-            out[j] = (v >> shift).to_i16()
-        }
-    }
-}
-
-// out[j] = (sum_k f[k] * src[rows[k] + x + j]) >> shift
-priv fn filter_column(src: [i16], rows: [u64], x: u64, luma: bool, frac: u64, shift: i32, mut out: [i16]) {
-    let w = out.len()
-    let a = src[rows[0] + x..rows[0] + x + w]
-    let b = src[rows[1] + x..rows[1] + x + w]
-    let c = src[rows[2] + x..rows[2] + x + w]
-    let d = src[rows[3] + x..rows[3] + x + w]
-    if luma {
-        let e = src[rows[4] + x..rows[4] + x + w]
-        let f = src[rows[5] + x..rows[5] + x + w]
-        let g = src[rows[6] + x..rows[6] + x + w]
-        let h = src[rows[7] + x..rows[7] + x + w]
-        let c0 = LUMA_FILTER[frac][0].to_i32()
-        let c1 = LUMA_FILTER[frac][1].to_i32()
-        let c2 = LUMA_FILTER[frac][2].to_i32()
-        let c3 = LUMA_FILTER[frac][3].to_i32()
-        let c4 = LUMA_FILTER[frac][4].to_i32()
-        let c5 = LUMA_FILTER[frac][5].to_i32()
-        let c6 = LUMA_FILTER[frac][6].to_i32()
-        let c7 = LUMA_FILTER[frac][7].to_i32()
-        for j in 0..w {
-            let v = c0 * a[j].to_i32() + c1 * b[j].to_i32() + c2 * c[j].to_i32() + c3 * d[j].to_i32() + c4 * e[j].to_i32() + c5 * f[j].to_i32() + c6 * g[j].to_i32() + c7 * h[j].to_i32()
-            out[j] = (v >> shift).to_i16()
-        }
-    } else {
-        let c0 = CHROMA_FILTER[frac][0].to_i32()
-        let c1 = CHROMA_FILTER[frac][1].to_i32()
-        let c2 = CHROMA_FILTER[frac][2].to_i32()
-        let c3 = CHROMA_FILTER[frac][3].to_i32()
-        for j in 0..w {
-            let v = c0 * a[j].to_i32() + c1 * b[j].to_i32() + c2 * c[j].to_i32() + c3 * d[j].to_i32()
-            out[j] = (v >> shift).to_i16()
-        }
+        filter_block(src, at, stride, 1, luma, fx, shift1, w, h + taps - 1, mut tmp, WIN)
+        filter_block(tmp, 0, WIN, WIN, luma, fy, 6, w, h, mut out, w)
     }
 }
 
 // `out.len()` samples of `line` from x0, the edge samples repeated outside the line
 priv fn copy_line(line: [i16], x0: i32, mut out: [i16]) {
-    let max = line.len().to_i32() - 1
-    for i in 0..out.len() { out[i] = line[std.num.clamp(x0 + i.to_i32(), 0, max).to_u64()] }
+    let n = out.len()
+    let len = line.len()
+    // samples left of the line, and up to its end
+    let left = std.num.min(std.num.max(-x0, 0).to_u64(), n)
+    let end = std.num.clamp(std.num.max(len.to_i32() - x0, 0).to_u64(), left, n)
+    for i in 0..left { out[i] = line[0] }
+    if left < end { copy_row(mut out, left, line, (x0 + left.to_i32()).to_u64(), end - left) }
+    for i in end..n { out[i] = line[len - 1] }
 }
 
 /// Copy the w x h block at (x0, y0) of a pw x ph plane into `dst` (stride `ds`), samples outside
@@ -203,42 +125,27 @@ pub fn copy_block(plane: [i16], pw: u64, ph: u64, x0: i32, y0: i32, w: u64, h: u
         let yy = std.num.clamp(y0 + r.to_i32(), 0, max_y).to_u64()
         if inside {
             let s = yy * pw + x0.to_u64()
-            for i in 0..w { dst[r * ds + i] = plane[s + i] }
+            copy_row(mut dst, r * ds, plane, s, w)
         } else {
             copy_line(plane[yy * pw..yy * pw + pw], x0, mut dst[r * ds..r * ds + w])
         }
     }
 }
 
-// out = src << up
-priv fn shift_up(src: [i16], up: i16, mut out: [i16]) {
-    for j in 0..out.len() { out[j] = src[j] << up }
-}
-
 /// Default weighted prediction, one list (8-262).
 pub fn put_uni(p: [i16], w: u64, h: u64, bd: i32, mut dst: [i16], ds: u64) {
     let shift = 14 - bd
-    let off: i32 = if shift > 0 { 1i32 << (shift - 1) } else { 0 }
-    let max = (1i32 << bd) - 1
-    for r in 0..h { uni_row(p[r * w..r * w + w], off, shift, max, mut dst[r * ds..r * ds + w]) }
-}
-
-priv fn uni_row(s: [i16], off: i32, shift: i32, max: i32, mut d: [i16]) {
-    for i in 0..d.len() { d[i] = std.num.clamp((s[i].to_i32() + off) >> shift, 0, max).to_i16() }
+    let off: i16 = if shift > 0 { 1i16 << (shift - 1).to_i16() } else { 0 }
+    let max = ((1i32 << bd) - 1).to_i16()
+    for r in 0..h { round_row(mut dst[r * ds..r * ds + w], p[r * w..r * w + w], off, shift.to_i16(), max) }
 }
 
 /// Default weighted prediction, bi-prediction (8-263).
 pub fn put_bi(p0: [i16], p1: [i16], w: u64, h: u64, bd: i32, mut dst: [i16], ds: u64) {
     let shift = 15 - bd
-    let off = 1i32 << (shift - 1)
-    let max = (1i32 << bd) - 1
-    for r in 0..h {
-        bi_row(p0[r * w..r * w + w], p1[r * w..r * w + w], off, shift, max, mut dst[r * ds..r * ds + w])
-    }
-}
-
-priv fn bi_row(a: [i16], b: [i16], off: i32, shift: i32, max: i32, mut d: [i16]) {
-    for i in 0..d.len() { d[i] = std.num.clamp((a[i].to_i32() + b[i].to_i32() + off) >> shift, 0, max).to_i16() }
+    let off = 1i16 << (shift - 1).to_i16()
+    let max = ((1i32 << bd) - 1).to_i16()
+    for r in 0..h { average_row(mut dst[r * ds..r * ds + w], p0[r * w..r * w + w], p1[r * w..r * w + w], off, shift.to_i16(), max) }
 }
 
 /// Explicit weighted prediction, one list (8-265). `o` is the offset already scaled to the bit

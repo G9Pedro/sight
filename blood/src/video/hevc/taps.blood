@@ -1,0 +1,77 @@
+/// The 8-tap luma and 4-tap chroma interpolation filters (8.5.3.3.3) over blocks of samples.
+namespace sight.video.hevc
+
+/// `out[r * w + x] = sum_k f[k] * src[at + r * stride + x + k * step] >> shift`, truncated to 16
+/// bits, for a `w` x `h` block. Filters across with a `step` of 1, down with a line. `out` rows are
+/// `ds` apart and written in order; a row of fewer than 8 samples may write 8, before the next row.
+pub fn filter_block(src: [i16], at: u64, stride: u64, step: u64, luma: bool, frac: u64, shift: i32, w: u64, h: u64, mut out: [i16], ds: u64) {
+    if luma {
+        filter_lanes(src, at, stride, step, LUMA_FILTER[frac], 8, shift, w, h, mut out, ds)
+    } else {
+        let f = CHROMA_FILTER[frac]
+        filter_lanes(src, at, stride, step, [f[0], f[1], f[2], f[3], 0, 0, 0, 0], 4, shift, w, h, mut out, ds)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn filter_lanes(src: [i16], at: u64, stride: u64, step: u64, f: [i8; 8], taps: u64, shift: i32, w: u64, h: u64, mut out: [i16], ds: u64) {
+    if h == 0 || w == 0 { return }
+    let last = at + (h - 1) * stride + (taps - 1) * step
+    if w < 8 && (last + 8 > src.len() || (h - 1) * ds + 8 > out.len()) {
+        filter_samples(src, at, stride, step, f, taps, shift, w, h, mut out, ds)
+        return
+    }
+    // without a shift the truncated sum is the sum of 16-bit products
+    if shift == 0 && w >= 16 {
+        for r in 0..h {
+            let x: u64 = 0
+            while x < w {
+                let i = std.num.min(x, w - 16)
+                let v = std.simd.i16x16.splat(0)
+                for k in 0..taps { v += std.simd.i16x16.load_slice(src, at + r * stride + i + k * step) * std.simd.i16x16.splat(f[k].to_i16()) }
+                std.simd.i16x16.store_slice(v, mut out, r * ds + i)
+                x += 16
+            }
+        }
+        return
+    }
+    let tail = std.num.max(w, 8) - 8
+    for r in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let i = std.num.min(x, tail)
+            let from = at + r * stride + i
+            if shift == 0 {
+                let v = std.simd.i16x8.splat(0)
+                for k in 0..taps { v += std.simd.i16x8.load_slice(src, from + k * step) * std.simd.i16x8.splat(f[k].to_i16()) }
+                std.simd.i16x8.store_slice(v, mut out, r * ds + i)
+            } else {
+                let v = std.simd.i32x8.splat(0)
+                for k in 0..taps {
+                    v += std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(src, from + k * step)) * std.simd.i32x8.splat(f[k].to_i32())
+                }
+                std.simd.i16x8.store_slice(low_halves(v >> std.simd.i32x8.splat(shift)), mut out, r * ds + i)
+            }
+            x += 8
+        }
+    }
+}
+
+@inline(always)
+priv fn low_halves(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = std.simd.i32x8.to_array(v)
+    std.simd.i16x8.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+    ])
+}
+
+priv fn filter_samples(src: [i16], at: u64, stride: u64, step: u64, f: [i8; 8], taps: u64, shift: i32, w: u64, h: u64, mut out: [i16], ds: u64) {
+    for r in 0..h {
+        for x in 0..w {
+            let v = 0i32
+            for k in 0..taps { v += f[k].to_i32() * src[at + r * stride + x + k * step].to_i32() }
+            out[r * ds + x] = (v >> shift).to_i16()
+        }
+    }
+}

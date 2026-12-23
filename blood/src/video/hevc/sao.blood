@@ -11,11 +11,16 @@ priv fn sao_plane(pic: PicState, c: u64, r: u64, mut dst: [i16]) {
     let y0 = r * cs
     let y1 = std.num.min(y0 + cs, h)
     let src = pic.planes[c]
-    for i in y0 * w..y1 * w { dst[i] = src[i] }
+    copy_row(mut dst, y0 * w, src, y0 * w, (y1 - y0) * w)
     for rx in 0..pic.wctb {
         let rs = r * pic.wctb + rx
         let si = pic.ctb_slice[rs]
-        if si == NO_SLICE { continue }
+        if si == NO_SLICE {
+            // never decoded: the middle value
+            let grey = 1i16 << ((if c == 0 { pic.bd_y } else { pic.bd_c }) - 1).to_i16()
+            for y in y0..y1 { std.slice.fill(mut dst[y * w + rx * cs..y * w + std.num.min(rx * cs + cs, w)], grey) }
+            continue
+        }
         let i = si.to_u64()
         let on = if c == 0 { pic.slices[i].sao_luma } else { pic.slices[i].sao_chroma }
         if !on { continue }
@@ -68,6 +73,19 @@ priv fn sao_band(pic: PicState, b: SaoBlock, mut dst: [i16]) {
     for k in 0..4u64 { table[(k + p.band_pos[b.c].to_u64()) & 31] = p.offsets[b.c][k].to_i32() }
     let skip = any_unfiltered(pic, b)
     let src = pic.planes[b.c]
+    let n = b.x1 - b.x0
+    if !skip && n >= 16 {
+        for y in b.y0..b.y1 {
+            let at = y * b.w + b.x0
+            let i: u64 = 0
+            while i < n {
+                let x = std.num.min(i, n - 16)
+                band_offset_16(mut dst, src, at + x, p.band_pos[b.c].to_u64(), p.offsets[b.c], shift.to_i16(), max.to_i16())
+                i += 16
+            }
+        }
+        return
+    }
     for y in b.y0..b.y1 {
         for x in b.x0..b.x1 {
             if skip && unfiltered(pic, b.c, x, y) { continue }
@@ -133,10 +151,16 @@ priv fn sao_edge(pic: PicState, b: SaoBlock, mut dst: [i16]) {
         let at = y * w + start
         let a0 = (y.to_i32() + e.dy[0]).to_u64() * w + (start.to_i32() + e.dx[0]).to_u64()
         let a1 = (y.to_i32() + e.dy[1]).to_u64() * w + (start.to_i32() + e.dx[1]).to_u64()
-        let cur = src[at..at + n]
-        let na = src[a0..a0 + n]
-        let nb = src[a1..a1 + n]
-        sao_edge_run(cur, na, nb, e.by_sum, max, mut dst[at..at + n])
+        if n < 16 {
+            sao_edge_run(src[at..at + n], src[a0..a0 + n], src[a1..a1 + n], e.by_sum, max, mut dst[at..at + n])
+            continue
+        }
+        let i: u64 = 0
+        while i < n {
+            let k = std.num.min(i, n - 16)
+            edge_offset_16(mut dst, src, at + k, a0 + k, a1 + k, e.by_sum, max.to_i16())
+            i += 16
+        }
     }
 }
 
