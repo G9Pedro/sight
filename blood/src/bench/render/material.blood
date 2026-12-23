@@ -10,11 +10,12 @@ fn mix(v: u64) -> u64 {
 /// The top 53 bits of `h` as a number in `0..1`.
 fn unit_of(h: u64) -> f64 { (h >> 11).to_f64() / (1u64 << 53).to_f64() }
 
+const HASH_X: u64 = 0x9E37_79B9_7F4A_7C15
+const HASH_Y: u64 = 0xC2B2_AE3D_27D4_EB4F
+const HASH_Z: u64 = 0x1656_67B1_9E37_79F9
+
 fn hash(ix: i64, iy: i64, iz: i64, seed: u64) -> f64 {
-    let h = ix.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ iy.to_u64().wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ iz.to_u64().wrapping_mul(0x1656_67B1_9E37_79F9)
-        ^ seed
+    let h = ix.to_u64().wrapping_mul(HASH_X) ^ iy.to_u64().wrapping_mul(HASH_Y) ^ iz.to_u64().wrapping_mul(HASH_Z) ^ seed
     unit_of(mix(h))
 }
 
@@ -22,34 +23,75 @@ priv fn smooth(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
 
 priv fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
 
+/// A cell of the noise lattice and [[hash]] at its corners: at the lower `x`, then at the upper,
+/// each in the order (y, z) = 00, 10, 01, 11.
+@derive(Copy)
+priv struct Cell { at: [f64; 3], seed: u64, low: [f64; 4], high: [f64; 4] }
+
+priv const CELLS: u64 = 64
+
+/// The lattice cells noise was last taken in. Neighbouring samples mostly share them.
+struct Cells { of: [Cell; 64] }
+
+fn Cells.new() -> Cells {
+    // No sample is in a cell at NaN.
+    Cells { of: [Cell { at: [std.f64.NAN; 3], seed: 0, low: [0.0; 4], high: [0.0; 4] }; 64] }
+}
+
+priv fn Cell.of(f: [f64; 3], seed: u64) -> Cell {
+    // The eight corners are [[hash]] of neighbouring cells, which share their products.
+    let x = f[0].to_i64().to_u64().wrapping_mul(HASH_X)
+    let y = f[1].to_i64().to_u64().wrapping_mul(HASH_Y)
+    let z = f[2].to_i64().to_u64().wrapping_mul(HASH_Z)
+    let above = y.wrapping_add(HASH_Y)
+    let near = z ^ seed
+    let far = z.wrapping_add(HASH_Z) ^ seed
+    let rest: [u64; 4] = [y ^ near, above ^ near, y ^ far, above ^ far]
+    let cell = Cell { at: f, seed, low: [0.0; 4], high: [0.0; 4] }
+    for i in 0..4u64 {
+        cell.low[i] = unit_of(mix(x ^ rest[i]))
+        cell.high[i] = unit_of(mix(x.wrapping_add(HASH_X) ^ rest[i]))
+    }
+    cell
+}
+
 /// Value noise in `-1..1`.
-priv fn vnoise(p: [f64; 3], seed: u64) -> f64 {
+@inline
+priv fn vnoise(p: [f64; 3], seed: u64, mut cells: Cells) -> f64 {
     let f: [f64; 3] = [p[0].floor(), p[1].floor(), p[2].floor()]
-    let (ix, iy, iz) = (f[0].to_i64(), f[1].to_i64(), f[2].to_i64())
+    let slot = seed % CELLS
+    let kept = cells.of[slot]
+    if !(kept.at[0] == f[0] && kept.at[1] == f[1] && kept.at[2] == f[2] && kept.seed == seed) {
+        kept = Cell.of(f, seed)
+        cells.of[slot] = kept
+    }
     let (ux, uy, uz) = (smooth(p[0] - f[0]), smooth(p[1] - f[1]), smooth(p[2] - f[2]))
-    let x00 = lerp(hash(ix, iy, iz, seed), hash(ix + 1, iy, iz, seed), ux)
-    let x10 = lerp(hash(ix, iy + 1, iz, seed), hash(ix + 1, iy + 1, iz, seed), ux)
-    let x01 = lerp(hash(ix, iy, iz + 1, seed), hash(ix + 1, iy, iz + 1, seed), ux)
-    let x11 = lerp(hash(ix, iy + 1, iz + 1, seed), hash(ix + 1, iy + 1, iz + 1, seed), ux)
-    2.0 * lerp(lerp(x00, x10, uy), lerp(x01, x11, uy), uz) - 1.0
+    let low = std.simd.f64x4.from_array(kept.low)
+    let high = std.simd.f64x4.from_array(kept.high)
+    let x = std.simd.f64x4.to_array(low + (high - low) * std.simd.f64x4.splat(ux))
+    2.0 * lerp(lerp(x[0], x[1], uy), lerp(x[2], x[3], uy), uz) - 1.0
 }
 
 /// How much of a detail of `size` survives a pixel footprint of `fp`.
-priv fn fade(size: f64, fp: f64) -> f64 { std.num.clamp((size / fp - 1.0) / 1.5, 0.0, 1.0) }
+priv fn fade(size: f64, fp: f64) -> f64 { kept_of(size / fp) }
 
-priv fn fbm(p: [f64; 3], wavelength: f64, octaves: u64, fp: f64, seed: u64) -> f64 {
+/// [[fade]] of a detail `size` footprints wide.
+priv fn kept_of(size: f64) -> f64 { std.num.clamp((size - 1.0) / 1.5, 0.0, 1.0) }
+
+priv fn fbm(p: [f64; 3], wavelength: f64, octaves: u64, fp: f64, seed: u64, mut cells: Cells) -> f64 {
     let sum = 0.0
     let total = 0.0
     let amp = 1.0
-    let wl = wavelength
+    // Halving the wavelength doubles these quotients exactly.
+    let q: [f64; 3] = [p[0] / wavelength, p[1] / wavelength, p[2] / wavelength]
+    let size = wavelength / fp
     for o in 0..octaves {
-        let k = fade(wl, fp)
-        if k > 0.0 {
-            sum += amp * k * vnoise([p[0] / wl, p[1] / wl, p[2] / wl], seed.wrapping_add(o * 7919))
-        }
+        let k = kept_of(size)
+        if k > 0.0 { sum += amp * k * vnoise(q, seed.wrapping_add(o * 7919), mut cells) }
         total += amp
         amp *= 0.6
-        wl *= 0.5
+        size *= 0.5
+        q = [2.0 * q[0], 2.0 * q[1], 2.0 * q[2]]
     }
     sum / total
 }
@@ -65,15 +107,15 @@ priv fn blend(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-fn albedo(mat: Material, q: [f64; 3], uv: [f64; 2], fp: f64, seed: u64) -> [f64; 3] {
+fn albedo(mat: Material, q: [f64; 3], uv: [f64; 2], fp: f64, seed: u64, mut cells: Cells) -> [f64; 3] {
     let (u, v) = (uv[0], uv[1])
     match mat {
-        .Paving => paving(q, u, v, fp, seed),
+        .Paving => paving(q, u, v, fp, seed, mut cells),
         .Lawn => {
-            let k = 1.0 + 0.035 * fbm(q, 4.0, 3, fp, seed ^ 0x77) + 0.02 * fbm(q, 0.3, 2, fp, seed ^ 0x78)
+            let k = 1.0 + 0.035 * fbm(q, 4.0, 3, fp, seed ^ 0x77, mut cells) + 0.02 * fbm(q, 0.3, 2, fp, seed ^ 0x78, mut cells)
             tinted(k, [0.24, 0.40, 0.17])
         },
-        .Stucco => stucco(q, u, v, fp, seed),
+        .Stucco => stucco(q, u, v, fp, seed, mut cells),
         .Blocks => {
             let (bw, bh) = (0.7f64, 0.35f64)
             let row = (v / bh).floor()
@@ -81,7 +123,7 @@ fn albedo(mat: Material, q: [f64; 3], uv: [f64; 2], fp: f64, seed: u64) -> [f64;
             let col = (uu / bw).floor()
             let k = 1.0
                 + (hash(col.to_i64(), row.to_i64(), 31, seed) - 0.5) * 0.36 * fade(bh, fp)
-                + 0.2 * fbm(q, 0.5, 4, fp, seed ^ 0x41)
+                + 0.2 * fbm(q, 0.5, 4, fp, seed ^ 0x41, mut cells)
             let edge = std.f64.min(from_edge(uu / bw) * bw, from_edge(v / bh) * bh)
             if edge < 0.0125 { k -= 0.4 * fade(0.05, fp) }
             tinted(k, [0.62, 0.40, 0.30])
@@ -101,22 +143,22 @@ fn albedo(mat: Material, q: [f64; 3], uv: [f64; 2], fp: f64, seed: u64) -> [f64;
             let plank = (u / 0.18).floor()
             let k = 1.0
                 + (hash(plank.to_i64(), 0, 41, seed) - 0.5) * 0.4 * fade(0.18, fp)
-                + 0.22 * fbm([u / 0.05, v / 1.2, q[2]], 1.0, 3, fp / 0.05, seed ^ 0x61) * fade(0.1, fp)
-                + 0.2 * fbm(q, 0.6, 4, fp, seed ^ 0x62)
+                + 0.22 * fbm([u / 0.05, v / 1.2, q[2]], 1.0, 3, fp / 0.05, seed ^ 0x61, mut cells) * fade(0.1, fp)
+                + 0.2 * fbm(q, 0.6, 4, fp, seed ^ 0x62, mut cells)
             if fract(u / 0.18) * 0.18 < 0.012 { k -= 0.35 * fade(0.04, fp) }
             tinted(k, [0.60, 0.45, 0.27])
         },
-        .Metal => tinted(1.0 + 0.2 * fbm(q, 0.5, 3, fp, seed ^ 0x71), [0.22, 0.23, 0.25]),
+        .Metal => tinted(1.0 + 0.2 * fbm(q, 0.5, 3, fp, seed ^ 0x71, mut cells), [0.22, 0.23, 0.25]),
         .Roof => {
-            let k = 1.0 + 0.3 * (fract(v / 0.4) - 0.5) * fade(0.4, fp) + 0.25 * fbm(q, 1.0, 5, fp, seed ^ 0x81)
+            let k = 1.0 + 0.3 * (fract(v / 0.4) - 0.5) * fade(0.4, fp) + 0.25 * fbm(q, 1.0, 5, fp, seed ^ 0x81, mut cells)
             tinted(k, [0.50, 0.22, 0.18])
         },
     }
 }
 
 /// Jointed slabs with scattered stains.
-priv fn paving(q: [f64; 3], u: f64, v: f64, fp: f64, seed: u64) -> [f64; 3] {
-    let g = 0.50 + 0.34 * fbm(q, 3.0, 6, fp, seed)
+priv fn paving(q: [f64; 3], u: f64, v: f64, fp: f64, seed: u64, mut cells: Cells) -> [f64; 3] {
+    let g = 0.50 + 0.34 * fbm(q, 3.0, 6, fp, seed, mut cells)
     let (cu, cv) = ((u / 1.6).floor(), (v / 1.6).floor())
     g += (hash(cu.to_i64(), cv.to_i64(), 11, seed) - 0.5) * 0.12 * fade(1.6, fp)
     let edge = std.f64.min(from_edge(u / 1.6), from_edge(v / 1.6)) * 1.6
@@ -133,16 +175,16 @@ priv fn paving(q: [f64; 3], u: f64, v: f64, fp: f64, seed: u64) -> [f64; 3] {
             g += (hash(si, sj, 25, seed) - 0.5) * 0.7 * (1.0 - (t * t) * (t * t)) * fade(3.0 * r, fp)
         }
     }
-    let warm = 0.04 * fbm(q, 5.0, 2, fp, seed ^ 0x51)
+    let warm = 0.04 * fbm(q, 5.0, 2, fp, seed ^ 0x51, mut cells)
     let c = std.num.clamp(g, 0.05, 0.95)
     [c * (1.0 + warm), c * 0.97, c * (0.92 - warm)]
 }
 
 /// Plaster with a window every 2 m by 3 m.
-priv fn stucco(q: [f64; 3], u: f64, v: f64, fp: f64, seed: u64) -> [f64; 3] {
+priv fn stucco(q: [f64; 3], u: f64, v: f64, fp: f64, seed: u64, mut cells: Cells) -> [f64; 3] {
     let k = 1.0
-        + 0.26 * fbm(q, 2.0, 6, fp, seed ^ 0x31)
-        + 0.08 * fbm([u / 0.3, v / 3.0, 0.0], 1.0, 2, fp, seed ^ 0x32)
+        + 0.26 * fbm(q, 2.0, 6, fp, seed ^ 0x31, mut cells)
+        + 0.08 * fbm([u / 0.3, v / 3.0, 0.0], 1.0, 2, fp, seed ^ 0x32, mut cells)
     let fu = fract(u / 2.0) * 2.0
     let fv = fract(v / 3.0) * 3.0
     let wf = fade(0.8, fp)

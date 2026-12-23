@@ -1,0 +1,162 @@
+/// The four rays of a pixel traced together, lane for lane as [[Scene.cast]] traces one.
+namespace sight.bench.render
+
+/// Four points or directions, one per lane.
+@derive(Copy)
+struct Vec4 { x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4> }
+
+@inline
+fn four(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+
+@inline
+fn Vec4.all(v: [f64; 3]) -> Vec4 { Vec4 { x: four(v[0]), y: four(v[1]), z: four(v[2]) } }
+
+@inline
+fn Vec4.lane(v: Vec4, i: u64) -> [f64; 3] {
+    [std.simd.f64x4.lane(v.x, i), std.simd.f64x4.lane(v.y, i), std.simd.f64x4.lane(v.z, i)]
+}
+
+@inline
+priv fn Vec4.less(a: Vec4, b: [f64; 3]) -> Vec4 { Vec4 { x: a.x - four(b[0]), y: a.y - four(b[1]), z: a.z - four(b[2]) } }
+
+/// [[turned]] per lane.
+@inline
+priv fn Vec4.turned(v: Vec4, cos: f64, sin: f64) -> Vec4 {
+    Vec4 { x: four(cos) * v.x + four(sin) * v.y, y: four(-sin) * v.x + four(cos) * v.y, z: v.z }
+}
+
+/// [[Intr.ray]] of four pixels at once.
+fn Intr.rays(i: Intr, cam: GtCam, px: [f64; 4], py: [f64; 4]) -> Vec4 {
+    let one = four(1.0)
+    let k1 = four(i.k1)
+    let k2 = four(i.k2)
+    let xd = (std.simd.f64x4.from_array(px) - four(i.cx)) / four(i.f)
+    let yd = (std.simd.f64x4.from_array(py) - four(i.cy)) / four(i.f)
+    let (x, y) = (xd, yd)
+    for _ in 0..8 {
+        let r2 = x * x + y * y
+        let k = one + k1 * r2 + k2 * r2 * r2
+        x = xd / k
+        y = yd / k
+    }
+    let m = cam.r_w2c
+    let vx = four(m[0]) * x + four(m[3]) * y + four(m[6])
+    let vy = four(m[1]) * x + four(m[4]) * y + four(m[7])
+    let vz = four(m[2]) * x + four(m[5]) * y + four(m[8])
+    // `z` of the unnormalised ray is 1, so its length is never near zero.
+    let n = std.simd.f64x4.sqrt(vx * vx + vy * vy + vz * vz)
+    Vec4 { x: vx / n, y: vy / n, z: vz / n }
+}
+
+/// The part of the span `near..far` between the two faces of a slab.
+@derive(Copy)
+priv struct Span { near: simd<f64, 4>, far: simd<f64, 4>, inside: simd<bool, 4> }
+
+@inline
+priv fn Span.cut(s: Span, o: simd<f64, 4>, d: simd<f64, 4>, half: f64) -> Span {
+    let (h, zero) = (four(half), four(0.0))
+    let along: simd<bool, 4> = std.simd.f64x4.abs(d) < four(1e-15)
+    let a = (zero - h - o) / d
+    let b = (h - o) / d
+    let forward: simd<bool, 4> = a < b
+    let near = std.simd.f64x4.select(forward, a, b)
+    let far = std.simd.f64x4.select(forward, b, a)
+    let outside: simd<bool, 4> = std.simd.f64x4.abs(o) > h
+    let none = std.simd.f64x4.select(along, four(1.0), zero)
+    let out = std.simd.f64x4.select(outside, none, zero)
+    Span {
+        near: std.simd.f64x4.select(along, s.near, std.simd.f64x4.select(near > s.near, near, s.near)),
+        far: std.simd.f64x4.select(along, s.far, std.simd.f64x4.select(far < s.far, far, s.far)),
+        inside: s.inside & (out == zero),
+    }
+}
+
+/// [[Shape.reach]] per lane: the distance where the lane's ray meets the shape before its `tmax`,
+/// that `tmax` where it does not.
+@inline
+priv fn Shape.nearer(shape: Shape, o: Vec4, d: Vec4, tmax: simd<f64, 4>) -> simd<f64, 4> {
+    let least = four(1e-9)
+    match shape {
+        .Ground => {
+            let t = -o.z / d.z
+            std.simd.f64x4.select((d.z < four(-1e-12)) & (t > least) & (t < tmax), t, tmax)
+        },
+        .Box { c, half, cos, sin } => {
+            let lo = o.less(c).turned(cos, sin)
+            let ld = d.turned(cos, sin)
+            let span = Span { near: four(std.f64.NEG_INFINITY), far: four(std.f64.INFINITY), inside: tmax == tmax }
+            span = span.cut(lo.x, ld.x, half[0])
+            span = span.cut(lo.y, ld.y, half[1])
+            span = span.cut(lo.z, ld.z, half[2])
+            let t = span.near
+            std.simd.f64x4.select(span.inside & (t <= span.far) & (t > least) & (t < tmax), t, tmax)
+        },
+        .Cyl { base, r, h } => {
+            let e = o.less(base)
+            let a = d.x * d.x + d.y * d.y
+            let b = e.x * d.x + e.y * d.y
+            let disc = b * b - a * (e.x * e.x + e.y * e.y - four(r * r))
+            let zero = four(0.0)
+            let side = (-b - std.simd.f64x4.sqrt(disc)) / a
+            let z = e.z + side * d.z
+            let on_side: simd<bool, 4> = (a > four(1e-18)) & (disc > zero) & (side > least) & (side < tmax) & (z >= zero) & (z <= four(h))
+            let best = std.simd.f64x4.select(on_side, side, tmax)
+            let top = (four(h) - e.z) / d.z
+            let x = e.x + top * d.x
+            let y = e.y + top * d.y
+            let on_top: simd<bool, 4> = (d.z < four(-1e-12)) & (e.z > four(h)) & (top > least) & (top < best) & (x * x + y * y <= four(r * r))
+            std.simd.f64x4.select(on_top, top, best)
+        },
+    }
+}
+
+/// What each of the four rays from `o` meets first.
+fn Scene.cast4(s: Scene, o: [f64; 3], d: Vec4) -> [Option<Hit>; 4] {
+    let from = Vec4.all(o)
+    let far = four(std.f64.INFINITY)
+    let at = far
+    let which = four(-1.0)
+    for i in 0..s.prims.len() {
+        let t = s.prims[i].shape.nearer(from, d, at)
+        which = std.simd.f64x4.select(t < at, four(i.to_f64()), which)
+        at = t
+    }
+    let out: [Option<Hit>; 4] = [.None; 4]
+    for k in 0..4u64 {
+        let found = std.simd.f64x4.lane(which, k)
+        if found >= 0.0 { out[k] = .Some(s.hit_at(o, d.lane(k), std.simd.f64x4.lane(at, k), found.to_u64())) }
+    }
+    out
+}
+
+/// [[Scene.sunlit]] of four hits.
+fn Scene.sunlit4(s: Scene, hits: [Option<Hit>; 4]) -> [f64; 4] {
+    let e = 1e-4 * s.tex_scale
+    let lit: [f64; 4] = [0.0; 4]
+    // A lane that needs no shadow ray gets one that is already blocked.
+    let reach: [f64; 4] = [0.0; 4]
+    let (ox, oy, oz) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4])
+    for k in 0..4u64 {
+        let .Some(h) = hits[k] else { continue }
+        let ndl = sight.geom.dot(h.n, s.sun)
+        if ndl <= 0.0 { continue }
+        lit[k] = ndl
+        reach[k] = std.f64.INFINITY
+        ox[k] = h.p[0] + e * h.n[0]
+        oy[k] = h.p[1] + e * h.n[1]
+        oz[k] = h.p[2] + e * h.n[2]
+    }
+    let o = Vec4 { x: std.simd.f64x4.from_array(ox), y: std.simd.f64x4.from_array(oy), z: std.simd.f64x4.from_array(oz) }
+    let d = Vec4.all(s.sun)
+    let far = four(std.f64.INFINITY)
+    let open = std.simd.f64x4.from_array(reach)
+    for p in s.prims {
+        // Once blocked, a lane's reach stays below infinity.
+        open = p.shape.nearer(o, d, open)
+        if !(open == far).any() { break }
+    }
+    for k in 0..4u64 {
+        if std.simd.f64x4.lane(open, k) < std.f64.INFINITY { lit[k] = 0.0 }
+    }
+    lit
+}

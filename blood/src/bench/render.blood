@@ -109,21 +109,35 @@ pub struct Scene {
 }
 
 pub fn Scene.cast(s: Scene, o: [f64; 3], d: [f64; 3]) -> Option<Hit> {
-    let best: Option<Hit> = .None
+    let (at, prim) = s.first(o, d)
+    if prim == s.prims.len() { return .None }
+    .Some(s.hit_at(o, d, at, prim))
+}
+
+/// The hit on primitive `prim` at the distance `t` its [[Shape.reach]] gave.
+fn Scene.hit_at(s: Scene, o: [f64; 3], d: [f64; 3], t: f64, prim: u64) -> Hit {
+    let h = s.prims[prim].shape.hit(o, d, t)
+    let p: [f64; 3] = [o[0] + h.t * d[0], o[1] + h.t * d[1], o[2] + h.t * d[2]]
+    Hit { t: h.t, p, n: h.n, prim, local: h.local, uv: h.uv }
+}
+
+/// The distance to the first primitive the ray meets and its index, `prims.len()` for none.
+priv fn Scene.first(s: Scene, o: [f64; 3], d: [f64; 3]) -> (f64, u64) {
     let tmax = std.f64.INFINITY
+    let prim = s.prims.len()
     for i in 0..s.prims.len() {
-        if s.prims[i].shape.hit(o, d, tmax) is .Some(h) {
-            tmax = h.t
-            let p: [f64; 3] = [o[0] + h.t * d[0], o[1] + h.t * d[1], o[2] + h.t * d[2]]
-            best = .Some(Hit { t: h.t, p, n: h.n, prim: i, local: h.local, uv: h.uv })
+        let t = s.prims[i].shape.reach(o, d, tmax)
+        if t > 0.0 {
+            tmax = t
+            prim = i
         }
     }
-    best
+    (tmax, prim)
 }
 
 pub fn Scene.occluded(s: Scene, o: [f64; 3], d: [f64; 3], tmax: f64) -> bool {
     for pr in s.prims {
-        if pr.shape.hit(o, d, tmax).is_some() { return true }
+        if pr.shape.reach(o, d, tmax) > 0.0 { return true }
     }
     false
 }
@@ -173,14 +187,15 @@ priv fn Scene.region(s: Scene, prim: u64, p: [f64; 3], n: [f64; 3]) -> Region {
     }
 }
 
-priv fn Scene.shade(s: Scene, hit: Hit) -> [f64; 3] {
+/// The colour of a hit that the sun lights by `sunlit`.
+priv fn Scene.shade(s: Scene, hit: Hit, sunlit: f64, mut cells: Cells) -> [f64; 3] {
     let k = 1.0 / s.tex_scale
     let fp = k * hit.t / s.intr.f
     let off = hit.prim.to_f64() * 13.37
     let q: [f64; 3] = [k * hit.local[0] + off, k * hit.local[1] - off, k * hit.local[2] + 0.5 * off]
     let uv: [f64; 2] = [k * hit.uv[0] + off, k * hit.uv[1]]
-    let a = albedo(s.material(hit.prim, hit.p), q, uv, fp, s.seed)
-    let light = 0.36 + 0.06 * hit.n[2] + 0.70 * s.sunlit(hit.p, hit.n)
+    let a = albedo(s.material(hit.prim, hit.p), q, uv, fp, s.seed, mut cells)
+    let light = 0.36 + 0.06 * hit.n[2] + 0.70 * sunlit
     [a[0] * light, a[1] * light, a[2] * light]
 }
 
@@ -238,17 +253,23 @@ pub fn Scene.path_radius(s: Scene) -> f64 {
     (sum / n).sqrt()
 }
 
-priv fn Scene.pixel(s: Scene, cam: u64, x: u64, y: u64) -> [u8; 3] {
-    let taps: [[f64; 2]; 4] = [[-0.125, -0.375], [0.375, -0.125], [-0.375, 0.125], [0.125, 0.375]]
+priv fn Scene.pixel(s: Scene, cam: u64, x: u64, y: u64, mut cells: Cells) -> [u8; 3] {
+    let (fx, fy) = (x.to_f64(), y.to_f64())
+    let rays = s.intr.rays(
+        s.cams[cam],
+        [fx + -0.125, fx + 0.375, fx + -0.375, fx + 0.125],
+        [fy + -0.375, fy + -0.125, fy + 0.125, fy + 0.375],
+    )
     let acc: [f64; 3] = [0.0; 3]
-    for tap in taps {
-        let d = s.intr.ray(s.cams[cam], x.to_f64() + tap[0], y.to_f64() + tap[1])
-        let col: [f64; 3] = match s.cast(s.cams[cam].center, d) {
-            .Some(hit) => s.shade(hit),
+    let hits = s.cast4(s.cams[cam].center, rays)
+    let lit = s.sunlit4(hits)
+    for i in 0..4u64 {
+        let col: [f64; 3] = match hits[i] {
+            .Some(hit) => s.shade(hit, lit[i], mut cells),
             .None => if s.masked {
                 [0.1; 3]
             } else {
-                let k = std.num.clamp(d[2], 0.0, 1.0)
+                let k = std.num.clamp(std.simd.f64x4.lane(rays.z, i), 0.0, 1.0)
                 [0.70 - 0.25 * k, 0.80 - 0.2 * k, 0.95]
             },
         }
@@ -269,8 +290,9 @@ pub fn Scene.render(s: Scene, cam: u64) -> sight.image.Img needs { sight.Par } {
     let (w, h) = (s.intr.w, s.intr.h)
     let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
     sight.scheduler.chunks_mut<u8>(mut px, w * 3, |y, mut row| {
+        let cells = Cells.new()
         for x in 0..w {
-            let c = s.pixel(cam, x, y)
+            let c = s.pixel(cam, x, y, mut cells)
             for k in 0..3 { row[x * 3 + k] = c[k] }
         }
     })
@@ -284,7 +306,7 @@ pub fn Scene.mask(s: Scene, cam: u64) -> Vec<u8> needs { sight.Par } {
     sight.scheduler.chunks_mut<u8>(mut px, w, |y, mut row| {
         for x in 0..row.len() {
             let d = s.intr.ray(s.cams[cam], x.to_f64(), y.to_f64())
-            if s.cast(s.cams[cam].center, d).is_some() { row[x] = 255 }
+            if s.first(s.cams[cam].center, d).1 < s.prims.len() { row[x] = 255 }
         }
     })
     px

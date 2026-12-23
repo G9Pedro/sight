@@ -80,32 +80,55 @@ struct ShapeHit {
     uv: [f64; 2],
 }
 
-fn Shape.hit(shape: Shape, o: [f64; 3], d: [f64; 3], tmax: f64) -> Option<ShapeHit> {
+/// The distance along the ray at which it meets the shape before `tmax`, or `NO_HIT`.
+fn Shape.reach(shape: Shape, o: [f64; 3], d: [f64; 3], tmax: f64) -> f64 {
     match shape {
-        .Ground => ground_hit(o, d, tmax),
-        .Box { c, half, cos, sin } => box_hit(sight.geom.sub(o, c), d, half, cos, sin, tmax),
-        .Cyl { base, r, h } => cylinder_hit(sight.geom.sub(o, base), d, r, h, tmax),
+        .Ground => ground_reach(o, d, tmax),
+        .Box { c, half, cos, sin } => {
+            box_reach(turned(sight.geom.sub(o, c), cos, sin), turned(d, cos, sin), half, tmax).t
+        },
+        .Cyl { base, r, h } => cylinder_reach(sight.geom.sub(o, base), d, r, h, tmax).t,
     }
 }
 
-priv fn ground_hit(o: [f64; 3], d: [f64; 3], tmax: f64) -> Option<ShapeHit> {
-    if d[2] >= -1e-12 { return .None }
-    let t = -o[2] / d[2]
-    if !(t > 1e-9 && t < tmax) { return .None }
-    let p: [f64; 3] = [o[0] + t * d[0], o[1] + t * d[1], 0.0]
-    .Some(ShapeHit { t, n: [0.0, 0.0, 1.0], local: p, uv: [p[0], p[1]] })
+/// What a ray meets at the distance [[Shape.reach]] gave for it.
+fn Shape.hit(shape: Shape, o: [f64; 3], d: [f64; 3], t: f64) -> ShapeHit {
+    match shape {
+        .Ground => {
+            let p: [f64; 3] = [o[0] + t * d[0], o[1] + t * d[1], 0.0]
+            ShapeHit { t, n: [0.0, 0.0, 1.0], local: p, uv: [p[0], p[1]] }
+        },
+        .Box { c, half, cos, sin } => box_hit(sight.geom.sub(o, c), d, half, cos, sin),
+        .Cyl { base, r, h } => cylinder_hit(sight.geom.sub(o, base), d, r, h),
+    }
 }
 
-/// `e` is the ray origin relative to the box centre.
-priv fn box_hit(e: [f64; 3], d: [f64; 3], half: [f64; 3], cos: f64, sin: f64, tmax: f64) -> Option<ShapeHit> {
-    let lo: [f64; 3] = [cos * e[0] + sin * e[1], -sin * e[0] + cos * e[1], e[2]]
-    let ld: [f64; 3] = [cos * d[0] + sin * d[1], -sin * d[0] + cos * d[1], d[2]]
+const NO_HIT: f64 = -1.0
+
+/// A distance and which face or side of the shape it is at.
+@derive(Copy)
+priv struct Reach { t: f64, face: u64 }
+
+@inline
+priv fn ground_reach(o: [f64; 3], d: [f64; 3], tmax: f64) -> f64 {
+    if d[2] >= -1e-12 { return NO_HIT }
+    let t = -o[2] / d[2]
+    if t > 1e-9 && t < tmax { t } else { NO_HIT }
+}
+
+/// `v` in the frame of a box turned by the angle of `cos` and `sin`.
+@inline
+priv fn turned(v: [f64; 3], cos: f64, sin: f64) -> [f64; 3] { [cos * v[0] + sin * v[1], -sin * v[0] + cos * v[1], v[2]] }
+
+/// The slab test, in the box's own frame.
+@inline
+priv fn box_reach(lo: [f64; 3], ld: [f64; 3], half: [f64; 3], tmax: f64) -> Reach {
     let tn = std.f64.NEG_INFINITY
     let tf = std.f64.INFINITY
     let ax: u64 = 0
     for k in 0..3 {
         if ld[k].abs() < 1e-15 {
-            if lo[k].abs() > half[k] { return .None }
+            if lo[k].abs() > half[k] { return Reach { t: NO_HIT, face: 0 } }
             continue
         }
         let a = (-half[k] - lo[k]) / ld[k]
@@ -116,8 +139,18 @@ priv fn box_hit(e: [f64; 3], d: [f64; 3], half: [f64; 3], cos: f64, sin: f64, tm
             ax = k
         }
         tf = std.f64.min(tf, far)
+        // The slabs only ever narrow the span.
+        if tn > tf || tn >= tmax { return Reach { t: NO_HIT, face: 0 } }
     }
-    if tn > tf || !(tn > 1e-9 && tn < tmax) { return .None }
+    Reach { t: if tn > 1e-9 { tn } else { NO_HIT }, face: ax }
+}
+
+/// `e` is the ray origin relative to the box centre.
+priv fn box_hit(e: [f64; 3], d: [f64; 3], half: [f64; 3], cos: f64, sin: f64) -> ShapeHit {
+    let lo = turned(e, cos, sin)
+    let ld = turned(d, cos, sin)
+    let at = box_reach(lo, ld, half, std.f64.INFINITY)
+    let (tn, ax) = (at.t, at.face)
     let l: [f64; 3] = [lo[0] + tn * ld[0], lo[1] + tn * ld[1], lo[2] + tn * ld[2]]
     let ln: [f64; 3] = [0.0; 3]
     ln[ax] = if ld[ax] < 0.0 { 1.0 } else { -1.0 }
@@ -127,12 +160,14 @@ priv fn box_hit(e: [f64; 3], d: [f64; 3], half: [f64; 3], cos: f64, sin: f64, tm
         1 => [l[0], l[2] + half[2]],
         _ => [l[0], l[1]],
     }
-    .Some(ShapeHit { t: tn, n, local: l, uv })
+    ShapeHit { t: tn, n, local: l, uv }
 }
 
-/// `e` is the ray origin relative to the base centre of a capped upright cylinder.
-priv fn cylinder_hit(e: [f64; 3], d: [f64; 3], r: f64, h: f64, tmax: f64) -> Option<ShapeHit> {
-    let best: Option<ShapeHit> = .None
+/// The capped upright cylinder's side (face 0) or top (face 1). `e` is the ray origin relative
+/// to its base centre.
+@inline
+priv fn cylinder_reach(e: [f64; 3], d: [f64; 3], r: f64, h: f64, tmax: f64) -> Reach {
+    let best = Reach { t: NO_HIT, face: 0 }
     let a = d[0] * d[0] + d[1] * d[1]
     if a > 1e-18 {
         let b = e[0] * d[0] + e[1] * d[1]
@@ -140,22 +175,23 @@ priv fn cylinder_hit(e: [f64; 3], d: [f64; 3], r: f64, h: f64, tmax: f64) -> Opt
         if disc > 0.0 {
             let t = (-b - disc.sqrt()) / a
             let z = e[2] + t * d[2]
-            if t > 1e-9 && t < tmax && z >= 0.0 && z <= h {
-                let l: [f64; 3] = [e[0] + t * d[0], e[1] + t * d[1], z]
-                best = .Some(ShapeHit { t, n: [l[0] / r, l[1] / r, 0.0], local: l, uv: [l[1].atan2(l[0]) * r, z] })
-            }
+            if t > 1e-9 && t < tmax && z >= 0.0 && z <= h { best = Reach { t, face: 0 } }
         }
     }
     if d[2] < -1e-12 && e[2] > h {
         let t = (h - e[2]) / d[2]
-        let l: [f64; 3] = [e[0] + t * d[0], e[1] + t * d[1], h]
-        let nearer = match best {
-            .Some(b) => t < b.t,
-            .None => true,
-        }
-        if t > 1e-9 && t < tmax && l[0] * l[0] + l[1] * l[1] <= r * r && nearer {
-            best = .Some(ShapeHit { t, n: [0.0, 0.0, 1.0], local: l, uv: [l[0], l[1]] })
-        }
+        let x = e[0] + t * d[0]
+        let y = e[1] + t * d[1]
+        let nearer = best.t < 0.0 || t < best.t
+        if t > 1e-9 && t < tmax && x * x + y * y <= r * r && nearer { best = Reach { t, face: 1 } }
     }
     best
+}
+
+priv fn cylinder_hit(e: [f64; 3], d: [f64; 3], r: f64, h: f64) -> ShapeHit {
+    let at = cylinder_reach(e, d, r, h, std.f64.INFINITY)
+    let (x, y) = (e[0] + at.t * d[0], e[1] + at.t * d[1])
+    if at.face == 1 { return ShapeHit { t: at.t, n: [0.0, 0.0, 1.0], local: [x, y, h], uv: [x, y] } }
+    let z = e[2] + at.t * d[2]
+    ShapeHit { t: at.t, n: [x / r, y / r, 0.0], local: [x, y, z], uv: [y.atan2(x) * r, z] }
 }
