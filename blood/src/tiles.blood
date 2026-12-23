@@ -36,6 +36,9 @@ pub fn TileOptions.new(input: str, out: str) -> TileOptions {
     }
 }
 
+/// The points that fit the memory budget at once.
+priv fn TileOptions.batch_points(o: TileOptions) -> u64 { (o.memory_mb << 20) / 64 }
+
 priv fn flag(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
     match flags.get_view(key.clone()) {
         .Some(v) => v.to_owned(),
@@ -68,8 +71,18 @@ pub fn parse_args(flags: std.OrderedMap<str, Option<str>>) -> TileOptions fails 
 
 /// A stored point: position, colour and the octahedral code of its normal.
 @derive(Copy)
+pub struct Sample {
+    xyz: [f32; 3],
+    rgb: [u8; 3],
+    oct: [u8; 2],
+}
+
+/// A sample with its position on the 24-bit lattice of the whole cube, which every step below
+/// the chunks asks for.
+@derive(Copy)
 pub struct Pt {
     xyz: [f32; 3],
+    at: [u32; 3],
     rgb: [u8; 3],
     oct: [u8; 2],
 }
@@ -81,17 +94,17 @@ pub struct Cube {
     pub size: f64,
 }
 
-/// The position of `p` on `axis` of the 24-bit lattice over the cube.
-fn Cube.quantum(c: Cube, p: f32, axis: u64) -> u32 {
-    let k = (1u32 << COORD_BITS).to_f64() / c.size
-    let v = (p.to_f64() - c.min[axis]) * k
-    std.f64.clamp(v, 0.0, 16_777_215.0).to_u32()
-}
+/// Lattice steps per unit length.
+fn Cube.steps(c: Cube) -> f64 { (1u32 << COORD_BITS).to_f64() / c.size }
 
-fn Cube.coordinate(c: Cube, p: Pt, axis: u64) -> u32 { c.quantum(p.xyz[axis], axis) }
-
-fn Cube.lattice(c: Cube, p: Pt) -> [u32; 3] {
-    [c.quantum(p.xyz[0], 0), c.quantum(p.xyz[1], 1), c.quantum(p.xyz[2], 2)]
+/// The position of `p` on the 24-bit lattice over the cube; `k` is `c.steps()`.
+@inline
+fn Cube.lattice(c: Cube, k: f64, p: [f32; 3]) -> [u32; 3] {
+    [
+        std.f64.clamp((p[0].to_f64() - c.min[0]) * k, 0.0, 16_777_215.0).to_u32(),
+        std.f64.clamp((p[1].to_f64() - c.min[1]) * k, 0.0, 16_777_215.0).to_u32(),
+        std.f64.clamp((p[2].to_f64() - c.min[2]) * k, 0.0, 16_777_215.0).to_u32(),
+    ]
 }
 
 pub fn Cube.node(c: Cube, level: u32, cell: [u32; 3]) -> Cube {
@@ -141,24 +154,32 @@ pub fn decode_normal(e: [u8; 2]) -> [f32; 3] {
 
 /// Appends a node's payload: quantised positions, then colours, then normals.
 priv fn encode_node(points: [Pt], cube: Cube, normals: bool, mut out: Vec<u8>) {
-    let k = 65535.0 / cube.size
-    out.reserve(points.len() * (if normals { 11 } else { 9 }))
-    for p in points {
-        for a in 0..3u64 {
-            let q = std.f64.clamp(((p.xyz[a].to_f64() - cube.min[a]) * k).round(), 0.0, 65535.0).to_u16()
-            out.push((q & 255).to_u8())
-            out.push((q >> 8).to_u8())
+    let n = points.len()
+    let size = n * (if normals { 11 } else { 9 })
+    let _ = out.write_zeroed_u8(size, |mut buf: [u8]| -> u64 {
+        put_positions(points, cube, mut buf[0..6 * n])
+        for i in 0..n {
+            buf[6 * n + 3 * i] = points[i].rgb[0]
+            buf[6 * n + 3 * i + 1] = points[i].rgb[1]
+            buf[6 * n + 3 * i + 2] = points[i].rgb[2]
         }
-    }
-    for p in points {
-        out.push(p.rgb[0])
-        out.push(p.rgb[1])
-        out.push(p.rgb[2])
-    }
-    if normals {
-        for p in points {
-            out.push(p.oct[0])
-            out.push(p.oct[1])
+        if normals {
+            for i in 0..n {
+                buf[9 * n + 2 * i] = points[i].oct[0]
+                buf[9 * n + 2 * i + 1] = points[i].oct[1]
+            }
+        }
+        size
+    })
+}
+
+priv fn put_positions(points: [Pt], cube: Cube, mut buf: [u8]) {
+    let k = 65535.0 / cube.size
+    for i in 0..points.len() {
+        for a in 0..3u64 {
+            let q = std.f64.clamp(((points[i].xyz[a].to_f64() - cube.min[a]) * k).round(), 0.0, 65535.0).to_u32()
+            buf[6 * i + 2 * a] = (q & 255).to_u8()
+            buf[6 * i + 2 * a + 1] = (q >> 8).to_u8()
         }
     }
 }
@@ -180,17 +201,31 @@ priv fn node_spacing(ctx: BuildCtx, points: [Pt], level: u32, leaf: bool) -> f64
     let mask = (1u32 << ctx.grid_bits) - 1
     let keys: Vec<u32> = Vec.with_capacity(points.len())
     for p in points {
-        let l = ctx.cube.lattice(p)
-        keys.push(((l[0] >> shift) & mask)
-            | (((l[1] >> shift) & mask) << ctx.grid_bits)
-            | (((l[2] >> shift) & mask) << (2 * ctx.grid_bits)))
+        keys.push(((p.at[0] >> shift) & mask)
+            | (((p.at[1] >> shift) & mask) << ctx.grid_bits)
+            | (((p.at[2] >> shift) & mask) << (2 * ctx.grid_bits)))
     }
-    keys.sort_unstable_by(|a: u32, b: u32| a.cmp(b))
-    let unique: u64 = 1
-    for i in 1..keys.len() {
-        if keys[i] != keys[i - 1] { unique += 1 }
+    h * (distinct(mut keys, 1u64 << (3 * ctx.grid_bits)).to_f64() / points.len().to_f64()).sqrt()
+}
+
+/// How many different values below `limit` there are in `keys`, which it may reorder.
+priv fn distinct(mut keys: Vec<u32>, limit: u64) -> u64 {
+    let n: u64 = 0
+    if limit / 64 > keys.len() * 8 {
+        std.slice.sort_u32(mut keys)
+        for i in 0..keys.len() {
+            if i == 0 || keys[i] != keys[i - 1] { n += 1 }
+        }
+        return n
     }
-    h * (unique.to_f64() / points.len().to_f64()).sqrt()
+    let seen: Vec<u64> = Vec.filled(limit / 64, 0u64)
+    for key in keys {
+        let word = (key >> 6).to_u64()
+        let bit = 1u64 << (key & 63)
+        if seen[word] & bit == 0 { n += 1 }
+        seen[word] = seen[word] | bit
+    }
+    n
 }
 
 priv struct Job {
@@ -288,8 +323,9 @@ priv fn read_block(path: str, ply: PlyLayout, block: u64) -> (Vec<u8>, Option<st
 }
 
 /// The finite position of a record.
+@inline
 priv fn finite(ply: PlyLayout, rec: [u8]) -> Option<[f32; 3]> {
-    let p: [f32; 3] = [ply.xyz[0].value(rec).to_f32(), ply.xyz[1].value(rec).to_f32(), ply.xyz[2].value(rec).to_f32()]
+    let p: [f32; 3] = [ply.xyz[0].single(rec), ply.xyz[1].single(rec), ply.xyz[2].single(rec)]
     if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() { .Some(p) } else { .None }
 }
 
@@ -336,12 +372,68 @@ priv fn scan_bounds(path: str, ply: PlyLayout) -> Bounds needs { std.sys.Fs, sig
     all
 }
 
-priv fn cell_of(cube: Cube, p: [f32; 3]) -> u64 {
+/// The finite points of a block of vertices.
+priv struct Block {
+    points: Vec<Sample>,
+    failed: Option<str>,
+}
+
+@inline
+priv fn sample_of(ply: PlyLayout, xyz: [f32; 3], rec: [u8], normals: bool) -> Sample {
+    let s = Sample { xyz, rgb: [200; 3], oct: [0; 2] }
+    if ply.rgb is .Some(c) { s.rgb = [c[0].color(rec), c[1].color(rec), c[2].color(rec)] }
+    if normals && ply.normal is .Some(n) {
+        s.oct = encode_normal([n[0].single(rec), n[1].single(rec), n[2].single(rec)])
+    }
+    s
+}
+
+priv fn load_block(path: str, ply: PlyLayout, block: u64, normals: bool) -> Block needs { std.sys.Fs } {
+    let (data, failed) = read_block(path, ply, block)
+    let recs: [u8] = data
+    let points: Vec<Sample> = Vec.with_capacity(recs.len() / ply.stride)
+    let at: u64 = 0
+    while at < recs.len() {
+        let rec: [u8] = recs[at..at + ply.stride]
+        if finite(ply, rec) is .Some(p) { points.push(sample_of(ply, p, rec, normals)) }
+        at += ply.stride
+    }
+    Block { points: move points, failed: move failed }
+}
+
+/// Every block at once, for a cloud within the memory budget: the file is read a single time and
+/// no temporary file is written.
+priv fn load_all(path: str, ply: PlyLayout, normals: bool) -> Vec<Block> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let blocks = (ply.vertices + BLOCK_POINTS - 1) / BLOCK_POINTS
+    let all = sight.scheduler.map_dynamic<Block>(blocks, 1, |b: u64| load_block(path, ply, b, normals))
+    for b in mut all { failure(std.mem.take(mut b.failed))? }
+    all
+}
+
+priv fn bounds_of(all: [Block]) -> Bounds needs { sight.Par } {
+    let parts = sight.scheduler.map_dynamic<Bounds>(all.len(), 1, |i: u64| {
+        let b = Bounds.empty()
+        for p in all[i].points { b.add(p.xyz, p.xyz) }
+        b
+    })
+    let whole = Bounds.empty()
+    for part in parts { whole.add(part.lo, part.hi) }
+    whole
+}
+
+/// The count-level cell of a position; `k` is `cube.steps()`.
+@inline
+priv fn cell_of(cube: Cube, k: f64, p: [f32; 3]) -> u32 {
     let s = COORD_BITS - COUNT_LEVEL
-    let x = (cube.quantum(p[0], 0) >> s).to_u64()
-    let y = (cube.quantum(p[1], 1) >> s).to_u64()
-    let z = (cube.quantum(p[2], 2) >> s).to_u64()
-    x | (y << COUNT_LEVEL) | (z << (2 * COUNT_LEVEL))
+    let l = cube.lattice(k, p)
+    (l[0] >> s) | ((l[1] >> s) << COUNT_LEVEL) | ((l[2] >> s) << (2 * COUNT_LEVEL))
+}
+
+priv fn cells_of(cube: Cube, points: [Sample]) -> Vec<u32> {
+    let k = cube.steps()
+    let ids: Vec<u32> = Vec.with_capacity(points.len())
+    for p in points { ids.push(cell_of(cube, k, p.xyz)) }
+    ids
 }
 
 /// Blocks decoded at once before their results are folded in, in block order.
@@ -356,17 +448,26 @@ priv struct Cells {
 priv fn block_cells(path: str, ply: PlyLayout, cube: Cube, block: u64) -> Cells needs { std.sys.Fs } {
     let (data, failed) = read_block(path, ply, block)
     let recs: [u8] = data
+    let k = cube.steps()
     let ids: Vec<u32> = Vec.with_capacity(recs.len() / ply.stride)
     let at: u64 = 0
     while at < recs.len() {
-        if finite(ply, recs[at..at + ply.stride]) is .Some(p) { ids.push(cell_of(cube, p).to_u32()) }
+        if finite(ply, recs[at..at + ply.stride]) is .Some(p) { ids.push(cell_of(cube, k, p)) }
         at += ply.stride
     }
     Cells { ids: move ids, failed: move failed }
 }
 
-/// Sums each level of the count pyramid into the one above; `levels[l]` has `8^l` cells.
-priv fn count_cells(path: str, ply: PlyLayout, cube: Cube) -> Vec<Vec<u64>> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+priv fn tally(cells: [Vec<u32>]) -> Vec<u64> {
+    let fine: Vec<u64> = Vec.filled(1u64 << (3 * COUNT_LEVEL), 0u64)
+    for block in cells {
+        for id in block { fine[id.to_u64()] += 1 }
+    }
+    fine
+}
+
+/// The points in each count-level cell.
+priv fn count_cells(path: str, ply: PlyLayout, cube: Cube) -> Vec<u64> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
     let fine: Vec<u64> = Vec.filled(1u64 << (3 * COUNT_LEVEL), 0u64)
     let blocks = (ply.vertices + BLOCK_POINTS - 1) / BLOCK_POINTS
     let first: u64 = 0
@@ -379,6 +480,11 @@ priv fn count_cells(path: str, ply: PlyLayout, cube: Cube) -> Vec<Vec<u64>> need
         }
         first += n
     }
+    fine
+}
+
+/// Sums each level of the count pyramid into the one above; `levels[l]` has `8^l` cells.
+priv fn pyramid_of(move fine: Vec<u64>) -> Vec<Vec<u64>> {
     let finest_first: Vec<Vec<u64>> = []
     finest_first.push(move fine)
     for k in 0..COUNT_LEVEL {
@@ -480,81 +586,64 @@ priv fn spool_for(out: str, chunks: [ChunkInfo], normals: bool) -> Spool {
     }
 }
 
-priv fn put_record(mut buf: std.bytes.Bytes, o: u64, p: [f32; 3], ply: PlyLayout, rec: [u8], normals: bool) {
-    for a in 0..3u64 { buf.put_u32_le(o + a * 4, p[a].to_bits()) }
-    match ply.rgb {
-        .Some(c) => {
-            for a in 0..3u64 { buf.set(o + 12 + a, c[a].color(rec)) }
-        },
-        .None => {
-            for a in 0..3u64 { buf.set(o + 12 + a, 200) }
-        },
-    }
-    if !normals { return }
-    if ply.normal is .Some(n) {
-        let code = encode_normal([n[0].value(rec).to_f32(), n[1].value(rec).to_f32(), n[2].value(rec).to_f32()])
-        buf.set(o + 15, code[0])
-        buf.set(o + 16, code[1])
-    }
+/// A block's points grouped by chunk; chunk `i` has `points[start[i]..start[i + 1]]`.
+priv struct Grouped {
+    points: Vec<Sample>,
+    start: Vec<u64>,
 }
 
-/// One block's records, grouped by chunk so that each chunk is written once.
-priv struct Grouped {
-    records: std.bytes.Bytes,
+priv fn group(points: [Sample], cells: [u32], plan: Plan) -> Grouped {
+    let start: Vec<u64> = Vec.filled(plan.chunks.len() + 1, 0u64)
+    for cell in cells { start[plan.chunk_of_cell[cell.to_u64()].to_u64() + 1] += 1 }
+    for i in 0..plan.chunks.len() { start[i + 1] += start[i] }
+    let fill = start.clone()
+    let out: Vec<Sample> = Vec.filled(points.len(), Sample { xyz: [0.0; 3], rgb: [0; 3], oct: [0; 2] })
+    for i in 0..points.len() {
+        let id = plan.chunk_of_cell[cells[i].to_u64()].to_u64()
+        out[fill[id]] = points[i]
+        fill[id] += 1
+    }
+    Grouped { points: move out, start: move start }
+}
+
+/// One block's records, in chunk order so that each chunk is written once.
+priv struct Records {
+    bytes: std.bytes.Bytes,
     start: Vec<u64>,
-    counts: Vec<u64>,
     failed: Option<str>,
 }
 
-priv fn group_block(
+priv fn records_of(
     path: str, ply: PlyLayout, cube: Cube, block: u64, plan: Plan, rec_len: u64, normals: bool,
-) -> Grouped needs { std.sys.Fs } {
-    let (data, failed) = read_block(path, ply, block)
-    let recs: [u8] = data
-    let n = recs.len() / ply.stride
-    let ids: Vec<u32> = Vec.with_capacity(n)
-    let pts: Vec<[f32; 3]> = Vec.with_capacity(n)
-    let counts: Vec<u64> = Vec.filled(plan.chunks.len(), 0u64)
-    for i in 0..n {
-        match finite(ply, recs[i * ply.stride..(i + 1) * ply.stride]) {
-            .Some(p) => {
-                let id = plan.chunk_of_cell[cell_of(cube, p)]
-                counts[id.to_u64()] += 1
-                ids.push(id)
-                pts.push(p)
-            },
-            .None => {
-                ids.push(std.u32.MAX)
-                pts.push([0.0; 3])
-            },
+) -> Records needs { std.sys.Fs } {
+    let b = load_block(path, ply, block, normals)
+    let g = group(b.points, cells_of(cube, b.points), plan)
+    let buf = std.bytes.Bytes.zeroed(g.points.len() * rec_len)
+    let o: u64 = 0
+    for p in g.points {
+        for a in 0..3u64 {
+            buf.put_u32_le(o + a * 4, p.xyz[a].to_bits())
+            buf.set(o + 12 + a, p.rgb[a])
         }
+        if normals {
+            buf.set(o + 15, p.oct[0])
+            buf.set(o + 16, p.oct[1])
+        }
+        o += rec_len
     }
-    let start: Vec<u64> = Vec.with_capacity(counts.len())
-    let at: u64 = 0
-    for c in counts {
-        start.push(at)
-        at += c * rec_len
-    }
-    let records = std.bytes.Bytes.zeroed(at)
-    let fill = start.clone()
-    for i in 0..n {
-        if ids[i] == std.u32.MAX { continue }
-        let id = ids[i].to_u64()
-        put_record(mut records, fill[id], pts[i], ply, recs[i * ply.stride..(i + 1) * ply.stride], normals)
-        fill[id] += rec_len
-    }
-    Grouped { records: move records, start: move start, counts: move counts, failed: move failed }
+    Records { bytes: move buf, start: std.mem.take(mut g.start), failed: std.mem.take(mut b.failed) }
 }
 
-priv fn write_groups(spool: Spool, part: Grouped, mut cursors: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_records(spool: Spool, part: Records, mut cursors: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(spool.path, std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close(move fd) ?? ()
-    let buf = part.records.view_of()
-    for id in 0..part.counts.len() {
-        if part.counts[id] == 0 { continue }
-        let bytes = part.counts[id] * spool.rec_len
-        write_exact(fd, spool.base[id] + cursors[id], buf[part.start[id]..part.start[id] + bytes])?
-        cursors[id] += bytes
+    let buf = part.bytes.view_of()
+    for id in 0..cursors.len() {
+        let from = part.start[id] * spool.rec_len
+        let to = part.start[id + 1] * spool.rec_len
+        if from == to { continue }
+        write_exact(fd, spool.base[id] + cursors[id], buf[from..to])?
+        cursors[id] += to - from
     }
 }
 
@@ -567,21 +656,18 @@ priv fn create_spool(spool: Spool) needs { std.sys.Fs } fails { std.sys.IoError 
 priv fn scatter(
     path: str, ply: PlyLayout, cube: Cube, plan: Plan, spool: Spool, normals: bool,
 ) needs { std.sys.Fs, sight.Par } fails { sight.Error } {
-    try { create_spool(spool)? } catch {
-        e => fail io_failure(spool.path, e),
-    }
     let cursors: Vec<u64> = Vec.filled(plan.chunks.len(), 0u64)
     let blocks = (ply.vertices + BLOCK_POINTS - 1) / BLOCK_POINTS
     let first: u64 = 0
     while first < blocks {
         let n = std.num.min(wave(), blocks - first)
         let rec_len = spool.rec_len
-        let parts = sight.scheduler.map_dynamic<Grouped>(
-            n, 1, |i: u64| group_block(path, ply, cube, first + i, plan, rec_len, normals),
+        let parts = sight.scheduler.map_dynamic<Records>(
+            n, 1, |i: u64| records_of(path, ply, cube, first + i, plan, rec_len, normals),
         )
         for part in mut parts {
             failure(std.mem.take(mut part.failed))?
-            try { write_groups(spool, part, mut cursors)? } catch {
+            try { write_records(spool, part, mut cursors)? } catch {
                 e => fail io_failure(spool.path, e),
             }
         }
@@ -589,7 +675,7 @@ priv fn scatter(
     }
 }
 
-priv fn point_order(a: Pt, b: Pt) -> std.Ordering {
+priv fn sample_order(a: Sample, b: Sample) -> std.Ordering {
     for i in 0..3u64 {
         let x = a.xyz[i].to_bits()
         let y = b.xyz[i].to_bits()
@@ -602,9 +688,32 @@ priv fn point_order(a: Pt, b: Pt) -> std.Ordering {
     a.oct[1].cmp(b.oct[1])
 }
 
-priv fn spooled_points(raw: [u8], rec_len: u64, normals: bool) -> Vec<Pt> {
+/// Sorts by `sample_order` samples that agree on the axes below `axis`: a radix sort on that
+/// axis, then the same on the next for each run of equal coordinates.
+priv fn sort_samples(mut points: [Sample], axis: u64) {
+    if points.len() < 2 { return }
+    if points.len() < 64 || axis == 3 {
+        points.sort_unstable_by(sample_order)
+        return
+    }
+    let n = points.len()
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { keys.push((points[i].xyz[axis].to_bits().to_u64() << 32) | i) }
+    std.slice.sort_u64(mut keys)
+    let from: Vec<Sample> = Vec.with_capacity(n)
+    for p in points { from.push(p) }
+    for i in 0..n { points[i] = from[keys[i] & 0xffff_ffff] }
+    let start: u64 = 0
+    for i in 1..n + 1 {
+        if i < n && keys[i] >> 32 == keys[start] >> 32 { continue }
+        if i - start > 1 { sort_samples(mut points[start..i], axis + 1) }
+        start = i
+    }
+}
+
+priv fn spooled_samples(raw: [u8], rec_len: u64, normals: bool) -> Vec<Sample> {
     let n = raw.len() / rec_len
-    let pts: Vec<Pt> = Vec.with_capacity(n)
+    let pts: Vec<Sample> = Vec.with_capacity(n)
     for i in 0..n {
         let at = i * rec_len
         let xyz: [f32; 3] = [
@@ -613,9 +722,17 @@ priv fn spooled_points(raw: [u8], rec_len: u64, normals: bool) -> Vec<Pt> {
             std.f32.from_bits(std.bytes.load_u32_le(raw, at + 8)),
         ]
         let oct: [u8; 2] = if normals { [raw[at + 15], raw[at + 16]] } else { [0, 0] }
-        pts.push(Pt { xyz, rgb: [raw[at + 12], raw[at + 13], raw[at + 14]], oct })
+        pts.push(Sample { xyz, rgb: [raw[at + 12], raw[at + 13], raw[at + 14]], oct })
     }
     pts
+}
+
+priv fn gathered(groups: [Grouped], id: u64, n: u64) -> Vec<Sample> {
+    let out: Vec<Sample> = Vec.with_capacity(n)
+    for i in 0..groups.len() {
+        for j in groups[i].start[id]..groups[i].start[id + 1] { out.push(groups[i].points[j]) }
+    }
+    out
 }
 
 priv struct Built {
@@ -623,7 +740,11 @@ priv struct Built {
     failed: Option<str>,
 }
 
-priv fn build_chunk(ctx: BuildCtx, chunk: ChunkInfo, spool: Spool, id: u64, normals: bool) -> Built needs { std.sys.Fs } {
+/// Builds chunk `id` from `groups`, or from the temporary file when there are none.
+priv fn build_chunk(
+    ctx: BuildCtx, chunk: ChunkInfo, groups: [Grouped], spool: Spool, id: u64, normals: bool,
+) -> Built needs { std.sys.Fs } {
+    if groups.len() > 0 { return Built { encoded: encode_chunk(ctx, chunk, gathered(groups, id, chunk.points), normals), failed: .None } }
     let empty = Encoded { points: [], metas: [], roots: [], bytes: [] }
     let none: Vec<u8> = []
     let (data, failed): (Vec<u8>, Option<str>) = try {
@@ -633,10 +754,17 @@ priv fn build_chunk(ctx: BuildCtx, chunk: ChunkInfo, spool: Spool, id: u64, norm
         e => (move none, .Some(io_message(spool.path, e))),
     }
     if failed.is_some() { return Built { encoded: move empty, failed: move failed } }
-    let pts = spooled_points(data, spool.rec_len, normals)
-    pts.sort_unstable_by(point_order)
+    Built { encoded: encode_chunk(ctx, chunk, spooled_samples(data, spool.rec_len, normals), normals), failed: .None }
+}
+
+priv fn encode_chunk(ctx: BuildCtx, chunk: ChunkInfo, move samples: Vec<Sample>, normals: bool) -> Encoded {
+    let s = move samples
+    sort_samples(mut s, 0)
+    let k = ctx.cube.steps()
+    let pts: Vec<Pt> = Vec.with_capacity(s.len())
+    for p in s { pts.push(Pt { xyz: p.xyz, at: ctx.cube.lattice(k, p.xyz), rgb: p.rgb, oct: p.oct }) }
     let node = build_subtree(ctx, mut pts, chunk.level, 0)
-    Built { encoded: encode_descendants(ctx, move node, chunk.level, chunk.cell, normals), failed: .None }
+    encode_descendants(ctx, move node, chunk.level, chunk.cell, normals)
 }
 
 /// The payload files, each closed once it reaches the size limit.
@@ -682,7 +810,7 @@ priv struct ChunkRoot {
 
 /// Builds the chunks in batches that fit the memory budget, appending their payloads in chunk order.
 priv fn build_chunks(
-    ctx: BuildCtx, plan: Plan, spool: Spool, normals: bool, batch_points: u64,
+    ctx: BuildCtx, plan: Plan, groups: [Grouped], spool: Spool, normals: bool, batch_points: u64,
     mut payload: Payload, mut arena: Vec<Meta>,
 ) -> Vec<Option<ChunkRoot>> needs { std.sys.Fs, sight.Par } fails { sight.Error } {
     let count = plan.chunks.len()
@@ -697,9 +825,9 @@ priv fn build_chunks(
         }
         let first = next
         let batch = sight.scheduler.map_dynamic<Built>(
-            end - first, 1, |i: u64| build_chunk(ctx, plan.chunks[first + i], spool, first + i, normals),
+            end - first, 1, |i: u64| build_chunk(ctx, plan.chunks[first + i], groups, spool, first + i, normals),
         )
-            batch.reverse()
+        batch.reverse()
         loop {
             let .Some(built) = batch.try_pop() else { break }
             roots.push(.Some(commit_chunk(move built, mut payload, mut arena)?))
@@ -1069,15 +1197,18 @@ priv fn enclosing(lo: [f32; 3], hi: [f32; 3]) -> Cube {
 
 /// Scatters the points to their chunks and builds them; the temporary file is removed either way.
 priv fn scatter_and_build(
-    opts: TileOptions, ply: PlyLayout, ctx: BuildCtx, plan: Plan, normals: bool,
+    opts: TileOptions, ply: PlyLayout, ctx: BuildCtx, plan: Plan, move groups: Vec<Grouped>, normals: bool,
     mut payload: Payload, mut arena: Vec<Meta>, mut watch: Watch,
 ) -> Vec<Option<ChunkRoot>> needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error } {
     let spool = spool_for(opts.out, plan.chunks, normals)
-    let batch_points = (opts.memory_mb << 20) / 64
+    // Made even when it stays empty, so that a folder that refuses files fails here as in Rust.
+    try { create_spool(spool)? } catch {
+        e => fail io_failure(spool.path, e),
+    }
     try {
-        scatter(opts.input, ply, ctx.cube, plan, spool, normals)?
+        if groups.len() == 0 { scatter(opts.input, ply, ctx.cube, plan, spool, normals)? }
         watch.mark("scatter")
-        let roots = build_chunks(ctx, plan, spool, normals, batch_points, mut payload, mut arena)?
+        let roots = build_chunks(ctx, plan, groups, spool, normals, opts.batch_points(), mut payload, mut arena)?
         drop_spool(spool.path)
         roots
     } catch {
@@ -1103,25 +1234,30 @@ pub fn tile(opts: TileOptions) -> sight.json.Value needs { std.sys.Fs, std.sys.C
     let normals = opts.normals && ply.has_normals()
     watch.lap = std.sys.Clock.now()
 
-    let bounds = scan_bounds(opts.input, ply)?
+    let loaded: Vec<Block> = if ply.vertices <= opts.batch_points() { load_all(opts.input, ply, normals)? } else { [] }
+    let bounds = if loaded.len() > 0 { bounds_of(loaded) } else { scan_bounds(opts.input, ply)? }
     if !(bounds.lo[0] <= bounds.hi[0]) { fail sight.invalid("${opts.input}: no finite points") }
     let cube = enclosing(bounds.lo, bounds.hi)
     watch.mark("bounds")
 
-    let pyramid = count_cells(opts.input, ply, cube)?
+    let cells = sight.scheduler.map_dynamic<Vec<u32>>(loaded.len(), 1, |i: u64| cells_of(cube, loaded[i].points))
+    let fine: Vec<u64> = if loaded.len() > 0 { tally(cells) } else { count_cells(opts.input, ply, cube)? }
+    let pyramid = pyramid_of(move fine)
     let total = pyramid[0][0]
     let plan = Plan { chunks: [], chunk_of_cell: Vec.filled(1u64 << (3 * COUNT_LEVEL), std.u32.MAX) }
     let top: Option<Top> = cut(pyramid, 0, [0; 3], 0, chunk_points, mut plan)
     let .Some(top) = move top else { fail sight.invalid("no points") }
     pyramid = []
     watch.mark("count")
+    let groups = sight.scheduler.map_dynamic<Grouped>(loaded.len(), 1, |i: u64| group(loaded[i].points, cells[i], plan))
+    loaded = []
 
     let ctx = BuildCtx { cube, node_points: opts.node_points, grid_bits }
     let payload = Payload {
         dir: opts.out.clone(), max_file_bytes: std.num.max(opts.max_file_bytes, 1), names: ["top.bin".clone()], lengths: [0u64],
     }
     let arena: Vec<Meta> = []
-    let roots = scatter_and_build(opts, ply, ctx, plan, normals, mut payload, mut arena, mut watch)?
+    let roots = scatter_and_build(opts, ply, ctx, plan, move groups, normals, mut payload, mut arena, mut watch)?
     watch.mark("build")
 
     let nodes: Vec<TopNode> = []

@@ -452,6 +452,19 @@ test "chunking does not change the tree" {
     }
 }
 
+test "a cloud over the memory budget gives the same files as one within it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        std.sys.Fs.make_dir_all(DIR) catch { _ => () }
+        save_cloud("cloud.ply", cloud(50_000))?
+        let spooled: Vec<str> = []
+        let loaded: Vec<str> = []
+        run("tiles", opts("cloud.ply", "tiles", 300, 32, 9000, 200_000, 1, true), mut spooled)?
+        run("tiles", opts("cloud.ply", "tiles", 300, 32, 9000, 200_000, 1024, true), mut loaded)?
+        assert spooled.len() > 4
+        assert differences(loaded, std.text.join(spooled, "\n")) == ""
+    }
+}
+
 test "normal codec round trips" {
     let zero = encode_normal([0.0, 0.0, 0.0])
     assert zero[0] == 0 && zero[1] == 0
