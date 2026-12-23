@@ -114,8 +114,9 @@ priv fn add_points(
     pf: sight.json.Value,
     map_sigma: f64,
 ) fails { sight.Error } {
-    let pts = at(pf, "points")
+    let .Some(pts) = pf.get("points") else { fail sight.invalid("points must be a list") }
     let .Some(list) = pts.as_array() else { fail sight.invalid("points must be a list") }
+    sc.points = std.OrderedMap.with_capacity(list.len())
     for i in 0..list.len() {
         let p: view sight.json.Value = list[i]
         let base: str = text(p, "name") ?? text(p, "ref") ?? "c$i"

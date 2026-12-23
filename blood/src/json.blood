@@ -17,8 +17,13 @@ pub enum Value {
 /// Members in insertion order. A repeated key keeps its place and takes the last value.
 /// Small objects are scanned; larger ones carry an index.
 pub struct Map {
-    priv entries: Vec<Entry>
-    priv index: Vec<std.Map<str, u64>>
+    // None or one, which keeps a [[Value]] at 32 bytes.
+    priv body: Vec<Body>
+}
+
+priv struct Body {
+    entries: Vec<Entry>
+    index: Vec<std.Map<str, u64>>
 }
 
 priv struct Entry {
@@ -28,11 +33,14 @@ priv struct Entry {
 
 const INDEX_FROM: u64 = 17
 
-pub fn Map.new() -> Map { Map { entries: [], index: [] } }
-pub fn Map.len(m: Map) -> u64 { m.entries.len() }
-pub fn Map.is_empty(m: Map) -> bool { m.entries.len() == 0 }
-pub fn Map.key_at(m: Map, i: u64) -> view str { m.entries[i].key }
-pub fn Map.value_at(m: Map, i: u64) -> view Value { m.entries[i].val }
+pub fn Map.new() -> Map { Map { body: [] } }
+pub fn Map.len(m: Map) -> u64 { if m.body.is_empty() { 0 } else { m.body[0].entries.len() } }
+pub fn Map.is_empty(m: Map) -> bool { m.len() == 0 }
+pub fn Map.key_at(m: Map, i: u64) -> view str from { m } { m.body[0].entries[i].key }
+pub fn Map.value_at(m: Map, i: u64) -> view Value from { m } {
+    let b: view Body = m.body[0]
+    b.entries[i].val
+}
 pub fn Map.keys(m: Map) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(m.len())
     for i in 0..m.len() { out.push(m.key_at(i).to_owned()) }
@@ -40,14 +48,16 @@ pub fn Map.keys(m: Map) -> Vec<str> {
 }
 
 pub fn Map.position(m: Map, k: str) -> Option<u64> {
-    if m.index.len() == 1 {
-        return match m.index[0].get_view(k) {
+    if m.body.is_empty() { return .None }
+    let b: view Body = m.body[0]
+    if b.index.len() == 1 {
+        return match b.index[0].get_view(k) {
             .Some(i) => .Some(i.to_owned()),
             .None => .None,
         }
     }
-    for i in 0..m.entries.len() {
-        if m.entries[i].key == k { return .Some(i) }
+    for i in 0..b.entries.len() {
+        if b.entries[i].key == k { return .Some(i) }
     }
     .None
 }
@@ -56,24 +66,24 @@ pub fn Map.contains(m: Map, k: str) -> bool { m.position(k) is .Some(_) }
 
 pub fn Map.get(m: Map, k: str) -> Option<view Value> from { m } {
     match m.position(k) {
-        .Some(i) => .Some(m.entries[i].val),
+        .Some(i) => .Some(m.value_at(i)),
         .None => .None,
     }
 }
 
-priv fn reindex(mut m: Map) {
-    m.index = []
-    if m.entries.len() >= INDEX_FROM {
+priv fn reindex(mut b: Body) {
+    b.index = []
+    if b.entries.len() >= INDEX_FROM {
         let ix: std.Map<str, u64> = std.Map.new()
-        for i in 0..m.entries.len() { ix.insert(m.entries[i].key.clone(), i) }
-        m.index.push(move ix)
+        for i in 0..b.entries.len() { ix.insert(b.entries[i].key.clone(), i) }
+        b.index.push(move ix)
     }
 }
 
 /// Stores an owned value under `k`.
 pub fn Map.set(mut m: Map, k: str, move v: Value) {
     match m.position(k) {
-        .Some(i) => { m.entries[i].val = move v },
+        .Some(i) => { m.body[0].entries[i].val = move v },
         .None => append(mut m, k.clone(), move v),
     }
 }
@@ -81,16 +91,20 @@ pub fn Map.set(mut m: Map, k: str, move v: Value) {
 /// [[Map.set]] for a key the caller gives up.
 priv fn insert(mut m: Map, move k: str, move v: Value) {
     match m.position(k) {
-        .Some(i) => { m.entries[i].val = move v },
+        .Some(i) => { m.body[0].entries[i].val = move v },
         .None => append(mut m, move k, move v),
     }
 }
 
 priv fn append(mut m: Map, move k: str, move v: Value) {
-    let i = m.entries.len()
-    if m.index.len() == 1 { m.index[0].insert(k.clone(), i) }
-    m.entries.push(Entry { key: move k, val: move v })
-    if i + 1 == INDEX_FROM { reindex(mut m) }
+    if m.body.is_empty() {
+        m.body = Vec.with_capacity(1)
+        m.body.push(Body { entries: [], index: [] })
+    }
+    let i = m.body[0].entries.len()
+    if m.body[0].index.len() == 1 { m.body[0].index[0].insert(k.clone(), i) }
+    m.body[0].entries.push(Entry { key: move k, val: move v })
+    if i + 1 == INDEX_FROM { reindex(mut m.body[0]) }
 }
 
 /// Encodes `v` and stores it under `k`.
@@ -99,8 +113,8 @@ pub fn Map.put<T: Encode>(mut m: Map, k: str, v: T) { m.set(k, Encode.encode(v))
 /// Removes `k`, closing the gap so the rest keep their order.
 pub fn Map.remove(mut m: Map, k: str) -> Option<Value> {
     let .Some(at) = m.position(k) else { return .None }
-    let .Some(found) = m.entries.try_remove(at) else { return .None }
-    reindex(mut m)
+    let .Some(found) = m.body[0].entries.try_remove(at) else { return .None }
+    reindex(mut m.body[0])
     let Entry { val, .. } = move found
     .Some(move val)
 }
@@ -182,10 +196,10 @@ pub fn Value.is_number(v: Value) -> bool { v is .Unsigned(_) | .Signed(_) | .Flo
 pub fn Value.is_f64(v: Value) -> bool { v is .Float(_) }
 
 pub fn Value.get(v: Value, k: str) -> Option<view Value> from { v } {
-    match v {
-        .Object(m) => match m.position(k) { .Some(i) => .Some(m.entries[i].val), .None => .None },
-        _ => .None,
-    }
+    let .Some(m) = v.as_object() else { return .None }
+    let .Some(i) = m.position(k) else { return .None }
+    let b: view Body = m.body[0]
+    .Some(b.entries[i].val)
 }
 pub fn Value.at(v: Value, i: u64) -> Option<view Value> from { v } {
     match v { .Array(a) => a.get_view(i), _ => .None }

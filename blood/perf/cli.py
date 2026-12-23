@@ -56,7 +56,9 @@ def write_inputs(data, rust, points):
         json.dump(scene(120), f)
     with open(os.path.join(data, "session.jsonl"), "w") as f:
         f.write(mcp_session())
-    pts = [{"name": "q%d" % i, "x": i % 1900 + 0.5, "y": i % 1000 + 0.25} for i in range(points)]
+    pts = [{"name": "q%d" % i, "image": [i % 1900 + 0.5, i % 1000 + 0.25]} for i in range(points)]
+    for i in range(0, points, 4):
+        pts[i]["lngLat"] = [-97.62 + i * 1e-6, 30.22 - i * 1e-6]
     with open(os.path.join(data, "few.json"), "w") as f:
         json.dump({"points": pts[:200], "image": "frame.jpg"}, f)
     with open(os.path.join(data, "points.json"), "w") as f:

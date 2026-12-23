@@ -228,7 +228,7 @@ impl<T: Decode> Decode for [T; 4] {
 impl<V: Decode> Decode for std.OrderedMap<str, V> {
     fn decode(v: Value) -> Self fails { sight.Error } {
         let m = object(v)?
-        let out: std.OrderedMap<str, V> = std.OrderedMap.new()
+        let out: std.OrderedMap<str, V> = std.OrderedMap.with_capacity(m.len())
         for i in 0..m.len() {
             let x: V = try { Decode.decode(m.value_at(i))? } catch { e => fail within(m.key_at(i), e) }
             out.insert(m.key_at(i).to_owned(), move x)
