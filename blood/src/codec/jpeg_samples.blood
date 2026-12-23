@@ -88,12 +88,12 @@ priv fn pass(src: [[i32; 8]; 8], round: i32, shift: i32) -> [[i32; 8]; 8] {
     dst
 }
 
-priv fn idct_int(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
-    let out: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+/// The integer transform, clamped to the range -128 to 127.
+priv fn idct_int(block: [i16; 64], quant: [u16; 64]) -> [[i32; 8]; 8] {
+    let out: [[i32; 8]; 8] = [[0i32; 8]; 8]
     if dc_only(block) {
         let dc = block[0].to_i32() * quant[0].to_i32()
-        let flat = std.num.clamp((dc + 4) >> 3, -128, 127).to_f32()
-        return [[flat; 8]; 8]
+        return [[std.num.clamp((dc + 4) >> 3, -128, 127); 8]; 8]
     }
     let src: [[i32; 8]; 8] = [[0i32; 8]; 8]
     let large = false
@@ -111,7 +111,7 @@ priv fn idct_int(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
         let exact = idct_float(block, quant)
         for y in 0..8u64 {
             for x in 0..8u64 {
-                out[y][x] = std.num.clamp((exact[y][x] + 0.5f32).floor(), -128.0f32, 127.0f32)
+                out[y][x] = std.num.clamp((exact[y][x] + 0.5f32).floor(), -128.0f32, 127.0f32).to_i32()
             }
         }
         return out
@@ -120,7 +120,17 @@ priv fn idct_int(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
     // both the column and output scales.
     let rows = pass(pass(src, 512, 10), 65536 + 512, 17)
     for y in 0..8u64 {
-        for x in 0..8u64 { out[y][x] = std.num.clamp(rows[y][x], -128, 127).to_f32() }
+        for x in 0..8u64 { out[y][x] = std.num.clamp(rows[y][x], -128, 127) }
+    }
+    out
+}
+
+/// [[idct_int]] as floats, for the paths that filter in floating point.
+priv fn idct_int_float(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
+    let v = idct_int(block, quant)
+    let out: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+    for y in 0..8u64 {
+        for x in 0..8u64 { out[y][x] = v[y][x].to_f32() }
     }
     out
 }
@@ -172,7 +182,7 @@ priv fn Rows.row(mut r: Rows, c: Component, f: Frame, y: u64, mut dst: [f32]) fa
             let index = block_row * c.stride + j
             if index >= c.blocks.len() { fail bad("incomplete JPEG component") }
             if !c.has_quant { fail bad("missing JPEG quantizer") }
-            let values = if integer { idct_int(c.blocks[index], c.quant) } else { idct_float(c.blocks[index], c.quant) }
+            let values = if integer { idct_int_float(c.blocks[index], c.quant) } else { idct_float(c.blocks[index], c.quant) }
             for line in 0..8u64 {
                 let to = (slot * 8 + line) * r.pad + j * 8
                 for k in 0..8u64 { r.data[to + k] = values[line][k] }
@@ -286,6 +296,7 @@ priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails {
     if unscanned { fail bad("missing JPEG scan") }
     let count = f.comps.len()
     if count == 4 { return render_ink(f, with_luma)? }
+    if planar(f) { return render_planes(f, with_luma)? }
     let w = f.w
     let h = f.h
     let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
@@ -343,4 +354,209 @@ priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails {
         }
     }
     (sight.image.Img { w, h, px }, luma)
+}
+
+/// Whether [[render_planes]] handles the picture: YCbCr, luma at full size and each chroma
+/// component at full size or halved both ways. These use the integer transform, so their
+/// samples are whole.
+priv fn planar(f: Frame) -> bool {
+    if f.comps.len() != 3 || f.rgb { return false }
+    for i in 0..f.comps.len() {
+        let full = f.comps[i].h == f.mh && f.comps[i].v == f.mv
+        let half = f.comps[i].h * 2 == f.mh && f.comps[i].v * 2 == f.mv
+        if !(full || (i > 0 && half)) { return false }
+    }
+    true
+}
+
+/// One component as bytes, the transform's output plus 128. Two block rows are held, which
+/// cover the vertical filter's footprint.
+priv struct Plane {
+    data: Vec<u8>,
+    stride: u64,
+    width: u64,
+    height: u64,
+    half: bool,
+    used: bool,
+    tag: [u64; 2],
+}
+
+priv fn Plane.new(c: Component, f: Frame) -> Plane {
+    let width = div_ceil(f.w * c.h, f.mh)
+    let height = div_ceil(f.h * c.v, f.mv)
+    let stride = div_ceil(width, 8) * 8
+    // Some cameras store monochrome pictures as YCbCr. A component with no coefficients is
+    // flat whether or not all its blocks arrived.
+    let used = false
+    for b in c.blocks {
+        if b[0] != 0 || !dc_only(b) {
+            used = true
+            break
+        }
+    }
+    let data: Vec<u8> = Vec.filled(stride * 16, 128u8)
+    Plane { data, stride, width, height, half: c.h != f.mh, used, tag: [std.u64.MAX; 2] }
+}
+
+/// Where sample row `y` starts in `data`, once [[Plane.load]] has had it.
+priv fn Plane.line(p: Plane, y: u64) -> u64 { (y / 8 % 2 * 8 + y % 8) * p.stride }
+
+/// Reconstructs the block row that holds sample row `y`.
+priv fn Plane.load(mut p: Plane, c: Component, y: u64) fails { sight.Error } {
+    let by = y / 8
+    let slot = by % 2
+    if !p.used || p.tag[slot] == by { return }
+    p.tag[slot] = by
+    for bx in 0..p.stride / 8 {
+        let index = by * c.stride + bx
+        if index >= c.blocks.len() { fail bad("incomplete JPEG component") }
+        if !c.has_quant { fail bad("missing JPEG quantizer") }
+        let values = idct_int(c.blocks[index], c.quant)
+        for line in 0..8u64 {
+            let to = (slot * 8 + line) * p.stride + bx * 8
+            put_samples(values[line], mut p.data[to..to + 8])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn put_samples(row: [i32; 8], mut dst: [u8]) {
+    for k in 0..8u64 { dst[k] = (row[k] + 128).to_u8() }
+}
+
+@overflow(wrap)
+priv fn blend(top: [u8], low: [u8], wa: i16, wb: i16, mut out: [i16]) {
+    let n = out.len()
+    let top: view [u8] = top[0..n]
+    let low: view [u8] = low[0..n]
+    for k in 0..n { out[k] = wa * top[k].to_i16() + wb * low[k].to_i16() }
+}
+
+/// Scratch for one upsampled chroma row.
+priv struct Upsampled { near: Vec<i16>, out: Vec<u8> }
+
+priv fn Upsampled.new(width: u64) -> Upsampled {
+    Upsampled { near: Vec.filled(width + 34, 0i16), out: Vec.filled((width + 34) * 2, 0u8) }
+}
+
+/// Row `y` of a halved plane at full size, left in `u.out[1..]`: the 9:3:3:1 triangle filter,
+/// rounded once with the half way tie alternating as in fancy upsampling.
+@overflow(wrap)
+priv fn upsample(mut p: Plane, c: Component, y: u64, mut u: Upsampled) fails { sight.Error } {
+    let (a, b, t) = coord(y, p.height, 1, 2)
+    p.load(c, a)?
+    p.load(c, b)?
+    let wb = (t * 4.0f32).to_i32().to_i16()
+    let wa = 4i16 - wb
+    let width = p.width
+    let ua = p.line(a)
+    let va = p.line(b)
+    let top: view [u8] = p.data[ua..ua + width]
+    let low: view [u8] = p.data[va..va + width]
+    // `near[k + 1]` is four times the vertically filtered sample `k`, with the ends repeated.
+    blend(top, low, wa, wb, mut u.near[1..width + 1])
+    u.near[0] = u.near[1]
+    u.near[width + 1] = u.near[width]
+    let three = std.simd.i16x16.splat(3i16)
+    let seven = std.simd.i16x16.splat(7i16)
+    let eight = std.simd.i16x16.splat(8i16)
+    let four = std.simd.i16x16.splat(4i16)
+    let j: u64 = 0
+    while j <= width {
+        let l = std.simd.i16x16.load_slice(u.near, j)
+        let r = std.simd.i16x16.load_slice(u.near, j + 1)
+        let left = (three * l + r + seven) >> four
+        let right = (l + three * r + eight) >> four
+        std.simd.i16x16.store(left | (right << eight), mut u.out, 2 * j)
+        j += 16
+    }
+}
+
+/// One row of full range BT.601, packed as `r | g << 8 | b << 16`. The fixed point sums give
+/// the bytes that [[level]] gives for every input.
+@overflow(wrap)
+priv fn ycc_line(y: [u8], cb: [u8], cr: [u8], mut packed: [u32]) {
+    let n = packed.len()
+    let y: view [u8] = y[0..n]
+    let cb: view [u8] = cb[0..n]
+    let cr: view [u8] = cr[0..n]
+    for x in 0..n {
+        let l = (y[x].to_i32() << 16) + 32768
+        let u = cb[x].to_i32() - 128
+        let v = cr[x].to_i32() - 128
+        let r = std.num.min(std.num.max((l + 91881 * v) >> 16, 0), 255)
+        let g = std.num.min(std.num.max((l - 22554 * u - 46802 * v) >> 16, 0), 255)
+        let b = std.num.min(std.num.max((l + 116130 * u) >> 16, 0), 255)
+        packed[x] = r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16)
+    }
+}
+
+/// Stores packed pixels as RGB8, eight at a time in three words.
+@overflow(wrap)
+priv fn store_rgb(packed: [u32], mut px: [u8]) {
+    let n = packed.len()
+    let x: u64 = 0
+    while x + 8 <= n {
+        let p: view [u32] = packed[x..x + 8]
+        let a = p[0].to_u64() | (p[1].to_u64() << 24) | (p[2].to_u64() << 48)
+        let b = (p[2].to_u64() >> 16) | (p[3].to_u64() << 8) | (p[4].to_u64() << 32) | (p[5].to_u64() << 56)
+        let c = (p[5].to_u64() >> 8) | (p[6].to_u64() << 16) | (p[7].to_u64() << 40)
+        put_words(a, b, c, mut px[3 * x..3 * x + 24])
+        x += 8
+    }
+    while x < n {
+        px[3 * x] = packed[x].to_u8()
+        px[3 * x + 1] = (packed[x] >> 8).to_u8()
+        px[3 * x + 2] = (packed[x] >> 16).to_u8()
+        x += 1
+    }
+}
+
+/// Three little-endian words; the byte stores merge into three of the machine's.
+@overflow(wrap)
+priv fn put_words(a: u64, b: u64, c: u64, mut d: [u8]) {
+    for i in 0..8u64 {
+        d[i] = (a >> (8 * i)).to_u8()
+        d[8 + i] = (b >> (8 * i)).to_u8()
+        d[16 + i] = (c >> (8 * i)).to_u8()
+    }
+}
+
+priv fn luma_line(packed: [u32], mut luma: [f32]) {
+    let n = luma.len()
+    let packed: view [u32] = packed[0..n]
+    for x in 0..n {
+        let p = packed[x]
+        luma[x] = luma_of((p & 255).to_i32().to_f32(), ((p >> 8) & 255).to_i32().to_f32(), (p >> 16).to_i32().to_f32()) / 255.0f32
+    }
+}
+
+priv fn render_planes(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+    let w = f.w
+    let h = f.h
+    let planes: Vec<Plane> = []
+    for c in f.comps { planes.push(Plane.new(c, f)) }
+    let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
+    let luma: Vec<f32> = []
+    if with_luma { luma = Vec.filled(w * h, 0.0f32) }
+    let packed: Vec<u32> = Vec.filled(w, 0u32)
+    let scratch: Vec<Upsampled> = []
+    for p in planes { scratch.push(Upsampled.new(p.width)) }
+    for y in 0..h {
+        for i in 0..3u64 {
+            if planes[i].half { upsample(mut planes[i], f.comps[i], y, mut scratch[i])? }
+            else { planes[i].load(f.comps[i], y)? }
+        }
+        let first = planes[0].line(y)
+        let cb: view [u8] = chroma(planes[1], scratch[1], y)
+        let cr: view [u8] = chroma(planes[2], scratch[2], y)
+        ycc_line(planes[0].data[first..first + w], cb, cr, mut packed)
+        if with_luma { luma_line(packed, mut luma[y * w..(y + 1) * w]) }
+        store_rgb(packed, mut px[y * w * 3..(y + 1) * w * 3])
+    }
+    (sight.image.Img { w, h, px }, luma)
+}
+
+priv fn chroma(p: Plane, u: Upsampled, y: u64) -> [u8] from { p, u } {
+    if p.half { u.out[1..] } else { p.data[p.line(y)..] }
 }

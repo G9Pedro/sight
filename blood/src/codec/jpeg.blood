@@ -435,6 +435,15 @@ priv fn Frame.scan(mut f: Frame, hdr: [u8], s: [u8], mut at: u64) fails { sight.
         }
         scans.push(Scan { comp: i, dc, ac: 4 + ac, start, end, high, low, progressive: f.progressive })
     }
+    for scan in scans {
+        let i = scan.comp
+        if f.comps[i].blocks.len() == 0 {
+            let ny = if n == 1 { 1u64 } else { f.comps[i].v }
+            // A damaged header cannot reserve more blocks than the file has bytes.
+            let want = std.num.min(f.comps[i].stride * rows * ny, s.len())
+            f.comps[i].blocks.reserve(want)
+        }
+    }
     let bits = Bits { at, bits: 0, n: 0 }
     let pred: [i32; 4] = [0; 4]
     let eob: u64 = 0
