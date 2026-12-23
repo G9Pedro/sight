@@ -67,17 +67,23 @@ priv fn center_covariance(c: BaCamera, cc: [u64; 6], inv: sight.linalg.Mat, nf: 
 
 priv fn point_covariance(pt: PointLin, inv: sight.linalg.Mat, nf: u64, sigma2: f64) -> [f64; 9] {
     let .Some(vi) = damped_inv_sym3(pt.v, 0.0) else { return [0.0; 9] }
-    let m = pt.cols.len()
-    let wv: Vec<[f64; 3]> = Vec.with_capacity(m)
-    for i in 0..m { wv.push(vi.weight(pt.w[i])) }
+    let cols: Vec<u64> = Vec.with_capacity(64)
+    let wv: Vec<[f64; 3]> = Vec.with_capacity(64)
+    for v in pt.w {
+        for k in 0..v.len {
+            cols.push(v.col + k)
+            wv.push(vi.weight(v.at(k)))
+        }
+    }
+    let m = cols.len()
     let out = vi.m
     for a in 0..3 {
         for b in 0..3 {
             let sum: f64 = 0.0
             for i in 0..m {
                 if wv[i][a] == 0.0 { continue }
-                let gi = pt.cols[i]
-                for j in 0..m { sum += wv[i][a] * inv.a[gi * nf + pt.cols[j]] * wv[j][b] }
+                let gi = cols[i]
+                for j in 0..m { sum += wv[i][a] * inv.a[gi * nf + cols[j]] * wv[j][b] }
             }
             out[3 * a + b] += sum
         }

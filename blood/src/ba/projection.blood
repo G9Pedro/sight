@@ -126,9 +126,15 @@ priv fn differential(r: [f64; 9], point: [f64; 3], l: [f64; 7], aspect: f64, nea
             fx * dyp,
         ],
     ]
+    // Zero times anything finite is zero, and nothing else is.
+    let zero = std.simd.f64x4.splat(0.0)
+    let finite = zero
     for row in 0..2 {
-        if !sight.linalg.all_finite(world[row]) || !sight.linalg.all_finite(lens[row]) { return .None }
+        finite = finite + std.simd.f64x4.load_slice(lens[row][..], 0) * zero
+            + std.simd.f64x4.load_slice(lens[row][..], 4) * zero
+            + std.simd.f64x4.from_array([world[row][0], world[row][1], world[row][2], 0.0]) * zero
     }
+    if !std.simd.boolx4.all(finite == zero) { return .None }
     .Some(Projection { pixel, camera, world, lens })
 }
 

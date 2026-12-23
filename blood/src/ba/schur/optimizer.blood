@@ -97,9 +97,10 @@ pub fn solve_robust_weighted(
                 let gain = cost - c1
                 let rel = gain / std.f64.max(cost, 1e-300)
                 let rho_tr = if q.pred > 1e-30 { gain / q.pred } else { 1.0 }
-                p.cameras = q.cameras.clone()
-                p.lenses = q.lenses.clone()
-                p.points = q.points.clone()
+                let Candidate { cameras, lenses, points, pred: _ } = move q
+                p.cameras = move cameras
+                p.lenses = move lenses
+                p.points = move points
                 cost = c1
                 let t = 2.0 * rho_tr - 1.0
                 let fac = std.f64.max(1.0 / 3.0, 1.0 - t * t * t)

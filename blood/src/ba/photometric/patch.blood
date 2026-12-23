@@ -1,8 +1,8 @@
 /// Normalized 7 by 7 patch sampling and inverse-compositional Lucas-Kanade updates. Patches are
 /// row major.
 ///
-/// The Rust release samples with AVX2 on x86-64. That path keeps the operation order of the scalar
-/// bicubic sampler and returns the same bits, so the scalar form is the only one here.
+/// The four-lane sampler keeps the operation order of the scalar bicubic one and returns the same
+/// bits.
 namespace sight.ba
 
 /// A template, its gradients, the packed inverse Hessian (xx, xy, yy) and the pixel weights.
@@ -153,6 +153,88 @@ pub fn extract_patch_template_stride(
     .Some(PatchTemplate { tmpl, gx: p.gx, gy: p.gy, inv_h: [p.h11 / det, -p.h01 / det, p.h00 / det] })
 }
 
+@inline(always)
+priv fn all4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+/// Catmull-Rom weights of four fractions, in the order [[sight.features.Gray.sample_bicubic]] forms them.
+@inline(always)
+priv fn cubic4(f: simd<f64, 4>) -> [simd<f64, 4>; 4] {
+    let f2 = f * f
+    let f3 = f2 * f
+    [
+        all4(-0.5) * f + f2 - all4(0.5) * f3,
+        all4(1.0) - all4(2.5) * f2 + all4(1.5) * f3,
+        all4(0.5) * f + all4(2.0) * f2 - all4(1.5) * f3,
+        all4(-0.5) * f2 + all4(0.5) * f3,
+    ]
+}
+
+@inline(always)
+priv fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let x: [f64; 4] = std.simd.f64x4.to_array(v)
+    std.simd.f64x4.from_array([x[0].floor(), x[1].floor(), x[2].floor(), x[3].floor()])
+}
+
+@inline(always)
+priv fn wide(a: f32, b: f32, c: f32, d: f32) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([a.to_f64(), b.to_f64(), c.to_f64(), d.to_f64()])
+}
+
+priv const GRID_X: [f64; 52] = [
+    -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0,
+    -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0,
+    -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0,
+    -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+]
+priv const GRID_Y: [f64; 52] = [
+    -3.0, -3.0, -3.0, -3.0, -3.0, -3.0, -3.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0,
+    -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0,
+    3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0,
+]
+
+/// The 49 bicubic samples of the warped grid, four at a time. The caller has checked that the whole
+/// footprint keeps two pixels from every edge.
+@overflow(wrap)
+priv fn warped_grid(g: sight.features.Gray, u: [f64; 2], a: [f64; 4], stride: f64) -> [f64; 49] {
+    let out: [f64; 52] = [0.0; 52]
+    let w = g.w
+    let v = g.v[0..]
+    let at: u64 = 0
+    while at < 52 {
+        let dx = std.simd.f64x4.load_slice(GRID_X[..], at) * all4(stride)
+        let dy = std.simd.f64x4.load_slice(GRID_Y[..], at) * all4(stride)
+        let x = all4(u[0]) + all4(a[0]) * dx + all4(a[1]) * dy
+        let y = all4(u[1]) + all4(a[2]) * dx + all4(a[3]) * dy
+        let fx = floor4(x)
+        let fy = floor4(y)
+        let wx = cubic4(x - fx)
+        let wy = cubic4(y - fy)
+        // Exact in f64: an image has far fewer than 2^53 pixels.
+        let first: [f64; 4] = std.simd.f64x4.to_array((fy - all4(1.0)) * all4(w.to_f64()) + (fx - all4(1.0)))
+        let i0 = first[0].to_u64()
+        let i1 = first[1].to_u64()
+        let i2 = first[2].to_u64()
+        let i3 = first[3].to_u64()
+        let sum = all4(0.0)
+        for j in 0..4 {
+            let r = j * w
+            let p = v[i0 + r..i0 + r + 4]
+            let q = v[i1 + r..i1 + r + 4]
+            let s = v[i2 + r..i2 + r + 4]
+            let t = v[i3 + r..i3 + r + 4]
+            let row = wide(p[0], q[0], s[0], t[0]) * wx[0] + wide(p[1], q[1], s[1], t[1]) * wx[1]
+                + wide(p[2], q[2], s[2], t[2]) * wx[2] + wide(p[3], q[3], s[3], t[3]) * wx[3]
+            sum = sum + wy[j] * row
+        }
+        std.simd.f64x4.store_slice(sum, mut out[..], at)
+        at += 4
+    }
+    let grid: [f64; 49] = [0.0; 49]
+    for k in 0..49 { grid[k] = out[k] }
+    grid
+}
+
 /// The normalized patch around `u` under the warp `a` (row major 2 by 2).
 pub fn sample_warped_patch_norm(
     g: sight.features.Gray, u: [f64; 2], a: [f64; 4], stride: f64, w: [f64; 49],
@@ -165,16 +247,7 @@ pub fn sample_warped_patch_norm(
     {
         return .None
     }
-    let s: [f64; 49] = [0.0; 49]
-    let k: u64 = 0
-    for row in 0..7 {
-        let dfy = (row.to_i64() - 3).to_f64() * stride
-        for col in 0..7 {
-            let dfx = (col.to_i64() - 3).to_f64() * stride
-            s[k] = g.sample_bicubic(u[0] + a[0] * dfx + a[1] * dfy, u[1] + a[2] * dfx + a[3] * dfy)
-            k += 1
-        }
-    }
+    let s = warped_grid(g, u, a, stride)
     let mu: f64 = 0.0
     for k in 0..49 { mu += w[k] * s[k] }
     let spread: f64 = 0.0

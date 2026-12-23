@@ -4,36 +4,65 @@ namespace sight.ba
 /// Set the chunk's dense elimination: the lower triangle of `-W V⁻¹ Wᵀ` over its points in `s`,
 /// and `-W V⁻¹ g` in `b`.
 fn dense_part(mut c: ChunkLin, points: u64, nf: u64, lambda: f64) {
-    zeroed_floats(mut c.s, nf * nf)
-    zeroed_floats(mut c.b, nf)
+    zeroed<f64>(mut c.s, nf * nf + 8, 0.0)
+    zeroed<f64>(mut c.b, nf + 8, 0.0)
     for p in 0..points { eliminate_point(c.points[p], nf, lambda, mut c.s, mut c.b) }
     c.has_part = true
 }
 
-priv fn zeroed_floats(mut v: Vec<f64>, n: u64) {
-    v.clear()
-    for _ in 0..n { v.push(0.0) }
+/// `line[v.col + k] -= a · v[k]`. The matrix keeps room for eight lanes behind its last entry.
+@inline(always)
+priv fn subtract_dots(mut line: [f64], a: [f64; 3], v: Lanes) {
+    let out = line[v.col..v.col + 8]
+    let a0 = std.simd.f64x4.splat(a[0])
+    let a1 = std.simd.f64x4.splat(a[1])
+    let a2 = std.simd.f64x4.splat(a[2])
+    let low = std.simd.f64x4.load_slice(out, 0) - (a0 * lanes4(v.x, 0) + a1 * lanes4(v.y, 0) + a2 * lanes4(v.z, 0))
+    let high = std.simd.f64x4.load_slice(out, 4) - (a0 * lanes4(v.x, 4) + a1 * lanes4(v.y, 4) + a2 * lanes4(v.z, 4))
+    std.simd.f64x4.store_slice(low, mut line, v.col)
+    std.simd.f64x4.store_slice(high, mut line, v.col + 4)
 }
 
+/// `W V⁻¹` of one block of couplings, each entry formed like [[sight.linalg.landmark.Inverse.weight]].
+@inline(always)
+priv fn weighted_lanes(vi: sight.linalg.landmark.Inverse, w: Lanes) -> Lanes {
+    let out = Lanes { col: w.col, len: w.len }
+    let m = vi.m
+    for half in 0..2 {
+        let k = half * 4
+        let x = lanes4(w.x, k)
+        let y = lanes4(w.y, k)
+        let z = lanes4(w.z, k)
+        std.simd.f64x4.store_slice(x * std.simd.f64x4.splat(m[0]) + y * std.simd.f64x4.splat(m[3]) + z * std.simd.f64x4.splat(m[6]), mut out.x[..], k)
+        std.simd.f64x4.store_slice(x * std.simd.f64x4.splat(m[1]) + y * std.simd.f64x4.splat(m[4]) + z * std.simd.f64x4.splat(m[7]), mut out.y[..], k)
+        std.simd.f64x4.store_slice(x * std.simd.f64x4.splat(m[2]) + y * std.simd.f64x4.splat(m[5]) + z * std.simd.f64x4.splat(m[8]), mut out.z[..], k)
+    }
+    out
+}
+
+/// Every pair of couplings, a later one weighted against an earlier one, lands in one entry of the
+/// lower triangle. Tracks need not be sorted by column: where the earlier block has the higher
+/// columns, the later one is the contiguous side.
 priv fn eliminate_point(pt: PointLin, nf: u64, lambda: f64, mut s: [f64], mut b: [f64]) {
-    let n = pt.cols.len()
+    let n = pt.w.len()
     if n == 0 { return }
     let .Some(vi) = damped_inv_sym3(pt.v, lambda) else { return }
-    // Consecutive columns map to a contiguous lower-triangle row. Keeps the i, j orientation even
-    // for unsorted tracks.
-    let run: u64 = 0
-    for i in 0..n {
-        let gi = pt.cols[i]
-        let row = vi.weight(pt.w[i])
-        b[gi] -= sight.linalg.landmark.dot3(row, pt.g)
-        if i > 0 && pt.cols[i - 1] + 1 != gi { run = i }
-        for j in 0..run {
-            let gj = pt.cols[j]
-            let idx = std.num.max(gi, gj) * nf + std.num.min(gi, gj)
-            s[idx] -= sight.linalg.landmark.dot3(row, pt.w[j])
+    for q in 0..n {
+        let row = weighted_lanes(vi, pt.w[q])
+        subtract_dots(mut b, pt.g, row)
+        for i in 0..row.len {
+            let line = (row.col + i) * nf
+            for v in pt.w[0..q + 1] {
+                if v.col <= row.col { subtract_dots(mut s[line..line + nf + 8], row.at(i), v) }
+            }
         }
-        let base = gi * nf + pt.cols[run]
-        for k in 0..i - run + 1 { s[base + k] -= sight.linalg.landmark.dot3(row, pt.w[run + k]) }
+        for v in pt.w[0..q] {
+            if v.col <= row.col { continue }
+            for j in 0..v.len {
+                let line = (v.col + j) * nf
+                subtract_dots(mut s[line..line + nf + 8], v.at(j), row)
+            }
+        }
     }
 }
 
@@ -64,7 +93,7 @@ fn build_dense_schur(
             if ga == none { continue }
             for bb in 0..a + 1 {
                 let gb = cc[bb]
-                if gb != none { s[std.num.max(ga, gb) * nf + std.num.min(ga, gb)] += lin.u_cc[ci][a * 6 + bb] }
+                if gb != none { s[std.num.max(ga, gb) * nf + std.num.min(ga, gb)] += lin.u_cc[ci][a * 8 + bb] }
             }
             for bb in 0..LENS_FULL {
                 let gb = lc[bb]
@@ -98,7 +127,7 @@ priv fn add_part(mut s: [f64], mut b: [f64], ps: [f64], pb: [f64], nf: u64) {
     for i in 0..nf {
         b[i] += pb[i]
         let base = i * nf
-        for k in 0..i + 1 { s[base + k] += ps[base + k] }
+        add_all(mut s[base..base + i + 1], ps[base..base + i + 1])
     }
 }
 
@@ -145,7 +174,7 @@ priv fn solve_sparse_schur_pcg(
             let ra = lay.col_in_block[ga]
             for bb in 0..6 {
                 let gb = cc[bb]
-                if gb != none { sum.values[at][ra * di + lay.col_in_block[gb]] += lin.u_cc[ci][a * 6 + bb] }
+                if gb != none { sum.values[at][ra * di + lay.col_in_block[gb]] += lin.u_cc[ci][a * 8 + bb] }
             }
         }
         let .Some(bl) = first_block(lc, lay.block_of_col) else { continue }
@@ -204,24 +233,31 @@ priv fn solve_sparse_schur_pcg(
 }
 
 priv fn subtract_point(mut sum: BlockSum, mut b: [f64], pt: PointLin, lay: CompactLayout, lambda: f64) {
-    let n = pt.cols.len()
-    if n == 0 { return }
     let .Some(vi) = damped_inv_sym3(pt.v, lambda) else { return }
+    let cols: Vec<u64> = Vec.with_capacity(64)
+    let w: Vec<[f64; 3]> = Vec.with_capacity(64)
+    for v in pt.w {
+        for k in 0..v.len {
+            cols.push(v.col + k)
+            w.push(v.at(k))
+        }
+    }
+    let n = cols.len()
     for i in 0..n {
-        let gi = pt.cols[i]
-        let row = vi.weight(pt.w[i])
+        let gi = cols[i]
+        let row = vi.weight(w[i])
         b[gi] -= sight.linalg.landmark.dot3(row, pt.g)
         let bi = lay.block_of_col[gi]
         let ri = lay.col_in_block[gi]
         let di = lay.block_dims[bi]
         for k in 0..n {
-            let gj = pt.cols[k]
+            let gj = cols[k]
             let bj = lay.block_of_col[gj]
             if bi > bj { continue }
             let cj = lay.col_in_block[gj]
             let dj = lay.block_dims[bj]
             let at = sum.at((bi, bj), di * dj)
-            sum.values[at][ri * dj + cj] -= sight.linalg.landmark.dot3(row, pt.w[k])
+            sum.values[at][ri * dj + cj] -= sight.linalg.landmark.dot3(row, w[k])
         }
     }
 }
@@ -257,9 +293,13 @@ priv fn point_step(pt: PointLin, dc: [f64], lambda: f64) -> PointStep {
     let none = PointStep { dp: [0.0; 3], pred: 0.0, ok: false }
     let .Some(vi) = damped_inv_sym3(pt.v, lambda) else { return none }
     let r: [f64; 3] = [-pt.g[0], -pt.g[1], -pt.g[2]]
-    for i in 0..pt.cols.len() {
-        let delta = dc[pt.cols[i]]
-        for k in 0..3 { r[k] -= pt.w[i][k] * delta }
+    for v in pt.w {
+        for i in 0..v.len {
+            let delta = dc[v.col + i]
+            r[0] -= v.x[i] * delta
+            r[1] -= v.y[i] * delta
+            r[2] -= v.z[i] * delta
+        }
     }
     let dp = vi.apply(r)
     if !dp[0].is_finite() || !dp[1].is_finite() || !dp[2].is_finite() { return none }

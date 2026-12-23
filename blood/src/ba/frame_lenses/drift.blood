@@ -88,11 +88,10 @@ pub fn refine_drift(
     original: BaProblem, center: Option<[f64; 2]>, calibrated: [f64], weights: [f64],
 ) -> LensChoice needs { sight.Par } fails { sight.Error } {
     supported(original)?
-    let parts = split(original)?
-    let shared = parts.train.clone()
+    let Split { train: shared, held } = move split(original)?
     let options = BaOptions { max_iters: 50, huber_px: 0.5, rel_tol: 1e-11 }
     solve(mut shared, options)
-    let before = scores(shared, parts.held)?
+    let before = scores(shared, held)?
     let error = mean_of(before)
     let best: Option<(BaProblem, DriftModel)> = .None
     // With no nominal lens the shared optical centre can be biased too. Simultaneous corrections
@@ -108,7 +107,7 @@ pub fn refine_drift(
         if !bounded(candidate) { continue }
         solve(mut candidate, options)
         if !bounded(candidate) || !model.varies(candidate) { continue }
-        let after = match try { scores(candidate, parts.held)? } {
+        let after = match try { scores(candidate, held)? } {
             .Ok(a) => a,
             .Err(_) => continue,
         }
@@ -129,7 +128,7 @@ pub fn refine_drift(
     if !bounded(revised) || !model.varies(revised) {
         fail sight.geometry("optical drift refit lost support or exceeded prior bounds")
     }
-    let n = parts.held.len()
+    let n = held.len()
     let name = model.name()
     let evidence = "optical drift: $name selected, $n reserved observations, view-balanced mean $shared_error -> ${sight.fmt.fixed(error, 4)} px"
     LensChoice { problem: move revised, evidence }

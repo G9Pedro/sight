@@ -192,8 +192,7 @@ priv fn choose(
 ) -> LensChoice needs { sight.Par } fails { sight.Error } {
     if fixed { fail sight.invalid("fixed intrinsics") }
     supported(p)?
-    let parts = split(p)?
-    let shared = parts.train.clone()
+    let Split { train: shared, held } = move split(p)?
     let candidate = shared.clone()
     separate(mut candidate)
     if !calibration.is_empty() {
@@ -215,8 +214,8 @@ priv fn choose(
     solve(mut shared, options)
     solve(mut candidate, options)
     if !bounded(candidate) { fail sight.invalid("insufficient support or calibration outside 3-sigma prior bounds") }
-    let before = scores(shared, parts.held)?
-    let after = scores(candidate, parts.held)?
+    let before = scores(shared, held)?
+    let after = scores(candidate, held)?
     let a = mean_of(before)
     let b = mean_of(after)
     let wins: u64 = 0
@@ -226,7 +225,7 @@ priv fn choose(
         if after[i] > before[i] * 1.25 + 0.15 { regressed = true }
     }
     let kind = if calibration.is_empty() { "estimated" } else { "fixed pixel metadata" }
-    let n = parts.held.len()
+    let n = held.len()
     let views = before.len()
     let evidence = "$kind, $n reserved observations, view-balanced 8 px capped mean error ${sight.fmt.fixed(a, 4)} -> ${sight.fmt.fixed(b, 4)} px, $wins/$views views improved"
     if a - b < 0.02 || b > 0.9 * a || wins * 2 <= before.len() || regressed {

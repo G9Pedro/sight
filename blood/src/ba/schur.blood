@@ -62,14 +62,33 @@ fn compact_layout(p: BaProblem) -> CompactLayout {
 struct PointLin {
     v: [f64; 6] = [0.0; 6],
     g: [f64; 3] = [0.0; 3],
-    cols: Vec<u64> = [],
-    w: Vec<[f64; 3]> = [],
+    /// One per camera and lens that sees the point, in first-seen order.
+    w: Vec<Lanes> = [],
 }
+
+/// 3-vectors for the `len` consecutive free columns of one camera or lens from `col` on, one array
+/// per coordinate. The lanes behind them hold zeros, so whole vectors can be added and subtracted
+/// wherever there is room for eight.
+@derive(Copy)
+struct Lanes {
+    col: u64,
+    len: u64,
+    x: [f64; 8] = [0.0; 8],
+    y: [f64; 8] = [0.0; 8],
+    z: [f64; 8] = [0.0; 8],
+}
+
+@inline
+fn Lanes.at(l: Lanes, k: u64) -> [f64; 3] { [l.x[k], l.y[k], l.z[k]] }
+
+@inline(always)
+fn lanes4(v: [f64; 8], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v[..], at) }
 
 /// What one chunk of points assembles. It is kept between iterations, so later rounds reuse
 /// every buffer.
 struct ChunkLin {
-    u_cc: Vec<[f64; 36]> = [],
+    /// Rows of eight, like the lens blocks; a camera's last two are unused.
+    u_cc: Vec<[f64; 48]> = [],
     u_cl: Vec<[f64; 48]> = [],
     u_ll: Vec<[f64; 64]> = [],
     g_c: Vec<f64> = [],
@@ -89,7 +108,7 @@ struct LinearizedSystem {
     damping: f64 = 0.0,
     chunk: u64 = 1,
     chunks: Vec<ChunkLin> = [],
-    u_cc: Vec<[f64; 36]> = [],
+    u_cc: Vec<[f64; 48]> = [],
     u_cl: Vec<[f64; 48]> = [],
     u_ll: Vec<[f64; 64]> = [],
     g_c: Vec<f64> = [],
@@ -99,8 +118,11 @@ struct LinearizedSystem {
 }
 
 priv fn zeroed<T: std.Clone>(mut v: Vec<T>, n: u64, value: T) {
-    v.clear()
-    for _ in 0..n { v.push(value.clone()) }
+    if v.len() != n {
+        v = Vec.filled(n, value.clone())
+        return
+    }
+    for i in 0..n { v[i] = value.clone() }
 }
 
 /// Assemble the normal equations of `p` at damping `lambda` into `lin`. An empty `weights`
@@ -127,13 +149,12 @@ priv fn assemble_chunk(
     weights: [f64], lambda: f64, start: u64, end: u64,
 ) {
     let nf = lay.n_free
-    let zero_cc: [f64; 36] = [0.0; 36]
-    let zero_cl: [f64; 48] = [0.0; 48]
+    let zero_c: [f64; 48] = [0.0; 48]
     let zero_ll: [f64; 64] = [0.0; 64]
-    zeroed<[f64; 36]>(mut out.u_cc, p.cameras.len(), zero_cc)
-    zeroed<[f64; 48]>(mut out.u_cl, p.cameras.len(), zero_cl)
+    zeroed<[f64; 48]>(mut out.u_cc, p.cameras.len(), zero_c)
+    zeroed<[f64; 48]>(mut out.u_cl, p.cameras.len(), zero_c)
     zeroed<[f64; 64]>(mut out.u_ll, p.lenses.len(), zero_ll)
-    zeroed<f64>(mut out.g_c, nf, 0.0)
+    zeroed<f64>(mut out.g_c, nf + 8, 0.0)
     // The slot from an earlier point is valid only if this point has already inserted the same
     // column there. Keeps first-seen order.
     zeroed<u64>(mut out.slots, nf, std.u64.MAX)
@@ -156,7 +177,6 @@ priv fn assemble_point(
     let none = std.u64.MAX
     let v: [f64; 6] = [0.0; 6]
     let g: [f64; 3] = [0.0; 3]
-    out.points[offset].cols.clear()
     out.points[offset].w.clear()
     let x = p.points[pt]
     for at in csr.off[pt]..csr.off[pt + 1] {
@@ -166,7 +186,11 @@ priv fn assemble_point(
         let lens = p.lenses[cam.lens]
         let .Some(j) = linearize_obs(cam, lens, x, o.px, loss) else { continue }
         let res = j.residual
-        let jc = j.pose
+        let c0 = j.pose[0]
+        let c1 = j.pose[1]
+        let jc: [[f64; 8]; 2] = [
+            [c0[0], c0[1], c0[2], c0[3], c0[4], c0[5], 0.0, 0.0], [c1[0], c1[1], c1[2], c1[3], c1[4], c1[5], 0.0, 0.0],
+        ]
         let jl = j.lens
         let jp = j.point
         let ow = if oi < weights.len() { weights[oi] } else { 1.0 }
@@ -184,66 +208,96 @@ priv fn assemble_point(
 
         let cc = lay.cam_col[o.cam]
         let lc = lay.lens_col[cam.lens]
-
-        for a in 0..6 {
-            let ga = cc[a]
-            if ga == none { continue }
-            let j0a = jc[0][a]
-            let j1a = jc[1][a]
-            out.g_c[ga] += w * (j0a * res[0] + j1a * res[1])
-            for b in a..6 {
-                if cc[b] == none { continue }
-                let val = w * (j0a * jc[0][b] + j1a * jc[1][b])
-                out.u_cc[o.cam][a * 6 + b] += val
-                if a != b { out.u_cc[o.cam][b * 6 + a] += val }
+        let pose = free_columns([cc[0], cc[1], cc[2], cc[3], cc[4], cc[5], none, none], 6, jc)
+        let shape = free_columns(lc, 8, jl)
+        // Whole rows are summed, held columns too: nothing reads those.
+        if pose.len > 0 {
+            for a in 0..6 {
+                if cc[a] == none { continue }
+                add_row(mut out.u_cc[o.cam][a * 8..a * 8 + 8], w, jc[0][a], jc[1][a], jc)
+                if shape.len > 0 { add_row(mut out.u_cl[o.cam][a * 8..a * 8 + 8], w, jc[0][a], jc[1][a], jl) }
             }
-            for b in 0..LENS_FULL {
-                if lc[b] != none { out.u_cl[o.cam][a * LENS_FULL + b] += w * (j0a * jl[0][b] + j1a * jl[1][b]) }
-            }
-            let row: [f64; 3] = [
-                w * (j0a * jp[0][0] + j1a * jp[1][0]),
-                w * (j0a * jp[0][1] + j1a * jp[1][1]),
-                w * (j0a * jp[0][2] + j1a * jp[1][2]),
-            ]
-            couple(mut out.points[offset], mut out.slots, ga, row)
+            add_row(mut out.g_c[pose.col..pose.col + 8], w, res[0], res[1], pose.j)
+            couple(mut out.points[offset], mut out.slots, pose, w, jp)
         }
-
-        for a in 0..LENS_FULL {
-            let ga = lc[a]
-            if ga == none { continue }
-            let j0a = jl[0][a]
-            let j1a = jl[1][a]
-            out.g_c[ga] += w * (j0a * res[0] + j1a * res[1])
-            for b in a..LENS_FULL {
-                if lc[b] == none { continue }
-                let val = w * (j0a * jl[0][b] + j1a * jl[1][b])
-                out.u_ll[cam.lens][a * LENS_FULL + b] += val
-                if a != b { out.u_ll[cam.lens][b * LENS_FULL + a] += val }
+        if shape.len > 0 {
+            for a in 0..8 {
+                if lc[a] != none { add_row(mut out.u_ll[cam.lens][a * 8..a * 8 + 8], w, jl[0][a], jl[1][a], jl) }
             }
-            let row: [f64; 3] = [
-                w * (j0a * jp[0][0] + j1a * jp[1][0]),
-                w * (j0a * jp[0][1] + j1a * jp[1][1]),
-                w * (j0a * jp[0][2] + j1a * jp[1][2]),
-            ]
-            couple(mut out.points[offset], mut out.slots, ga, row)
+            add_row(mut out.g_c[shape.col..shape.col + 8], w, res[0], res[1], shape.j)
+            couple(mut out.points[offset], mut out.slots, shape, w, jp)
         }
     }
     out.points[offset].v = v
     out.points[offset].g = g
 }
 
-/// Add `row` to the point's coupling with column `ga`.
+/// The Jacobian columns of one camera's or lens's free parameters, moved together.
+@derive(Copy)
+priv struct FreeColumns { col: u64, len: u64, j: [[f64; 8]; 2] }
+
+/// Free columns are consecutive in the reduced system.
 @inline
-priv fn couple(mut point: PointLin, mut slots: [u64], ga: u64, row: [f64; 3]) {
-    let pos = slots[ga]
-    if pos < point.cols.len() && point.cols[pos] == ga {
-        point.w[pos][0] += row[0]
-        point.w[pos][1] += row[1]
-        point.w[pos][2] += row[2]
-    } else {
-        slots[ga] = point.cols.len()
-        point.cols.push(ga)
-        point.w.push(row)
+priv fn free_columns(cols: [u64; 8], n: u64, j: [[f64; 8]; 2]) -> FreeColumns {
+    let none = std.u64.MAX
+    if cols[0] != none && cols[n - 1] == cols[0] + (n - 1) { return FreeColumns { col: cols[0], len: n, j } }
+    let out = FreeColumns { col: 0, len: 0, j: [[0.0; 8]; 2] }
+    for a in 0..n {
+        if cols[a] == none { continue }
+        if out.len == 0 { out.col = cols[a] }
+        let k = out.len & 7
+        out.j[0][k] = j[0][a]
+        out.j[1][k] = j[1][a]
+        out.len += 1
+    }
+    out
+}
+
+/// `out[b] += w * (a0 * j[0][b] + a1 * j[1][b])` over eight columns. The product is symmetric in
+/// its two columns, so a block's rows also give its mirrored half.
+@inline(always)
+priv fn add_row(mut out: [f64], w: f64, a0: f64, a1: f64, j: [[f64; 8]; 2]) {
+    for half in 0..2 {
+        let k = half * 4
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(out, k) + weighted4(w, a0, a1, j, k), mut out, k)
+    }
+}
+
+@inline(always)
+priv fn weighted4(w: f64, a0: f64, a1: f64, j: [[f64; 8]; 2], k: u64) -> simd<f64, 4> {
+    std.simd.f64x4.splat(w)
+        * (std.simd.f64x4.splat(a0) * lanes4(j[0], k) + std.simd.f64x4.splat(a1) * lanes4(j[1], k))
+}
+
+/// Add the products of the free columns with the point's Jacobian `jp` to the point's couplings.
+@inline
+priv fn couple(mut point: PointLin, mut slots: [u64], free: FreeColumns, w: f64, jp: [[f64; 3]; 2]) {
+    let pos = slots[free.col]
+    let n = point.w.len()
+    if !(pos < n && point.w[pos].col == free.col) {
+        slots[free.col] = n
+        pos = n
+        point.w.push(Lanes { col: free.col, len: free.len })
+    }
+    let sum = point.w[pos]
+    add_row(mut sum.x[..], w, jp[0][0], jp[1][0], free.j)
+    add_row(mut sum.y[..], w, jp[0][1], jp[1][1], free.j)
+    add_row(mut sum.z[..], w, jp[0][2], jp[1][2], free.j)
+    point.w[pos] = sum
+}
+
+@inline(always)
+fn add_all(mut out: [f64], v: [f64]) {
+    let n = out.len()
+    let v = v[0..n]
+    let k: u64 = 0
+    while k + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(out, k) + std.simd.f64x4.load_slice(v, k), mut out, k)
+        k += 4
+    }
+    while k < n {
+        out[k] += v[k]
+        k += 1
     }
 }
 
@@ -251,11 +305,10 @@ priv fn couple(mut point: PointLin, mut slots: [u64], ga: u64, row: [f64; 3]) {
 priv fn merge_chunks(mut lin: LinearizedSystem, p: BaProblem, lay: CompactLayout) {
     let none = std.u64.MAX
     let nf = lay.n_free
-    let zero_cc: [f64; 36] = [0.0; 36]
-    let zero_cl: [f64; 48] = [0.0; 48]
+    let zero_c: [f64; 48] = [0.0; 48]
     let zero_ll: [f64; 64] = [0.0; 64]
-    zeroed<[f64; 36]>(mut lin.u_cc, p.cameras.len(), zero_cc)
-    zeroed<[f64; 48]>(mut lin.u_cl, p.cameras.len(), zero_cl)
+    zeroed<[f64; 48]>(mut lin.u_cc, p.cameras.len(), zero_c)
+    zeroed<[f64; 48]>(mut lin.u_cl, p.cameras.len(), zero_c)
     zeroed<[f64; 64]>(mut lin.u_ll, p.lenses.len(), zero_ll)
     zeroed<f64>(mut lin.g_c, nf, 0.0)
     lin.valid_obs = 0
@@ -263,13 +316,11 @@ priv fn merge_chunks(mut lin: LinearizedSystem, p: BaProblem, lay: CompactLayout
     let count = (p.points.len() + lin.chunk - 1) / lin.chunk
     for i in 0..count {
         for c in 0..p.cameras.len() {
-            for k in 0..36 { lin.u_cc[c][k] += lin.chunks[i].u_cc[c][k] }
-            for k in 0..48 { lin.u_cl[c][k] += lin.chunks[i].u_cl[c][k] }
+            add_all(mut lin.u_cc[c][..], lin.chunks[i].u_cc[c][..])
+            add_all(mut lin.u_cl[c][..], lin.chunks[i].u_cl[c][..])
         }
-        for l in 0..p.lenses.len() {
-            for k in 0..64 { lin.u_ll[l][k] += lin.chunks[i].u_ll[l][k] }
-        }
-        for k in 0..nf { lin.g_c[k] += lin.chunks[i].g_c[k] }
+        for l in 0..p.lenses.len() { add_all(mut lin.u_ll[l][..], lin.chunks[i].u_ll[l][..]) }
+        add_all(mut lin.g_c[0..nf], lin.chunks[i].g_c[0..nf])
         lin.valid_obs += lin.chunks[i].valid_obs
         lin.weighted_sq += lin.chunks[i].weighted_sq
     }
@@ -291,7 +342,7 @@ priv fn merge_chunks(mut lin: LinearizedSystem, p: BaProblem, lay: CompactLayout
     for ci in 0..p.cameras.len() {
         for a in 0..6 {
             let ga = lay.cam_col[ci][a]
-            if ga != none { lin.diag_c[ga] = lin.u_cc[ci][a * 6 + a] }
+            if ga != none { lin.diag_c[ga] = lin.u_cc[ci][a * 8 + a] }
         }
     }
     for li in 0..p.lenses.len() {
