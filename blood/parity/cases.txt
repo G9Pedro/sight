@@ -183,3 +183,15 @@ sight eval eval-points.json
 sight eval-points eval-points.json
 sight eval
 sight eval missing.json
+# snap, overlay, rectify, ortho and the kernel jobs
+sight snap
+sight snap capture.json a p0 p1
+sight overlay capture.json
+sight overlay capture.json a --svg
+sight rectify capture.json a ground
+sight ortho capture.json
+sight prove prove.json
+sight capture capture.json
+sight motion motion.json
+sight overlay capture.json a --out o.png
+sight render cloud.ply --out f.png >/dev/null; sight init s.json >/dev/null; sight view s.json a --frame f.png >/dev/null; sight snap s.json a 500,500 --mode corner; sight snap f.png 500,500 300,300 --mode edge

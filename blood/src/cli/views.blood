@@ -207,3 +207,43 @@ priv fn plate(sc: sight.scene.Scene, path: str, view_name: str, a: Args, rest: u
     let radius = a.f("r")? ?? 28.0
     sight.look.look_plate(sc, path, view_name, targets, radius, a.get("out"))?
 }
+
+priv fn view_or_first(a: Args, sc: sight.scene.Scene) -> str fails { sight.Error } {
+    if a.pos.len() > 2 { return a.pos[2].clone() }
+    let .Some(first) = first_view(sc) else { fail sight.invalid("scene has no views") }
+    first
+}
+
+priv fn export_of(a: Args) -> sight.look.PlaneExport fails { sight.Error } {
+    let units = a.get("units") ?? "both"
+    sight.look.PlaneExport { ppm: a.f("ppm")?, pad: a.f("pad")?, units: move units, out: a.get("out") }
+}
+
+/// The solved model drawn over a frame, as a picture, an SVG or both.
+pub fn overlay_view(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let sc = load(path)?
+    let view_name = view_or_first(a, sc)?
+    let drawing: Option<sight.json.Value> = if a.has("svg") { .Some(svg(sc, path, view_name, a, ctx, true)?) } else { .None }
+    if drawing is .Some(only) && a.get("out").is_none() { return only.clone() }
+    let picture = sight.look.overlay(sc, path, view_name, ctx.priors, a.get("out"), a.f("vec-scale")?)?
+    if drawing is .Some(also) { picture.set("svg", also.clone()) }
+    picture
+}
+
+pub fn rectify_view(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let view_name = a.need(2, "view")?
+    let plane = a.need(3, "plane name or A,B,C")?
+    let sc = load(path)?
+    sight.look.rectify_with_options(sc, path, view_name, plane, ctx.priors, export_of(a)?)?
+}
+
+pub fn ortho_view(a: Args, ctx: Ctx) -> sight.json.Value needs { std.sys.Fs, sight.Par } fails { sight.Error } {
+    let path = a.need(1, "scene path")?
+    let sc = load(path)?
+    let view_name = view_or_first(a, sc)?
+    let z = a.f("z")?
+    let level = a.get("level")
+    sight.look.ortho_with_options(sc, path, view_name, ctx.priors, z, level, export_of(a)?)?
+}
