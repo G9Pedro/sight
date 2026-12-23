@@ -191,7 +191,7 @@ priv fn smooth(image: Level, cur: [Plane], cost_cap: f32) -> Vec<Plane> {
             let p = cur[i]
             if p.cost > cost_cap || p.inverse_depth <= 0.0 { continue }
             let ray = image.ray(x.to_f32(), y.to_f32())
-            let ci = image.tex[i]
+            let ci = image.texel(i)
             let ni = unit32(p.normal)
             let w_sum = 0.0f32
             let d_sum = 0.0f32
@@ -211,7 +211,7 @@ priv fn smooth(image: Level, cur: [Plane], cost_cap: f32) -> Vec<Plane> {
                     let nq = unit32(q.normal)
                     let nd = dot32(ni, nq)
                     if nd < 0.78 { continue }
-                    let cj = image.tex[j]
+                    let cj = image.texel(j)
                     let dl = ci.y - cj.y
                     let d1 = ci.c1 - cj.c1
                     let d2 = ci.c2 - cj.c2

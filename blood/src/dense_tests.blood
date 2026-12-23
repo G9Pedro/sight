@@ -211,7 +211,7 @@ priv fn flat_level(
     width: u64, height: u64, move tex: Vec<Texel>, move valid: Vec<u8>, move bilinear: Vec<u8>,
 ) -> Level {
     Level {
-        width, height, focal: 1.0, cx: 0.0, cy: 0.0, tex: move tex, valid: move valid,
+        width, height, focal: 1.0, cx: 0.0, cy: 0.0, tex: packed_texels(tex), valid: move valid,
         bilinear: move bilinear, edge_dist: [], unmasked_full: true, achromatic: false,
     }
 }
@@ -236,10 +236,10 @@ test "interior bilinear samples match the ordered scalar channels" {
         let i = y.to_u64() * width + x.to_u64()
         let dx = x - x.floor()
         let dy = y - y.floor()
-        let a = lanes(l.tex[i])
-        let b = lanes(l.tex[i + 1])
-        let c = lanes(l.tex[i + width])
-        let d = lanes(l.tex[i + width + 1])
+        let a = lanes(l.texel(i))
+        let b = lanes(l.texel(i + 1))
+        let c = lanes(l.texel(i + width))
+        let d = lanes(l.texel(i + width + 1))
         let got = lanes(l.sample_texel_fast(x, y))
         for j in 0..5 {
             assert got[j] == (1.0 - dx) * (1.0 - dy) * a[j] + dx * (1.0 - dy) * b[j]
@@ -272,10 +272,67 @@ test "bilinear sampling holds at tiny and odd extents" {
                 assert !image.can_sample(bad, 0.0)
                 assert image.sample_texel(bad, 0.0).is_none()
             }
-            let _ = image.tex.try_pop()
+            for _ in 0..5 { let _ = image.tex.try_pop() }
             assert image.sample_texel(0.0, 0.0).is_none()
             let zero = lanes(image.sample_texel_fast(0.0, 0.0))
             for k in 0..5 { assert zero[k].to_bits() == 0u32 }
+        }
+    }
+}
+
+/// Values in [-0.5, 0.5] from a linear congruential sequence.
+priv fn unsteady(mut state: u32) -> f32 {
+    state = std.u32.wrapping_add(std.u32.wrapping_mul(state, 1664525), 1013904223)
+    state.to_f32() / std.u32.MAX.to_f32() - 0.5
+}
+
+priv fn unsteady_level(width: u64, height: u64, mono: bool, mut state: u32) -> Level {
+    let tex: Vec<Texel> = []
+    for _ in 0..width * height {
+        let t = Texel { y: unsteady(mut state) + 0.5, gx: unsteady(mut state), gy: unsteady(mut state), c1: 0.0, c2: 0.0 }
+        if !mono {
+            t.c1 = unsteady(mut state)
+            t.c2 = unsteady(mut state)
+        }
+        tex.push(t)
+    }
+    let n = width * height
+    let ones: Vec<u8> = Vec.filled(n, 1u8)
+    let twos: Vec<u8> = Vec.filled(n, 2u8)
+    let made = flat_level(width, height, move tex, move ones, move twos)
+    made.edge_dist = Vec.filled(n, 6u8)
+    made.achromatic = mono
+    made
+}
+
+test "whole patches cost what the tap by tap sum does" {
+    for mono in [true, false] {
+        let state: u32 = 1
+        let image = unsteady_level(63, 41, mono, mut state)
+        let patch = PatchData.empty()
+        patch.take(image, 8, 8, 1)
+        for width in [0u64, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33] {
+            let small = unsteady_level(width, width + 1, mono, mut state)
+            let scale = std.f32.min(width.to_f32() / 16.0, 1.0)
+            let at = Warp {
+                u0: (width.to_f32() - 1.0) * 0.5, v0: width.to_f32() * 0.5,
+                j00: scale, j01: 0.0, j10: 0.0, j11: scale,
+            }
+            let scalar = if width < 2 { MAX_COST } else { interior_cost(small, patch, 1e-5, at) }
+            assert full_patch(small, patch, 1e-5, at).to_bits() == scalar.to_bits()
+            let far = std.f32.MAX
+            let off = Warp { u0: at.u0, v0: at.v0, j00: far, j01: far, j10: far, j11: far }
+            assert full_patch(small, patch, 1e-5, off) == MAX_COST
+        }
+        for i in 0..4096u64 {
+            patch.take(image, 8 + i % 47, 8 + i % 25, 1 + (i % 2).to_i32())
+            let at = Warp {
+                u0: 31.0 + unsteady(mut state) * 42.0, v0: 20.0 + unsteady(mut state) * 20.0,
+                j00: 1.0 + unsteady(mut state), j01: unsteady(mut state),
+                j10: unsteady(mut state), j11: 1.0 + unsteady(mut state),
+            }
+            let scalar = interior_cost(image, patch, 1e-5, at)
+            assert full_patch(image, patch, 1e-5, at).to_bits() == scalar.to_bits()
         }
     }
 }

@@ -103,7 +103,8 @@ struct Level {
     focal: f32,
     cx: f32,
     cy: f32,
-    tex: Vec<Texel>,
+    /// As [[packed_texels]] lays them out.
+    tex: Vec<f32>,
     valid: Vec<u8>,
     bilinear: Vec<u8>,
     edge_dist: Vec<u8>,
@@ -183,24 +184,15 @@ struct Source {
     translation: [f32; 3],
 }
 
-/// The ray turned into the source camera, and the point at that inverse depth.
-@derive(Copy)
-struct Moved { rotated: [f32; 3], q: [f32; 3] }
-
+/// The point at `inverse_depth` along the ray, in the source camera.
 @inline(always)
-fn Source.to_source_with_rot(s: Source, ray: [f32; 3], inverse_depth: f32) -> Moved {
+fn Source.to_source(s: Source, ray: [f32; 3], inverse_depth: f32) -> [f32; 3] {
     let rotated = rotate(s.rotation, ray)
-    let q: [f32; 3] = [
+    [
         rotated[0] + s.translation[0] * inverse_depth,
         rotated[1] + s.translation[1] * inverse_depth,
         rotated[2] + s.translation[2] * inverse_depth,
     ]
-    Moved { rotated, q }
-}
-
-@inline
-fn Source.to_source(s: Source, ray: [f32; 3], inverse_depth: f32) -> [f32; 3] {
-    s.to_source_with_rot(ray, inverse_depth).q
 }
 
 /// A depth plane seen from one pixel: inverse depth, unnormalised normal and matching cost.

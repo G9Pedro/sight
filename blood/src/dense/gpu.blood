@@ -6,8 +6,8 @@ priv fn pack_texels(views: [View], level: u64, total_px: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(total_px * 6)
     for v in 0..views.len() {
         let lv: view Level = views[v].levels[level]
-        for i in 0..lv.tex.len() {
-            let t = lv.tex[i]
+        for i in 0..lv.texels() {
+            let t = lv.texel(i)
             out.push(t.y)
             out.push(t.c1)
             out.push(t.c2)
@@ -51,7 +51,7 @@ fn solve_levels_gpu(
         let total_px: u64 = 0
         for v in 0..views.len() {
             offsets.push(total_px)
-            total_px += views[v].levels[level].tex.len()
+            total_px += views[v].levels[level].texels()
         }
         let texels = pack_texels(views, level, total_px)
         let widest = std.num.max(views[0].levels[level].width, views[0].levels[level].height)

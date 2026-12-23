@@ -5,38 +5,27 @@ const PATCH_LEN: u64 = 13
 const PATCH_DX: [i32; 13] = [0, -1, 1, 0, 0, -1, 1, -1, 1, -2, 2, 0, 0]
 const PATCH_DY: [i32; 13] = [0, 0, 0, -1, 1, -1, -1, 1, 1, 0, 0, -2, 2]
 
-@derive(Copy)
-struct PatchSample {
-    dx: f32,
-    dy: f32,
-    y: f32,
-    c1: f32,
-    c2: f32,
-    gx: f32,
-    gy: f32,
-    sr: f32,
-    weight: f32,
-}
+/// The same offsets as vectors, zero in the lanes past the last tap, and their squared lengths.
+priv const TAP_DX: [f32; 16] = [0.0, -1.0, 1.0, 0.0, 0.0, -1.0, 1.0, -1.0, 1.0, -2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+priv const TAP_DY: [f32; 16] = [0.0, 0.0, 0.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 0.0, 0.0, -2.0, 2.0, 0.0, 0.0, 0.0]
+priv const TAP_SQUARED: [f32; 16] = [0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 0.0, 0.0, 0.0]
 
-/// The fields of four neighbouring taps side by side, for [[full_patch]].
-@derive(Copy)
-struct Quad {
-    dx: [f32; 4],
-    dy: [f32; 4],
-    y: [f32; 4],
-    c1: [f32; 4],
-    c2: [f32; 4],
-    gx: [f32; 4],
-    gy: [f32; 4],
-    sr: [f32; 4],
-    weight: [f32; 4],
-}
-
-/// The reference side of one pixel's patch, shared by every plane tried there.
+/// The reference side of one pixel's patch, shared by every plane tried there: one array per field,
+/// of which the first `count` entries are in use. In a whole patch the offsets past the last tap
+/// are zero, so those lanes repeat the centre.
 struct PatchData {
-    samples: [PatchSample; 13],
-    /// Taps 1 to 12, filled only when all 13 are there.
-    quads: [Quad; 3],
+    dx: [f32; 16],
+    dy: [f32; 16],
+    y: [f32; 16],
+    c1: [f32; 16],
+    c2: [f32; 16],
+    gx: [f32; 16],
+    gy: [f32; 16],
+    sr: [f32; 16],
+    weight: [f32; 16],
+    /// What each tap adds to the sums over the patch, eight values a tap: the weight, the three
+    /// colour channels, their energy and the gradient's, all weighted, and two spares.
+    terms: [f32; 128],
     count: u64,
     max_r: f32,
     w_sum: f32,
@@ -47,97 +36,285 @@ struct PatchData {
     gaa: f32,
 }
 
-priv fn PatchSample.zero() -> PatchSample {
-    PatchSample { dx: 0.0, dy: 0.0, y: 0.0, c1: 0.0, c2: 0.0, gx: 0.0, gy: 0.0, sr: 0.0, weight: 0.0 }
+fn PatchData.empty() -> PatchData {
+    let none: [f32; 16] = [0.0; 16]
+    PatchData {
+        dx: none, dy: none, y: none, c1: none, c2: none, gx: none, gy: none, sr: none, weight: none,
+        terms: [0.0; 128], count: 0, max_r: 0.0, w_sum: 0.0, ay: 0.0, ac1: 0.0, ac2: 0.0, va: 0.0, gaa: 0.0,
+    }
 }
 
-fn build_patch(level: Level, x: u64, y: u64, prefer_dilation: i32) -> PatchData {
-    let samples: [PatchSample; 13] = [PatchSample.zero(); 13]
+/// Refills the patch for the pixel `(x, y)`.
+fn PatchData.take(mut pd: PatchData, level: Level, x: u64, y: u64, prefer_dilation: i32) {
+    let centre = y * level.width + x
+    let dilation: i32 = if prefer_dilation >= 2 && level.edge_dist[centre] >= 4 { 2 } else { 1 }
+    let reach = (2 * dilation).to_u64()
+    let squared = TAP_SQUARED
     let count: u64 = 0
-    let center_idx = y * level.width + x
-    let c = level.tex[center_idx]
-    let dilation: i32 = if prefer_dilation >= 2 && level.edge_dist[center_idx] >= 4 { 2 } else { 1 }
-    let w_sum = 0.0f32
-    let ay = 0.0f32
-    let ac1 = 0.0f32
-    let ac2 = 0.0f32
-    let aa = 0.0f32
-    let gaa = 0.0f32
-    let width = level.width.to_i32()
-    let height = level.height.to_i32()
-    let xi = x.to_i32()
-    let yi = y.to_i32()
+    if x >= reach && y >= reach && x + reach < level.width && y + reach < level.height
+        && pd.gather_whole(level, centre, dilation) {
+        let scale = splat8(dilation.to_f32())
+        for at in [0u64, 8] {
+            (std.simd.f32x8.load_slice(TAP_DX[..], at) * scale).store_slice(mut pd.dx[..], at)
+            (std.simd.f32x8.load_slice(TAP_DY[..], at) * scale).store_slice(mut pd.dy[..], at)
+        }
+        count = PATCH_LEN
+    } else {
+        for k in 0..PATCH_LEN {
+            let dx = PATCH_DX[k]
+            let dy = PATCH_DY[k]
+            let u = x.to_i32() + dx * dilation
+            let v = y.to_i32() + dy * dilation
+            if u < 0 || v < 0 || u >= level.width.to_i32() || v >= level.height.to_i32() { continue }
+            let i = v.to_u64() * level.width + u.to_u64()
+            if level.valid[i] == 0 { continue }
+            std.simd.f32x8.load_slice(level.tex[..], 5 * i).store_slice(mut pd.terms[..], 8 * count)
+            pd.dx[count] = (dx * dilation).to_f32()
+            pd.dy[count] = (dy * dilation).to_f32()
+            squared[count] = (dx * dx + dy * dy).to_f32()
+            count += 1
+        }
+    }
+    let c = level.texel(centre)
+    pd.weigh(c, squared, 0)
+    if count > 8 { pd.weigh(c, squared, 8) }
+    let sums = splat8(0.0)
+    for k in 0..std.num.min(count, 16) { sums = sums + std.simd.f32x8.load_slice(pd.terms[..], 8 * k) }
+    let total: [f32; 8] = std.simd.f32x8.to_array(sums)
+    pd.count = count
+    pd.max_r = (2 * dilation).to_f32()
+    pd.w_sum = total[0]
+    pd.ay = total[1]
+    pd.ac1 = total[2]
+    pd.ac2 = total[3]
+    pd.va = if total[0] > 0.0 {
+        total[4] - (total[1] * total[1] + total[2] * total[2] + total[3] * total[3]) / total[0]
+    } else {
+        0.0
+    }
+    pd.gaa = total[5]
+}
+
+/// Puts the texels of all taps in `terms`, or returns false when one of them is not valid. The
+/// caller has checked that they are on the grid.
+@inline(always)
+@overflow(wrap)
+priv fn PatchData.gather_whole(mut pd: PatchData, level: Level, centre: u64, dilation: i32) -> bool {
+    let missing: u64 = 0
     for k in 0..PATCH_LEN {
-        let dx = PATCH_DX[k]
-        let dy = PATCH_DY[k]
-        let u = xi + dx * dilation
-        let v = yi + dy * dilation
-        if u < 0 || v < 0 || u >= width || v >= height { continue }
-        let i = v.to_u64() * level.width + u.to_u64()
-        if level.valid[i] == 0 { continue }
-        let t = level.tex[i]
-        let dy_o = t.y - c.y
-        let dc1 = t.c1 - c.c1
-        let dc2 = t.c2 - c.c2
-        let cd2 = dy_o * dy_o + dc1 * dc1 + dc2 * dc2
-        let sr = clampf(dy_o * 11.55, -1.0, 1.0)
-        let sw = 1.0 / (1.0 + (dx * dx + dy * dy).to_f32() * 0.14 + cd2 * 12.0)
-        w_sum += sw
-        ay += sw * t.y
-        ac1 += sw * t.c1
-        ac2 += sw * t.c2
-        aa += sw * (t.y * t.y + t.c1 * t.c1 + t.c2 * t.c2)
-        gaa += sw * (t.gx * t.gx + t.gy * t.gy)
-        samples[count] = PatchSample {
-            dx: (dx * dilation).to_f32(),
-            dy: (dy * dilation).to_f32(),
-            y: t.y,
-            c1: t.c1,
-            c2: t.c2,
-            gx: t.gx,
-            gy: t.gy,
-            sr,
-            weight: sw,
-        }
-        count += 1
+        let i = centre + (PATCH_DY[k] * dilation).to_i64().to_u64() * level.width + (PATCH_DX[k] * dilation).to_i64().to_u64()
+        if level.valid[i] == 0 { missing += 1 }
+        std.simd.f32x8.load_slice(level.tex[..], 5 * i).store_slice(mut pd.terms[..], 8 * k)
     }
-    let va: f32 = if w_sum > 0.0 { aa - (ay * ay + ac1 * ac1 + ac2 * ac2) / w_sum } else { 0.0 }
-    let zero: [f32; 4] = [0.0; 4]
-    let quads: [Quad; 3] = [Quad { dx: zero, dy: zero, y: zero, c1: zero, c2: zero, gx: zero, gy: zero, sr: zero, weight: zero }; 3]
-    if count == PATCH_LEN {
-        for g in 0..3 {
-            for k in 0..4 {
-                let s = samples[1 + 4 * g + k]
-                quads[g].dx[k] = s.dx
-                quads[g].dy[k] = s.dy
-                quads[g].y[k] = s.y
-                quads[g].c1[k] = s.c1
-                quads[g].c2[k] = s.c2
-                quads[g].gx[k] = s.gx
-                quads[g].gy[k] = s.gy
-                quads[g].sr[k] = s.sr
-                quads[g].weight[k] = s.weight
-            }
-        }
+    missing == 0
+}
+
+/// Turns the eight texels from tap `at` on in `terms` into the fields of the patch and their sums.
+@inline(always)
+priv fn PatchData.weigh(mut pd: PatchData, c: Texel, squared: [f32; 16], at: u64) {
+    let r: [simd<f32, 8>; 8] = [splat8(0.0); 8]
+    for k in 0..8u64 { r[k] = std.simd.f32x8.load_slice(pd.terms[..], 8 * (at + k)) }
+    let channels = by_channel(r)
+    let y = channels[0]
+    let gx = channels[1]
+    let gy = channels[2]
+    let c1 = channels[3]
+    let c2 = channels[4]
+    let one = splat8(1.0)
+    let dy = y - splat8(c.y)
+    let d1 = c1 - splat8(c.c1)
+    let d2 = c2 - splat8(c.c2)
+    let apart = dy * dy + d1 * d1 + d2 * d2
+    let weight = one / (one + std.simd.f32x8.load_slice(squared[..], at) * splat8(0.14) + apart * splat8(12.0))
+    y.store_slice(mut pd.y[..], at)
+    gx.store_slice(mut pd.gx[..], at)
+    gy.store_slice(mut pd.gy[..], at)
+    c1.store_slice(mut pd.c1[..], at)
+    c2.store_slice(mut pd.c2[..], at)
+    within_one(dy * splat8(11.55)).store_slice(mut pd.sr[..], at)
+    weight.store_slice(mut pd.weight[..], at)
+    let colour = y * y + c1 * c1 + c2 * c2
+    let slope = gx * gx + gy * gy
+    let early = half_low(weight, weight)
+    let late = half_high(weight, weight)
+    let first = turned(half_low(one, colour) * early, half_low(y, slope) * early, half_low(c1, one) * early, half_low(c2, one) * early)
+    let second = turned(half_high(one, colour) * late, half_high(y, slope) * late, half_high(c1, one) * late, half_high(c2, one) * late)
+    for k in 0..4u64 {
+        first[k].store_slice(mut pd.terms[..], 8 * (at + k))
+        second[k].store_slice(mut pd.terms[..], 8 * (at + 4 + k))
     }
-    PatchData { samples, quads, count, max_r: (2 * dilation).to_f32(), w_sum, ay, ac1, ac2, va, gaa }
+}
+
+/// Lanes limited to -1 to 1.
+@inline(always)
+priv fn within_one(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = splat8(1.0)
+    let floor = splat8(-1.0)
+    let capped = std.simd.f32x8.select(one < x, one, x)
+    std.simd.f32x8.select(floor > capped, floor, capped)
+}
+
+/// The sources of one view side by side at one level, a source a lane; lanes past `count` are zero.
+/// Every lane works out what the plain expressions on one source would.
+struct Fan {
+    rotation: [simd<f32, 8>; 9],
+    translation: [simd<f32, 8>; 3],
+    focal: simd<f32, 8>,
+    cx: simd<f32, 8>,
+    cy: simd<f32, 8>,
+    /// The last column and row of each source's image.
+    right: simd<f32, 8>,
+    bottom: simd<f32, 8>,
+    /// The focal length of the reference view.
+    ref_focal: f32,
+}
+
+fn Fan.new(views: [View], sources: [Source], reference: u64, level: u64) -> Fan {
+    let none = splat8(0.0)
+    let fan = Fan {
+        rotation: [none; 9], translation: [none; 3], focal: none, cx: none, cy: none, right: none, bottom: none,
+        ref_focal: views[reference].levels[level].focal,
+    }
+    for k in 0..9u64 { fan.rotation[k] = lanes_of(sources, |s| s.rotation[k]) }
+    for k in 0..3u64 { fan.translation[k] = lanes_of(sources, |s| s.translation[k]) }
+    fan.focal = lanes_of(sources, |s| views[s.index].levels[level].focal)
+    fan.cx = lanes_of(sources, |s| views[s.index].levels[level].cx)
+    fan.cy = lanes_of(sources, |s| views[s.index].levels[level].cy)
+    fan.right = lanes_of(sources, |s| (views[s.index].levels[level].width - 1).to_f32())
+    fan.bottom = lanes_of(sources, |s| (views[s.index].levels[level].height - 1).to_f32())
+    fan
+}
+
+priv fn lanes_of(sources: [Source], value: |Source| -> f32) -> simd<f32, 8> {
+    let out: [f32; 8] = [0.0; 8]
+    for i in 0..sources.len() { out[i] = value(sources[i]) }
+    std.simd.f32x8.from_array(out)
 }
 
 @inline(always)
-priv fn view_geom_weight(rotated_ray: [f32; 3], q: [f32; 3], n_src: [f32; 3]) -> f32 {
-    let r2 = dot32(rotated_ray, rotated_ray)
-    let q2 = dot32(q, q)
-    let rq_inv = 1.0 / std.f32.max((r2 * q2).sqrt(), 1e-12)
-    let cos_par = clampf(dot32(rotated_ray, q) * rq_inv, -1.0, 1.0)
-    if cos_par <= 0.0 { return 0.0 }
-    let n2 = dot32(n_src, n_src)
-    let cos_inc = dot32(n_src, q) / std.f32.max((n2 * q2).sqrt(), 1e-12)
-    if cos_inc <= 0.12 { return 0.0 }
-    let sin_par = std.f32.max(1.0 - cos_par * cos_par, 0.0).sqrt()
-    let w_lo = 0.16 + 0.84 * clampf(sin_par / 0.16, 0.0, 1.0)
-    let w_hi = clampf((0.88 - sin_par) / 0.30, 0.15, 1.0)
-    let w_fore = clampf((cos_inc - 0.12) / 0.38, 0.25, 1.0)
-    w_lo * w_hi * w_fore
+priv fn dot8(a: [simd<f32, 8>; 3], b: [simd<f32, 8>; 3]) -> simd<f32, 8> { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// `v` turned into every source camera.
+@inline(always)
+fn Fan.rotate(f: Fan, v: [f32; 3]) -> [simd<f32, 8>; 3] {
+    let x = splat8(v[0])
+    let y = splat8(v[1])
+    let z = splat8(v[2])
+    [
+        f.rotation[0] * x + f.rotation[1] * y + f.rotation[2] * z,
+        f.rotation[3] * x + f.rotation[4] * y + f.rotation[5] * z,
+        f.rotation[6] * x + f.rotation[7] * y + f.rotation[8] * z,
+    ]
+}
+
+/// The point at `inverse_depth` along the ray that `rotated` holds, in every source camera.
+@inline(always)
+fn Fan.reach(f: Fan, rotated: [simd<f32, 8>; 3], inverse_depth: f32) -> [simd<f32, 8>; 3] {
+    let depth = splat8(inverse_depth)
+    [
+        rotated[0] + f.translation[0] * depth,
+        rotated[1] + f.translation[1] * depth,
+        rotated[2] + f.translation[2] * depth,
+    ]
+}
+
+@inline(always)
+priv fn clamp8(x: simd<f32, 8>, lo: f32, hi: f32) -> simd<f32, 8> {
+    let low = splat8(lo)
+    let high = splat8(hi)
+    std.simd.f32x8.select(x < low, low, std.simd.f32x8.select(x > high, high, x))
+}
+
+/// How much each source's view of a surface is worth: parallax neither too small nor too wide, and
+/// the surface not seen edge on. Zero when it is of no use.
+@inline(always)
+priv fn view_geom_weight(rotated: [simd<f32, 8>; 3], q: [simd<f32, 8>; 3], n_src: [simd<f32, 8>; 3]) -> simd<f32, 8> {
+    let zero = splat8(0.0)
+    let one = splat8(1.0)
+    let tiny = splat8(1e-12)
+    let q2 = dot8(q, q)
+    let rq_inv = one / std.simd.f32x8.max(std.simd.f32x8.sqrt(dot8(rotated, rotated) * q2), tiny)
+    let cos_par = clamp8(dot8(rotated, q) * rq_inv, -1.0, 1.0)
+    let cos_inc = dot8(n_src, q) / std.simd.f32x8.max(std.simd.f32x8.sqrt(dot8(n_src, n_src) * q2), tiny)
+    let sin_par = std.simd.f32x8.sqrt(std.simd.f32x8.max(one - cos_par * cos_par, zero))
+    let w_lo = splat8(0.16) + splat8(0.84) * clamp8(sin_par / splat8(0.16), 0.0, 1.0)
+    let w_hi = clamp8((splat8(0.88) - sin_par) / splat8(0.30), 0.15, 1.0)
+    let w_fore = clamp8((cos_inc - splat8(0.12)) / splat8(0.38), 0.25, 1.0)
+    let useless = (cos_par <= zero) | (cos_inc <= splat8(0.12))
+    std.simd.f32x8.select(useless, zero, w_lo * w_hi * w_fore)
+}
+
+/// A plane as every source sees it: eight sources a row, the rows named below. Bit `i` of `usable`
+/// says whether source `i` sees it at all, that of `inside` whether the whole patch lands on its image.
+struct Sights { rows: [f32; 104], usable: u32, inside: u32 }
+
+/// The point at the pixel, the turned normal, the geometric weight and the warp of the patch.
+priv const ROW_Q: u64 = 0
+priv const ROW_NORMAL: u64 = 24
+priv const ROW_WEIGHT: u64 = 48
+priv const ROW_WARP: u64 = 56
+
+@inline(always)
+priv fn Sights.vector(s: Sights, row: u64, i: u64) -> [f32; 3] { [s.rows[row + i], s.rows[row + 8 + i], s.rows[row + 16 + i]] }
+
+@inline(always)
+priv fn Sights.warp(s: Sights, i: u64) -> Warp {
+    Warp {
+        u0: s.rows[ROW_WARP + i], v0: s.rows[ROW_WARP + 8 + i],
+        j00: s.rows[ROW_WARP + 16 + i], j01: s.rows[ROW_WARP + 24 + i],
+        j10: s.rows[ROW_WARP + 32 + i], j11: s.rows[ROW_WARP + 40 + i],
+    }
+}
+
+@inline(always)
+priv fn Fan.look(f: Fan, rotated: [simd<f32, 8>; 3], plane: Plane, plane_scale: f32, max_r: f32) -> Sights {
+    let zero = splat8(0.0)
+    let q = f.reach(rotated, plane.inverse_depth)
+    let normal = f.rotate(plane.normal)
+    let weight = view_geom_weight(rotated, q, normal)
+    let inv_z = splat8(1.0) / q[2]
+    let sc0 = f.focal * inv_z
+    let u0 = f.cx + sc0 * q[0]
+    let v0 = f.cy + sc0 * q[1]
+    let scale_x = splat8(plane.normal[0] * plane_scale)
+    let scale_y = splat8(plane.normal[1] * plane_scale)
+    let dx0 = f.rotation[0] + f.translation[0] * scale_x
+    let dx1 = f.rotation[3] + f.translation[1] * scale_x
+    let dx2 = f.rotation[6] + f.translation[2] * scale_x
+    let dy0 = f.rotation[1] + f.translation[0] * scale_y
+    let dy1 = f.rotation[4] + f.translation[1] * scale_y
+    let dy2 = f.rotation[7] + f.translation[2] * scale_y
+    let jf = (sc0 * inv_z) / splat8(f.ref_focal)
+    let j00 = jf * (dx0 * q[2] - q[0] * dx2)
+    let j10 = jf * (dx1 * q[2] - q[1] * dx2)
+    let j01 = jf * (dy0 * q[2] - q[0] * dy2)
+    let j11 = jf * (dy1 * q[2] - q[1] * dy2)
+    let det_j = std.simd.f32x8.abs(j00 * j11 - j01 * j10)
+    let reach = splat8(max_r)
+    let du_max = reach * (std.simd.f32x8.abs(j00) + std.simd.f32x8.abs(j01))
+    let dv_max = reach * (std.simd.f32x8.abs(j10) + std.simd.f32x8.abs(j11))
+    let useless = (q[2] <= zero) | (weight <= zero)
+    let sound = (det_j >= splat8(0.06)) & (det_j <= splat8(16.0))
+    let inside = (u0 - du_max >= zero) & (v0 - dv_max >= zero) & (u0 + du_max < f.right) & (v0 + dv_max < f.bottom)
+    let sights = Sights {
+        rows: [0.0; 104],
+        usable: sound.bitmask() & (255 ^ useless.bitmask()),
+        inside: inside.bitmask(),
+    }
+    q[0].store_slice(mut sights.rows[..], ROW_Q)
+    q[1].store_slice(mut sights.rows[..], ROW_Q + 8)
+    q[2].store_slice(mut sights.rows[..], ROW_Q + 16)
+    normal[0].store_slice(mut sights.rows[..], ROW_NORMAL)
+    normal[1].store_slice(mut sights.rows[..], ROW_NORMAL + 8)
+    normal[2].store_slice(mut sights.rows[..], ROW_NORMAL + 16)
+    weight.store_slice(mut sights.rows[..], ROW_WEIGHT)
+    u0.store_slice(mut sights.rows[..], ROW_WARP)
+    v0.store_slice(mut sights.rows[..], ROW_WARP + 8)
+    j00.store_slice(mut sights.rows[..], ROW_WARP + 16)
+    j01.store_slice(mut sights.rows[..], ROW_WARP + 24)
+    j10.store_slice(mut sights.rows[..], ROW_WARP + 32)
+    j11.store_slice(mut sights.rows[..], ROW_WARP + 40)
+    sights
 }
 
 /// The pixel a patch is centred on in the source and the affine map of its offsets.
@@ -154,159 +331,251 @@ fn interior_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> 
         t0.c1 = 0.0
         t0.c2 = 0.0
     }
-    let s0 = pd.samples[0]
-    let w0 = s0.weight
+    let w0 = pd.weight[0]
     let by = w0 * t0.y
     let bc1 = w0 * t0.c1
     let bc2 = w0 * t0.c2
     let bb = w0 * (t0.y * t0.y + t0.c1 * t0.c1 + t0.c2 * t0.c2)
-    let ab = w0 * (s0.y * t0.y + s0.c1 * t0.c1 + s0.c2 * t0.c2)
+    let ab = w0 * (pd.y[0] * t0.y + pd.c1[0] * t0.c1 + pd.c2[0] * t0.c2)
     let gsx0 = warp.j00 * t0.gx + warp.j10 * t0.gy
     let gsy0 = warp.j01 * t0.gx + warp.j11 * t0.gy
     let gbb = w0 * (gsx0 * gsx0 + gsy0 * gsy0)
-    let gab = w0 * (s0.gx * gsx0 + s0.gy * gsy0)
+    let gab = w0 * (pd.gx[0] * gsx0 + pd.gy[0] * gsy0)
     let census_acc = 0.0f32
     for k in 1..pd.count {
-        let sample = pd.samples[k]
-        let u = warp.u0 + warp.j00 * sample.dx + warp.j01 * sample.dy
-        let v = warp.v0 + warp.j10 * sample.dx + warp.j11 * sample.dy
+        let u = warp.u0 + warp.j00 * pd.dx[k] + warp.j01 * pd.dy[k]
+        let v = warp.v0 + warp.j10 * pd.dx[k] + warp.j11 * pd.dy[k]
         let t = image.sample_texel_fast(u, v)
         if mono {
             t.c1 = 0.0
             t.c2 = 0.0
         }
-        let sw = sample.weight
+        let sw = pd.weight[k]
         by += sw * t.y
         bc1 += sw * t.c1
         bc2 += sw * t.c2
         bb += sw * (t.y * t.y + t.c1 * t.c1 + t.c2 * t.c2)
-        ab += sw * (sample.y * t.y + sample.c1 * t.c1 + sample.c2 * t.c2)
+        ab += sw * (pd.y[k] * t.y + pd.c1[k] * t.c1 + pd.c2[k] * t.c2)
         let gsx = warp.j00 * t.gx + warp.j10 * t.gy
         let gsy = warp.j01 * t.gx + warp.j11 * t.gy
         gbb += sw * (gsx * gsx + gsy * gsy)
-        gab += sw * (sample.gx * gsx + sample.gy * gsy)
+        gab += sw * (pd.gx[k] * gsx + pd.gy[k] * gsy)
         let ss = clampf((t.y - t0.y) * 11.55, -1.0, 1.0)
-        let dc = sample.sr - ss
+        let dc = pd.sr[k] - ss
         census_acc += sw * dc * dc
     }
     finish_cost(pd, min_variance, [by, bc1, bc2, bb, ab, gbb, gab, census_acc])
 }
 
 @inline(always)
-priv fn v4(a: [f32; 4]) -> simd<f32, 4> { std.simd.f32x4.from_array(a) }
+priv fn v8(a: [f32; 8]) -> simd<f32, 8> { std.simd.f32x8.from_array(a) }
 
+/// `x` with a negative zero made positive. The compiler cannot see through the addition, which keeps
+/// the shuffles on either side of it apart; merged, they turn into long chains of single inserts.
 @inline(always)
-priv fn splat4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+priv fn settled(x: simd<f32, 8>) -> simd<f32, 8> { x + splat8(0.0) }
 
-/// `acc` plus the four lanes from left to right; a horizontal tree would round differently.
+/// The transpose of the four by four block in each half of `a` to `d`.
 @inline(always)
-priv fn add4(acc: f32, v: simd<f32, 4>) -> f32 {
-    let a: [f32; 4] = std.simd.f32x4.to_array(v)
-    acc + a[0] + a[1] + a[2] + a[3]
+priv fn turned(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> [simd<f32, 8>; 4] {
+    let ab = settled(zip_low(a, b))
+    let ba = settled(zip_high(a, b))
+    let cd = settled(zip_low(c, d))
+    let dc = settled(zip_high(c, d))
+    [pair_low(ab, cd), pair_high(ab, cd), pair_low(ba, dc), pair_high(ba, dc)]
 }
 
-/// The `[y, gx, gy, c1]` and the `c2` of one bilinear tap whose top left texel is `i`.
 @inline(always)
-priv fn tap(image: Level, i: u64, w00: f32, w10: f32, w01: f32, w11: f32, mono: bool) -> (simd<f32, 4>, f32) {
-    let a = image.tex[i]
-    let b = image.tex[i + 1]
-    let c = image.tex[i + image.width]
-    let d = image.tex[i + image.width + 1]
-    let low = v4([a.y, a.gx, a.gy, a.c1]) * splat4(w00) + v4([b.y, b.gx, b.gy, b.c1]) * splat4(w10)
-        + v4([c.y, c.gx, c.gy, c.c1]) * splat4(w01) + v4([d.y, d.gx, d.gy, d.c1]) * splat4(w11)
-    let c2: f32 = if mono { 0.0 } else { w00 * a.c2 + w10 * b.c2 + w01 * c.c2 + w11 * d.c2 }
-    (low, c2)
+priv fn zip_low(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(x)
+    let b: [f32; 8] = std.simd.f32x8.to_array(y)
+    v8([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
 }
 
-/// [[interior_cost]] for a complete patch, the twelve outer taps four at a time: interpolate in
-/// channel order, transpose into tap order, then add every statistic up from left to right.
 @inline(always)
-fn full_patch(image: Level, pd: PatchData, min_variance: f32, warp: Warp, mono: bool) -> f32 {
-    if image.width < 2 || image.height < 2 || image.width * image.height != image.tex.len() {
+priv fn zip_high(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(x)
+    let b: [f32; 8] = std.simd.f32x8.to_array(y)
+    v8([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+priv fn pair_low(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(x)
+    let b: [f32; 8] = std.simd.f32x8.to_array(y)
+    v8([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+priv fn pair_high(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(x)
+    let b: [f32; 8] = std.simd.f32x8.to_array(y)
+    v8([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+priv fn half_low(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(x)
+    let b: [f32; 8] = std.simd.f32x8.to_array(y)
+    v8([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn half_high(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(x)
+    let b: [f32; 8] = std.simd.f32x8.to_array(y)
+    v8([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// The first five values of eight texels, one vector per channel.
+@inline(always)
+priv fn by_channel(r: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 5] {
+    let near = turned(
+        settled(half_low(r[0], r[4])), settled(half_low(r[1], r[5])),
+        settled(half_low(r[2], r[6])), settled(half_low(r[3], r[7])))
+    let far = turned(
+        settled(half_high(r[0], r[4])), settled(half_high(r[1], r[5])),
+        settled(half_high(r[2], r[6])), settled(half_high(r[3], r[7])))
+    [near[0], near[1], near[2], near[3], far[0]]
+}
+
+/// One bilinear tap: its channels in the first five lanes, whatever follows them in the rest.
+/// `i` is the top left texel, `below` the channels from the second row on and `w` the weights of
+/// the corners.
+@inline(always)
+priv fn tap(tex: [f32], below: [f32], i: u64, w: [f32; 4]) -> simd<f32, 8> {
+    let upper = tex[5 * i..5 * i + 13]
+    let lower = below[5 * i..5 * i + 13]
+    std.simd.f32x8.load_slice(upper, 0) * splat8(w[0])
+        + std.simd.f32x8.load_slice(upper, 5) * splat8(w[1])
+        + std.simd.f32x8.load_slice(lower, 0) * splat8(w[2])
+        + std.simd.f32x8.load_slice(lower, 5) * splat8(w[3])
+}
+
+/// 2^23: adding it to a smaller non-negative float rounds that to an integer, held in the low bits.
+const FLOAT_INTEGERS: f32 = 8388608.0
+
+/// The next lower integer of lanes between -1 and 2^22, but at least zero.
+@inline(always)
+priv fn whole(x: simd<f32, 8>) -> simd<f32, 8> {
+    let near = (x + splat8(FLOAT_INTEGERS)) - splat8(FLOAT_INTEGERS)
+    let below = std.simd.f32x8.select(near > x, near - splat8(1.0), near)
+    let zero = splat8(0.0)
+    std.simd.f32x8.select(below < zero, zero, below)
+}
+
+/// Where eight taps land in the source.
+@derive(Copy)
+struct Landing { u: simd<f32, 8>, v: simd<f32, 8> }
+
+@inline(always)
+priv fn PatchData.land(pd: PatchData, warp: Warp, at: u64) -> Landing {
+    let dx = std.simd.f32x8.load_slice(pd.dx[..], at)
+    let dy = std.simd.f32x8.load_slice(pd.dy[..], at)
+    Landing {
+        u: splat8(warp.u0) + splat8(warp.j00) * dx + splat8(warp.j01) * dy,
+        v: splat8(warp.v0) + splat8(warp.j10) * dx + splat8(warp.j11) * dy,
+    }
+}
+
+/// The top left texel of each lane, as a float with the integer in its low bits, and the weights
+/// of the four corners.
+@derive(Copy)
+struct Corners { index: [f32; 8], w00: [f32; 8], w10: [f32; 8], w01: [f32; 8], w11: [f32; 8] }
+
+@inline(always)
+priv fn Landing.corners(l: Landing, image: Level) -> Corners {
+    let one = splat8(1.0)
+    let x = whole(l.u)
+    let y = whole(l.v)
+    let fx = l.u - x
+    let fy = l.v - y
+    Corners {
+        index: std.simd.f32x8.to_array(y * splat8(image.width.to_f32()) + x + splat8(FLOAT_INTEGERS)),
+        w00: std.simd.f32x8.to_array((one - fx) * (one - fy)),
+        w10: std.simd.f32x8.to_array(fx * (one - fy)),
+        w01: std.simd.f32x8.to_array((one - fx) * fy),
+        w11: std.simd.f32x8.to_array(fx * fy),
+    }
+}
+
+@inline(always)
+priv fn Corners.texel(c: Corners, k: u64) -> u64 { (c.index[k].to_bits() & 0x7fffff).to_u64() }
+
+/// [[interior_cost]] for a complete patch, eight taps at a time with the centre as the first. The
+/// eight statistics of a tap end up in one vector, so a single running vector sums them all, tap by
+/// tap in the scalar order.
+@inline(always)
+@overflow(wrap)
+fn full_patch(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> f32 {
+    if image.width < 2 || image.height < 2 || image.width * image.height != image.texels() {
         return MAX_COST
     }
-    let t0 = image.sample_texel_fast(warp.u0, warp.v0)
-    if mono {
-        t0.c1 = 0.0
-        t0.c2 = 0.0
+    let sums = splat8(-0.0)
+    let centre_y = 0.0f32
+    if !pd.add_whole(image, warp, 0, 8, mut centre_y, mut sums) { return MAX_COST }
+    if !pd.add_whole(image, warp, 8, PATCH_LEN - 8, mut centre_y, mut sums) { return MAX_COST }
+    finish_cost(pd, min_variance, std.simd.f32x8.to_array(sums))
+}
+
+/// Adds the `used` taps from `at` to `sums`, or returns false when one of them falls outside. The
+/// first call sets `centre_y`.
+@inline(always)
+@overflow(wrap)
+priv fn PatchData.add_whole(
+    pd: PatchData, image: Level, warp: Warp, at: u64, used: u64, mut centre_y: f32, mut sums: simd<f32, 8>,
+) -> bool {
+    let landing = pd.land(warp, at)
+    // A negative lane or a missing right or lower neighbour rejects the whole patch.
+    let inside = (landing.u > splat8(-1.0)) & (landing.v > splat8(-1.0))
+        & (landing.u < splat8((image.width - 1).to_f32())) & (landing.v < splat8((image.height - 1).to_f32()))
+    if inside.bitmask() != 255 { return false }
+    let corners = landing.corners(image)
+    let tex = image.tex[..]
+    let below = image.tex[5 * image.width..]
+    let r: [simd<f32, 8>; 8] = [splat8(0.0); 8]
+    for k in 0..used {
+        r[k] = tap(tex, below, corners.texel(k), [corners.w00[k], corners.w10[k], corners.w01[k], corners.w11[k]])
     }
-    let s0 = pd.samples[0]
-    let w = s0.weight
-    let gsx0 = warp.j00 * t0.gx + warp.j10 * t0.gy
-    let gsy0 = warp.j01 * t0.gx + warp.j11 * t0.gy
-    let by = w * t0.y
-    let bc1 = w * t0.c1
-    let bc2 = w * t0.c2
-    let bb = w * (t0.y * t0.y + t0.c1 * t0.c1 + t0.c2 * t0.c2)
-    let ab = w * (s0.y * t0.y + s0.c1 * t0.c1 + s0.c2 * t0.c2)
-    let gbb = w * (gsx0 * gsx0 + gsy0 * gsy0)
-    let gab = w * (s0.gx * gsx0 + s0.gy * gsy0)
-    let census_acc = 0.0f32
-    let one = splat4(1.0)
-    let j00 = splat4(warp.j00)
-    let j01 = splat4(warp.j01)
-    let j10 = splat4(warp.j10)
-    let j11 = splat4(warp.j11)
-    let xmax = image.width - 2
-    let ymax = image.height - 2
-    for g in 0..3 {
-        let q = pd.quads[g]
-        let dx = v4(q.dx)
-        let dy = v4(q.dy)
-        let u = splat4(warp.u0) + j00 * dx + j01 * dy
-        let v = splat4(warp.v0) + j10 * dx + j11 * dy
-        let us: [f32; 4] = std.simd.f32x4.to_array(u)
-        let vs: [f32; 4] = std.simd.f32x4.to_array(v)
-        let x: [i32; 4] = [us[0].to_i32(), us[1].to_i32(), us[2].to_i32(), us[3].to_i32()]
-        let y: [i32; 4] = [vs[0].to_i32(), vs[1].to_i32(), vs[2].to_i32(), vs[3].to_i32()]
-        // A negative lane or a missing right or lower neighbour rejects the whole patch.
-        if (x[0] | x[1] | x[2] | x[3] | y[0] | y[1] | y[2] | y[3]) < 0 { return MAX_COST }
-        let xx: [u64; 4] = [x[0].to_u64(), x[1].to_u64(), x[2].to_u64(), x[3].to_u64()]
-        let yy: [u64; 4] = [y[0].to_u64(), y[1].to_u64(), y[2].to_u64(), y[3].to_u64()]
-        if xx[0] > xmax || xx[1] > xmax || xx[2] > xmax || xx[3] > xmax { return MAX_COST }
-        if yy[0] > ymax || yy[1] > ymax || yy[2] > ymax || yy[3] > ymax { return MAX_COST }
-        let fx = u - v4([x[0].to_f32(), x[1].to_f32(), x[2].to_f32(), x[3].to_f32()])
-        let fy = v - v4([y[0].to_f32(), y[1].to_f32(), y[2].to_f32(), y[3].to_f32()])
-        let w00: [f32; 4] = std.simd.f32x4.to_array((one - fx) * (one - fy))
-        let w10: [f32; 4] = std.simd.f32x4.to_array(fx * (one - fy))
-        let w01: [f32; 4] = std.simd.f32x4.to_array((one - fx) * fy)
-        let w11: [f32; 4] = std.simd.f32x4.to_array(fx * fy)
-        let (p0, c20) = tap(image, yy[0] * image.width + xx[0], w00[0], w10[0], w01[0], w11[0], mono)
-        let (p1, c21) = tap(image, yy[1] * image.width + xx[1], w00[1], w10[1], w01[1], w11[1], mono)
-        let (p2, c22) = tap(image, yy[2] * image.width + xx[2], w00[2], w10[2], w01[2], w11[2], mono)
-        let (p3, c23) = tap(image, yy[3] * image.width + xx[3], w00[3], w10[3], w01[3], w11[3], mono)
-        let r0: [f32; 4] = std.simd.f32x4.to_array(p0)
-        let r1: [f32; 4] = std.simd.f32x4.to_array(p1)
-        let r2: [f32; 4] = std.simd.f32x4.to_array(p2)
-        let r3: [f32; 4] = std.simd.f32x4.to_array(p3)
-        let lum = v4([r0[0], r1[0], r2[0], r3[0]])
-        let gx = v4([r0[1], r1[1], r2[1], r3[1]])
-        let gy = v4([r0[2], r1[2], r2[2], r3[2]])
-        let weight = v4(q.weight)
-        let gsx = j00 * gx + j10 * gy
-        let gsy = j01 * gx + j11 * gy
-        by = add4(by, weight * lum)
-        if mono {
-            bb = add4(bb, weight * (lum * lum))
-            ab = add4(ab, weight * (v4(q.y) * lum))
-        } else {
-            let c1 = v4([r0[3], r1[3], r2[3], r3[3]])
-            let c2 = v4([c20, c21, c22, c23])
-            bc1 = add4(bc1, weight * c1)
-            bc2 = add4(bc2, weight * c2)
-            bb = add4(bb, weight * (lum * lum + c1 * c1 + c2 * c2))
-            ab = add4(ab, weight * (v4(q.y) * lum + v4(q.c1) * c1 + v4(q.c2) * c2))
-        }
-        gbb = add4(gbb, weight * (gsx * gsx + gsy * gsy))
-        gab = add4(gab, weight * (v4(q.gx) * gsx + v4(q.gy) * gsy))
-        let raw = (lum - splat4(t0.y)) * splat4(11.55)
-        let capped = std.simd.f32x4.select(one < raw, one, raw)
-        let floor = splat4(-1.0)
-        let ss = std.simd.f32x4.select(floor > capped, floor, capped)
-        let dc = v4(q.sr) - ss
-        census_acc = add4(census_acc, weight * dc * dc)
-    }
-    finish_cost(pd, min_variance, [by, bc1, bc2, bb, ab, gbb, gab, census_acc])
+    pd.add_statistics(warp, by_channel(r), std.simd.f32x8.load_slice(pd.weight[..], at), at, used, mut centre_y, mut sums)
+    true
+}
+
+/// Adds `[by, bc1, bc2, bb, ab, gbb, gab, census]` of the `used` taps from `at` to `sums`, given
+/// their source `channels`.
+@inline(always)
+priv fn PatchData.add_statistics(
+    pd: PatchData, warp: Warp, channels: [simd<f32, 8>; 5], weight: simd<f32, 8>, at: u64, used: u64,
+    mut centre_y: f32, mut sums: simd<f32, 8>,
+) {
+    let lum = channels[0]
+    let gx = channels[1]
+    let gy = channels[2]
+    let c1 = channels[3]
+    let c2 = channels[4]
+    if at == 0 { centre_y = std.simd.f32x8.lane(lum, 0) }
+    let one = splat8(1.0)
+    let gsx = splat8(warp.j00) * gx + splat8(warp.j10) * gy
+    let gsy = splat8(warp.j01) * gx + splat8(warp.j11) * gy
+    let ss = within_one((lum - splat8(centre_y)) * splat8(11.55))
+    let dc = std.simd.f32x8.load_slice(pd.sr[..], at) - ss
+    let bb = lum * lum + c1 * c1 + c2 * c2
+    let ab = std.simd.f32x8.load_slice(pd.y[..], at) * lum
+        + std.simd.f32x8.load_slice(pd.c1[..], at) * c1
+        + std.simd.f32x8.load_slice(pd.c2[..], at) * c2
+    let gbb = gsx * gsx + gsy * gsy
+    let gab = std.simd.f32x8.load_slice(pd.gx[..], at) * gsx + std.simd.f32x8.load_slice(pd.gy[..], at) * gsy
+    // Weighing after the first shuffle keeps it apart from the next, like [[settled]].
+    let early = half_low(weight, weight)
+    let first = turned(
+        half_low(lum, ab) * early, half_low(c1, gbb) * early,
+        half_low(c2, gab) * early, half_low(bb, dc) * early * half_low(one, dc))
+    for k in 0..4u64 { sums = sums + first[k] }
+    let late = half_high(weight, weight)
+    let second = turned(
+        half_high(lum, ab) * late, half_high(c1, gbb) * late,
+        half_high(c2, gab) * late, half_high(bb, dc) * late * half_high(one, dc))
+    for k in 0..used - 4 { sums = sums + second[k] }
 }
 
 /// The cost from the source sums `[by, bc1, bc2, bb, ab, gbb, gab, census]`.
@@ -330,110 +599,50 @@ fn finish_cost(pd: PatchData, min_variance: f32, sums: [f32; 8]) -> f32 {
     0.66 * zncc_cost + 0.22 * grad_cost + 0.12 * census_cost
 }
 
-/// The photometric cost of `plane` through `source`, the point at its centre being `center`.
+/// The photometric cost of the patch under `warp`; `inside` when it lands on the image as a whole.
 @inline(always)
-fn photo_cost(
-    image: Level,
-    ref_focal: f32,
-    source: Source,
-    center: [f32; 3],
-    plane: Plane,
-    plane_scale: f32,
-    pd: PatchData,
-    min_variance: f32,
-) -> f32 {
-    if center[2] <= 0.0 { return MAX_COST }
-    let inv_z = 1.0 / center[2]
-    let sc0 = image.focal * inv_z
-    let u0 = image.cx + sc0 * center[0]
-    let v0 = image.cy + sc0 * center[1]
-    let scale_x = plane.normal[0] * plane_scale
-    let scale_y = plane.normal[1] * plane_scale
-    let dx0 = source.rotation[0] + source.translation[0] * scale_x
-    let dx1 = source.rotation[3] + source.translation[1] * scale_x
-    let dx2 = source.rotation[6] + source.translation[2] * scale_x
-    let dy0 = source.rotation[1] + source.translation[0] * scale_y
-    let dy1 = source.rotation[4] + source.translation[1] * scale_y
-    let dy2 = source.rotation[7] + source.translation[2] * scale_y
-    let jf = (sc0 * inv_z) / ref_focal
-    let j00 = jf * (dx0 * center[2] - center[0] * dx2)
-    let j10 = jf * (dx1 * center[2] - center[1] * dx2)
-    let j01 = jf * (dy0 * center[2] - center[0] * dy2)
-    let j11 = jf * (dy1 * center[2] - center[1] * dy2)
-    let det_j = (j00 * j11 - j01 * j10).abs()
-    if !(det_j >= 0.06 && det_j <= 16.0) { return MAX_COST }
-    let du_max = pd.max_r * (j00.abs() + j01.abs())
-    let dv_max = pd.max_r * (j10.abs() + j11.abs())
-    let fast_box = u0 - du_max >= 0.0 && v0 - dv_max >= 0.0
-        && u0 + du_max < (image.width - 1).to_f32()
-        && v0 + dv_max < (image.height - 1).to_f32()
-    let can_fast = fast_box && (image.unmasked_full || {
-        let l1_reach = pd.max_r * std.f32.max(j00.abs() + j10.abs(), j01.abs() + j11.abs())
+fn photo_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp, inside: bool) -> f32 {
+    let can_fast = inside && (image.unmasked_full || {
+        let l1_reach = pd.max_r * std.f32.max(
+            warp.j00.abs() + warp.j10.abs(), warp.j01.abs() + warp.j11.abs())
         let need = l1_reach.ceil().to_u64() + 2
-        let ci = v0.to_u64() * image.width + u0.to_u64()
+        let ci = warp.v0.to_u64() * image.width + warp.u0.to_u64()
         image.edge_dist[ci].to_u64() >= need
     })
-    let warp = Warp { u0, v0, j00, j01, j10, j11 }
-    if can_fast {
-        if pd.count == PATCH_LEN && image.width < 2147483647 && image.height < 2147483647 {
-            return if image.achromatic {
-                full_patch(image, pd, min_variance, warp, true)
-            } else {
-                full_patch(image, pd, min_variance, warp, false)
-            }
-        }
-        return interior_cost(image, pd, min_variance, warp)
-    }
-    masked_cost(image, pd, min_variance, warp)
+    if !can_fast { return masked_cost(image, pd, min_variance, warp) }
+    if pd.count == PATCH_LEN { return full_patch(image, pd, min_variance, warp) }
+    interior_cost(image, pd, min_variance, warp)
 }
 
 /// `interior_cost` where some taps may be missing: the reference sums follow the taps that land.
-priv fn masked_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> f32 {
-    let .Some(t0) = image.sample_texel(warp.u0, warp.v0) else { return MAX_COST }
-    let s0 = pd.samples[0]
-    let w = s0.weight
-    let ay = w * s0.y
-    let ac1 = w * s0.c1
-    let ac2 = w * s0.c2
-    let by = w * t0.y
-    let bc1 = w * t0.c1
-    let bc2 = w * t0.c2
-    let aa = w * (s0.y * s0.y + s0.c1 * s0.c1 + s0.c2 * s0.c2)
-    let bb = w * (t0.y * t0.y + t0.c1 * t0.c1 + t0.c2 * t0.c2)
-    let ab = w * (s0.y * t0.y + s0.c1 * t0.c1 + s0.c2 * t0.c2)
-    let gsx0 = warp.j00 * t0.gx + warp.j10 * t0.gy
-    let gsy0 = warp.j01 * t0.gx + warp.j11 * t0.gy
-    let gaa = w * (s0.gx * s0.gx + s0.gy * s0.gy)
-    let gbb = w * (gsx0 * gsx0 + gsy0 * gsy0)
-    let gab = w * (s0.gx * gsx0 + s0.gy * gsy0)
-    let census_acc = 0.0f32
-    let support: u64 = 1
-    for k in 1..pd.count {
-        let sample = pd.samples[k]
-        let u = warp.u0 + warp.j00 * sample.dx + warp.j01 * sample.dy
-        let v = warp.v0 + warp.j10 * sample.dx + warp.j11 * sample.dy
-        let .Some(t) = image.sample_texel(u, v) else { continue }
-        let sw = sample.weight
-        w += sw
-        ay += sw * sample.y
-        ac1 += sw * sample.c1
-        ac2 += sw * sample.c2
-        by += sw * t.y
-        bc1 += sw * t.c1
-        bc2 += sw * t.c2
-        aa += sw * (sample.y * sample.y + sample.c1 * sample.c1 + sample.c2 * sample.c2)
-        bb += sw * (t.y * t.y + t.c1 * t.c1 + t.c2 * t.c2)
-        ab += sw * (sample.y * t.y + sample.c1 * t.c1 + sample.c2 * t.c2)
-        let gsx = warp.j00 * t.gx + warp.j10 * t.gy
-        let gsy = warp.j01 * t.gx + warp.j11 * t.gy
-        gaa += sw * (sample.gx * sample.gx + sample.gy * sample.gy)
-        gbb += sw * (gsx * gsx + gsy * gsy)
-        gab += sw * (sample.gx * gsx + sample.gy * gsy)
-        let ss = clampf((t.y - t0.y) * 11.55, -1.0, 1.0)
-        let dc = sample.sr - ss
-        census_acc += sw * dc * dc
-        support += 1
+/// A missing tap gets no weight, so the source sums can run over all of them.
+fn masked_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) -> f32 {
+    if image.width < 2 || image.height < 2 || image.bilinear.len() != image.texels()
+        || image.valid.len() != image.texels() { return MAX_COST }
+    let refs = splat8(-0.0)
+    let sums = splat8(-0.0)
+    let centre_y = 0.0f32
+    let support: u64 = 0
+    if !pd.add_landed(image, warp, 0, mut centre_y, mut refs, mut sums, mut support) { return MAX_COST }
+    if pd.count > 8 {
+        let _ = pd.add_landed(image, warp, 8, mut centre_y, mut refs, mut sums, mut support)
     }
+    let own: [f32; 8] = std.simd.f32x8.to_array(refs)
+    let w = own[0]
+    let ay = own[1]
+    let ac1 = own[2]
+    let ac2 = own[3]
+    let aa = own[4]
+    let gaa = own[5]
+    let total: [f32; 8] = std.simd.f32x8.to_array(sums)
+    let by = total[0]
+    let bc1 = total[1]
+    let bc2 = total[2]
+    let bb = total[3]
+    let ab = total[4]
+    let gbb = total[5]
+    let gab = total[6]
+    let census_acc = total[7]
     let min_sup: u64 = if pd.count < 10 { 5 } else { 7 }
     if support < min_sup || support * 3 < pd.count * 2 { return MAX_COST }
     let inv_w = 1.0 / w
@@ -455,6 +664,56 @@ priv fn masked_cost(image: Level, pd: PatchData, min_variance: f32, warp: Warp) 
 
 /// How one level of one reference view matches. `prior_level` indexes the pyramid level the prior
 /// depth maps were made at; it is ignored when there are none.
+/// Adds the taps from `at` that land, their own terms to `refs`, and counts them in `support`.
+/// Returns whether the first one did.
+@inline(always)
+@overflow(wrap)
+priv fn PatchData.add_landed(
+    pd: PatchData, image: Level, warp: Warp, at: u64,
+    mut centre_y: f32, mut refs: simd<f32, 8>, mut sums: simd<f32, 8>, mut support: u64,
+) -> bool {
+    let used = std.num.min(pd.count - at, 8)
+    let landing = pd.land(warp, at)
+    let zero = splat8(0.0)
+    let inside = (landing.u >= zero) & (landing.v >= zero)
+        & (landing.u < splat8((image.width - 1).to_f32())) & (landing.v < splat8((image.height - 1).to_f32()))
+    let left = inside.bitmask() & ((1u32 << used.to_u32()) - 1)
+    if at == 0 && left & 1 == 0 { return false }
+    let corners = landing.corners(image)
+    let tex = image.tex[..]
+    let below = image.tex[5 * image.width..]
+    let r: [simd<f32, 8>; 8] = [zero; 8]
+    let landed: [f32; 8] = [0.0; 8]
+    while left != 0 {
+        let k = left.trailing_zeros().to_u64()
+        left = left & (left - 1)
+        let i = corners.texel(k)
+        let mode = image.bilinear[i]
+        if mode == 0 { continue }
+        let w: [f32; 4] = [corners.w00[k], corners.w10[k], corners.w01[k], corners.w11[k]]
+        if mode == 2 {
+            r[k] = tap(tex, below, i, w)
+        } else {
+            // Renormalise over the valid corners.
+            let j = i + image.width
+            if image.valid[i] == 0 { w[0] = 0.0 }
+            if image.valid[i + 1] == 0 { w[1] = 0.0 }
+            if image.valid[j] == 0 { w[2] = 0.0 }
+            if image.valid[j + 1] == 0 { w[3] = 0.0 }
+            let total = w[0] + w[1] + w[2] + w[3]
+            if total < 0.45 { continue }
+            r[k] = tap(tex, below, i, w) * splat8(1.0 / total)
+        }
+        landed[k] = 1.0
+        refs = refs + std.simd.f32x8.load_slice(pd.terms[..], 8 * (at + k))
+        support += 1
+    }
+    if at == 0 && landed[0] == 0.0 { return false }
+    let weight = std.simd.f32x8.load_slice(pd.weight[..], at) * std.simd.f32x8.from_array(landed)
+    pd.add_statistics(warp, by_channel(r), weight, at, 8, mut centre_y, mut sums)
+    true
+}
+
 @derive(Copy)
 struct Matcher {
     reference: u64,
@@ -468,24 +727,37 @@ struct Matcher {
 @derive(Copy)
 struct Chosen { index: [u64; 8], count: u64 }
 
-/// The pixel being matched.
+/// The pixel being matched, with its ray turned into every source camera.
 @derive(Copy)
-struct Pixel { x: u64, y: u64, ray: [f32; 3], sources: Chosen }
+struct Pixel { x: u64, y: u64, ray: [f32; 3], rotated: [simd<f32, 8>; 3], sources: Chosen }
 
 /// Ranks the sources for `ray` by geometry, or by agreement with the prior maps when given.
-fn Matcher.select(m: Matcher, views: [View], sources: [Source], prior: [Vec<Plane>], ray: [f32; 3], seed: Plane) -> Chosen {
+fn Matcher.select(
+    m: Matcher,
+    views: [View],
+    sources: [Source],
+    fan: Fan,
+    prior: [Vec<Plane>],
+    rotated: [simd<f32, 8>; 3],
+    seed: Plane,
+) -> Chosen {
+    let q = fan.reach(rotated, seed.inverse_depth)
+    let scale = fan.focal / q[2]
+    let u: [f32; 8] = std.simd.f32x8.to_array(fan.cx + scale * q[0])
+    let v: [f32; 8] = std.simd.f32x8.to_array(fan.cy + scale * q[1])
+    let weight: [f32; 8] = std.simd.f32x8.to_array(view_geom_weight(rotated, q, fan.rotate(seed.normal)))
+    let at_x: [f32; 8] = std.simd.f32x8.to_array(q[0])
+    let at_y: [f32; 8] = std.simd.f32x8.to_array(q[1])
+    let at_z: [f32; 8] = std.simd.f32x8.to_array(q[2])
     let cost: [f32; 8] = [std.f32.INFINITY; 8]
     let order: [u64; 8] = [0u64; 8]
     let count = sources.len()
     for i in 0..count {
         let source = sources[i]
-        let moved = source.to_source_with_rot(ray, seed.inverse_depth)
-        let p = views[source.index].levels[m.level].pixel(moved.q)
-        let valid = moved.q[2] > 0.0 && views[source.index].levels[m.level].can_sample(p[0], p[1])
+        let valid = at_z[i] > 0.0 && views[source.index].levels[m.level].can_sample(u[i], v[i])
         let c: f32 = if valid { 0.45 } else { 1.5 }
         if valid {
-            let n_src = rotate(source.rotation, seed.normal)
-            let gw = view_geom_weight(moved.rotated, moved.q, n_src)
+            let gw = weight[i]
             if gw <= 0.0 {
                 c = 1.25
             } else {
@@ -493,7 +765,7 @@ fn Matcher.select(m: Matcher, views: [View], sources: [Source], prior: [Vec<Plan
                 if prior.len() > 0 {
                     if evidence(
                         views[source.index].levels[m.prior_level], prior[source.index],
-                        moved.q, seed.inverse_depth, m.config.max_evidence_cost,
+                        [at_x[i], at_y[i], at_z[i]], seed.inverse_depth, m.config.max_evidence_cost,
                     ) is .Some(found) {
                         c = std.f32.min(found.depth_error * 9.0, 0.65) + 0.22 * found.cost + 0.18 * (1.0 - gw)
                     }
@@ -529,6 +801,7 @@ fn Matcher.score(
     m: Matcher,
     views: [View],
     sources: [Source],
+    fan: Fan,
     prior: [Vec<Plane>],
     plane: Plane,
     pixel: Pixel,
@@ -539,25 +812,23 @@ fn Matcher.score(
     let plane_scale = plane.inverse_depth / denominator
     let best: [f32; 3] = [MAX_COST; 3]
     let weight: [f32; 3] = [0.0f32; 3]
+    let sights = fan.look(pixel.rotated, plane, plane_scale, pd.max_r)
     for k in 0..pixel.sources.count {
-        let source = sources[pixel.sources.index[k]]
-        let moved = source.to_source_with_rot(pixel.ray, plane.inverse_depth)
-        if moved.q[2] <= 0.0 { continue }
-        let n_src = rotate(source.rotation, plane.normal)
-        let gw = view_geom_weight(moved.rotated, moved.q, n_src)
-        if gw <= 0.0 { continue }
+        let i = pixel.sources.index[k]
+        if i >= 8 || (sights.usable >> i.to_u32()) & 1 == 0 { continue }
+        let source = sources[i]
         let cost = photo_cost(
-            views[source.index].levels[m.level],
-            views[m.reference].levels[m.level].focal,
-            source, moved.q, plane, plane_scale, pd, m.config.min_variance,
+            views[source.index].levels[m.level], pd, m.config.min_variance, sights.warp(i),
+            (sights.inside >> i.to_u32()) & 1 != 0,
         )
-        if cost >= MAX_COST { continue }
+        // The penalty is never negative, so this source can no longer enter the best three.
+        if cost >= best[2] { continue }
         if prior.len() > 0 {
             let gc: f32 = if evidence(
                 views[source.index].levels[m.prior_level], prior[source.index],
-                moved.q, plane.inverse_depth, m.config.max_evidence_cost,
+                sights.vector(ROW_Q, i), plane.inverse_depth, m.config.max_evidence_cost,
             ) is .Some(found) {
-                let angle = normal_cos(n_src, found.normal)
+                let angle = normal_cos(sights.vector(ROW_NORMAL, i), found.normal)
                 let back = back_projection(
                     views[m.reference].levels[m.level], source, found, pixel.x.to_f32(), pixel.y.to_f32())
                 0.13 * std.f32.min(found.depth_error / 0.014, 1.0)
@@ -570,7 +841,7 @@ fn Matcher.score(
         }
         if cost < best[2] {
             best[2] = cost
-            weight[2] = gw
+            weight[2] = sights.rows[ROW_WEIGHT + i]
             if best[2] < best[1] {
                 let c = best[1]
                 let w = weight[1]

@@ -23,26 +23,26 @@ struct Probe { matcher: Matcher, pixel: Pixel }
 
 @inline
 priv fn Probe.cost(
-    p: Probe, views: [View], sources: [Source], prior: [Vec<Plane>], pd: PatchData,
+    p: Probe, views: [View], sources: [Source], fan: Fan, prior: [Vec<Plane>], pd: PatchData,
     inverse_depth: f32, normal: [f32; 3],
 ) -> f32 {
-    p.matcher.score(views, sources, prior, Plane { inverse_depth, normal, cost: MAX_COST }, p.pixel, pd)
+    p.matcher.score(views, sources, fan, prior, Plane { inverse_depth, normal, cost: MAX_COST }, p.pixel, pd)
 }
 
 /// Replaces `best` by the candidate when the depth is inside `range` and it scores lower.
 @inline
 priv fn Probe.try_plane(
-    p: Probe, views: [View], sources: [Source], prior: [Vec<Plane>], pd: PatchData,
+    p: Probe, views: [View], sources: [Source], fan: Fan, prior: [Vec<Plane>], pd: PatchData,
     range: [f32; 2], depth: f32, normal: [f32; 3], mut best: Plane,
 ) {
     if depth >= range[0] && depth <= range[1] {
-        let cost = p.cost(views, sources, prior, pd, depth, normal)
+        let cost = p.cost(views, sources, fan, prior, pd, depth, normal)
         if cost < best.cost { best = Plane { inverse_depth: depth, normal, cost } }
     }
 }
 
 priv fn refine_depth_parabola(
-    p: Probe, views: [View], sources: [Source], prior: [Vec<Plane>], pd: PatchData,
+    p: Probe, views: [View], sources: [Source], fan: Fan, prior: [Vec<Plane>], pd: PatchData,
     range: [f32; 2], mut best: Plane, h: f32,
 ) {
     let d0 = best.inverse_depth
@@ -50,8 +50,8 @@ priv fn refine_depth_parabola(
     let n = best.normal
     let d_lo = std.f32.max(d0 - h, range[0])
     let d_hi = std.f32.min(d0 + h, range[1])
-    let c_lo: f32 = if d_lo < d0 - 1e-9 { p.cost(views, sources, prior, pd, d_lo, n) } else { MAX_COST }
-    let c_hi: f32 = if d_hi > d0 + 1e-9 { p.cost(views, sources, prior, pd, d_hi, n) } else { MAX_COST }
+    let c_lo: f32 = if d_lo < d0 - 1e-9 { p.cost(views, sources, fan, prior, pd, d_lo, n) } else { MAX_COST }
+    let c_hi: f32 = if d_hi > d0 + 1e-9 { p.cost(views, sources, fan, prior, pd, d_hi, n) } else { MAX_COST }
     if c_lo < best.cost {
         best.inverse_depth = d_lo
         best.cost = c_lo
@@ -66,7 +66,7 @@ priv fn refine_depth_parabola(
             let shift = clampf(0.5 * (c_lo - c_hi) / denom, -0.9, 0.9) * h
             let d_opt = clampf(d0 + shift, range[0], range[1])
             if (d_opt - best.inverse_depth).abs() > h * 0.08 {
-                let c_opt = p.cost(views, sources, prior, pd, d_opt, n)
+                let c_opt = p.cost(views, sources, fan, prior, pd, d_opt, n)
                 if c_opt < best.cost {
                     best.inverse_depth = d_opt
                     best.cost = c_opt
@@ -90,14 +90,15 @@ priv fn disparity_step_of(focal: f32, sources: [Source]) -> f32 {
 @inline
 priv fn perturb(mut rng: sight.geom.Rng) -> f32 { rng.range(-1.0, 1.0).to_f32() }
 
-/// One level of plane propagation for one view. `previous` holds every view's maps one level
-/// coarser, or nothing at the coarsest; `bounds` is empty without a hull.
+/// One level of plane propagation for one view. `coarse` is its own map one level coarser, or nothing
+/// at the coarsest. The finest level ranks and penalises by `prior`, the coarser maps of all views; `bounds` is empty without a hull.
 fn solve_level(
     views: [View],
     target: LevelTarget,
     global_range: [f32; 2],
     global_seed: f32,
-    previous: [Vec<Plane>],
+    coarse: [Plane],
+    prior: [Vec<Plane>],
     bounds: HullBounds,
     config: MvsConfig,
 ) -> Vec<Plane> {
@@ -105,14 +106,10 @@ fn solve_level(
     let level = target.level
     let sources: view [Source] = target.sources[..]
     let image: view Level = views[index].levels[level]
-    // Only the finest level ranks and penalises by the coarser maps.
-    let use_prior = previous.len() > 0 && level + 1 == LEVELS
-    let none: Vec<Vec<Plane>> = []
-    let prior: view [Vec<Plane>] = if use_prior { previous } else { none[..] }
     let matcher = Matcher {
         reference: index,
         level,
-        prior_level: if use_prior { level - 1 } else { 0 },
+        prior_level: if prior.len() > 0 { level - 1 } else { 0 },
         gc_weight: 0.9,
         config,
     }
@@ -124,6 +121,8 @@ fn solve_level(
     let sweeps: u64 = if level == 0 { 4 } else if level == 1 { 2 } else { 1 }
     let prefer_dilation: i32 = if level > 0 && std.num.max(image.width, image.height) >= 220 { 2 } else { 1 }
     let flat: [f32; 3] = [0.0, 0.0, 1.0]
+    let fan = Fan.new(views, sources, index, level)
+    let pd = PatchData.empty()
     for sweep in 0..sweeps + 1 {
         let reverse = sweep % 2 == 0
         for yi in 0..image.height {
@@ -146,14 +145,15 @@ fn solve_level(
                     has_front = true
                 }
                 let span = std.f32.max(range[1] - range[0], disparity_step * 0.25)
-                let pd = build_patch(image, x, y, prefer_dilation)
+                pd.take(image, x, y, prefer_dilation)
                 let min_cnt: u64 = if image.edge_dist[i] <= 2 { 5 } else { 7 }
                 if pd.count < min_cnt || pd.va < 2.2 * config.min_variance * pd.w_sum { continue }
                 let ray = image.ray(x.to_f32(), y.to_f32())
+                let rotated = fan.rotate(ray)
                 let candidates: [Plane; 4] = [Plane.invalid(); 4]
                 if sweep == 0 {
-                    if previous.len() > 0 {
-                        candidates = transferred(views[index].levels[level - 1], previous[index], ray)
+                    if coarse.len() > 0 {
+                        candidates = transferred(views[index].levels[level - 1], coarse, ray)
                         sort_by_cost(mut candidates)
                     }
                     let select_seed = if candidates[0].inverse_depth > 0.0 {
@@ -163,9 +163,9 @@ fn solve_level(
                     } else {
                         Plane { inverse_depth: seed, normal: flat, cost: MAX_COST }
                     }
-                    selected[i] = matcher.select(views, sources, prior, ray, select_seed)
+                    selected[i] = matcher.select(views, sources, fan, prior, rotated, select_seed)
                 }
-                let probe = Probe { matcher, pixel: Pixel { x, y, ray, sources: selected[i] } }
+                let probe = Probe { matcher, pixel: Pixel { x, y, ray, rotated, sources: selected[i] } }
                 let best = planes[i]
                 if sweep == 0 {
                     let current = Plane.invalid()
@@ -176,7 +176,7 @@ fn solve_level(
                         if p.inverse_depth > 0.0
                             && ((p.inverse_depth - last.inverse_depth).abs() > disparity_step * 0.15
                                 || normal_cos(p.normal, last.normal) < 0.985) {
-                            probe.try_plane(views, sources, prior, pd, range, p.inverse_depth, p.normal, mut best)
+                            probe.try_plane(views, sources, fan, prior, pd, range, p.inverse_depth, p.normal, mut best)
                             current = best
                             last = p
                             if level == 2 && current.cost < 0.12 { break }
@@ -184,14 +184,14 @@ fn solve_level(
                     }
                     if current.cost > 0.34 || level == 0 {
                         if has_front {
-                            probe.try_plane(views, sources, prior, pd, range, front.inverse_depth, front.normal, mut best)
+                            probe.try_plane(views, sources, fan, prior, pd, range, front.inverse_depth, front.normal, mut best)
                         }
-                        probe.try_plane(views, sources, prior, pd, range, seed, flat, mut best)
+                        probe.try_plane(views, sources, fan, prior, pd, range, seed, flat, mut best)
                         let steps: u64 = if level == 0 { config.init_steps_l0 } else { 2 }
                         for step in 0..steps {
                             let t = (step.to_f32() + rng.next_f64().to_f32()) / steps.to_f32()
                             let depth = range[0] + (range[1] - range[0]) * t
-                            probe.try_plane(views, sources, prior, pd, range, depth, flat, mut best)
+                            probe.try_plane(views, sources, fan, prior, pd, range, depth, flat, mut best)
                         }
                     }
                 } else {
@@ -208,7 +208,7 @@ fn solve_level(
                             let depth = p.at(image.ray(u, v), ray)
                             if (depth - current.inverse_depth).abs() > disparity_step * 0.08
                                 || normal_cos(p.normal, current.normal) < 0.99 {
-                                probe.try_plane(views, sources, prior, pd, range, depth, p.normal, mut best)
+                                probe.try_plane(views, sources, fan, prior, pd, range, depth, p.normal, mut best)
                                 current = best
                             }
                         }
@@ -223,7 +223,7 @@ fn solve_level(
                                 let depth = p.at(image.ray(fu, fv), ray)
                                 if (depth - current.inverse_depth).abs() > disparity_step * 0.10
                                     || normal_cos(p.normal, current.normal) < 0.985 {
-                                    probe.try_plane(views, sources, prior, pd, range, depth, p.normal, mut best)
+                                    probe.try_plane(views, sources, fan, prior, pd, range, depth, p.normal, mut best)
                                 }
                             }
                         }
@@ -236,7 +236,7 @@ fn solve_level(
                         } else {
                             disparity_step * 0.55
                         }
-                        refine_depth_parabola(probe, views, sources, prior, pd, range, mut best, radius)
+                        refine_depth_parabola(probe, views, sources, fan, prior, pd, range, mut best, radius)
                         if level < 2 || best.cost >= 0.07 {
                             let slope: f32 = if level == 0 {
                                 0.48 * powi32(0.72, sweep - 1)
@@ -253,7 +253,7 @@ fn solve_level(
                             } else {
                                 best.inverse_depth
                             }
-                            let c_t = probe.cost(views, sources, prior, pd, d_t, tilted)
+                            let c_t = probe.cost(views, sources, fan, prior, pd, d_t, tilted)
                             if c_t < best.cost {
                                 best.inverse_depth = d_t
                                 best.normal = tilted
@@ -300,6 +300,8 @@ fn refine_gc_level(
     let planes: Vec<Plane> = pass1_maps[index].clone()
     let disparity_step = disparity_step_of(image.focal, sources)
     let prefer_dilation: i32 = if std.num.max(image.width, image.height) >= 220 { 2 } else { 1 }
+    let fan = Fan.new(views, sources, index, level)
+    let pd = PatchData.empty()
     for yr in 0..image.height {
         let y = image.height - 1 - yr
         for xr in 0..image.width {
@@ -315,16 +317,17 @@ fn refine_gc_level(
             }
             let prev = pass1_maps[index][i]
             if prev.inverse_depth <= 0.0 || prev.cost > config.filter_cost_cap + 0.04 { continue }
-            let pd = build_patch(image, x, y, prefer_dilation)
+            pd.take(image, x, y, prefer_dilation)
             let min_cnt: u64 = if image.edge_dist[i] <= 2 { 5 } else { 7 }
             if pd.count < min_cnt || pd.va < 2.2 * config.min_variance * pd.w_sum { continue }
             let ray = image.ray(x.to_f32(), y.to_f32())
-            let chosen = matcher.select(views, sources, pass1_maps, ray, prev)
-            let probe = Probe { matcher, pixel: Pixel { x, y, ray, sources: chosen } }
+            let rotated = fan.rotate(ray)
+            let chosen = matcher.select(views, sources, fan, pass1_maps, rotated, prev)
+            let probe = Probe { matcher, pixel: Pixel { x, y, ray, rotated, sources: chosen } }
             let best = Plane {
                 inverse_depth: prev.inverse_depth,
                 normal: prev.normal,
-                cost: matcher.score(views, sources, pass1_maps, prev, probe.pixel, pd),
+                cost: matcher.score(views, sources, fan, pass1_maps, prev, probe.pixel, pd),
             }
             let xf = x.to_f32()
             let yf = y.to_f32()
@@ -338,26 +341,26 @@ fn refine_gc_level(
                     if d >= range[0] && d <= range[1]
                         && ((d - best.inverse_depth).abs() > disparity_step * 0.07
                             || normal_cos(p.normal, best.normal) < 0.992) {
-                        let c = probe.cost(views, sources, pass1_maps, pd, d, p.normal)
+                        let c = probe.cost(views, sources, fan, pass1_maps, pd, d, p.normal)
                         if c < best.cost { best = Plane { inverse_depth: d, normal: p.normal, cost: c } }
                     }
                 }
             }
             if best.cost < MAX_COST {
-                refine_depth_parabola(probe, views, sources, pass1_maps, pd, range, mut best, disparity_step * 0.22)
+                refine_depth_parabola(probe, views, sources, fan, pass1_maps, pd, range, mut best, disparity_step * 0.22)
                 let ang = (rng.next_f64() * std.f64.PI).to_f32()
                 let slope = 0.065f32
                 let sa = sinf(ang)
                 let ca = cosf(ang)
                 let n0 = best.normal
                 let n_plus = nudged(n0, slope * ca, slope * sa)
-                let c_plus = probe.cost(views, sources, pass1_maps, pd, best.inverse_depth, n_plus)
+                let c_plus = probe.cost(views, sources, fan, pass1_maps, pd, best.inverse_depth, n_plus)
                 if c_plus < best.cost {
                     best.normal = n_plus
                     best.cost = c_plus
                 } else if best.cost >= 0.10 {
                     let n_minus = nudged(n0, -(slope * ca), -(slope * sa))
-                    let c_minus = probe.cost(views, sources, pass1_maps, pd, best.inverse_depth, n_minus)
+                    let c_minus = probe.cost(views, sources, fan, pass1_maps, pd, best.inverse_depth, n_minus)
                     if c_minus < best.cost {
                         best.normal = n_minus
                         best.cost = c_minus
@@ -366,7 +369,7 @@ fn refine_gc_level(
                         if denom > 1e-4 {
                             let shift = clampf(0.5 * (c_minus - c_plus) / denom, -0.85, 0.85) * slope
                             let n_opt = nudged(n0, shift * ca, shift * sa)
-                            let c_opt = probe.cost(views, sources, pass1_maps, pd, best.inverse_depth, n_opt)
+                            let c_opt = probe.cost(views, sources, fan, pass1_maps, pd, best.inverse_depth, n_opt)
                             if c_opt < best.cost {
                                 best.normal = n_opt
                                 best.cost = c_opt

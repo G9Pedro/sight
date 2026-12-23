@@ -103,6 +103,8 @@ fn Level.new(
     limit: u64,
     allow_coarse_fg_preserve: bool,
 ) -> Level {
+    // The matcher holds a texel index in the 23 low bits of a float.
+    assert limit <= 2048
     let left = bounds[0]
     let top = bounds[1]
     let right = bounds[2]
@@ -195,7 +197,7 @@ fn Level.new(
         cx: ((pose.cx - left) / shrink).to_f32(),
         cy: ((pose.cy - top) / shrink).to_f32(),
         achromatic,
-        tex: move tex,
+        tex: packed_texels(tex),
         valid: move valid,
         bilinear: move bilinear,
         edge_dist: move edge_dist,
@@ -290,6 +292,32 @@ priv fn edge_distances(valid: Vec<u8>, width: u64, height: u64) -> Vec<u8> {
 @inline
 priv fn bump(d: u8) -> u8 { if d == 255 { d } else { d + 1 } }
 
+/// The channels of every texel back to back, with three spare values so that eight can be read
+/// from the start of the last.
+fn packed_texels(tex: [Texel]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(tex.len() * 5 + 3)
+    for t in tex {
+        out.push(t.y)
+        out.push(t.gx)
+        out.push(t.gy)
+        out.push(t.c1)
+        out.push(t.c2)
+    }
+    for _ in 0..3 { out.push(0.0) }
+    out
+}
+
+/// How many texels the level holds.
+@inline(always)
+fn Level.texels(l: Level) -> u64 { l.tex.len() / 5 }
+
+@inline(always)
+@overflow(wrap)
+fn Level.texel(l: Level, i: u64) -> Texel {
+    let t = l.tex[5 * i..5 * i + 5]
+    Texel { y: t[0], gx: t[1], gy: t[2], c1: t[3], c2: t[4] }
+}
+
 @inline(always)
 fn Level.ray(l: Level, x: f32, y: f32) -> [f32; 3] { [(x - l.cx) / l.focal, (y - l.cy) / l.focal, 1.0] }
 
@@ -314,7 +342,7 @@ fn Level.index(l: Level, u: f32, v: f32) -> Option<u64> {
 @inline(always)
 @overflow(wrap)
 priv fn Level.inside(l: Level, x0: u64, y0: u64) -> bool {
-    x0 + 1 < l.width && y0 + 1 < l.height && l.width * l.height == l.tex.len()
+    x0 + 1 < l.width && y0 + 1 < l.height && l.width * l.height == l.texels()
 }
 
 @inline(always)
@@ -343,10 +371,10 @@ fn Level.sample_texel_fast(l: Level, u: f32, v: f32) -> Texel {
     let w11 = fx * fy
     let i = y0 * l.width + x0
     let j = i + l.width
-    let a = l.tex[i]
-    let b = l.tex[i + 1]
-    let c = l.tex[j]
-    let d = l.tex[j + 1]
+    let a = l.texel(i)
+    let b = l.texel(i + 1)
+    let c = l.texel(j)
+    let d = l.texel(j + 1)
     Texel {
         y: w00 * a.y + w10 * b.y + w01 * c.y + w11 * d.y,
         gx: w00 * a.gx + w10 * b.gx + w01 * c.gx + w11 * d.gx,
@@ -367,7 +395,7 @@ fn Level.sample_texel(l: Level, u: f32, v: f32) -> Option<Texel> {
     let i = y0 * l.width + x0
     if i >= l.bilinear.len() { return .None }
     let mode = l.bilinear[i]
-    if mode == 0 || (mode != 2 && l.valid.len() != l.tex.len()) { return .None }
+    if mode == 0 || (mode != 2 && l.valid.len() != l.texels()) { return .None }
     if mode == 2 { return .Some(l.sample_texel_fast(u, v)) }
     let fx = u - x0.to_u32().to_f32()
     let fy = v - y0.to_u32().to_f32()
@@ -379,7 +407,7 @@ fn Level.sample_texel(l: Level, u: f32, v: f32) -> Option<Texel> {
     for k in 0..4 {
         let idx = corners[k]
         if l.valid[idx] != 0 {
-            let t = l.tex[idx]
+            let t = l.texel(idx)
             let w = weights[k]
             out.y += w * t.y
             out.c1 += w * t.c1

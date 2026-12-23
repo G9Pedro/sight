@@ -74,7 +74,7 @@ priv fn load_views(
     widths: [u64; 3],
     keep_coarse: bool,
 ) -> Vec<View> needs { std.sys.Fs, sight.Par } {
-    let loaded: Vec<Option<View>> = sight.scheduler.map(picks.len(), |i| {
+    let loaded: Vec<Option<View>> = sight.scheduler.map_dynamic(picks.len(), 1, |i| {
         load_view(packet, poses[picks[i]], widths, keep_coarse)
     })
     let views: Vec<View> = Vec.with_capacity(loaded.len())
@@ -92,10 +92,47 @@ priv fn target_of(i: u64, sources: [Source], level: u64) -> LevelTarget {
     LevelTarget { index: i, sources: own, level }
 }
 
-priv fn filtered(views: [View], maps: [Vec<Plane>], config: MvsConfig) -> Vec<Vec<Plane>>
-    needs { sight.Par } {
-    sight.scheduler.map_dynamic(views.len(), 1, |i| {
-        filter_depth_map(views[i].levels[LEVELS - 1], maps[i][..], config)
+/// Coarse to fine matching of every view, then the geometric consistency pass and the filter.
+/// `ranges` gives a view's depth range and seed, or none to leave it out; `bounds` is empty without
+/// a hull. A view's coarser levels read no other view's maps, so one task does them all, as one
+/// does its last two passes.
+priv fn match_on_processor(
+    views: [View], sources: [Vec<Source>], ranges: [Option<DepthRange>], bounds: [Vec<HullBounds>], config: MvsConfig,
+) -> Vec<Vec<Plane>> needs { sight.Par } {
+    let n = views.len()
+    let no_bounds = HullBounds.none()
+    let last = LEVELS - 1
+    let coarse: Vec<Vec<Plane>> = sight.scheduler.map_dynamic(n, 1, |i| {
+        let map: Vec<Plane> = []
+        let no_prior: Vec<Vec<Plane>> = []
+        for level in 0..last {
+            map = if ranges[i] is .Some(r) && sources[i].len() > 0 {
+                let hull: view HullBounds = if bounds.len() > 0 { bounds[i][level] } else { no_bounds }
+                solve_level(views, target_of(i, sources[i][..], level), r.range, r.seed, map[..], no_prior[..],
+                    hull, config)
+            } else {
+                invalid_map(views[i].levels[level])
+            }
+        }
+        map
+    })
+    let fine: Vec<Vec<Plane>> = sight.scheduler.map_dynamic(n, 1, |i| {
+        if ranges[i] is .Some(r) && sources[i].len() > 0 {
+            let hull: view HullBounds = if bounds.len() > 0 { bounds[i][last] } else { no_bounds }
+            solve_level(views, target_of(i, sources[i][..], last), r.range, r.seed, coarse[i][..], coarse[..],
+                hull, config)
+        } else {
+            invalid_map(views[i].levels[last])
+        }
+    })
+    sight.scheduler.map_dynamic(n, 1, |i| {
+        if ranges[i] is .Some(r) && sources[i].len() > 0 {
+            let hull: view HullBounds = if bounds.len() > 0 { bounds[i][last] } else { no_bounds }
+            let refined = refine_gc_level(views, target_of(i, sources[i][..], last), r.range, fine[..], hull, config)
+            filter_depth_map(views[i].levels[last], refined[..], config)
+        } else {
+            invalid_map(views[i].levels[last])
+        }
     })
 }
 
@@ -191,7 +228,7 @@ pub fn reconstruct_dense_with_hull(
     }
     let hull_center: [f64; 3] = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
     let posed = masked_poses(packet, registered[..])
-    let grown: Vec<Option<DilatedMask>> = sight.scheduler.map(posed.len(), |i| {
+    let grown: Vec<Option<DilatedMask>> = sight.scheduler.map_dynamic(posed.len(), 1, |i| {
         match packet.masks[posed[i].frame_idx] {
             .Some(mask) => .Some(DilatedMask.new(posed[i], mask, 2)),
             .None => .None,
@@ -207,26 +244,9 @@ pub fn reconstruct_dense_with_hull(
     let n = views.len()
     let bounds: Vec<Vec<HullBounds>> = sight.scheduler.map_dynamic(n, 1, |i| rasterize_hull_bounds(views[i], hull))
     let sources: Vec<Vec<Source>> = sight.scheduler.map(n, |i| specimen_neighbours(views, i, hull_center))
-    let pass1: Vec<Vec<Plane>> = []
-    for level in 0..LEVELS {
-        pass1 = sight.scheduler.map_dynamic(n, 1, |i| {
-            if sources[i].len() > 0 {
-                solve_level(views, target_of(i, sources[i][..], level), [0.0, 0.0], 0.0, pass1[..],
-                    bounds[i][level], config)
-            } else {
-                invalid_map(views[i].levels[level])
-            }
-        })
-    }
-    let gc_maps: Vec<Vec<Plane>> = sight.scheduler.map_dynamic(n, 1, |i| {
-        if sources[i].len() > 0 {
-            refine_gc_level(views, target_of(i, sources[i][..], last_level), [0.0, 0.0], pass1[..],
-                bounds[i][last_level], config)
-        } else {
-            invalid_map(views[i].levels[last_level])
-        }
-    })
-    let maps = filtered(views, gc_maps, config)
+    // The hull brackets every pixel, so no view has a depth range of its own.
+    let ranges: Vec<Option<DepthRange>> = Vec.filled(n, .Some(DepthRange { range: [0.0, 0.0], seed: 0.0 }))
+    let maps = match_on_processor(views, sources, ranges, bounds, config)
     let peers: Vec<Vec<Source>> = sight.scheduler.map(n, |i| fusion_peers(views, i, .Some(hull_center)))
     let no_poses: Vec<sight.auto_types.CameraPose> = []
     let hull_tol = std.f64.max(hull.voxel_size_m * 2.6, 1e-4).to_f32()
@@ -286,11 +306,12 @@ pub fn reconstruct_dense(
     } else {
         solve_levels_gpu(views, sources, ranges)
     }
-    let gc_maps: Vec<Vec<Plane>> = match move on_device {
-        .Some(maps) => maps,
-        .None => match_on_processor(views, sources, ranges, config),
+    let maps: Vec<Vec<Plane>> = match move on_device {
+        .Some(found) => sight.scheduler.map_dynamic(n, 1, |i| {
+            filter_depth_map(views[i].levels[last_level], found[i][..], config)
+        }),
+        .None => match_on_processor(views, sources, ranges, [], config),
     }
-    let maps = filtered(views, gc_maps, config)
     let peers: Vec<Vec<Source>> = sight.scheduler.map(n, |i| fusion_peers(views, i, .None))
     let no_dilated: Vec<DilatedMask> = []
     let fused = stereo_fuse(
@@ -299,31 +320,4 @@ pub fn reconstruct_dense(
     let points = consolidate_surfels_adaptive(
         mut survivors, 4.0, 3.6, 0.65, 1.05, posed[..], packet.masks, no_dilated[..])
     sight.auto_types.DenseCloud { points, faces: [], kind: "dense MVS" }
-}
-
-/// Coarse to fine matching of every view, then the geometric consistency pass.
-priv fn match_on_processor(
-    views: [View], sources: [Vec<Source>], ranges: [Option<DepthRange>], config: MvsConfig,
-) -> Vec<Vec<Plane>> needs { sight.Par } {
-    let n = views.len()
-    let no_bounds = HullBounds.none()
-    let pass1: Vec<Vec<Plane>> = []
-    for level in 0..LEVELS {
-        pass1 = sight.scheduler.map_dynamic(n, 1, |i| {
-            if ranges[i] is .Some(r) && sources[i].len() > 0 {
-                solve_level(views, target_of(i, sources[i][..], level), r.range, r.seed, pass1[..],
-                    no_bounds, config)
-            } else {
-                invalid_map(views[i].levels[level])
-            }
-        })
-    }
-    sight.scheduler.map_dynamic(n, 1, |i| {
-        if ranges[i] is .Some(r) && sources[i].len() > 0 {
-            refine_gc_level(views, target_of(i, sources[i][..], LEVELS - 1), r.range, pass1[..],
-                no_bounds, config)
-        } else {
-            invalid_map(views[i].levels[LEVELS - 1])
-        }
-    })
 }
