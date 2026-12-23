@@ -1,19 +1,6 @@
 /// What a path holds, what this build can do, and the schema and help of every command.
 namespace sight.inspect
 
-// `sight bench` is not ported; its help is the text the Rust harness prints.
-const BENCH_USAGE: str = r#"sight bench: score sight binaries on accuracy, completeness and speed
-  sight bench --bin [label=]<sight binary> [--engine-args "<flags>"] [--frame-scale 0.5]
-              [--bin ...]                      more binaries: the first is the baseline of the deltas
-              [--scenes tower,yard,model,mug,drum|none] rendered scenes with exact ground truth (default: all)
-              [--eth3d <scene dir>]...         unpacked ETH3D scenes (laser-scan ground truth)
-              [--eth3d-divisor 3]              ETH3D photos are fed shrunk by this whole factor
-              [--real <frames dir>]...         frame sequences without ground truth (repeatability)
-              [--repeats 2] [--width 1920] [--frames N] [--seed 7] [--thresholds 1,2,4]
-              [--out <dir>] [--cache <dir>] [--keep-runs]
---engine-args and --frame-scale apply to the --bin before them. Scenes, runs and scorecards go
-under the system temp directory unless --cache / --out say otherwise."#
-
 priv fn text_at(v: sight.json.Value, k: str) -> str {
     match v.get(k) {
         .Some(x) => (x.as_str() ?? "").to_owned(),
@@ -60,13 +47,10 @@ priv fn arch_name() -> str {
     }
 }
 
-// Only Linux names the running binary through the file system; elsewhere it is null.
-priv fn executable() -> Option<str> needs { std.sys.Fs } {
-    (try std.sys.Fs.read_link("/proc/self/exe")).ok()
-}
+priv fn executable() -> Option<str> needs { std.sys.Process } { (try std.sys.Process.self_path()).ok() }
 
 /// The version, the machine and what this build can do on it.
-pub fn doctor(priors: sight.priors.Priors) -> sight.json.Value needs { std.sys.Fs, sight.Par, sight.gpu.Gpu } {
+pub fn doctor(priors: sight.priors.Priors) -> sight.json.Value needs { std.sys.Process, sight.Par, sight.gpu.Gpu } {
     let gpu = sight.gpu.Gpu.probe_status()
     let has_gpu = match gpu.get("available") {
         .Some(v) => v.as_bool() ?? false,
@@ -191,7 +175,7 @@ priv fn request_fields(mut out: str, schema: sight.json.Value) {
 
 /// The text of `sight help <command>`, when there is such a command.
 pub fn command_help(cmd: str) -> Option<str> {
-    if cmd == "bench" { return .Some(BENCH_USAGE.clone()) }
+    if cmd == "bench" { return .Some(sight.bench.USAGE.clone()) }
     for c in command_catalog() {
         if text_at(c, "name") != cmd { continue }
         let out: str = "sight $cmd — ${text_at(c, "summary")}\n\nUsage:\n  ${text_at(c, "usage")}\n"

@@ -100,7 +100,7 @@ test "inspect tells a run, a mesh, a plain document and a missing path apart" {
 }
 
 test "doctor reports the core capabilities" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
             provide { sight.scheduler.Lanes.Of(4), sight.gpu.Gpu.Cpu } {
                 let priors: Option<sight.priors.Priors> = (try sight.priors.Priors.builtin()).ok()
@@ -109,7 +109,7 @@ test "doctor reports the core capabilities" {
                     assert known.objects.len() > 10
                     let report = compact(doctor(known))
                     assert report.contains("\"zeroGpuRender3d\":true") && report.contains("\"mcpServer\":true")
-                    assert report.contains("\"threads\":4")
+                    assert report.contains("\"threads\":4") && report.contains("\"executable\":\"")
                 }
             }
         }
