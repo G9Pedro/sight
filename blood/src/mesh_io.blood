@@ -92,6 +92,57 @@ priv fn Channels.point(c: Channels, values: [f64]) -> sight.auto_types.DensePoin
     sight.auto_types.DensePoint { xyz, normal, rgb, sigma_m: 0.0 }
 }
 
+/// The record layout nearly every cloud has: `float` positions and normals, `uchar` colours.
+/// Its records are read in place, without the detour through `f64` values.
+@derive(Copy)
+priv struct Plain {
+    xyz: [u64; 3]
+    nrm: Option<[u64; 3]>
+    rgb: Option<[u64; 3]>
+}
+
+priv fn offsets(el: sight.ply.Element, at: [u64; 3], kind: sight.ply.Scalar) -> Option<[u64; 3]> {
+    for i in at { if el.props[i].kind != kind { return .None } }
+    .Some([el.props[at[0]].offset, el.props[at[1]].offset, el.props[at[2]].offset])
+}
+
+priv fn Plain.of(el: sight.ply.Element, c: Channels) -> Option<Plain> {
+    let .Some(xyz) = offsets(el, c.xyz, .F32) else { return .None }
+    let nrm: Option<[u64; 3]> = .None
+    if c.nrm is .Some(n) {
+        let .Some(o) = offsets(el, n, .F32) else { return .None }
+        nrm = .Some(o)
+    }
+    let rgb: Option<[u64; 3]> = .None
+    if c.rgb is .Some(f) {
+        let .Some(o) = offsets(el, f, .U8) else { return .None }
+        rgb = .Some(o)
+    }
+    .Some(Plain { xyz, nrm, rgb })
+}
+
+priv fn floats(record: [u8], at: [u64; 3]) -> [f32; 3] {
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(record, at[0])),
+        std.f32.from_bits(std.bytes.load_u32_le(record, at[1])),
+        std.f32.from_bits(std.bytes.load_u32_le(record, at[2])),
+    ]
+}
+
+priv fn Plain.points(p: Plain, body: [u8], stride: u64, gray: u8, mut points: Vec<sight.auto_types.DensePoint>) {
+    let at: u64 = 0
+    while at < body.len() {
+        let record = body[at..at + stride]
+        let normal: [f32; 3] = match p.nrm { .Some(n) => floats(record, n), .None => [0.0f32; 3] }
+        let rgb: [u8; 3] = match p.rgb {
+            .Some(c) => [record[c[0]], record[c[1]], record[c[2]]],
+            .None => [gray; 3],
+        }
+        points.push(sight.auto_types.DensePoint { xyz: floats(record, p.xyz), normal, rgb, sigma_m: 0.0 })
+        at += stride
+    }
+}
+
 priv fn check_face_lists(elements: [sight.ply.Element]) fails { sight.Error } {
     for el in elements {
         if el.name != "face" || el.count == 0 { continue }
@@ -155,12 +206,16 @@ priv fn binary_body(
             if end > bytes.len() { fail truncated(el.name) }
             if ei == vi && stride > 0 {
                 points.reserve((end - off) / stride)
-                let at = off
-                while at < end {
-                    values.clear()
-                    for p in el.props { values.push(p.kind.read(bytes, at + p.offset)) }
-                    points.push(channels.point(values))
-                    at += stride
+                if Plain.of(el, channels) is .Some(plain) {
+                    plain.points(bytes[off..end], stride, channels.gray, mut points)
+                } else {
+                    let at = off
+                    while at < end {
+                        values.clear()
+                        for p in el.props { values.push(p.kind.read(bytes, at + p.offset)) }
+                        points.push(channels.point(values))
+                        at += stride
+                    }
                 }
             }
             off = end

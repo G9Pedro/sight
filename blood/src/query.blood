@@ -92,11 +92,8 @@ priv fn load_context(input: str) -> CloudContext needs { std.sys.Fs } fails { si
     let files = sight.render.SceneFiles.open(input)?
     let ply_path: str = files.ply_path.clone()
     let cloud = sight.mesh_io.read_ply(ply_path)?
-    let points: Vec<sight.auto_types.DensePoint> = Vec.with_capacity(cloud.points.len())
-    for i in 0..cloud.points.len() {
-        let p = cloud.points[i]
-        if p.xyz[0].is_finite() && p.xyz[1].is_finite() && p.xyz[2].is_finite() { points.push(p) }
-    }
+    // The reader has refused non-finite positions.
+    let points: Vec<sight.auto_types.DensePoint> = std.mem.take(mut cloud.points)
     if points.len() == 0 { fail sight.invalid("$ply_path: no finite points") }
     let result_json: Option<sight.json.Value> = files.result_json.clone()
     let cad_json: Option<sight.json.Value> = files.cad_json.clone()
