@@ -1,0 +1,271 @@
+/// A post-fit screen, never a calibration certificate. Camera motion, scene
+/// motion, lens changes and correspondence errors can project to the same
+/// residual field. BA may absorb any of them completely. The sparse model's
+/// observation indices refer to the original keypoints, not BA's refined picks.
+namespace sight.auto
+
+const MIN_OBS: u64 = 32
+const MAX_PROBES: u64 = 128
+
+struct Observation {
+    /// Position relative to the principal point, in units of max(width, height).
+    basis: [f64; 3],
+    error: [f64; 2],
+}
+
+/// The upper median.
+priv fn upper_median(move values: Vec<f64>) -> f64 {
+    let sorted = move values
+    sorted.sort_by { a, b => sight.linalg.total_order(a, b) }
+    sorted[sorted.len() / 2]
+}
+
+priv fn residual(o: Observation, coef: [[f64; 3]; 2]) -> f64 {
+    let x = o.error[0] - sight.geom.dot(o.basis, coef[0])
+    let y = o.error[1] - sight.geom.dot(o.basis, coef[1])
+    x.hypot(y)
+}
+
+priv fn residuals(obs: [Observation], coef: [[f64; 3]; 2]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(obs.len())
+    for o in obs { out.push(residual(o, coef)) }
+    out
+}
+
+/// An affine residual field, its scatter and the standard errors of its terms.
+struct Field {
+    coef: [[f64; 3]; 2],
+    noise: f64,
+    se: [f64; 3],
+}
+
+fn fit(obs: [Observation]) -> Option<Field> needs { sight.Par } {
+    if obs.len() < MIN_OBS { return .None }
+    let coef: [[f64; 3]; 2] = [[0.0; 3]; 2]
+    let se: [f64; 3] = [0.0; 3]
+    // Vector Huber weights reject isolated mistracks without selecting an axis.
+    // The radial median of iid Gaussian XY noise is sigma * sqrt(2 ln 2).
+    for _ in 0..6u64 {
+        let cutoff = 2.5 * std.f64.max(upper_median(residuals(obs, coef)) / 1.17741, 0.15)
+        let h = sight.linalg.Mat.zeros(3)
+        let rhs: [[f64; 3]; 2] = [[0.0; 3]; 2]
+        for o in obs {
+            let w = cutoff / std.f64.max(residual(o, coef), cutoff)
+            for i in 0..3u64 {
+                let x = o.basis[i]
+                for j in 0..3u64 { h.add(i, j, w * x * o.basis[j]) }
+                for row in 0..2u64 { rhs[row][i] += w * x * o.error[row] }
+            }
+        }
+        // Reject tight clusters and line-only support. A large extrapolation
+        // from a tiny patch can otherwise look like focus breathing.
+        let .Some(l) = sight.linalg.cholesky(h) else { return .None }
+        if h.at(0, 0) < 0.65 * obs.len().to_f64() || std.f64.min(l.at(1, 1), l.at(2, 2)) < 0.065 * l.at(0, 0) {
+            return .None
+        }
+        for row in 0..2u64 {
+            let solved = sight.linalg.chol_solve(l, rhs[row])
+            for i in 0..3u64 { coef[row][i] = solved[i] }
+        }
+        for i in 0..3u64 {
+            let unit: [f64; 3] = [0.0; 3]
+            unit[i] = 1.0
+            se[i] = sight.linalg.chol_solve(l, unit)[i].sqrt()
+        }
+    }
+    let noise = upper_median(residuals(obs, coef)) / 1.17741
+    for i in 0..3u64 { se[i] = se[i] * std.f64.max(noise, 0.15) }
+    .Some(Field { coef, noise, se })
+}
+
+priv fn Field.report(f: Field, size: f64, mut flags: Vec<str>) -> sight.json.Value {
+    let a = f.coef[0]
+    let b = f.coef[1]
+    // The symmetric part removes first-order image-plane rotation.
+    let scale = (a[1] + b[2]) * 0.5
+    let shear = a[2] + b[1]
+    let slope_se = f.se[1].hypot(f.se[2])
+    // Absolute floors plus conservative signal-to-noise screens. These
+    // are warning thresholds, not hypothesis tests on independent data.
+    if scale.abs() > std.f64.max(std.f64.max(size * 0.001, 1.5), 3.0 * slope_se) { flags.push("radialScale") }
+    if a[0].hypot(b[0]) > std.f64.max(1.0, 6.0 * f.se[0]) { flags.push("centerShift") }
+    if shear.abs() > std.f64.max(std.f64.max(size * 0.0015, 2.0), 6.0 * slope_se) { flags.push("shear") }
+    let m = sight.json.Map.new()
+    m.put("radialScaleFraction", scale / size)
+    let shift: [f64; 2] = [a[0], b[0]]
+    m.put("shiftAtPrincipalPx", shift)
+    m.put("symmetricShear", shear / size)
+    m.put("robustScatterPx", f.noise)
+    .Object(move m)
+}
+
+// Perfectly periodic aliases can have zero reprojection error. Independently
+// probe well-separated descriptors for near duplicates. A high proportion is a
+// texture ambiguity signal, not evidence that specific matches are wrong.
+fn repetition(keypoints: [sight.auto_types.Keypoint], size: f64) -> Option<f64> {
+    let n = std.num.min(keypoints.len(), MAX_PROBES)
+    let probes: Vec<u64> = []
+    for i in 0..n {
+        let k = i * keypoints.len() / n
+        if sight.features.dot128(keypoints[k].descriptor, keypoints[k].descriptor) > 0.99 { probes.push(k) }
+    }
+    if probes.len() < MIN_OBS { return .None }
+    let separation = std.f64.max(0.06 * size, 12.0).to_f32()
+    let repeated: Vec<bool> = Vec.filled(probes.len(), false)
+    for i in 0..probes.len() {
+        let p = probes[i]
+        for j in 0..i {
+            let q = probes[j]
+            if (keypoints[p].x - keypoints[q].x).hypot(keypoints[p].y - keypoints[q].y) > separation
+                && sight.features.dot128(keypoints[p].descriptor, keypoints[q].descriptor) > 0.985
+            {
+                repeated[i] = true
+                repeated[j] = true
+            }
+        }
+    }
+    let count: u64 = 0
+    for v in repeated { if v { count += 1 } }
+    .Some(count.to_f64() / probes.len().to_f64())
+}
+
+/// The residuals of each frame's observations under its registered pose.
+priv fn observations(
+    packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel,
+    features: [sight.auto_types.FeatureSet], pose_of: [Option<u64>], set_of: [Option<u64>],
+) -> Vec<Vec<Observation>> {
+    let n = packet.frames.len()
+    let samples: Vec<Vec<Observation>> = Vec.with_capacity(n)
+    for _ in 0..n { samples.push([]) }
+    for t in model.tracks {
+        for at in 0..t.obs.len() {
+            let (idx, k) = (t.obs[at].0, t.obs[at].1)
+            if idx >= n { continue }
+            let .Some(p) = pose_of[idx] else { continue }
+            let .Some(s) = set_of[idx] else { continue }
+            if k >= features[s].keypoints.len() { continue }
+            let .Some(projected) = model.poses[p].project(t.xyz) else { continue }
+            let (x, y) = (projected[0], projected[1])
+            let size = std.num.max(packet.frames[idx].width, packet.frames[idx].height).to_f64()
+            let error: [f64; 2] = [features[s].keypoints[k].x.to_f64() - x, features[s].keypoints[k].y.to_f64() - y]
+            if size > 0.0 && error[0].is_finite() && error[0].abs() < size && error[1].is_finite() && error[1].abs() < size {
+                let pose_cx = model.poses[p].cx
+                let pose_cy = model.poses[p].cy
+                samples[idx].push(Observation { basis: [1.0, (x - pose_cx) / size, (y - pose_cy) / size], error })
+            }
+        }
+    }
+    samples
+}
+
+priv fn lens_json(p: sight.auto_types.CameraPose) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    let focal: [f64; 2] = [p.focal, p.fy()]
+    let principal: [f64; 2] = [p.cx, p.cy]
+    m.put("focalPx", focal)
+    m.put("principalPx", principal)
+    .Object(move m)
+}
+
+priv const FLAG_NAMES: [str; 4] = ["radialScale", "centerShift", "shear", "repeatedTexture"]
+priv const ADVICE: [str; 4] = [
+    "radial scale residuals. Check autofocus or zoom and compare locked-focus captures.",
+    "coherent pixel shifts. Check EIS, crop and principal point against independent controls.",
+    "sheared residuals. Check rolling shutter and recapture with slower motion.",
+    "repeated texture. Checkerboard or lattice matches can alias even with low residuals. Add distinctive markers.",
+]
+
+fn screen(
+    packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel,
+    features: [sight.auto_types.FeatureSet], mut warnings: Vec<str>,
+) -> sight.json.Value needs { sight.Par } {
+    let n = packet.frames.len()
+    let pose_of: Vec<Option<u64>> = Vec.with_capacity(n)
+    let set_of: Vec<Option<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        pose_of.push(.None)
+        set_of.push(.None)
+    }
+    for i in 0..model.poses.len() {
+        let p: view sight.auto_types.CameraPose = model.poses[i]
+        if p.registered && p.frame_idx < n { pose_of[p.frame_idx] = .Some(i) }
+    }
+    for i in 0..features.len() {
+        if features[i].frame_idx < n { set_of[features[i].frame_idx] = .Some(i) }
+    }
+    let samples = observations(packet, model, features, pose_of, set_of)
+
+    // Compare only cameras sharing a physical raster. Explicit per-frame
+    // calibration is supplied data and is not an inferred lens adjustment.
+    let grouped: Map<str, [f64; 4]> = Map.new()
+    let adjusted = false
+    let counts: [u64; 4] = [0; 4]
+    let views: Vec<sight.json.Value> = []
+    for i in 0..n {
+        let width = packet.frames[i].width
+        let height = packet.frames[i].height
+        let size = std.num.max(width, height).to_f64()
+        let flags: Vec<str> = []
+        let field: Option<sight.json.Value> = .None
+        if fit(samples[i]) is .Some(f) { field = .Some(f.report(size, mut flags)) }
+        let ratio: Option<f64> = .None
+        if set_of[i] is .Some(s) { ratio = repetition(features[s].keypoints, size) }
+        if ratio is .Some(r) && r > 0.35 { flags.push("repeatedTexture") }
+        for k in 0..4u64 {
+            for j in 0..flags.len() {
+                if flags[j] == FLAG_NAMES[k] {
+                    counts[k] += 1
+                    break
+                }
+            }
+        }
+        let lens: Option<sight.json.Value> = .None
+        if pose_of[i] is .Some(at) {
+            let p: view sight.auto_types.CameraPose = model.poses[at]
+            let params: [f64; 4] = [p.focal, p.fy(), p.cx, p.cy]
+            if packet.frame_focals_px.len() == 0 {
+                let raster = "${width}x$height"
+                if grouped.contains(raster) {
+                    let reference = grouped.get(raster) ?? params
+                    if params[0] != reference[0] || params[1] != reference[1] || params[2] != reference[2]
+                        || params[3] != reference[3]
+                    {
+                        adjusted = true
+                    }
+                } else {
+                    grouped.insert(raster, params)
+                }
+            }
+            lens = .Some(lens_json(p))
+        }
+        let view_json = sight.json.Map.new()
+        view_json.put("lens", lens)
+        view_json.put("id", packet.frames[i].id.clone())
+        view_json.put("registered", pose_of[i].is_some())
+        view_json.put("observations", samples[i].len())
+        view_json.put("affine", field)
+        view_json.put("repeatedDescriptorFraction", ratio)
+        view_json.put("flags", flags)
+        views.push(.Object(move view_json))
+    }
+    for k in 0..4u64 {
+        if counts[k] > 0 {
+            let count = counts[k]
+            let advice = ADVICE[k]
+            warnings.push("Capture diagnostics: $count view(s) with $advice")
+        }
+    }
+    if adjusted {
+        warnings.push("Estimated per-frame lens variation. Verify focal length, crop and scale independently before relying on metric geometry.")
+    }
+    let fixed = !adjusted && match packet.intrinsics {
+        .Some(lens) => lens.fixed,
+        .None => false,
+    }
+    let out = sight.json.Map.new()
+    out.set("views", .Array(move views))
+    out.put("fixedIntrinsicsAssumed", fixed)
+    out.put("opticalDriftAdjusted", adjusted)
+    out.put("limits", "Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy.")
+    .Object(move out)
+}

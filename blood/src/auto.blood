@@ -1,0 +1,699 @@
+/// The whole reconstruction: ingest, features, matching, structure from motion, silhouettes,
+/// dense stereo, geometry outputs and the `result.json` report.
+namespace sight.auto
+
+pub const RESULT_FILE: str = "result.json"
+pub const MESH_FILE: str = "mesh.glb"
+const MESH_TARGET_TRIANGLES: u64 = 1000000
+const OUTLINE_WARNING: str = "Too little photo overlap to solve the cameras from surface detail, so they were estimated from the object's outline first. They can be badly wrong even when silhouetteIou is high. Add overlapping photos, or check a known dimension."
+
+priv bundle Host = { std.sys.Fs, std.sys.Clock, std.sys.Stdio, sight.Par, sight.gpu.Gpu }
+
+// ----- arguments -----
+
+priv fn flag(flags: std.OrderedMap<str, Option<str>>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    if flags.get_view(key) is .Some(v) && v is .Some(s) { out = .Some(s.clone()) }
+    out
+}
+
+/// A count as Rust's `FromStr` reads it: digits after at most one `+`, no larger than `limit`.
+priv fn count(s: str, limit: u64) -> Option<u64> {
+    let digits: str = if s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    let bytes: [u8] = digits
+    if bytes.len() == 0 { return .None }
+    for b in bytes { if b < '0' || b > '9' { return .None } }
+    let .Some(n) = (try std.text.parse_u64(digits)).ok() else { return .None }
+    if n <= limit { .Some(n) } else { .None }
+}
+
+/// `auto`'s options from its flags, with at most the one video `--video` names.
+pub fn parse_args(flags: std.OrderedMap<str, Option<str>>) -> sight.auto_types.AutoArgs fails { sight.Error } {
+    let videos: Vec<str> = []
+    if flag(flags, "video") is .Some(v) { videos.push(v.clone()) }
+    parse_inputs(flags, videos)?
+}
+
+/// `auto`'s options from its flags and every `--video`.
+pub fn parse_inputs(flags: std.OrderedMap<str, Option<str>>, videos: [str]) -> sight.auto_types.AutoArgs fails { sight.Error } {
+    for v in videos { if v == "" { fail sight.invalid("--video requires a nonempty local path") } }
+    let .Some(out) = flag(flags, "out") else { fail sight.invalid("sight auto: give --out <dir>") }
+    let input = flag(flags, "input")
+    let video: Option<str> = if videos.len() > 0 { .Some(videos[0].clone()) } else { .None }
+    if input.is_none() && video.is_none() {
+        fail sight.invalid("sight auto: give --input <dir> (or --video <local file or directory>)")
+    }
+    let video_height: Option<u32> = .None
+    if flag(flags, "video-height") is .Some(s) {
+        let text: str = s.clone()
+        while text.ends_with("p") { text = text[0..text.len() - 1].clone() }
+        let .Some(n) = count(text, 4294967295) else { fail sight.invalid("--video-height \"$s\" is not a height in pixels") }
+        video_height = .Some(n.to_u32())
+    }
+    let quality: sight.dense.DenseQuality = .Standard
+    if flags.get_view("quality") is .Some(given) {
+        let .Some(s) = given else { fail sight.invalid("--quality needs draft, standard, high or ultra") }
+        let .Some(q) = sight.dense.DenseQuality.parse(s) else {
+            fail sight.invalid("--quality \"$s\" is not draft, standard, high or ultra")
+        }
+        quality = q
+    }
+    let max_frames: Option<u64> = .None
+    if flag(flags, "max-frames") is .Some(s) {
+        let .Some(n) = count(s, std.u64.MAX) else { fail sight.invalid("--max-frames \"$s\" is not a count") }
+        max_frames = .Some(n)
+    }
+    let start: Option<f64> = .None
+    if flag(flags, "start") is .Some(s) { start = .Some(sight.ingest.parse_timestamp_s(s)?) }
+    let end: Option<f64> = .None
+    if flag(flags, "end") is .Some(s) { end = .Some(sight.ingest.parse_timestamp_s(s)?) }
+    let all: Vec<str> = Vec.with_capacity(videos.len())
+    for v in videos { all.push(v.clone()) }
+    sight.auto_types.AutoArgs {
+        input,
+        out: out.clone(),
+        requests: flag(flags, "requests"),
+        footprints: flag(flags, "footprints"),
+        masks: flag(flags, "masks"),
+        intrinsics: flag(flags, "intrinsics"),
+        video,
+        max_frames,
+        mesh: flags.contains("mesh"),
+        cad: flags.contains("cad"),
+        videos: move all,
+        video_height,
+        video_start_s: start,
+        video_end_s: end,
+        quality,
+        progress: flags.contains("progress"),
+        frame_lenses: flags.contains("frame-lenses"),
+    }
+}
+
+// ----- stages -----
+
+priv struct Stages {
+    start: u64,
+    timings: sight.json.Map,
+    warnings: Vec<str>,
+    progress: bool,
+}
+
+priv fn seconds_since(t: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - t).to_f64() / 1e9 }
+
+priv fn millis(seconds: f64) -> f64 { (seconds * 1000.0).round() / 1000.0 }
+
+priv fn Stages.event(s: Stages, name: str, status: str, seconds: Option<f64>) -> () needs { std.sys.Clock, std.sys.Stdio } {
+    if !s.progress { return }
+    let m = sight.json.Map.new()
+    m.put("event", "stage")
+    m.put("stage", name.clone())
+    m.put("status", status.clone())
+    if seconds is .Some(dt) { m.put("seconds", millis(dt)) }
+    m.put("elapsedSeconds", millis(seconds_since(s.start)))
+    let line: sight.json.Value = .Object(move m)
+    std.sys.Stdio.eprintln((try line.compact()).ok() ?? "")
+}
+
+/// Announces a stage and answers when it began.
+priv fn Stages.begin(s: Stages, name: str) -> u64 needs { std.sys.Clock, std.sys.Stdio } {
+    s.event(name, "start", .None)
+    std.sys.Clock.now()
+}
+
+priv fn Stages.end(mut s: Stages, name: str, began: u64) -> () needs { std.sys.Clock, std.sys.Stdio } {
+    let dt = seconds_since(began)
+    s.timings.put(name, dt)
+    s.event(name, "done", .Some(dt))
+}
+
+/// The value of a stage that may fail without ending the run.
+priv fn Stages.soft<T>(mut s: Stages, name: str, move r: Result<T, sight.Error>) -> Option<T> {
+    match move r {
+        .Ok(v) => .Some(move v),
+        .Err(e) => {
+            s.warnings.push("$name: ${e.message()}")
+            .None
+        },
+    }
+}
+
+priv fn Stages.cost(s: Stages) -> sight.auto_types.AutoCost needs { std.sys.Clock } {
+    let wall = seconds_since(s.start)
+    sight.auto_types.AutoCost {
+        wall_seconds: .Some(wall),
+        tool_wall_seconds: .Some(wall),
+        guidance_wall_seconds: .Some(0.0),
+        agent_turns: .Some(0),
+        agent_output_tokens: .Some(0),
+    }
+}
+
+// ----- the parts of a result -----
+
+priv fn finite3(v: [f64; 3]) -> bool { v[0].is_finite() && v[1].is_finite() && v[2].is_finite() }
+
+/// Stand-in cameras, none registered, when the texture solve gave no model.
+priv fn unregistered_model(packet: sight.auto_types.IngestedPacket) -> sight.auto_types.SparseModel {
+    let k: sight.auto_types.Intrinsics = match packet.intrinsics {
+        .Some(given) => given.clone(),
+        .None => sight.auto_types.Intrinsics {},
+    }
+    let poses: Vec<sight.auto_types.CameraPose> = Vec.with_capacity(packet.frames.len())
+    for i in 0..packet.frames.len() {
+        let width = packet.frames[i].width
+        let height = packet.frames[i].height
+        let given = k.focal > 0.0
+        poses.push(sight.auto_types.CameraPose {
+            frame_idx: i,
+            id: packet.frames[i].id.clone(),
+            r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            focal: if given { k.focal } else { 1.2 * std.num.max(width, height).to_f64() },
+            cx: if given { k.cx } else { (width.to_f64() - 1.0) / 2.0 },
+            cy: if given { k.cy } else { (height.to_f64() - 1.0) / 2.0 },
+            k1: k.k1,
+            k2: k.k2,
+            p1: k.p1,
+            p2: k.p2,
+        })
+    }
+    sight.auto_types.SparseModel { poses: move poses, notes: ["texture SfM produced no model"] }
+}
+
+priv fn sparse_cloud(model: sight.auto_types.SparseModel) -> sight.auto_types.DenseCloud {
+    let points: Vec<sight.auto_types.DensePoint> = []
+    for t in model.tracks {
+        if !finite3(t.xyz) { continue }
+        points.push(sight.auto_types.DensePoint {
+            xyz: [t.xyz[0].to_f32(), t.xyz[1].to_f32(), t.xyz[2].to_f32()],
+            rgb: t.rgb,
+            sigma_m: std.f64.max(t.cov[0] + t.cov[4] + t.cov[8], 0.0).sqrt().to_f32(),
+        })
+    }
+    sight.auto_types.DenseCloud { points: move points, kind: "sparse SfM" }
+}
+
+/// The registered cameras, one per id.
+priv fn cameras(model: sight.auto_types.SparseModel) -> Vec<sight.auto_types.AutoCamera> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<sight.auto_types.AutoCamera> = []
+    for p in model.poses {
+        if !p.registered { continue }
+        let center = p.center()
+        let q = p.qxyzw()
+        if p.id == "" || !finite3(center) || seen.contains(p.id) { continue }
+        seen.insert(p.id.clone(), true)
+        let whole = q[0].is_finite() && q[1].is_finite() && q[2].is_finite() && q[3].is_finite()
+        out.push(sight.auto_types.AutoCamera { id: p.id.clone(), center, qxyzw: if whole { .Some(q) } else { .None } })
+    }
+    out
+}
+
+fn clean_dimensions(dims: [sight.auto_types.AutoDimension]) -> Vec<sight.auto_types.AutoDimension> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<sight.auto_types.AutoDimension> = []
+    for d in dims {
+        if d.id == "" || !d.value_m.is_finite() || seen.contains(d.id) { continue }
+        seen.insert(d.id.clone(), true)
+        let kept = d.clone()
+        if kept.error_m is .Some(e) && !(e.is_finite() && e >= 0.0) { kept.error_m = .None }
+        out.push(move kept)
+    }
+    out
+}
+
+priv fn clean_elements(els: [sight.auto_types.AutoElement]) -> Vec<sight.auto_types.AutoElement> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<sight.auto_types.AutoElement> = []
+    for e in els {
+        if e.id == "" || e.kind == "" || !finite3(e.center_m) || seen.contains(e.id) { continue }
+        seen.insert(e.id.clone(), true)
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Whether the run measures one object standing alone: every frame masked and no scale.
+pub fn is_specimen(packet: sight.auto_types.IngestedPacket, model: sight.auto_types.SparseModel) -> bool {
+    packet.full_optical && model.frame is .ArbitraryScale
+}
+
+priv fn write_json(path: str, v: sight.json.Value) -> () needs { std.sys.Fs } fails { sight.Error } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) && parent != "" {
+        let dir = parent.to_owned()
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            e => fail sight.Error.Io { path: .Some(dir.clone()), text: sight.codec.os_text(e) },
+        }
+    }
+    let text = v.pretty()?
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch {
+        e => fail sight.invalid("$path: ${sight.codec.os_text(e)}"),
+    }
+}
+
+priv fn runtime_head() -> sight.json.Map {
+    let m = sight.json.Map.new()
+    m.put("version", sight.cli.VERSION)
+    m
+}
+
+priv fn unavailable(st: Stages, reason: str) -> sight.json.Value needs { std.sys.Clock } {
+    let u = sight.auto_types.AutoUnavailable.new(reason)
+    u.cost = .Some(st.cost())
+    let runtime = runtime_head()
+    runtime.put("stageSeconds", st.timings)
+    runtime.put("warnings", st.warnings)
+    u.runtime = .Some(.Object(move runtime))
+    sight.json.Encode.encode(u)
+}
+
+priv fn surface_mesh(cloud: sight.auto_types.DenseCloud, path: str) -> sight.auto_types.AutoMesh
+    needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error }
+{
+    if cloud.faces.len() != 0 { return write_mesh(sight.mesh.from_faces(cloud), "visual hull mesh", path)? }
+    let opt = sight.mesh.MeshOptions.new()
+    opt.target_triangles = .Some(MESH_TARGET_TRIANGLES)
+    let (mesh, _) = sight.mesh.reconstruct(cloud.points, opt)?
+    write_mesh(mesh, "surface mesh", path)?
+}
+
+priv fn write_mesh(move mesh: sight.mesh.Mesh, kind: str, path: str) -> sight.auto_types.AutoMesh
+    needs { std.sys.Fs } fails { sight.Error }
+{
+    sight.mesh_io.write_glb(path, mesh)?
+    sight.auto_types.AutoMesh {
+        path: MESH_FILE,
+        kind: kind.clone(),
+        vertices: mesh.positions.len(),
+        triangles: mesh.triangles.len(),
+    }
+}
+
+// ----- the pipeline -----
+
+/// The cameras, silhouettes and clouds the solving stages leave behind.
+priv struct Solved {
+    model: sight.auto_types.SparseModel,
+    hull: Option<sight.auto_types.VisualHull>,
+    dense: Option<sight.auto_types.DenseCloud>,
+    capture: sight.json.Value,
+}
+
+priv fn kept(move cloud: sight.auto_types.DenseCloud) -> Option<sight.auto_types.DenseCloud> {
+    if cloud.points.len() == 0 { .None } else { .Some(move cloud) }
+}
+
+priv fn solve(
+    args: sight.auto_types.AutoArgs, mut packet: sight.auto_types.IngestedPacket, mut st: Stages,
+) -> Solved needs { Host } {
+    let began = st.begin("features")
+    let found = try { sight.features.extract_and_match(mut packet)? }
+    st.end("features", began)
+    let matched = st.soft("features", move found)
+    let features: Vec<sight.auto_types.FeatureSet> = []
+    let sparse: Option<sight.auto_types.SparseModel> = .None
+    if move matched is .Some(pair) {
+        let (sets, matches) = move pair
+        let began = st.begin("sfm")
+        let r = try { sight.sfm.reconstruct_sparse(mut packet, sets, matches)? }
+        st.end("sfm", began)
+        sparse = st.soft("sfm", move r)
+        features = move sets
+    }
+    let outline_start = sparse.is_none()
+    let model: sight.auto_types.SparseModel = match move sparse {
+        .Some(found) => {
+            let m = move found
+            let began = st.begin("ba")
+            let r = try { sight.ba.bundle_adjust_with_frame_lenses(mut packet, mut m, args.frame_lenses)? }
+            st.end("ba", began)
+            let _ = st.soft("ba", move r)
+            m
+        },
+        .None => unregistered_model(packet),
+    }
+    let began = st.begin("fusion")
+    sight.fusion.fuse_multimodal(packet, mut model)
+    st.end("fusion", began)
+
+    let hull: Option<sight.auto_types.VisualHull> = .None
+    if packet.has_masks {
+        let began = st.begin("hull")
+        let found = sight.hull.solve_silhouette_poses_and_hull_with_features(packet, mut model, .None, features)
+        st.end("hull", began)
+        if move found is .Some(h) && h.cloud.points.len() != 0 { hull = .Some(move h) }
+    }
+    let dense: Option<sight.auto_types.DenseCloud> = .None
+    if model.registered_count() >= 2 {
+        let began = st.begin("dense")
+        if hull is .Some(h) {
+            let r = try { sight.dense.reconstruct_dense_with_hull(packet, model, h, args.quality)? }
+            st.end("dense", began)
+            if st.soft("dense", move r) is .Some(made) {
+                if made.note != "" { model.notes.push(made.note.clone()) }
+                dense = kept(made.cloud.clone())
+            }
+        } else {
+            let r = try { sight.dense.reconstruct_dense(packet, model, args.quality)? }
+            st.end("dense", began)
+            if st.soft("dense", move r) is .Some(made) { dense = kept(made.clone()) }
+        }
+    }
+    if outline_start && hull.is_some() { st.warnings.push(OUTLINE_WARNING.clone()) }
+    let capture = screen(packet, model, features, mut st.warnings)
+    Solved { model: move model, hull: move hull, dense: move dense, capture: move capture }
+}
+
+/// The geometry a run reports, with the silhouette agreement behind it and where it came from.
+priv struct Chosen {
+    cloud: sight.auto_types.DenseCloud,
+    hull_iou: Option<f64>,
+    source: str,
+}
+
+priv fn choose(
+    move hull: Option<sight.auto_types.VisualHull>, move dense: Option<sight.auto_types.DenseCloud>,
+    model: sight.auto_types.SparseModel,
+) -> Chosen {
+    match move hull {
+        .Some(h) => {
+            let iou = h.silhouette_iou
+            if move dense is .Some(d) {
+                let source: str = if d.kind == "visual hull" { "visual hull" } else { "stereo with visual hull" }
+                Chosen { cloud: move d, hull_iou: .Some(iou), source }
+            } else {
+                Chosen { cloud: h.cloud.clone(), hull_iou: .Some(iou), source: "visual hull" }
+            }
+        },
+        .None => {
+            if move dense is .Some(d) {
+                Chosen { cloud: move d, hull_iou: .None, source: "stereo" }
+            } else {
+                Chosen { cloud: sparse_cloud(model), hull_iou: .None, source: "sparse SfM" }
+            }
+        },
+    }
+}
+
+priv fn pipeline(args: sight.auto_types.AutoArgs, mut st: Stages) -> sight.json.Value needs { Host } fails { sight.Error } {
+    let began = st.begin("ingest")
+    let ingested = try { sight.ingest.ingest_packet(args)? }
+    st.end("ingest", began)
+    let packet: sight.auto_types.IngestedPacket = match move ingested {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+    if packet.frames.len() == 0 { fail sight.invalid("no frames found in the input packet") }
+    let solved = solve(args, mut packet, mut st)
+    let cams = cameras(solved.model)
+    if cams.len() == 0 { fail sight.geometry("no camera registered from ${packet.frames.len()} frames") }
+    report(args, packet, move solved, move cams, mut st)?
+}
+
+/// Writes the geometry outputs and assembles the result.
+priv fn report(
+    args: sight.auto_types.AutoArgs, packet: sight.auto_types.IngestedPacket, move solved: Solved,
+    move cams: Vec<sight.auto_types.AutoCamera>, mut st: Stages,
+) -> sight.json.Value needs { Host } fails { sight.Error } {
+    let model = solved.model.clone()
+    let chosen = choose(solved.hull.clone(), solved.dense.clone(), model)
+    let cloud: view sight.auto_types.DenseCloud = chosen.cloud
+    if chosen.source == "visual hull" {
+        st.warnings.push("No stereo points retained. The visual hull cannot resolve hidden concavities.")
+    }
+    let geometry_kind: str = if cloud.kind == "sparse SfM" { "sparse SfM" } else { "dense MVS" }
+    let specimen = is_specimen(packet, model)
+    let scene = sight.orient.scene_frame(model)
+    let elements: Vec<sight.auto_types.AutoElement> = []
+    let dimensions: Vec<sight.auto_types.AutoDimension> = []
+    let geometry: Option<sight.auto_types.AutoGeometry> = .None
+    if cloud.points.len() != 0 {
+        let began = st.begin("measure")
+        let (found_elements, found_dimensions) = sight.measure.measure_model(packet, model, cloud)
+        st.end("measure", began)
+        elements = clean_elements(found_elements)
+        if !specimen { dimensions = clean_dimensions(found_dimensions) }
+
+        let name: str = if geometry_kind == "dense MVS" { "dense.ply" } else { "sparse.ply" }
+        let began = st.begin("write")
+        let r = try { sight.auto_types.write_ply(std.path.join(args.out, name), cloud.points, cloud.faces)? }
+        st.end("write", began)
+        if st.soft("geometry", move r).is_some() {
+            geometry = .Some(sight.auto_types.AutoGeometry { path: name, kind: geometry_kind.clone() })
+        }
+    }
+    let mesh: Option<sight.auto_types.AutoMesh> = .None
+    if args.mesh && geometry.is_some() {
+        let began = st.begin("mesh")
+        let r = try { surface_mesh(cloud, std.path.join(args.out, MESH_FILE))? }
+        st.end("mesh", began)
+        mesh = st.soft("mesh", move r)
+    }
+    let cad: Option<sight.json.Value> = .None
+    if args.cad && geometry is .Some(g) {
+        let began = st.begin("cad")
+        let r = try { sight.cad.run_for_auto(cloud.points, args.out, model.frame.as_str(), g.path)? }
+        st.end("cad", began)
+        cad = st.soft("cad", move r)
+    }
+
+    let warnings: Vec<str> = packet.warnings.clone()
+    for i in 0..st.warnings.len() { warnings.push(st.warnings[i].clone()) }
+
+    let runtime = runtime_head()
+    runtime.put("frames", packet.frames.len())
+    runtime.put("registered", model.registered_count())
+    runtime.put("tracks", model.tracks.len())
+    runtime.put("inlierTracks", model.inlier_tracks)
+    runtime.put("captureDiagnostics", solved.capture)
+    let reproj: Option<f64> = if model.mean_reproj_px.is_finite() && model.tracks.len() != 0 {
+        .Some(model.mean_reproj_px)
+    } else {
+        .None
+    }
+    runtime.put("meanReprojPx", reproj)
+    runtime.put("geometryPoints", cloud.points.len())
+    runtime.put("geometrySource", chosen.source)
+    runtime.put("denseQuality", args.quality.as_str())
+    let backend: str = match sight.gpu.Gpu.device_name() {
+        .Some(name) => "gpu:$name",
+        .None => "cpu",
+    }
+    runtime.put("computeBackend", backend)
+    let iou_source: Option<str> = if chosen.hull_iou.is_some() { .Some("visual hull before stereo fusion") } else { .None }
+    runtime.put("silhouetteIouSource", iou_source)
+    let iou: Option<f64> = if chosen.hull_iou is .Some(v) && v.is_finite() { .Some(v) } else { .None }
+    runtime.put("silhouetteIou", iou)
+    runtime.put("stageSeconds", st.timings)
+    runtime.put("notes", model.notes)
+
+    let protocol: Option<str> = if specimen && geometry.is_some() { .Some("specimen-envelope") } else { .None }
+    let result = sight.auto_types.AutoResult {
+        frame: model.frame,
+        cameras: .Some(move cams),
+        dimensions: if dimensions.len() == 0 { .None } else { .Some(move dimensions) },
+        elements: if elements.len() == 0 { .None } else { .Some(move elements) },
+        measurement_protocol: protocol,
+        geometry: move geometry,
+        mesh: move mesh,
+        cost: .Some(st.cost()),
+        full_optical: .Some(packet.full_optical),
+        cad: move cad,
+        warnings: if warnings.len() == 0 { .None } else { .Some(move warnings) },
+        runtime: .Some(.Object(move runtime)),
+        scene: move scene,
+    }
+    sight.json.Encode.encode(result)
+}
+
+priv fn member(v: sight.json.Value, k: str) -> sight.json.Value {
+    if v.get(k) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+priv fn failure(error: str) -> sight.json.Value {
+    let m = sight.json.Map.new()
+    m.put("ok", false)
+    m.put("error", error.clone())
+    .Object(move m)
+}
+
+/// Runs the whole reconstruction, writes `result.json` and answers its summary.
+pub fn run(args: sight.auto_types.AutoArgs) -> sight.json.Value needs { Host } fails { sight.Error } {
+    let st = Stages { start: std.sys.Clock.now(), timings: sight.json.Map.new(), warnings: [], progress: args.progress }
+    let out: sight.json.Value = match try { pipeline(args, mut st)? } {
+        .Ok(found) => {
+            let v = found.clone()
+            v.put("cost", st.cost())
+            v
+        },
+        .Err(reason) => {
+            let v = unavailable(st, reason.message())
+            v.put("errorCode", reason.code())
+            v
+        },
+    }
+    let reliability = sight.reliability.Assessment.reconstruction(out).json()
+    out.set("reliability", move reliability)
+    let path: str = std.path.join(args.out, RESULT_FILE).clone()
+    write_json(path, out)?
+    summarize(args, out, path)
+}
+
+priv fn summarize(args: sight.auto_types.AutoArgs, out: sight.json.Value, path: str) -> sight.json.Value {
+    let available = out.get("status").is_none()
+    let m = sight.json.Map.new()
+    m.put("ok", available)
+    m.set("reliability", member(out, "reliability"))
+    m.set("warnings", member(out, "warnings"))
+    m.put("result", path.clone())
+    m.set("frame", member(out, "frame"))
+    let count: Option<u64> = .None
+    if out.get("cameras") is .Some(v) && v.as_array() is .Some(a) { count = .Some(a.len()) }
+    m.put("cameras", count)
+    m.set("geometry", member(out, "geometry"))
+    m.set("mesh", member(out, "mesh"))
+    m.set("status", member(out, "status"))
+    m.set("reason", member(out, "reason"))
+    m.set("wallSeconds", member(member(out, "cost"), "wallSeconds"))
+    if out.get("errorCode") is .Some(code) { m.set("errorCode", code.to_owned()) }
+    if available {
+        requested(mut m, out, "mesh", args.mesh)
+        requested(mut m, out, "cad", args.cad)
+    }
+    .Object(move m)
+}
+
+/// Puts a requested output into the summary, failing it when the run left it out.
+priv fn requested(mut summary: sight.json.Map, out: sight.json.Value, key: str, wanted: bool) {
+    if !wanted { return }
+    let part = failure("Requested $key output missing. Check geometry and warnings.")
+    if out.get(key) is .Some(x) { part = x.to_owned() }
+    let refused = match part.get("ok") {
+        .Some(ok) => ok.as_bool() == .Some(false),
+        .None => false,
+    }
+    summary.set(key, move part)
+    if refused { summary.put("ok", false) }
+}
+
+// ----- the extra outputs of a finished run -----
+
+priv fn geometry_name(summary: sight.json.Value) -> Option<str> {
+    let .Some(v) = summary.pointer("/geometry/path") else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    .Some(s.to_owned())
+}
+
+priv fn text_of(v: sight.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get(key) else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    .Some(s.to_owned())
+}
+
+pub fn write_tiles(out_dir: str, mut summary: sight.json.Value) -> () needs { Host } {
+    let .Some(name) = geometry_name(summary) else {
+        summary.set("tiles", failure("no geometry to tile"))
+        return
+    }
+    let opts = sight.tiles.TileOptions.new(std.path.join(out_dir, name), std.path.join(out_dir, "tiles"))
+    let report: sight.json.Value = match try { sight.tiles.tile(opts)? } {
+        .Ok(made) => {
+            let r = made.clone()
+            let tileset = sight.tiles.TILESET_FILE
+            r.put("path", "tiles/$tileset")
+            r
+        },
+        .Err(e) => failure(e.message()),
+    }
+    record_tiles(std.path.join(out_dir, RESULT_FILE), report)
+    summary.set("tiles", move report)
+}
+
+/// Adds the tiling report to the result file's `runtime`, when there is one to read.
+priv fn record_tiles(path: str, report: sight.json.Value) -> () needs { std.sys.Fs } {
+    let .Some(text) = (try { sight.ingest.read_text_file(path)? }).ok() else { return }
+    let .Some(result) = (try { sight.json.parse(text)? }).ok() else { return }
+    let .Some(runtime) = result.get("runtime") else { return }
+    if !runtime.is_object() { return }
+    let updated = runtime.to_owned()
+    updated.set("tiles", report.clone())
+    result.set("runtime", move updated)
+    let _ = try { write_json(path, result)? }
+}
+
+priv fn render_sheet_to(out_dir: str, views: str, path: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, sight.Par } fails { sight.Error }
+{
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    flags.insert("views", .Some(views.clone()))
+    flags.insert("out", .Some(path.clone()))
+    let done = sight.render.run_render(sight.render.parse_args(["render", out_dir.clone()], flags)?)?
+    text_of(done, "out")
+}
+
+pub fn write_renders(out_dir: str, mut summary: sight.json.Value) -> () needs { Host } {
+    if geometry_name(summary).is_none() {
+        summary.set("renders", failure("no geometry to render"))
+        return
+    }
+    let sheet = try { render_sheet_to(out_dir, "sheet", std.path.join(out_dir, "render-sheet.png"))? }
+    let modes = try { render_sheet_to(out_dir, "modes", std.path.join(out_dir, "render-modes.png"))? }
+    let m = sight.json.Map.new()
+    m.put("ok", sheet.is_ok() && modes.is_ok())
+    let sheet_out: Option<str> = match move sheet {
+        .Ok(p) => p,
+        .Err(_) => .None,
+    }
+    let modes_out: Option<str> = match move modes {
+        .Ok(p) => p,
+        .Err(_) => .None,
+    }
+    m.put("sheet", sheet_out)
+    m.put("modes", modes_out)
+    summary.set("renders", .Object(move m))
+}
+
+pub fn write_report(out_dir: str, mut summary: sight.json.Value) -> () needs { Host } {
+    if geometry_name(summary).is_none() {
+        summary.set("report", failure("no geometry for report"))
+        return
+    }
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    flags.insert("out", .Some(std.path.join(out_dir, "report.html").clone()))
+    let made: sight.json.Value = match try {
+        sight.report.run(sight.report.parse_args(["report", out_dir.clone()], flags)?)?
+    } {
+        .Ok(v) => v.clone(),
+        .Err(e) => failure(e.message()),
+    }
+    summary.set("report", move made)
+}
+
+pub fn write_splat(out_dir: str, input_dir: Option<str>, mut summary: sight.json.Value) -> () needs { Host } {
+    if geometry_name(summary).is_none() {
+        summary.set("splat", failure("no geometry for 3DGS"))
+        return
+    }
+    let flags: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    flags.insert("out", .Some(std.path.join(out_dir, "splat").clone()))
+    if input_dir is .Some(input) { flags.insert("frames", .Some(input.clone())) }
+    let made: sight.json.Value = match try {
+        sight.splat.run(sight.splat.parse_args(["splat", out_dir.clone()], flags)?)?
+    } {
+        .Ok(v) => v.clone(),
+        .Err(e) => failure(e.message()),
+    }
+    summary.set("splat", move made)
+}
+
+/// The `auto` command: the run, then whatever extra outputs its flags ask for.
+pub fn run_command(flags: std.OrderedMap<str, Option<str>>, videos: [str]) -> sight.json.Value needs { Host } fails { sight.Error } {
+    let args = parse_inputs(flags, videos)?
+    let summary = run(args)?
+    if flags.contains("tiles") { write_tiles(args.out, mut summary) }
+    if flags.contains("render") { write_renders(args.out, mut summary) }
+    if flags.contains("report") { write_report(args.out, mut summary) }
+    if flags.contains("splat") { write_splat(args.out, args.input, mut summary) }
+    summary
+}

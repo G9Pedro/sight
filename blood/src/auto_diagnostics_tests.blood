@@ -1,0 +1,122 @@
+/// The capture screen, against `oracle/auto.rs`.
+namespace sight.auto
+
+// `residual` goes through `hypot`, so numbers agree to a relative 1e-9, not to the bit.
+priv fn close(got: sight.json.Value, want: sight.json.Value) -> bool {
+    match want {
+        .Float(x) => got.as_f64() is .Some(g) && (g - x).abs() <= 1e-9 * x.abs() + 1e-12,
+        .Array(items) => {
+            let .Some(others) = got.as_array() else { return false }
+            if others.len() != items.len() { return false }
+            for i in 0..items.len() { if !close(others[i], items[i]) { return false } }
+            true
+        },
+        .Object(m) => {
+            let .Some(other) = got.as_object() else { return false }
+            if other.len() != m.len() { return false }
+            for i in 0..m.len() {
+                if other.key_at(i) != m.key_at(i) || !close(other.value_at(i), m.value_at(i)) { return false }
+            }
+            true
+        },
+        _ => (try { got.compact()? }).ok() == (try { want.compact()? }).ok(),
+    }
+}
+
+/// The oracle's scene: a flat grid of points seen by `views` cameras, with isolated wrong matches
+/// and alternating subpixel localization error.
+priv fn screened(scale: f64, shift: f64, shear: f64, rotate: f64, repeated: bool, views: u64) -> (sight.json.Value, Vec<str>)
+    needs { sight.Par }
+{
+    let frames: Vec<sight.auto_types.FrameEntry> = []
+    let poses: Vec<sight.auto_types.CameraPose> = []
+    let features: Vec<sight.auto_types.FeatureSet> = []
+    for v in 0..views {
+        let n = 7 + v
+        frames.push(sight.auto_types.FrameEntry { id: "camera-$n", width: 1000, height: 800 })
+        poses.push(sight.auto_types.CameraPose {
+            frame_idx: v, registered: true, r_w2c: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            focal: 1000.0 + v.to_f64() * 3.0, cx: 500.0, cy: 400.0,
+        })
+        features.push(sight.auto_types.FeatureSet { frame_idx: v })
+    }
+    let tracks: Vec<sight.auto_types.Track3D> = []
+    for i in 0..100u64 {
+        let x = (i % 10).to_f64() * 80.0 - 360.0
+        let y = (i / 10).to_f64() * 60.0 - 270.0
+        let descriptor: [f32; 128] = [0.0; 128]
+        descriptor[if repeated { i % 2 } else { i }] = 1.0
+        let noise = if i % 17 == 0 { 40.0 } else if i % 2 == 0 { 0.1 } else { -0.1 }
+        let obs: Vec<(u64, u64)> = []
+        for v in 0..views {
+            features[v].keypoints.push(sight.auto_types.Keypoint {
+                x: (500.0 + x * (1.0 + scale) + shift + (shear - rotate) * y + noise).to_f32(),
+                y: (400.0 + y * (1.0 + scale) + rotate * x - noise).to_f32(),
+                response: 1.0, scale: 1.0, angle: 0.0, descriptor,
+            })
+            obs.push((v, i))
+        }
+        tracks.push(sight.auto_types.Track3D { xyz: [x, y, 1000.0], obs: move obs })
+    }
+    let packet = sight.auto_types.IngestedPacket { feature_cache: sight.features.FeatureCache.new(), frames: move frames }
+    let model = sight.auto_types.SparseModel { poses: move poses, tracks: move tracks }
+    let warnings: Vec<str> = []
+    let report = screen(packet, model, features, mut warnings)
+    (report, move warnings)
+}
+
+priv fn matches_oracle(report: sight.json.Value, warnings: [str], want_report: str, want_warnings: str) -> bool {
+    let .Some(want) = (try { sight.json.parse(want_report)? }).ok() else { return false }
+    let .Some(said) = (try { sight.json.parse(want_warnings)? }).ok() else { return false }
+    let got: Vec<sight.json.Value> = []
+    for w in warnings { got.push(.String(w.clone())) }
+    close(report, want) && close(.Array(move got), said)
+}
+
+const SCALE_UP: str = r#"{"views":[{"lens":{"focalPx":[1000.0,1000.0],"principalPx":[500.0,400.0]},"id":"camera-7","registered":true,"observations":100,"affine":{"radialScaleFraction":0.02996381527263317,"shiftAtPrincipalPx":[15.01711914992735,-0.017114832299177006],"symmetricShear":0.025072400128869115,"robustScatterPx":0.11757678092205867},"repeatedDescriptorFraction":0.0,"flags":["radialScale","centerShift","shear"]}],"fixedIntrinsicsAssumed":false,"opticalDriftAdjusted":false,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."}"#
+const SCALE_UP_WARNINGS: str = r#"["Capture diagnostics: 1 view(s) with radial scale residuals. Check autofocus or zoom and compare locked-focus captures.","Capture diagnostics: 1 view(s) with coherent pixel shifts. Check EIS, crop and principal point against independent controls.","Capture diagnostics: 1 view(s) with sheared residuals. Check rolling shutter and recapture with slower motion."]"#
+const SCALE_DOWN: str = r#"{"views":[{"lens":{"focalPx":[1000.0,1000.0],"principalPx":[500.0,400.0]},"id":"camera-7","registered":true,"observations":100,"affine":{"radialScaleFraction":-0.030036204753735567,"shiftAtPrincipalPx":[-14.982881194760097,-0.017120882203658018],"symmetricShear":-0.024927604116735752,"robustScatterPx":0.117572100817783},"repeatedDescriptorFraction":0.0,"flags":["radialScale","centerShift","shear"]}],"fixedIntrinsicsAssumed":false,"opticalDriftAdjusted":false,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."}"#
+const SCALE_DOWN_WARNINGS: str = r#"["Capture diagnostics: 1 view(s) with radial scale residuals. Check autofocus or zoom and compare locked-focus captures.","Capture diagnostics: 1 view(s) with coherent pixel shifts. Check EIS, crop and principal point against independent controls.","Capture diagnostics: 1 view(s) with sheared residuals. Check rolling shutter and recapture with slower motion."]"#
+const ROTATED: str = r#"{"views":[{"lens":{"focalPx":[1000.0,1000.0],"principalPx":[500.0,400.0]},"id":"camera-7","registered":true,"observations":100,"affine":{"radialScaleFraction":-3.61937360852398e-5,"shiftAtPrincipalPx":[0.017120439839327737,-0.017117295348741943],"symmetricShear":7.239708511895415e-5,"robustScatterPx":0.1175377239760544},"repeatedDescriptorFraction":0.0,"flags":[]}],"fixedIntrinsicsAssumed":false,"opticalDriftAdjusted":false,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."}"#
+const ROTATED_WARNINGS: str = r#"[]"#
+const REPEATED: str = r#"{"views":[{"lens":{"focalPx":[1000.0,1000.0],"principalPx":[500.0,400.0]},"id":"camera-7","registered":true,"observations":100,"affine":{"radialScaleFraction":-3.6194113302472865e-5,"shiftAtPrincipalPx":[0.017120439812470956,-0.01711721173336306],"symmetricShear":7.239676172461987e-5,"robustScatterPx":0.11753762848491656},"repeatedDescriptorFraction":1.0,"flags":["repeatedTexture"]},{"lens":{"focalPx":[1003.0,1003.0],"principalPx":[500.0,400.0]},"id":"camera-8","registered":true,"observations":100,"affine":{"radialScaleFraction":-0.0030271127749775103,"shiftAtPrincipalPx":[0.017120439812477396,-0.017117211733363502],"symmetricShear":7.218022106143457e-5,"robustScatterPx":0.11753762848488036},"repeatedDescriptorFraction":1.0,"flags":["radialScale","repeatedTexture"]}],"fixedIntrinsicsAssumed":false,"opticalDriftAdjusted":true,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."}"#
+const REPEATED_WARNINGS: str = r#"["Capture diagnostics: 1 view(s) with radial scale residuals. Check autofocus or zoom and compare locked-focus captures.","Capture diagnostics: 2 view(s) with repeated texture. Checkerboard or lattice matches can alias even with low residuals. Add distinctive markers.","Estimated per-frame lens variation. Verify focal length, crop and scale independently before relying on metric geometry."]"#
+
+test "a scaled, shifted and sheared view is flagged with mistracks, as Rust flags it" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
+        let (report, warnings) = screened(0.03, 15.0, 0.025, 0.0, false, 1)
+        assert matches_oracle(report, warnings, SCALE_UP, SCALE_UP_WARNINGS)
+    }
+}
+
+test "the signs of scale, shift and shear are reported" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
+        let (report, warnings) = screened(-0.03, -15.0, -0.025, 0.0, false, 1)
+        assert matches_oracle(report, warnings, SCALE_DOWN, SCALE_DOWN_WARNINGS)
+    }
+}
+
+test "rotation and isolated mistracks do not trigger shear" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
+        let (report, warnings) = screened(0.0, 0.0, 0.0, 0.025, false, 1)
+        assert matches_oracle(report, warnings, ROTATED, ROTATED_WARNINGS)
+    }
+}
+
+test "repeated descriptors and differing lenses warn, as Rust warns" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
+        let (report, warnings) = screened(0.0, 0.0, 0.0, 0.0, true, 2)
+        assert matches_oracle(report, warnings, REPEATED, REPEATED_WARNINGS)
+    }
+}
+
+test "collinear or sparse support is inconclusive" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(2) } {
+        let line: Vec<Observation> = []
+        for i in 0..50u64 { line.push(Observation { basis: [1.0, 0.0, i.to_f64() / 50.0], error: [1.0, 2.0] }) }
+        assert fit(line).is_none()
+        assert fit(line[..8]).is_none()
+        let none: Vec<sight.auto_types.Keypoint> = []
+        assert repetition(none, 1000.0).is_none()
+    }
+}
