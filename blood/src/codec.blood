@@ -10,10 +10,16 @@ pub fn decode(bytes: [u8], luma: bool) -> (sight.image.Img, Vec<f32>) fails { si
     if is_png(bytes) {
         decode_png(bytes[8..], luma)?
     } else if is_jpeg(bytes) {
-        decode_jpeg(bytes[2..], luma)?
+        render(read_jpeg(bytes[2..])?, luma)?
     } else {
         fail bad("not a PNG or JPEG")
     }
+}
+
+/// [[decode]], sharing the pixels of a large JPEG between lanes. For callers with one picture to
+/// read; those that read many at once gain more by giving each its lane.
+pub fn decode_on_lanes(bytes: [u8], luma: bool) -> (sight.image.Img, Vec<f32>) needs { sight.Par } fails { sight.Error } {
+    if !is_png(bytes) && is_jpeg(bytes) { render_on_lanes(read_jpeg(bytes[2..])?, luma)? } else { decode(bytes, luma)? }
 }
 
 priv fn is_png(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, PNG_SIGNATURE) }

@@ -164,6 +164,40 @@ test "baseline and progressive JPEG decode, fail and refuse as in Rust" {
     assert check("f_exif", 10990758506535468987, 3111591220200630702, 14038875804267362, 17147983177556782301)
 }
 
+/// Decodes with the pixels cut into `bands`, or in one piece when it is 0.
+priv fn banded(s: [u8], bands: u64) -> u64 needs { sight.Par } {
+    let h = Fnv.new()
+    try {
+        let f = read_jpeg(s[2..])?
+        let (img, l) = if bands == 0 { render(f, true)? } else { render_bands(f, true, bands)? }
+        h.add(img.px)
+        for v in l { h.num(v.to_bits().to_u64()) }
+    } catch {
+        e => h.add(e.message()),
+    }
+    h.sum
+}
+
+test "a JPEG cut into bands decodes and fails as in one piece" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4) } {
+        for (name, s) in corpus() {
+            if !is_jpeg(s) { continue }
+            for bands in [2u64, 3, 4] { assert banded(s, bands) == banded(s, 0) }
+            for i in 2..s.len() / 5 {
+                let m = bytes_of(s)
+                m[5 * i] ^= 128
+                assert banded(m, 3) == banded(m, 0)
+            }
+        }
+        let img = sight.image.Img { w: 1000, h: 600, px: synthetic(1_800_000) }
+        let jpeg = encode_jpeg(img, 90)?
+        let (one, light) = decode(jpeg, true)?
+        let (cut, dark) = decode_on_lanes(jpeg, true)?
+        assert one.px == cut.px
+        assert light == dark
+    }
+}
+
 test "PNG decode, fail and refuse as in Rust" {
     assert check("p_g1", 12058152784164839268, 2534747254705823711, 12435304796472414556, 14695981039346656037)
     assert check("p_g2", 16421011605667977729, 12078344562213509522, 15644911250938922086, 14695981039346656037)

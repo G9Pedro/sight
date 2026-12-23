@@ -4,8 +4,11 @@
 namespace sight.codec
 
 priv fn dc_only(block: [i16; 64]) -> bool {
-    let sum: i16 = 0
-    for i in 1..64 { sum |= block[i] }
+    let rest = std.simd.i16x8.load_slice(block, 8)
+    for y in 2..8u64 { rest = rest | std.simd.i16x8.load_slice(block, 8 * y) }
+    let lanes = std.simd.i16x8.to_array(rest)
+    let sum = lanes[0]
+    for x in 1..8u64 { sum |= lanes[x] | block[x] }
     sum == 0
 }
 
@@ -42,17 +45,15 @@ priv fn inverse(src: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
     dst
 }
 
-priv fn idct_float(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
+priv fn idct_float(block: [i16; 64], quant: [i32; 64]) -> [[f32; 8]; 8] {
     if dc_only(block) {
         let flat = block[0].to_f32() * quant[0].to_f32() * 0.125f32
         return [[flat; 8]; 8]
     }
     let src: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
     for y in 0..8u64 {
-        for x in 0..8u64 {
-            let i = y * 8 + x
-            src[y][x] = block[i].to_f32() * quant[i].to_f32()
-        }
+        let row = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(block, 8 * y)) * std.simd.i32x8.load_slice(quant, 8 * y)
+        src[y] = std.simd.f32x8.to_array(std.simd.i32x8.to_f32(row))
     }
     let tmp = inverse(src)
     inverse(tmp)
@@ -88,26 +89,30 @@ priv fn pass(src: [[i32; 8]; 8], round: i32, shift: i32) -> [[i32; 8]; 8] {
     dst
 }
 
-/// The integer transform, clamped to the range -128 to 127.
-priv fn idct_int(block: [i16; 64], quant: [u16; 64]) -> [[i32; 8]; 8] {
-    let out: [[i32; 8]; 8] = [[0i32; 8]; 8]
+/// The integer transform. Callers clamp its values to the range -128 to 127.
+@overflow(wrap)
+priv fn idct_int(block: [i16; 64], quant: [i32; 64]) -> [[i32; 8]; 8] {
     if dc_only(block) {
-        let dc = block[0].to_i32() * quant[0].to_i32()
-        return [[std.num.clamp((dc + 4) >> 3, -128, 127); 8]; 8]
+        let dc = block[0].to_i32() * quant[0]
+        return [[(dc + 4) >> 3; 8]; 8]
     }
     let src: [[i32; 8]; 8] = [[0i32; 8]; 8]
-    let large = false
+    let low = std.simd.i32x8.splat(0)
+    let high = low
     for y in 0..8u64 {
-        for x in 0..8u64 {
-            let i = y * 8 + x
-            let v = block[i].to_i32() * quant[i].to_i32()
-            src[y][x] = v
-            if v > 2048 || v < -2048 { large = true }
-        }
+        let row = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(block, 8 * y)) * std.simd.i32x8.load_slice(quant, 8 * y)
+        low = std.simd.i32x8.min(low, row)
+        high = std.simd.i32x8.max(high, row)
+        src[y] = std.simd.i32x8.to_array(row)
     }
+    let least = std.simd.i32x8.to_array(low)
+    let most = std.simd.i32x8.to_array(high)
     // Each transform row has absolute weight below 30720, so inputs up to 2048 keep both
     // passes in i32 even for corrupt streams.
+    let large = false
+    for x in 0..8u64 { if least[x] < -2048 || most[x] > 2048 { large = true } }
     if large {
+        let out: [[i32; 8]; 8] = [[0i32; 8]; 8]
         let exact = idct_float(block, quant)
         for y in 0..8u64 {
             for x in 0..8u64 {
@@ -118,19 +123,22 @@ priv fn idct_int(block: [i16; 64], quant: [u16; 64]) -> [[i32; 8]; 8] {
     }
     // Two fractional bits survive the column pass. The row rounding includes a half unit at
     // both the column and output scales.
-    let rows = pass(pass(src, 512, 10), 65536 + 512, 17)
-    for y in 0..8u64 {
-        for x in 0..8u64 { out[y][x] = std.num.clamp(rows[y][x], -128, 127) }
-    }
-    out
+    pass(pass(src, 512, 10), 65536 + 512, 17)
+}
+
+/// `v` in the range of a sample before its offset of 128.
+@inline
+priv fn sample_range(v: i32) -> i32 {
+    let v = if v > -128 { v } else { -128 }
+    if v < 127 { v } else { 127 }
 }
 
 /// [[idct_int]] as floats, for the paths that filter in floating point.
-priv fn idct_int_float(block: [i16; 64], quant: [u16; 64]) -> [[f32; 8]; 8] {
+priv fn idct_int_float(block: [i16; 64], quant: [i32; 64]) -> [[f32; 8]; 8] {
     let v = idct_int(block, quant)
     let out: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
     for y in 0..8u64 {
-        for x in 0..8u64 { out[y][x] = v[y][x].to_f32() }
+        for x in 0..8u64 { out[y][x] = sample_range(v[y][x]).to_f32() }
     }
     out
 }
@@ -376,15 +384,53 @@ priv fn render_ink(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fai
 }
 
 priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+    if f.ink()? { return render_ink(f, with_luma)? }
+    f.band(with_luma, 0, f.h, f.h)?.finish(f)
+}
+
+/// [[render]] with a large picture cut into bands, one to a lane.
+priv fn render_on_lanes(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) needs { sight.Par } fails { sight.Error } {
+    let bands = std.num.min(sight.scheduler.Lanes.count(), 4)
+    if bands < 2 || f.w * f.h < 524288 || f.h < 64 { return render(f, with_luma)? }
+    render_bands(f, with_luma, bands)?
+}
+
+priv fn render_bands(f: Frame, with_luma: bool, bands: u64) -> (sight.image.Img, Vec<f32>) needs { sight.Par } fails { sight.Error } {
+    if f.ink()? { return render_ink(f, with_luma)? }
+    let at = sight.scheduler.spans(f.h, bands)
+    // The first band has room for the picture, so only the others are copied.
+    let parts = sight.scheduler.map<std.Result<Picture, sight.Error>>(at.len(), |i| {
+        try f.band(with_luma, at[i].lo, at[i].hi, if i == 0 { f.h } else { at[i].hi - at[i].lo })
+    })
+    let px: Vec<u8> = []
+    let luma: Vec<f32> = []
+    for p in move parts {
+        let part = p?
+        if px.len() == 0 {
+            px = move part.px
+            luma = move part.luma
+        } else {
+            px.push_bytes(part.px)
+            luma.append_copy(part.luma)
+        }
+    }
+    (sight.image.Img { w: f.w, h: f.h, px }, luma)
+}
+
+/// Whether the picture has four components. Fails unless a scan has set every one.
+priv fn Frame.ink(f: Frame) -> bool fails { sight.Error } {
     let unscanned = f.comps.len() == 0
     for c in f.comps { if c.precision[0] == 255 { unscanned = true } }
     if unscanned { fail bad("missing JPEG scan") }
+    f.comps.len() == 4
+}
+
+/// Rows `lo..hi` of a gray or three-component picture, with room for `room` rows.
+priv fn Frame.band(f: Frame, with_luma: bool, lo: u64, hi: u64, room: u64) -> Picture fails { sight.Error } {
+    if planar(f) { return plane_band(f, with_luma, lo, hi, room)? }
     let count = f.comps.len()
-    if count == 4 { return render_ink(f, with_luma)? }
-    if planar(f) { return render_planes(f, with_luma)? }
     let w = f.w
-    let h = f.h
-    let out = Picture.new(w, h, with_luma)
+    let out = Picture.new(w, room, with_luma)
     // Some cameras store monochrome pictures as YCbCr. A component with no coefficients
     // contributes zero at every sampling ratio, so it needs no cache.
     let used: [bool; 3] = [false; 3]
@@ -400,7 +446,7 @@ priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails {
     }
     let rows: Vec<f32> = Vec.filled(3 * w, 0.0f32)
     let packed: Vec<u32> = Vec.filled(w, 0u32)
-    for y in 0..h {
+    for y in lo..hi {
         for i in 0..count {
             if used[i] { caches[i].row(f.comps[i], f, y, mut rows[i * w..(i + 1) * w])? }
         }
@@ -419,7 +465,7 @@ priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails {
         }
         out.push(packed)
     }
-    (sight.image.Img { w, h, px: move out.px }, move out.luma)
+    out
 }
 
 /// The picture as its rows arrive. Appending each finished row touches the big buffers once,
@@ -441,7 +487,11 @@ priv fn Picture.push(mut p: Picture, packed: [u32]) {
     p.luma.append_copy(p.light)
 }
 
-/// Whether [[render_planes]] handles the picture: YCbCr, luma at full size and each chroma
+priv fn Picture.finish(move p: Picture, f: Frame) -> (sight.image.Img, Vec<f32>) {
+    (sight.image.Img { w: f.w, h: f.h, px: move p.px }, move p.luma)
+}
+
+/// Whether [[plane_band]] handles the picture: YCbCr, luma at full size and each chroma
 /// component at full size or halved both ways. These use the integer transform, so their
 /// samples are whole.
 priv fn planar(f: Frame) -> bool {
@@ -506,7 +556,7 @@ priv fn Plane.load(mut p: Plane, c: Component, y: u64) fails { sight.Error } {
 
 @overflow(wrap)
 priv fn put_samples(row: [i32; 8], mut dst: [u8]) {
-    for k in 0..8u64 { dst[k] = (row[k] + 128).to_u8() }
+    for k in 0..8u64 { dst[k] = (sample_range(row[k]) + 128).to_u8() }
 }
 
 @overflow(wrap)
@@ -605,16 +655,15 @@ priv fn luma_line(packed: [u32], mut luma: [f32]) {
     }
 }
 
-priv fn render_planes(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+priv fn plane_band(f: Frame, with_luma: bool, lo: u64, hi: u64, room: u64) -> Picture fails { sight.Error } {
     let w = f.w
-    let h = f.h
     let planes: Vec<Plane> = []
     for c in f.comps { planes.push(Plane.new(c, f)) }
-    let out = Picture.new(w, h, with_luma)
+    let out = Picture.new(w, room, with_luma)
     let packed: Vec<u32> = Vec.filled(w, 0u32)
     let scratch: Vec<Upsampled> = []
     for p in planes { scratch.push(Upsampled.new(p.width)) }
-    for y in 0..h {
+    for y in lo..hi {
         for i in 0..3u64 {
             if planes[i].half { upsample(mut planes[i], f.comps[i], y, mut scratch[i])? }
             else { planes[i].load(f.comps[i], y)? }
@@ -626,7 +675,7 @@ priv fn render_planes(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) 
         if with_luma { luma_line(packed, mut out.light) }
         out.push(packed)
     }
-    (sight.image.Img { w, h, px: move out.px }, move out.luma)
+    out
 }
 
 priv fn chroma(p: Plane, u: Upsampled, y: u64) -> [u8] from { p, u } {

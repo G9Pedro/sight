@@ -43,7 +43,7 @@ priv fn bench() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, s
         let bytes = read(path)?
         for it in 0..iters {
             let start = std.sys.Clock.now()
-            let (img, luma) = sight.codec.decode(bytes, mode == "luma")?
+            let (img, luma) = sight.codec.decode_on_lanes(bytes, mode == "luma")?
             best = std.num.min(best, std.sys.Clock.now() - start)
             if it == 0 {
                 add(mut h, img.px)

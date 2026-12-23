@@ -6,6 +6,12 @@ priv const ZZ: [u64; 64] = [
     14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39,
     46, 53, 60, 61, 54, 47, 55, 62, 63,
 ]
+/// Where each coefficient comes in [[ZZ]].
+priv const ZIGZAG_OF: [u64; 64] = [
+    0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31,
+    40, 44, 53, 10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60, 21, 34, 37, 47, 50, 56, 59,
+    61, 35, 36, 48, 49, 57, 58, 62, 63,
+]
 priv const AC_BITS: u64 = 11
 
 /// The bit reservoir over an entropy coded segment; `at` is the next byte not yet taken.
@@ -58,7 +64,7 @@ priv fn Bits.signed(mut b: Bits, s: [u8], n: u64) -> i32 fails { sight.Error } {
 
 /// A Huffman table; one with no `values` was never defined.
 struct Huff {
-    /// Sequential AC only: prefix to code and amplitude length, zeros before, signed value,
+    /// AC tables only: prefix to code and amplitude length, zeros before, signed value,
     /// packed as `length | zeros << 8 | value << 16`.
     pairs: Vec<u32>
     fast: Vec<u16>
@@ -141,7 +147,7 @@ struct Component {
     blocks: Vec<[i16; 64]>
     /// The low bit reached by each coefficient, 255 before its first scan.
     precision: [u8; 64]
-    quant: [u16; 64]
+    quant: [i32; 64]
     has_quant: bool
 }
 
@@ -215,78 +221,126 @@ priv fn decode_block(
     }
     if scan.end == 0 { return }
     if tables[scan.ac].values.len() == 0 { fail bad("missing JPEG AC table") }
-    let k = std.num.max(scan.start, 1)
     if scan.high == 0 {
-        if eob != 0 {
-            eob -= 1
-            return
-        }
-        while k <= scan.end {
-            let rs = tables[scan.ac].symbol(s, mut b)?
-            let r = rs >> 4
-            let n = rs & 15
-            if n == 0 {
-                if r == 15 {
-                    k += 16
-                    if k > scan.end + 1 { fail bad("invalid JPEG zero run") }
-                    continue
-                }
-                eob = (1 << r) + b.read(s, r)?.to_u64() - 1
-                break
-            }
-            k += r
-            if k > scan.end || n > 10 { fail bad("invalid JPEG AC run") }
-            block[ZZ[k]] = coefficient(b.signed(s, n)? * step)?
-            k += 1
-        }
+        first_ac(scan, tables[scan.ac], s, mut b, mut block, mut eob)?
+    } else {
+        refine_ac(scan, tables[scan.ac], s, mut b, mut block, mut eob)?
+    }
+}
+
+/// The first progressive scan of an AC band.
+priv fn first_ac(scan: Scan, ac: Huff, s: [u8], mut input: Bits, mut block: [i16; 64], mut eob: u64) fails { sight.Error } {
+    if eob != 0 {
+        eob -= 1
         return
     }
-    // AC refinement counts only still zero positions. Nonzeros consume correction bits even
-    // within an end of band run.
+    let step = 1i32 << scan.low.to_i32()
+    let k = std.num.max(scan.start, 1)
+    let b = input
+    while k <= scan.end {
+        // No more than a symbol asks for: what is taken here decides how extra data is refused.
+        b.fill(s, 8)
+        if b.n >= AC_BITS {
+            let p = ac.pairs[(b.bits >> (b.n - AC_BITS)) & 2047]
+            if p & 255 != 0 {
+                b.n -= (p & 255).to_u64()
+                let value = (p >> 16).to_u16().to_i16()
+                if value == 0 { break }
+                k += ((p >> 8) & 255).to_u64()
+                if k > scan.end { fail bad("invalid JPEG AC run") }
+                block[ZZ[k]] = coefficient(value.to_i32() * step)?
+                k += 1
+                continue
+            }
+        }
+        let rs = ac.symbol(s, mut b)?
+        let r = rs >> 4
+        let n = rs & 15
+        if n == 0 {
+            if r == 15 {
+                k += 16
+                if k > scan.end + 1 { fail bad("invalid JPEG zero run") }
+                continue
+            }
+            eob = (1 << r) + b.read(s, r)?.to_u64() - 1
+            break
+        }
+        k += r
+        if k > scan.end || n > 10 { fail bad("invalid JPEG AC run") }
+        block[ZZ[k]] = coefficient(b.signed(s, n)? * step)?
+        k += 1
+    }
+    input = b
+}
+
+/// The coefficients of a block that are not zero, bit `k` for position `k` of [[ZZ]].
+priv fn nonzero(block: [i16; 64]) -> u64 {
+    let zero = std.simd.i16x16.splat(0i16)
+    let out: u64 = 0
+    for quarter in 0..4u64 {
+        let set = std.simd.boolx16.bitmask(std.simd.i16x16.load_slice(block, 16 * quarter) != zero)
+        while set != 0 {
+            out |= 1 << ZIGZAG_OF[16 * quarter + set.trailing_zeros().to_u64()]
+            set &= set - 1
+        }
+    }
+    out
+}
+
+/// A later progressive scan of an AC band. It counts only still zero positions. Nonzeros
+/// consume correction bits even within an end of band run.
+priv fn refine_ac(scan: Scan, ac: Huff, s: [u8], mut input: Bits, mut block: [i16; 64], mut eob: u64) fails { sight.Error } {
+    let step = 1i32 << scan.low.to_i32()
+    let k = std.num.max(scan.start, 1)
+    // The band's nonzero positions still ahead.
+    let set = nonzero(block) & (std.u64.MAX >> (63 - scan.end)) & (std.u64.MAX << k)
+    let b = input
     while k <= scan.end {
         let zeros: u64 = 0
         let new: i32 = 0
         if eob == 0 {
-            let rs = tables[scan.ac].symbol(s, mut b)?
+            let rs = ac.symbol(s, mut b)?
             zeros = rs >> 4
             let n = rs & 15
             if n == 0 {
-                if zeros != 15 {
-                    eob = (1 << zeros) + b.read(s, zeros)?.to_u64()
-                    zeros = 0
-                }
+                if zeros != 15 { eob = (1 << zeros) + b.read(s, zeros)?.to_u64() }
             } else if n == 1 {
                 new = b.signed(s, 1)? * step
             } else {
                 fail bad("invalid JPEG refinement")
             }
         }
-        let placed = false
-        while k <= scan.end {
-            let v = block[ZZ[k]].to_i32()
-            k += 1
-            if v != 0 {
-                if b.read(s, 1)? != 0 {
-                    let size = if v < 0 { -v } else { v }
-                    if size & step == 0 {
-                        block[ZZ[k - 1]] = coefficient(v + (if v < 0 { -step } else { step }))?
-                    }
-                }
-            } else if eob == 0 {
-                if zeros == 0 {
-                    block[ZZ[k - 1]] = new.to_i16()
-                    placed = true
-                    break
-                }
-                zeros -= 1
-            }
-        }
         if eob != 0 {
+            while set != 0 {
+                correct(mut block[ZZ[set.trailing_zeros() & 63]], s, mut b, step)?
+                set &= set - 1
+            }
             eob -= 1
             break
         }
-        if !placed { fail bad("invalid JPEG refinement run") }
+        // To the zero position that `zeros` others come before.
+        let next = if set == 0 { scan.end + 1 } else { set.trailing_zeros() }
+        while k + zeros >= next {
+            if next > scan.end { fail bad("invalid JPEG refinement run") }
+            correct(mut block[ZZ[next & 63]], s, mut b, step)?
+            zeros -= next - k
+            k = next + 1
+            set &= set - 1
+            next = if set == 0 { scan.end + 1 } else { set.trailing_zeros() }
+        }
+        k += zeros
+        block[ZZ[k & 63]] = new.to_i16()
+        k += 1
     }
+    input = b
+}
+
+/// Reads one correction bit, which moves `v` away from zero unless an earlier scan has.
+@inline
+priv fn correct(mut v: i16, s: [u8], mut b: Bits, step: i32) fails { sight.Error } {
+    if b.read(s, 1)? == 0 { return }
+    let x = v.to_i32()
+    if (if x < 0 { -x } else { x }) & step == 0 { v = coefficient(x + (if x < 0 { -step } else { step }))? }
 }
 
 priv fn marker(s: [u8], mut at: u64) -> u8 fails { sight.Error } {
@@ -309,7 +363,7 @@ struct Frame {
     restart: u64
     /// DC tables 0 to 3, then AC tables 0 to 3.
     tables: Vec<Huff>
-    quant: [[u16; 64]; 4]
+    quant: [[i32; 64]; 4]
     defined: [bool; 4]
 }
 
@@ -327,7 +381,7 @@ priv fn Frame.new() -> Frame {
         comps: [],
         restart: 0,
         tables,
-        quant: [[0u16; 64]; 4],
+        quant: [[0i32; 64]; 4],
         defined: [false; 4],
     }
 }
@@ -365,7 +419,7 @@ priv fn Frame.header(mut f: Frame, s: [u8]) fails { sight.Error } {
             stride: 0,
             blocks: [],
             precision: [255u8; 64],
-            quant: [0u16; 64],
+            quant: [0i32; 64],
             has_quant: false,
         })
     }
@@ -448,6 +502,41 @@ priv fn Frame.scan(mut f: Frame, hdr: [u8], s: [u8], mut at: u64) fails { sight.
     let pred: [i32; 4] = [0; 4]
     let eob: u64 = 0
     let empty: [i16; 64] = [0i16; 64]
+    if n == 1 {
+        // A failed scan drops the frame, so only a finished one gives its blocks back.
+        let scan = scans[0]
+        let stride = f.comps[scan.comp].stride
+        let blocks = std.mem.take(mut f.comps[scan.comp].blocks)
+        let left = f.restart
+        for row in 0..rows {
+            for idx in row * stride..row * stride + cols {
+                if f.restart != 0 {
+                    if left == 0 {
+                        let m = row * cols + idx - row * stride
+                        if bits.n >= 8 || eob != 0 || marker(s, mut bits.at)? != (208 + (m / f.restart - 1) % 8).to_u8() {
+                            fail bad("invalid JPEG restart")
+                        }
+                        bits.n = 0
+                        pred[scan.comp] = 0
+                        left = f.restart
+                    }
+                    left -= 1
+                }
+                while blocks.len() <= idx { blocks.push(empty) }
+                if eob != 0 && scan.start != 0 && scan.high == 0 {
+                    // Inside an end of band run a first scan has nothing to read.
+                    eob -= 1
+                    continue
+                }
+                decode_block(scan, f.tables, s, mut bits, mut blocks[idx], mut pred[scan.comp], mut eob)?
+            }
+        }
+        f.comps[scan.comp].blocks = move blocks
+        // Nothing is left for the interleaved loop.
+        rows = 0
+    }
+    let col: u64 = 0
+    let row: u64 = 0
     for m in 0..cols * rows {
         if m > 0 && f.restart != 0 && m % f.restart == 0 {
             if bits.n >= 8 || eob != 0 || marker(s, mut bits.at)? != (208 + (m / f.restart - 1) % 8).to_u8() {
@@ -458,10 +547,10 @@ priv fn Frame.scan(mut f: Frame, hdr: [u8], s: [u8], mut at: u64) fails { sight.
         }
         for scan in scans {
             let i = scan.comp
-            let nx = if n == 1 { 1u64 } else { f.comps[i].h }
-            let ny = if n == 1 { 1u64 } else { f.comps[i].v }
+            let nx = f.comps[i].h
+            let ny = f.comps[i].v
             let stride = f.comps[i].stride
-            let base = (m / cols) * ny * stride + (m % cols) * nx
+            let base = row * ny * stride + col * nx
             for dy in 0..ny {
                 for dx in 0..nx {
                     let idx = base + dy * stride + dx
@@ -470,6 +559,11 @@ priv fn Frame.scan(mut f: Frame, hdr: [u8], s: [u8], mut at: u64) fails { sight.
                 }
             }
         }
+        col += 1
+        if col == cols {
+            col = 0
+            row += 1
+        }
     }
     if eob != 0 { fail bad("JPEG EOB exceeds scan") }
     if bits.n >= 8 { fail bad("extra JPEG scan data") }
@@ -477,12 +571,12 @@ priv fn Frame.scan(mut f: Frame, hdr: [u8], s: [u8], mut at: u64) fails { sight.
 }
 
 /// `s` is the file after its start of image marker.
-priv fn decode_jpeg(s: [u8], with_luma: bool) -> (sight.image.Img, Vec<f32>) fails { sight.Error } {
+priv fn read_jpeg(s: [u8]) -> Frame fails { sight.Error } {
     let f = Frame.new()
     let at: u64 = 0
     loop {
         let tag = marker(s, mut at)?
-        if tag == 217 { return render(f, with_luma)? }
+        if tag == 217 { return f }
         let len = word(s, mut at)?
         if len < 2 { fail bad("invalid JPEG segment length") }
         len -= 2
@@ -495,16 +589,16 @@ priv fn decode_jpeg(s: [u8], with_luma: bool) -> (sight.image.Img, Vec<f32>) fai
             while p < d.len() {
                 let id = byte(d, mut p)?.to_u64()
                 if id != (id & 0x13) { fail bad("invalid JPEG Huffman index") }
-                let h = parse_huff(d, mut p, id >= 16 && !f.progressive)?
+                let h = parse_huff(d, mut p, id >= 16)?
                 f.tables[(id >> 4) * 4 + (id & 3)] = move h
             }
         } else if tag == 219 {
             while p < d.len() {
                 let id = byte(d, mut p)?.to_u64()
                 if id != (id & 0x13) { fail bad("invalid JPEG quantization index") }
-                let q: [u16; 64] = [0u16; 64]
+                let q: [i32; 64] = [0i32; 64]
                 for i in ZZ {
-                    q[i] = if id < 16 { byte(d, mut p)?.to_u16() } else { word(d, mut p)?.to_u16() }
+                    q[i] = if id < 16 { byte(d, mut p)?.to_i32() } else { word(d, mut p)?.to_i32() }
                     if q[i] == 0 { fail bad("zero JPEG quantizer") }
                 }
                 f.quant[id & 3] = q
