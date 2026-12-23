@@ -9,6 +9,7 @@ pub struct Img { w: u64, h: u64, px: Vec<u8> }
 pub struct FocalHint { pixels: f64, calibrated: bool }
 
 pub fn Img.new(w: u64, h: u64, c: [u8; 3]) -> Img {
+    if c[0] == c[1] && c[1] == c[2] { return Img { w, h, px: Vec.filled(w * h * 3, c[0]) } }
     let px: Vec<u8> = Vec.with_capacity(w * h * 3)
     for _ in 0..w * h { for v in c { px.push(v) } }
     Img { w, h, px }
