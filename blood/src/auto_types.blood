@@ -497,11 +497,13 @@ priv fn ply_bytes(points: [DensePoint], faces: [[u32; 3]]) -> Vec<u8> {
         buf.push_str("property list uchar int vertex_indices\n")
     }
     buf.push_str("end_header\n")
+    buf.reserve(kept.to_u64() * 27 + kept_faces.len() * 13)
     for p in points {
         if !point_is_finite(p) { continue }
-        for v in p.xyz { buf.push_u32_le(v.to_bits()) }
-        for v in p.normal { buf.push_u32_le(if v.is_finite() { v.to_bits() } else { 0 }) }
-        for c in p.rgb { buf.push_byte(c) }
+        buf.push_u64_le(two_floats(p.xyz[0], p.xyz[1]))
+        buf.push_u64_le(two_floats(p.xyz[2], finite_or_zero(p.normal[0])))
+        buf.push_u64_le(two_floats(finite_or_zero(p.normal[1]), finite_or_zero(p.normal[2])))
+        buf.push_u24_le(p.rgb[0].to_u32() | p.rgb[1].to_u32() << 8 | p.rgb[2].to_u32() << 16)
     }
     for f in kept_faces {
         buf.push_byte(3)
@@ -509,6 +511,11 @@ priv fn ply_bytes(points: [DensePoint], faces: [[u32; 3]]) -> Vec<u8> {
     }
     buf.into_vec()
 }
+
+priv fn finite_or_zero(v: f32) -> f32 { if v.is_finite() { v } else { 0.0 } }
+
+/// Two little-endian floats, `a` first.
+priv fn two_floats(a: f32, b: f32) -> u64 { a.to_bits().to_u64() | b.to_bits().to_u64() << 32 }
 
 priv fn remapped(remap: Vec<u32>, i: u32) -> u32 {
     if i.to_u64() < remap.len() { remap[i.to_u64()] } else { std.u32.MAX }
