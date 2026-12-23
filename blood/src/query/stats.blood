@@ -1,6 +1,17 @@
 /// Cloud bounds, principal axes and sample spacing.
 namespace sight.query
 
+/// Whether the normal is finite and longer than a ten-thousandth.
+@inline
+priv fn has_normal(n: [f32; 3]) -> bool {
+    let (x, y, z) = (n[0].to_f64(), n[1].to_f64(), n[2].to_f64())
+    let square = x * x + y * y + z * z
+    // Only near the limit does the exact length matter.
+    if square > 1.001e-8 && square < 1e30 { return true }
+    let length = x.hypot(y).hypot(z)
+    length > 1e-4 && length.is_finite()
+}
+
 priv fn compute_stats(ctx: CloudContext) -> sight.json.Value needs { sight.Par } {
     let n = ctx.points.len()
     let bmin: [f64; 3] = [std.f64.INFINITY; 3]
@@ -16,8 +27,7 @@ priv fn compute_stats(ctx: CloudContext) -> sight.json.Value needs { sight.Par }
             bmax[k] = std.f64.max(bmax[k], v)
             sum[k] += v
         }
-        let nl = p.normal[0].to_f64().hypot(p.normal[1].to_f64()).hypot(p.normal[2].to_f64())
-        if nl > 1e-4 && nl.is_finite() { n_normals += 1 }
+        if has_normal(p.normal) { n_normals += 1 }
         let black = p.rgb[0] == 0 && p.rgb[1] == 0 && p.rgb[2] == 0
         let white = p.rgb[0] == 255 && p.rgb[1] == 255 && p.rgb[2] == 255
         if !black && !white { n_colored += 1 }
@@ -29,20 +39,20 @@ priv fn compute_stats(ctx: CloudContext) -> sight.json.Value needs { sight.Par }
 
     // PCA covariance for the oriented bounding box.
     let stride = std.num.max(n / 25000, 1)
-    let cov: Vec<Vec<f64>> = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    let sums: [[f64; 3]; 3] = [[0.0; 3]; 3]
     let cnt: f64 = 0.0
     let at: u64 = 0
     while at < n {
         let d = sight.geom.sub(wide(ctx.points[at].xyz), centroid)
         for i in 0..3u64 {
-            for j in 0..3u64 { cov[i][j] += d[i] * d[j] }
+            for j in 0..3u64 { sums[i][j] += d[i] * d[j] }
         }
         cnt += 1.0
         at += stride
     }
-    for i in 0..3u64 {
-        for j in 0..3u64 { cov[i][j] /= std.f64.max(cnt, 1.0) }
-    }
+    let most = std.f64.max(cnt, 1.0)
+    let cov: Vec<Vec<f64>> = []
+    for r in sums { cov.push([r[0] / most, r[1] / most, r[2] / most]) }
     let (_, vecs) = sight.linalg.sym_eig(cov)
     // Principal axes, largest variance first.
     let ax: [[f64; 3]; 3] = [[0.0; 3]; 3]

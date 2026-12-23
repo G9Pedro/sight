@@ -72,7 +72,27 @@ priv fn read_json_v3(v: sight.json.Value) -> Option<[f64; 3]> {
 
 /// The values in `total_cmp` order.
 priv fn ordered(move vals: Vec<f64>) -> Vec<f64> {
-    vals.sort_by_key(|v| sight.video.total_key(v))
+    let nan = false
+    for v in vals { nan = nan || v != v }
+    if nan {
+        vals.sort_by_key(|v| sight.video.total_key(v))
+        return vals
+    }
+    std.slice.sort_f64(mut vals)
+    // That leaves zeros of either sign mixed, and the negative ones come first.
+    let start: u64 = 0
+    let above = vals.len()
+    while start < above {
+        let mid = (start + above) / 2
+        if vals[mid] < 0.0 { start = mid + 1 } else { above = mid }
+    }
+    let end = start
+    let negative: u64 = 0
+    while end < vals.len() && vals[end] == 0.0 {
+        if vals[end].to_bits() != 0 { negative += 1 }
+        end += 1
+    }
+    for i in start..end { vals[i] = if i - start < negative { -0.0 } else { 0.0 } }
     vals
 }
 
