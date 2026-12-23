@@ -22,7 +22,12 @@ agree.
    Drop wrappers that only satisfied the borrow checker, duplicated helpers, and SIMD intrinsics
    whose scalar form gives the same bits. Use `std.simd` only for hot loops that you measured.
    Comments say what the code cannot: `///` for a public item, nothing that restates the line.
-5. **Own your files.** Edit only the files in your brief. If a shared file (`json*`, `linalg*`,
+5. **Faster than Rust.** Every command and hot path must beat the Rust release, on one thread and on
+   several, without changing the answer. Compare release builds on the same input, alternating the
+   two, at least five runs each, and report the best wall and CPU time of both. When a gap remains,
+   profile it and improve the algorithm, the memory layout, allocation, parallelism or `std.simd`.
+   The binary must still run on any x86-64 machine: detect wider instructions at run time.
+6. **Own your files.** Edit only the files in your brief. If a shared file (`json*`, `linalg*`,
    `geom*`, `image*`, `scheduler*`, `fmt*`, `error*`, `package.blood`) has a bug or lacks a small
    general helper, make the smallest change, commit it alone, and mention it in your report.
 
