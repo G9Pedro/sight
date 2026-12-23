@@ -1,0 +1,168 @@
+/// AVC motion compensation (8.4.2.2) of whole blocks. Every step handles 16 samples of a line, also
+/// for narrower blocks: the lines of a block are 16 apart and their right parts are ignored.
+namespace sight.video
+
+/// The six-tap sums lie in `-10 * 1023..=42 * 1023`. This makes them fit unsigned 16 bits.
+const BIAS: u16 = 10240
+
+/// The `n` square of luma samples at quarter-sample position `(a, b)`.
+pub fn Plane.luma_block(plane: Plane, a: i32, b: i32, n: u64, mut out: [u16; 256]) {
+    let max = plane.max_sample().to_u16()
+    let x = a >> 2
+    let y = b >> 2
+    let dx = a & 3
+    let dy = b & 3
+    if plane.holds(x - 2, y - 2, 21, n + 5) {
+        let at = y.to_u64() * plane.w + x.to_u64()
+        luma_between(plane.p, at, plane.w, dx, dy, n, max, mut out)
+    } else {
+        let near: [u16; 512] = [0; 512]
+        plane.window(x - 2, y - 2, 21, n + 5, mut near)
+        luma_between(near, 2 * 24 + 2, 24, dx, dy, n, max, mut out)
+    }
+}
+
+/// The `n` square of chroma samples at eighth-sample position `(a, b)`.
+pub fn Plane.chroma_block(plane: Plane, a: i32, b: i32, n: u64, mut out: [u16; 256]) {
+    let x = a >> 3
+    let y = b >> 3
+    let dx = (a & 7).to_u16()
+    let dy = (b & 7).to_u16()
+    if plane.holds(x, y, 17, n + 1) {
+        bilinear(plane.p, y.to_u64() * plane.w + x.to_u64(), plane.w, dx, dy, n, mut out)
+    } else {
+        let near: [u16; 512] = [0; 512]
+        plane.window(x, y, 17, n + 1, mut near)
+        bilinear(near, 0, 24, dx, dy, n, mut out)
+    }
+}
+
+priv fn Plane.holds(plane: Plane, x: i32, y: i32, w: i32, h: u64) -> bool {
+    x >= 0 && y >= 0 && x + w <= plane.w.to_i32() && y + h.to_i32() <= (plane.p.len() / plane.w).to_i32()
+}
+
+/// The `w` x `h` samples from `(x, y)` in lines of 24, repeating the border beyond the plane.
+priv fn Plane.window(plane: Plane, x: i32, y: i32, w: u64, h: u64, mut near: [u16; 512]) {
+    let right = plane.w.to_i32() - 1
+    let bottom = (plane.p.len() / plane.w).to_i32() - 1
+    for r in 0..h {
+        let line = std.num.clamp(y + r.to_i32(), 0, bottom).to_u64() * plane.w
+        for i in 0..w { near[r * 24 + i] = plane.p[line + std.num.clamp(x + i.to_i32(), 0, right).to_u64()] }
+    }
+}
+
+priv fn luma_between(src: [u16], at: u64, stride: u64, dx: i32, dy: i32, n: u64, max: u16, mut out: [u16; 256]) {
+    // the whole and the half samples a position in between is the mean of
+    let below = at + (dy >> 1).to_u64() * stride
+    let right = at + (dx >> 1).to_u64()
+    if dx == 0 && dy == 0 {
+        for r in 0..n {
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(src, at + r * stride), mut out, r * 16)
+        }
+    } else if dy == 0 {
+        half(src, below, stride, 1, n, max, mut out)
+        if dx != 2 { mean(mut out, src, right, stride, n) }
+    } else if dx == 0 {
+        half(src, right, stride, stride, n, max, mut out)
+        if dy != 2 { mean(mut out, src, below, stride, n) }
+    } else if dx == 2 || dy == 2 {
+        diagonal(src, at, stride, n, max, mut out)
+        if dx != 2 || dy != 2 {
+            let other: [u16; 256] = [0; 256]
+            if dx == 2 {
+                half(src, below, stride, 1, n, max, mut other)
+            } else {
+                half(src, right, stride, stride, n, max, mut other)
+            }
+            mean(mut out, other, 0, 16, n)
+        }
+    } else {
+        half(src, below, stride, 1, n, max, mut out)
+        let other: [u16; 256] = [0; 256]
+        half(src, right, stride, stride, n, max, mut other)
+        mean(mut out, other, 0, 16, n)
+    }
+}
+
+/// `out = (out + src + 1) >> 1`.
+@overflow(wrap)
+pub fn mean(mut out: [u16; 256], src: [u16], at: u64, stride: u64, n: u64) {
+    let one = std.simd.u16x16.splat(1)
+    for r in 0..n {
+        let v = std.simd.u16x16.load_slice(out, r * 16) + std.simd.u16x16.load_slice(src, at + r * stride)
+        std.simd.u16x16.store_slice((v + one) >> one, mut out, r * 16)
+    }
+}
+
+/// `BIAS` more than the six-tap sums between 16 samples and the next, `step` apart.
+@inline(always) @overflow(wrap)
+priv fn taps(src: [u16], at: u64, step: u64) -> simd<u16, 16> {
+    let outer = std.simd.u16x16.load_slice(src, at - 2 * step) + std.simd.u16x16.load_slice(src, at + 3 * step)
+    let inner = std.simd.u16x16.load_slice(src, at - step) + std.simd.u16x16.load_slice(src, at + 2 * step)
+    let mid = std.simd.u16x16.load_slice(src, at) + std.simd.u16x16.load_slice(src, at + step)
+    outer + mid * std.simd.u16x16.splat(20) + std.simd.u16x16.splat(BIAS) - inner * std.simd.u16x16.splat(5)
+}
+
+/// The rounded half samples across (`step` 1) or down (`step` a line).
+@overflow(wrap)
+priv fn half(src: [u16], at: u64, stride: u64, step: u64, n: u64, max: u16, mut out: [u16; 256]) {
+    let top = std.simd.u16x16.splat(max)
+    for r in 0..n {
+        let v = (taps(src, at + r * stride, step) + std.simd.u16x16.splat(16)) >> std.simd.u16x16.splat(5)
+        let v = std.simd.u16x16.sat_sub(v, std.simd.u16x16.splat(BIAS / 32))
+        std.simd.u16x16.store_slice(std.simd.u16x16.select(v > top, top, v), mut out, r * 16)
+    }
+}
+
+/// The half samples both across and down. The sums across stay unrounded.
+@overflow(wrap)
+priv fn diagonal(src: [u16], at: u64, stride: u64, n: u64, max: u16, mut out: [u16; 256]) {
+    let sums: [i32; 336] = [0; 336]
+    for r in 0..n + 5 {
+        let v = std.simd.u16x16.to_array(taps(src, at + r * stride - 2 * stride, 1))
+        for i in 0..16u64 { sums[r * 16 + i] = v[i].to_i32() - BIAS.to_i32() }
+    }
+    let zero = std.simd.i32x8.splat(0)
+    let top = std.simd.i32x8.splat(max.to_i32())
+    let i: u64 = 0
+    while i < n {
+        for r in 0..n {
+            let k = r * 16 + i
+            let outer = std.simd.i32x8.load_slice(sums, k) + std.simd.i32x8.load_slice(sums, k + 80)
+            let inner = std.simd.i32x8.load_slice(sums, k + 16) + std.simd.i32x8.load_slice(sums, k + 64)
+            let mid = std.simd.i32x8.load_slice(sums, k + 32) + std.simd.i32x8.load_slice(sums, k + 48)
+            let v = outer + mid * std.simd.i32x8.splat(20) - inner * std.simd.i32x8.splat(5)
+            let v = (v + std.simd.i32x8.splat(512)) >> std.simd.i32x8.splat(10)
+            let v = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max(v, zero), top))
+            for t in 0..8u64 { out[k + t] = v[t].to_u16() }
+        }
+        i += 8
+    }
+}
+
+@overflow(wrap)
+priv fn bilinear(src: [u16], at: u64, stride: u64, dx: u16, dy: u16, n: u64, mut out: [u16; 256]) {
+    let a = std.simd.u16x16.splat((8 - dx) * (8 - dy))
+    let b = std.simd.u16x16.splat(dx * (8 - dy))
+    let c = std.simd.u16x16.splat((8 - dx) * dy)
+    let d = std.simd.u16x16.splat(dx * dy)
+    for r in 0..n {
+        let k = at + r * stride
+        // at most 64 * 1023 + 32
+        let v = std.simd.u16x16.load_slice(src, k) * a + std.simd.u16x16.load_slice(src, k + 1) * b +
+            std.simd.u16x16.load_slice(src, k + stride) * c + std.simd.u16x16.load_slice(src, k + stride + 1) * d
+        std.simd.u16x16.store_slice((v + std.simd.u16x16.splat(32)) >> std.simd.u16x16.splat(6), mut out, r * 16)
+    }
+}
+
+/// Writes the `n` square block to `(x, y)`.
+pub fn Plane.put_block(mut plane: Plane, x: u64, y: u64, n: u64, block: [u16; 256]) {
+    for r in 0..n {
+        let at = (y + r) * plane.w + x
+        if n == 16 {
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(block, r * 16), mut plane.p, at)
+        } else {
+            for i in 0..n { plane.p[at + i] = block[r * 16 + i] }
+        }
+    }
+}

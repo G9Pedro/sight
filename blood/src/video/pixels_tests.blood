@@ -157,3 +157,119 @@ test "pixel operations match the Rust release" {
     assert (m.mean_pixels() ?? 0.0) == 1.0 / 3.0
     assert PictureMotion.default().mean_pixels() is .None
 }
+
+// ---- One sample at a time, as Rust interpolates ----
+
+// 8.4.2.2. Edge extension is applied before the six-tap filter. The intermediate horizontal
+// results stay unrounded for the diagonal half sample.
+@inline
+priv fn Plane.clamped(plane: Plane, x: i32, y: i32) -> i32 {
+    let cx = std.num.clamp(x, 0, plane.w.to_i32() - 1).to_u64()
+    let cy = std.num.clamp(y, 0, (plane.p.len() / plane.w).to_i32() - 1).to_u64()
+    plane.p[cy * plane.w + cx].to_i32()
+}
+
+/// Bilinear chroma sample at eighth-sample position `(a, b)`.
+priv fn Plane.chroma(plane: Plane, a: i32, b: i32) -> i32 {
+    let x = a >> 3
+    let y = b >> 3
+    let dx = a & 7
+    let dy = b & 7
+    let upper = (8 - dx) * plane.clamped(x, y) + dx * plane.clamped(x + 1, y)
+    let lower = (8 - dx) * plane.clamped(x, y + 1) + dx * plane.clamped(x + 1, y + 1)
+    ((8 - dy) * upper + dy * lower + 32) >> 6
+}
+
+@inline
+priv fn six_tap(v: [i32; 6]) -> i32 { v[0] + v[5] - 5 * (v[1] + v[4]) + 20 * (v[2] + v[3]) }
+
+@inline
+priv fn Plane.row_tap(plane: Plane, x: i32, y: i32) -> i32 {
+    six_tap([
+        plane.clamped(x - 2, y), plane.clamped(x - 1, y), plane.clamped(x, y),
+        plane.clamped(x + 1, y), plane.clamped(x + 2, y), plane.clamped(x + 3, y),
+    ])
+}
+
+@inline
+priv fn Plane.column_tap(plane: Plane, x: i32, y: i32) -> i32 {
+    six_tap([
+        plane.clamped(x, y - 2), plane.clamped(x, y - 1), plane.clamped(x, y),
+        plane.clamped(x, y + 1), plane.clamped(x, y + 2), plane.clamped(x, y + 3),
+    ])
+}
+
+/// The horizontal, vertical and diagonal half samples next to `(x, y)`.
+@inline
+priv fn Plane.half_h(plane: Plane, x: i32, y: i32) -> i32 {
+    std.num.clamp((plane.row_tap(x, y) + 16) >> 5, 0, plane.max_sample())
+}
+@inline
+priv fn Plane.half_v(plane: Plane, x: i32, y: i32) -> i32 {
+    std.num.clamp((plane.column_tap(x, y) + 16) >> 5, 0, plane.max_sample())
+}
+priv fn Plane.half_d(plane: Plane, x: i32, y: i32) -> i32 {
+    let z = six_tap([
+        plane.row_tap(x, y - 2), plane.row_tap(x, y - 1), plane.row_tap(x, y),
+        plane.row_tap(x, y + 1), plane.row_tap(x, y + 2), plane.row_tap(x, y + 3),
+    ])
+    std.num.clamp((z + 512) >> 10, 0, plane.max_sample())
+}
+
+@inline priv fn mean2(u: i32, v: i32) -> i32 { (u + v + 1) >> 1 }
+
+/// Luma sample at quarter-sample position `(a, b)`.
+priv fn Plane.qpel(plane: Plane, a: i32, b: i32) -> i32 {
+    let x = a >> 2
+    let y = b >> 2
+    let dx = a & 3
+    let dy = b & 3
+    if dx == 0 && dy == 0 { return plane.clamped(x, y) }
+    let hy = y + (dy >> 1)
+    let vx = x + (dx >> 1)
+    if dy == 0 {
+        if dx == 2 { return plane.half_h(x, hy) }
+        return mean2(plane.half_h(x, hy), plane.clamped(vx, y))
+    }
+    if dx == 0 {
+        if dy == 2 { return plane.half_v(vx, y) }
+        return mean2(plane.half_v(vx, y), plane.clamped(x, hy))
+    }
+    if dx == 2 && dy == 2 { return plane.half_d(x, y) }
+    if dx == 2 { return mean2(plane.half_d(x, y), plane.half_h(x, hy)) }
+    if dy == 2 { return mean2(plane.half_d(x, y), plane.half_v(vx, y)) }
+    mean2(plane.half_h(x, hy), plane.half_v(vx, y))
+}
+
+test "blocks interpolate like single samples" {
+    let r = Rng { s: 0x243f6a8885a308d3 }
+    for _ in 0..120 {
+        let depth = depth_of(mut r)
+        let p = noise(mut r, depth)
+        // extremes reach both ends of the filter sums
+        if r.next(3) == 0 { for i in 0..p.p.len() { p.p[i] = (r.next(2) * ((1u64 << depth) - 1)).to_u16() } }
+        for k in 0..48u64 {
+            let sizes: [u64; 3] = [4, 8, 16]
+            let n = sizes[r.next(3)]
+            let a = r.signed(120) * 4 + 96 + (k % 4).to_i32()
+            let b = r.signed(120) * 4 + 96 + (k / 4 % 4).to_i32()
+            let luma: [u16; 256] = [0; 256]
+            p.luma_block(a, b, n, mut luma)
+            let half = n / 2
+            let c = a + r.next(2).to_i32() * 4
+            let d = b + r.next(2).to_i32() * 4
+            let chroma: [u16; 256] = [0; 256]
+            p.chroma_block(c, d, half, mut chroma)
+            for y in 0..n {
+                for x in 0..n {
+                    let u = x.to_i32()
+                    let v = y.to_i32()
+                    assert luma[y * 16 + x].to_i32() == p.qpel(a + 4 * u, b + 4 * v)
+                    if x < half && y < half {
+                        assert chroma[y * 16 + x].to_i32() == p.chroma(c + 8 * u, d + 8 * v)
+                    }
+                }
+            }
+        }
+    }
+}

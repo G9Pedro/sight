@@ -524,7 +524,7 @@ priv fn direct(g: [[Cell; 30]; 2], header: Slice, refs: Refs, dpb: [Picture], in
     out
 }
 
-/// Weighted bi- or uni-directional prediction of one 4x4 luma block and its chroma.
+/// Weighted bi- or uni-directional prediction of one `n` square luma block and its chroma.
 priv fn compensate(
     mut planes: [sight.video.Plane; 3],
     header: Slice,
@@ -533,6 +533,7 @@ priv fn compensate(
     pair: [Cell; 2],
     x: u64,
     y: u64,
+    n: u64,
 ) fails { sight.Error } {
     let used0 = pair[0].tag >= 2
     let used1 = pair[1].tag >= 2
@@ -548,6 +549,8 @@ priv fn compensate(
             if w >= -64 && w <= 128 { implicit = .Some(w) }
         }
     }
+    let from0: [u16; 256] = [0; 256]
+    let from1: [u16; 256] = [0; 256]
     for c in 0..3u64 {
         let w0 = Weight { factor: 1, offset: 0 }
         let w1 = Weight { factor: 1, offset: 0 }
@@ -565,32 +568,56 @@ priv fn compensate(
         let round: i32 = (1i32 << shift) >> 1
         let offset: i32 = (w0.offset + w1.offset + carry) >> carry
         let div: u64 = if c == 0 { 1 } else { 2 }
-        let size = 4 / div
+        let size = n / div
         let u = x / div
         let v = y / div
-        let max: i32 = (1i32 << planes[c].depth.to_i32()) - 1
-        let stride = planes[c].w
-        for r in 0..size {
-            for t in 0..size {
-                let sum = round
-                let qx = ((u + t) * 4 * div).to_i32()
-                let qy = ((v + r) * 4 * div).to_i32()
-                if used0 {
-                    let a = qx + pair[0].mv[0].to_i32()
-                    let b = qy + pair[0].mv[1].to_i32()
-                    let sample = if c == 0 { dpb[ref0].planes[c].qpel(a, b) } else { dpb[ref0].planes[c].chroma(a, b) }
-                    sum += sample * w0.factor
-                }
-                if used1 {
-                    let a = qx + pair[1].mv[0].to_i32()
-                    let b = qy + pair[1].mv[1].to_i32()
-                    let sample = if c == 0 { dpb[ref1].planes[c].qpel(a, b) } else { dpb[ref1].planes[c].chroma(a, b) }
-                    sum += sample * w1.factor
-                }
-                planes[c].p[(v + r) * stride + u + t] = std.num.clamp((sum >> shift) + offset, 0, max).to_u16()
-            }
+        let qx = (u * 4 * div).to_i32()
+        let qy = (v * 4 * div).to_i32()
+        if used0 { fetch(dpb[ref0].planes[c], c, qx, qy, pair[0].mv, size, mut from0) }
+        if used1 { fetch(dpb[ref1].planes[c], c, qx, qy, pair[1].mv, size, mut from1) }
+        if shift == carry && offset == 0 && w0.factor == 1 && w1.factor == 1 && (used0 || used1) {
+            if both { sight.video.mean(mut from0, from1, 0, 16, size) }
+            planes[c].put_block(u, v, size, if used0 { from0 } else { from1 })
+            continue
         }
+        // a factor of 0 for a list that is not used
+        if !used0 { w0.factor = 0 }
+        if !used1 { w1.factor = 0 }
+        weigh(mut from0, from1, [w0.factor, w1.factor, round, shift, offset, planes[c].max_sample()], size)
+        planes[c].put_block(u, v, size, from0)
     }
+}
+
+/// `a = clamp(((a * by[0] + b * by[1] + by[2]) >> by[3]) + by[4], 0, by[5])`.
+@overflow(wrap)
+priv fn weigh(mut a: [u16; 256], b: [u16; 256], by: [i32; 6], size: u64) {
+    for r in 0..size {
+        let v = std.simd.u16x16.to_array(std.simd.u16x16.load_slice(a, r * 16))
+        let w = std.simd.u16x16.to_array(std.simd.u16x16.load_slice(b, r * 16))
+        for i in 0..16u64 {
+            let sum = v[i].to_i32() * by[0] + w[i].to_i32() * by[1] + by[2]
+            v[i] = std.num.clamp((sum >> by[3]) + by[4], 0, by[5]).to_u16()
+        }
+        std.simd.u16x16.store_slice(std.simd.u16x16.from_array(v), mut a, r * 16)
+    }
+}
+
+/// The `size` square at `(qx, qy)`, moved by `mv`, of plane `c` of a reference.
+@inline
+priv fn fetch(plane: sight.video.Plane, c: u64, qx: i32, qy: i32, mv: [i16; 2], size: u64, mut out: [u16; 256]) {
+    let a = qx + mv[0].to_i32()
+    let b = qy + mv[1].to_i32()
+    if c == 0 { plane.luma_block(a, b, size, mut out) } else { plane.chroma_block(a, b, size, mut out) }
+}
+
+/// Whether the blocks `k` and `l` of a macroblock come from the same place in the same pictures.
+priv fn alike(m: [[Cell; 16]; 2], k: u64, l: u64) -> bool {
+    for j in 0..2u64 {
+        let a = m[j][k]
+        let b = m[j][l]
+        if a.tag != b.tag || a.mv[0] != b.mv[0] || a.mv[1] != b.mv[1] { return false }
+    }
+    true
 }
 
 /// Reads and predicts the motion of one inter macroblock, then writes its prediction.
@@ -625,9 +652,22 @@ pub fn Frame.inter(
             for u in 0..4u64 { f.motion[i][j][4 * y + u] = grid[j][7 + 6 * y + u] }
         }
     }
-    for k in 0..16u64 {
-        let pair: [Cell; 2] = [f.motion[i][0][k], f.motion[i][1][k]]
-        compensate(mut f.planes, header, refs, dpb, pair, x * 16 + k % 4 * 4, i / w * 16 + k / 4 * 4)?
+    let m = f.motion[i]
+    // predict squares of equal motion at once, in the largest size they have
+    let whole = true
+    for k in 1..16u64 { whole = whole && alike(m, 0, k) }
+    if whole {
+        compensate(mut f.planes, header, refs, dpb, [m[0][0], m[1][0]], x * 16, i / w * 16, 16)?
+        return allow
+    }
+    for q in 0..4u64 {
+        let k = q / 2 * 8 + q % 2 * 2
+        let one = alike(m, k, k + 1) && alike(m, k, k + 4) && alike(m, k, k + 5)
+        for s in 0..(if one { 1u64 } else { 4u64 }) {
+            let t = k + s / 2 * 4 + s % 2
+            let n: u64 = if one { 8 } else { 4 }
+            compensate(mut f.planes, header, refs, dpb, [m[0][t], m[1][t]], x * 16 + t % 4 * 4, i / w * 16 + t / 4 * 4, n)?
+        }
     }
     allow
 }

@@ -430,12 +430,18 @@ priv fn cropped(f: Frame, c: u64, width: u64, height: u64) -> Vec<u8> {
     let scale = f.w / w
     let shift = (f.planes[c].depth - 8).to_u16()
     let round: u16 = (1u16 << shift) >> 1
-    let out: Vec<u8> = Vec.with_capacity(width / scale * (height / scale))
+    let n = width / scale
+    let out: Vec<u8> = Vec.with_capacity(n * (height / scale))
+    let line: Vec<u8> = Vec.filled(n, 0u8)
     for y in 0..height / scale {
         let start = (y + t / scale) * w + l / scale
-        for v in f.planes[c].p[start..start + width / scale] {
-            out.push(std.num.min((v + round) >> shift, 255).to_u8())
+        let row = f.planes[c].p[start..start + n]
+        if shift == 0 {
+            for i in 0..n { line[i] = row[i].to_u8() }
+        } else {
+            for i in 0..n { line[i] = std.num.min((row[i] + round) >> shift, 255).to_u8() }
         }
+        out.push_bytes(line)
     }
     out
 }
