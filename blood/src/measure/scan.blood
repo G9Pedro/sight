@@ -1,0 +1,176 @@
+/// The inner loops of the fits: consensus counts over columns of coordinates, and quantiles that
+/// do not sort the whole cloud.
+namespace sight.measure
+
+/// Coordinates by column, padded to a multiple of four with values no fit accepts.
+struct Columns { axes: [Vec<f64>; 3], len: u64 }
+
+fn Columns.of(points: [[f64; 3]]) -> Columns {
+    let axes: [Vec<f64>; 3] = [column(points, 0), column(points, 1), column(points, 2)]
+    Columns { axes, len: points.len() }
+}
+
+priv fn column(points: [[f64; 3]], k: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(points.len() + 3)
+    for p in points { out.push(p[k]) }
+    while out.len() % 4 != 0 { out.push(std.f64.INFINITY) }
+    out
+}
+
+/// The truncated-quadratic consensus on the plane `n x = d`, added in the order of the points.
+fn consensus(c: Columns, n: [f64; 3], d: f64, tol: f64) -> f64 {
+    let xs: [f64] = c.axes[0][0..]
+    let ys: [f64] = c.axes[1][0..]
+    let zs: [f64] = c.axes[2][0..]
+    let (nx, ny, nz) = (std.simd.f64x4.splat(n[0]), std.simd.f64x4.splat(n[1]), std.simd.f64x4.splat(n[2]))
+    let offset = std.simd.f64x4.splat(d)
+    let one = std.simd.f64x4.splat(1.0)
+    // Most points are far from most planes: a plain comparison spares them the division.
+    let reach = std.simd.f64x4.splat(tol * 1.0000001)
+    let unit = std.simd.f64x4.splat(tol)
+    let score: f64 = 0.0
+    let i: u64 = 0
+    while i + 4 <= xs.len() {
+        let e = std.simd.f64x4.load_slice(xs, i) * nx + std.simd.f64x4.load_slice(ys, i) * ny
+            + std.simd.f64x4.load_slice(zs, i) * nz - offset
+        if ((e < reach) & (std.simd.f64x4.splat(0.0) - e < reach)).any() {
+            let r = e / unit
+            let gain = std.simd.f64x4.to_array(one - r * r)
+            for k in 0..4 { if gain[k] > 0.0 { score += gain[k] } }
+        }
+        i += 4
+    }
+    score
+}
+
+@inline priv fn square(x: f64) -> f64 { x * x }
+
+/// How many of the `points` lie within `gate` of the circle.
+fn circle_support(us: [f64], vs: [f64], points: [[f64; 2]], center: [f64; 2], r: f64, gate: f64) -> u64 {
+    let (cu, cv) = (std.simd.f64x4.splat(center[0]), std.simd.f64x4.splat(center[1]))
+    // Squared distances settle all but the points within rounding of a gate.
+    let slack = 1e-9 * (r + gate)
+    let outer = std.simd.f64x4.splat(square(r + gate + slack))
+    let outer_sure = std.simd.f64x4.splat(square(std.f64.max(r + gate - slack, 0.0)))
+    // Nothing is too close to the centre when the gate reaches it.
+    let inner = std.simd.f64x4.splat(if r - gate - slack > 0.0 { square(r - gate - slack) } else { -1.0 })
+    let inner_sure = std.simd.f64x4.splat(if r - gate + slack > 0.0 { square(r - gate + slack) } else { -1.0 })
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= us.len() {
+        let du = std.simd.f64x4.load_slice(us, i) - cu
+        let dv = std.simd.f64x4.load_slice(vs, i) - cv
+        let q = du * du + dv * dv
+        let maybe = ((q <= outer) & (q >= inner)).bitmask().to_u64()
+        let sure = ((q <= outer_sure) & (q >= inner_sure)).bitmask().to_u64()
+        n += sure.popcount()
+        let open = maybe & ~sure
+        while open != 0 {
+            let at = i + open.trailing_zeros()
+            open = open & (open - 1)
+            if at < points.len() && (sight.geom.dist2(points[at], center) - r).abs() <= gate { n += 1 }
+        }
+        i += 4
+    }
+    n
+}
+
+/// One coordinate of plane points, padded like `Columns`.
+fn padded(points: [[f64; 2]], k: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(points.len() + 3)
+    for p in points { out.push(p[k]) }
+    while out.len() % 4 != 0 { out.push(std.f64.INFINITY) }
+    out
+}
+
+priv const BUCKETS: u64 = 4096
+
+/// What `quantile` gives for each of `at` on the sorted `values`, which must be finite. Values are
+/// counted into equal ranges first, and only the range that holds a quantile is sorted.
+pub fn quantiles(values: [f64], at: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(at.len())
+    let n = values.len()
+    let low: f64 = std.f64.INFINITY
+    let high: f64 = std.f64.NEG_INFINITY
+    for v in values {
+        low = if v < low { v } else { low }
+        high = if v > high { v } else { high }
+    }
+    let scale = (BUCKETS - 1).to_f64() / (high - low)
+    if n < 2048 || !(scale > 0.0) || !scale.is_finite() {
+        let sorted = values.to_vec()
+        sort_total(mut sorted)
+        for q in at { out.push(quantile(sorted, q)) }
+        return out
+    }
+    let counts: [u32; 4096] = [0; 4096]
+    for v in values { counts[((v - low) * scale).to_u64() & (BUCKETS - 1)] += 1 }
+    for q in at {
+        let index = (n - 1).to_f64() * q
+        let lo = index.to_u64()
+        let hi = index.ceil().to_u64()
+        // Buckets `first..=last` hold the ranks `lo` and `hi`; `before` values come earlier.
+        let first: u64 = 0
+        let before: u64 = 0
+        while before + counts[first].to_u64() <= lo {
+            before += counts[first].to_u64()
+            first += 1
+        }
+        let last = first
+        let through = before + counts[first].to_u64()
+        while through <= hi {
+            last += 1
+            through += counts[last].to_u64()
+        }
+        let near: Vec<f64> = Vec.with_capacity(through - before)
+        for v in values {
+            let b = ((v - low) * scale).to_u64()
+            if b >= first && b <= last { near.push(v) }
+        }
+        sort_total(mut near)
+        out.push(near[lo - before] + (index - index.trunc()) * (near[hi - before] - near[lo - before]))
+    }
+    out
+}
+
+/// Drops points well inside the outline of the extremes in eight directions: they cannot be on the
+/// convex hull.
+fn outer_points(move points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if points.len() < 256 { return points }
+    let ways: [[f64; 2]; 8] = [
+        [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0], [1.0, -1.0],
+    ]
+    let corners: [[f64; 2]; 8] = [points[0]; 8]
+    let reach: [f64; 8] = [std.f64.NEG_INFINITY; 8]
+    for p in points {
+        for k in 0..8 {
+            let along = p[0] * ways[k][0] + p[1] * ways[k][1]
+            if along > reach[k] {
+                reach[k] = along
+                corners[k] = p
+            }
+        }
+    }
+    let size = std.f64.max(reach[0] + reach[4], reach[2] + reach[6])
+    let margin = 1e-9 * size * size
+    if !(margin > 0.0) || !margin.is_finite() { return points }
+    let edges: Vec<([f64; 2], [f64; 2])> = Vec.with_capacity(8)
+    for k in 0..8 {
+        let a = corners[k]
+        let b = corners[(k + 1) % 8]
+        if a[0] != b[0] || a[1] != b[1] { edges.push((a, b)) }
+    }
+    if edges.len() < 3 { return points }
+    let kept: Vec<[f64; 2]> = []
+    for p in points {
+        let within = true
+        for (a, b) in edges {
+            if !(turn(a, b, p) > margin) {
+                within = false
+                break
+            }
+        }
+        if !within { kept.push(p) }
+    }
+    kept
+}

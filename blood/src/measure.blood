@@ -42,8 +42,7 @@ pub fn quantile(sorted: [f64], q: f64) -> f64 {
 /// The median of the finite values.
 pub fn median(move values: Vec<f64>) -> f64 {
     values.retain { v => v.is_finite() }
-    sort_total(mut values)
-    quantile(values, 0.5)
+    quantiles(values, [0.5])[0]
 }
 
 /// Two horizontal directions completing `up` to a right-handed frame.
@@ -106,6 +105,7 @@ pub fn planes(points: [[f64; 3]], tol: f64) -> Vec<Plane> {
     let minimum = std.num.max(points.len() / 36, 9)
     for _ in 0..12 {
         if remaining.len() < minimum { break }
+        let columns = Columns.of(remaining)
         let best: Option<([f64; 3], f64)> = .None
         let best_score = minimum.to_f64() * 0.75
         for _ in 0..240 {
@@ -115,11 +115,7 @@ pub fn planes(points: [[f64; 3]], tol: f64) -> Vec<Plane> {
             let n = sight.geom.unit(sight.geom.cross(sight.geom.sub(b, a), sight.geom.sub(c, a)))
             if sight.geom.norm(n) < 0.99 { continue }
             let d = sight.geom.dot(a, n)
-            let score: f64 = -0.0
-            for p in remaining {
-                let r = (sight.geom.dot(p, n) - d) / tol
-                score += std.f64.max(1.0 - r * r, 0.0)
-            }
+            let score = consensus(columns, n, d, tol)
             if score > best_score {
                 best_score = score
                 best = .Some((n, d))
@@ -174,7 +170,8 @@ priv fn turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 }
 
 /// The counter-clockwise hull, without collinear points.
-pub fn convex_hull(move pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+pub fn convex_hull(move points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let pts = outer_points(move points)
     pts.sort_by { a, b =>
         let first = sight.linalg.total_order(a[0], b[0])
         if first == .Equal { sight.linalg.total_order(a[1], b[1]) } else { first }
@@ -354,6 +351,8 @@ priv fn cylinder(points: [[f64; 3]], up: [f64; 3], tol: f64) -> Option<Cylinder>
     for seed_axis in seeds {
         let (u, v) = basis(seed_axis)
         let proj = projected(points, u, v)
+        let us = padded(proj, 0)
+        let vs = padded(proj, 1)
         let min_support = std.num.max(points.len() / 5, 20)
         let count = min_support
         let fit: Option<([f64; 2], f64)> = .None
@@ -364,8 +363,7 @@ priv fn cylinder(points: [[f64; 3]], up: [f64; 3], tol: f64) -> Option<Cylinder>
             let .Some(circle) = circle_three(a, b, c) else { continue }
             let r = circle.1
             if r < 8.0 * tol { continue }
-            let n: u64 = 0
-            for p in proj { if (sight.geom.dist2(p, circle.0) - r).abs() <= 5.0 * tol { n += 1 } }
+            let n = circle_support(us, vs, proj, circle.0, r, 5.0 * tol)
             if n > count {
                 fit = .Some(circle)
                 count = n
@@ -584,8 +582,8 @@ priv fn request_type(request: sight.auto_types.MeasurementRequest) -> Option<(Qu
 priv fn vertical_bounds(points: [[f64; 3]], up: [f64; 3]) -> (f64, f64) {
     let heights: Vec<f64> = Vec.with_capacity(points.len())
     for p in points { heights.push(sight.geom.dot(p, up)) }
-    sort_total(mut heights)
-    (quantile(heights, 0.001), quantile(heights, 0.999))
+    let ends = quantiles(heights, [0.001, 0.999])
+    (ends[0], ends[1])
 }
 
 priv fn emit(mut elements: Vec<sight.auto_types.AutoElement>, kind: str, center: [f64; 3]) {

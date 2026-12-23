@@ -3,9 +3,9 @@ namespace sight.fusion
 
 /// The height of the ground along `up`, and the index of the plane that shows it.
 priv fn grade(fitted: [sight.measure.Plane], up: [f64; 3], points: [[f64; 3]]) -> (f64, Option<u64>) {
-    let z = heights(points, up)
-    let low = sight.measure.quantile(z, 0.01)
-    let range = sight.measure.quantile(z, 0.99) - low
+    let ends = sight.measure.quantiles(heights(points, up), [0.01, 0.99, 0.001])
+    let low = ends[0]
+    let range = ends[1] - low
     let found: Option<u64> = .None
     let lowest: f64 = 0.0
     for i in 0..fitted.len() {
@@ -19,15 +19,14 @@ priv fn grade(fitted: [sight.measure.Plane], up: [f64; 3], points: [[f64; 3]]) -
     }
     match found {
         .Some(i) => (lowest, .Some(i)),
-        .None => (sight.measure.quantile(z, 0.001), .None),
+        .None => (ends[2], .None),
     }
 }
 
-/// The sorted heights of the points along `up`.
+/// The heights of the points along `up`.
 priv fn heights(points: [[f64; 3]], up: [f64; 3]) -> Vec<f64> {
     let z: Vec<f64> = Vec.with_capacity(points.len())
     for p in points { z.push(sight.geom.dot(p, up)) }
-    z.sort_by { a, b => sight.linalg.total_order(a, b) }
     z
 }
 
@@ -163,8 +162,8 @@ priv fn hint_factors(
                 }
             }
         } else if kind == "height" || kind == "envelope-height" {
-            let z = heights(pts, up)
-            units = .Some(sight.measure.quantile(z, 0.999) - sight.measure.quantile(z, 0.001))
+            let ends = sight.measure.quantiles(heights(pts, up), [0.001, 0.999])
+            units = .Some(ends[1] - ends[0])
         } else if kind == "longest-horizontal-span" || kind == "minimum-horizontal-width" || kind == "diameter" {
             if envelope.is_none() {
                 let flat: Vec<[f64; 2]> = Vec.with_capacity(pts.len())
