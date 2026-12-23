@@ -114,3 +114,44 @@ sight report
 sight report missing.ply
 sight report cloud.ply --out r.html
 sight report cloud.ply --out r.html --max-points 0
+# inspect, doctor, schema, guide, help and mcp
+sight doctor --pretty | sed -E 's/"executable": *"[^"]*"/"executable": "X"/'
+sight schema
+sight schema query --pretty
+sight schema nope
+sight guide
+sight guide METROLOGY --md
+sight guide nope --pretty
+sight help render; sight help query; sight help cad; sight help sight_x; sight help motion
+sight help bench
+sight help solve; sight help auto; sight help version; sight priors --help
+sight help --json; sight help --json query; sight help --json nope
+sight help nope
+sight rendr
+sight qury --help
+sight inspect
+sight inspect nothing
+sight inspect cloud.ply --pretty
+sight inspect bom-scene.json
+sight inspect points.json
+sight inspect .
+sight init s.json; sight view s.json a --size 640,480 --no-solve >/dev/null; sight view s.json b --size 640,480 --no-solve >/dev/null; sight inspect s.json --pretty
+sight render cloud.ply --out a.png >/dev/null; sight inspect a.png; printf x > b.txt; sight inspect b.txt
+mkdir -p cap/frames cap/masks; sight render cloud.ply --out cap/frames/a.png >/dev/null; : > cap/intrinsics.json; sight inspect cap --pretty; sight inspect cap/; mkdir empty; sight inspect empty
+mkdir vids; : > vids/a.mp4; sight inspect vids; : > bad.mp4; sight inspect bad.mp4; : > bad.png; sight inspect bad.png
+printf 'v 0 0 0\r\nv 1 0 0\nf 1 2 3\n' > a.obj; printf 'solid x\n  facet normal 0 0 1\n  endfacet\nendsolid x\n' > a.stl; head -c 134 /dev/zero > b.stl; printf 'glTF' > c.glb; for f in a.obj a.stl b.stl c.glb; do sight inspect $f; done
+sight mesh cloud.ply --out m.glb >/dev/null 2>&1; sight mesh cloud.ply --out m.stl >/dev/null 2>&1; sight mesh cloud.ply --out m.obj >/dev/null 2>&1; sight inspect m.glb; sight inspect m.stl; sight inspect m.obj
+sight cad cloud.ply --out c >/dev/null; sight inspect c/cad.json --pretty
+sight tile --input cloud.ply --out t >/dev/null; sight inspect t/tileset.json
+mkdir run; printf '{"frame":"arbitrary_scale","cameras":[1,2],"cost":{"wallSeconds":2.5},"cad":{"a":1},"warnings":["w"]}' > run/result.json; sight inspect run --pretty; sight inspect run/result.json; printf '{"frame":"local","status":"review"}' > r.json; sight inspect r.json; sight inspect ./r.json
+mkdir run; printf 'nope' > run/result.json; sight inspect run; printf '{' > x.json; sight inspect x.json; printf '\377' > y.json; sight inspect y.json
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '' '   ' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' 'not json' '{"a":1' '[1,2]' '7' '{"jsonrpc":"2.0","id":3,"method":"nope"}' '{"jsonrpc":"2.0","id":null,"method":"ping"}' '{"id":"s","method":"resources/list"}' '{"id":4,"method":"prompts/list"}' | sight mcp
+for u in guide schema priors nothing; do printf '{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"sight://%s"}}\n' $u; done | sight mcp
+for p in reconstruct-and-inspect scan-to-cad cloud-diff-audit zzz; do printf '{"id":1,"method":"prompts/get","params":{"name":"%s","arguments":{"input":"in","query":7}}}\n' $p; done | sight mcp
+call() { printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$1" "$2"; }; { call sight_guide '{"topic":"mcp"}'; call sight_guide '{"markdown":true}'; call sight_schema '{"command":"mesh"}'; call sight_schema '{"command":"zz"}'; call sight_priors '{"query":"rail"}'; call sight_inspect '{"path":"cloud.ply"}'; call sight_inspect '{"path":"missing"}'; call sight_query '{"input":"cloud.ply","subquery":"stats"}'; call sight_query '{"input":"cloud.ply","subquery":"nearest","args":["1,0,0"],"flags":{"k":2}}'; call sight_query '{"input":"cloud.ply","subquery":"slice","args":["z=0"],"flags":{"thickness":0.1,"svg":"p.svg"}}'; call sight_cad '{"input":"cloud.ply","out":"c","sections":["up=0.1"]}'; call sight_render '{"input":"cloud.ply","out":"r.png","az":30,"zoom":1.5,"width":320,"height":240}'; call sight_mesh '{"input":"cloud.ply","out":"m.ply","targetTris":500}'; call sight_tile '{"input":"cloud.ply","out":"tl","normals":true}'; call sight_gpu_bench '{"n":128}'; } | sight mcp | sed -E 's/((seconds|prepare|contour|decimate|read|write|total)\\?": *)[0-9][0-9.e+-]*/\10/g'
+call() { printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$1" "$2"; }; { call sight_scene '{"scene":"s.json","action":"init"}'; call sight_scene '{"scene":"s.json","action":"init"}'; call sight_scene '{"scene":"s.json","action":"nope"}'; call sight_scene '{"scene":"s.json","action":"batch"}'; call sight_look '{"target":"s.json","view":"a"}'; call sight_look '{"target":"cloud.ply","mode":"edge-pair"}'; call sight_map '{"action":"inspect","input":"points.json"}'; call sight_model '{"input":"points.json","out":"mo"}'; call sight_grab '{"source":"none.mp4","out":"g"}'; call sight_splat '{"input":"missing.ply"}'; call sight_motion '{"timesS":42}'; call sight_edge_cad '{}'; call sight_cad '{"input":"cloud.ply","out":"c","voxel":-1}'; call nothing '{}'; call sight_doctor '[1]'; printf '{"id":2,"method":"tools/call"}\n'; printf '{"id":3,"method":"tools/call","params":{"name":"sight_guide"}}\n'; } | sight mcp
+body='{"jsonrpc":"2.0","id":1,"method":"ping"}'; { printf 'Content-Length: %d\r\nContent-Type: x\r\n\r\n%s' ${#body} "$body"; printf 'content-length: 3\r\n\r\nabc'; printf '%s\n' "$body"; printf 'CONTENT-LENGTH: +%d\n\n%s' ${#body} "$body"; } | sight mcp
+printf 'Content-Length: x\n' | sight mcp
+printf 'Content-Length: 50\r\n\r\n{}' | sight mcp
+printf '{"id":1,"method":"ping"}\n\377\n{"id":2,"method":"ping"}' | sight mcp
+printf '{"id":1,"method":"ping"}' | sight mcp; sight mcp --device nope </dev/null
