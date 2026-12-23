@@ -82,7 +82,7 @@ fn control_drops(fit: Fit) -> Vec<Rejection> needs { sight.Par } {
     out
 }
 
-fn state_of(fit: Fit) -> sight.scene.State {
+fn state_of(fit: Fit) -> sight.scene.State needs { sight.Par } {
     let st = sight.scene.State.default()
     for v in 0..fit.c.nv() { st.cameras.insert(fit.c.views[v].clone(), fit.cam(v)) }
     for r in 0..fit.c.n() { st.positions.insert(fit.c.refs[r].clone(), fit.at(r)) }
@@ -91,10 +91,13 @@ fn state_of(fit: Fit) -> sight.scene.State {
         if fit.prob.azidx[i] is .Some(ai) { st.circle_azimuths.insert(fit.c.circles[i].name.clone(), fit.p[ai]) }
     }
     if fit.scov.is_some() && fit.c.n() <= 200 && fit.c.nv() <= 40 {
+        let points = fit.c.n()
+        // One sigma takes two covariance products; a lane is worth starting for a few dozen.
+        let sigmas = sight.scheduler.map_min(fit.c.nv() * points, 32, |i| fit.reproj_sigma_px(i / points, i % points))
         for v in 0..fit.c.nv() {
             let per_point: std.OrderedMap<str, [f64; 2]> = std.OrderedMap.new()
-            for r in 0..fit.c.n() {
-                if fit.reproj_sigma_px(v, r) is .Some(sigma) { per_point.insert(fit.c.refs[r].clone(), sigma) }
+            for r in 0..points {
+                if sigmas[v * points + r] is .Some(sigma) { per_point.insert(fit.c.refs[r].clone(), sigma) }
             }
             if !per_point.is_empty() { st.reproj_sigma_px.insert(fit.c.views[v].clone(), move per_point) }
         }
