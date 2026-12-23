@@ -2,7 +2,7 @@
 namespace sight.cli
 
 /// What the commands need of the process.
-pub bundle sight.cli.Host = { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sight.Par, sight.gpu.Gpu }
+pub bundle sight.cli.Host = { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, sight.Par, sight.gpu.Gpu }
 
 /// Runs a command for a caller that wants the answer and no printing.
 pub fn exec_value(argv: [str], ctx: Ctx) -> sight.json.Value needs { sight.cli.Host } fails { sight.Error } {
@@ -11,20 +11,6 @@ pub fn exec_value(argv: [str], ctx: Ctx) -> sight.json.Value needs { sight.cli.H
     } catch {
         e => fail e.into_error(),
     }
-}
-
-/// The refusal of a command whose module is not in the Blood tree yet.
-pub fn unported(command: str, waiting_for: str) -> sight.Error {
-    sight.invalid("`sight $command` is not ported to Blood yet: it waits for $waiting_for")
-}
-
-/// The module each command that cannot run yet is waiting for.
-priv fn waiting_for(cmd: str) -> Option<str> {
-    let waiting: [(str, str); 1] = [("bench", "sight.bench")]
-    for i in 0..1u64 {
-        if waiting[i].0 == cmd { return .Some(waiting[i].1.clone()) }
-    }
-    .None
 }
 
 /// The commands that change a scene by one statement.
@@ -63,9 +49,9 @@ priv fn third_word(a: Args) -> Option<str> { if a.pos.len() > 2 { .Some(a.pos[2]
 /// The answer of command `cmd`, `None` when there is no such command.
 priv fn command(cmd: str, a: Args, argv: [str], ctx: Ctx) -> Option<sight.json.Value> needs { sight.cli.Host } fails { sight.Error } {
     if cmd == "prove" || cmd == "capture" || cmd == "motion" || cmd == "edge-cad" { return .Some(kernel(cmd, a)?) }
-    if waiting_for(cmd) is .Some(module) { fail unported(cmd, module) }
     if is_edit(cmd) { return .Some(edit(cmd, a, ctx)?) }
     let result: sight.json.Value = match cmd {
+        "bench" => sight.bench.run(argv[1..])?,
         "doctor" => sight.inspect.doctor(ctx.priors),
         "schema" => sight.inspect.schema_json(second_word(a))?,
         "guide" => sight.inspect.guide(second_word(a), a.has("md")),

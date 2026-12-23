@@ -198,5 +198,5 @@ sight render cloud.ply --out f.png >/dev/null; sight init s.json >/dev/null; sig
 # tests/cli_contract.rs
 sight cad --help >a; sight help cad >b; sight cad -h >c; cmp a b && cmp a c && cat a
 sight prove --help; sight motion --help --json; sight grabb --help; sight cad --help --json; sight cadd --help
-sight auto --input nowhere --out out --pretty; sight gpu-bench --device cpu
+sight auto --input nowhere --out out --pretty >o; echo $?; sed -E -i 's/("(wallSeconds|toolWallSeconds|ingest)": *)[0-9.e+-]+/\10/' o out/result.json; cat o; sight gpu-bench --device cpu
 q() { python3 -I -c 'import json;s=json.load(open("prove.json"))["scene"];[s["points"][p].pop(v) for p,v in [a.split("@") for a in "'"$1"'".split()]];json.dump(s,open("s.json","w"))'; }; for drop in "" p3@b "p3@b p7@c"; do q "$drop"; sight solve s.json --dry --strict >o; echo $?; grep -o '"reliability":{[^}]*}' o; sight explain s.json --strict >o; echo $?; grep -o '"reliability":{[^}]*}' o; done; rm o
