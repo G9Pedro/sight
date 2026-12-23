@@ -267,7 +267,24 @@ fn run(name: &str, known: impl Fn(usize) -> bool) {
     println!("{name} cov={:?}", model.poses[1].cov_center[0]);
 }
 
+/// Which silhouettes give a rim that `fit_rim` accepts.
+fn rims() {
+    let (dir, mut packet) = render_scene("o_rims", &cameras(), 320, 240, object_hit);
+    packet.intrinsics =
+        Some(Intrinsics { width: 320, height: 240, focal: 440.0, cx: 160.0, cy: 120.0, ..Intrinsics::default() });
+    let _ = std::fs::remove_dir_all(&dir);
+    let accepted: Vec<bool> = (0..20)
+        .map(|i| {
+            let outline = sight::hull::Outline::new(i, packet.masks[i].as_ref().unwrap()).unwrap();
+            let base = sight::hull::template(&packet, &SparseModel::default(), i).unwrap();
+            sight::hull::poses::fit_rim(&outline, &base).is_some()
+        })
+        .collect();
+    println!("rims {accepted:?}");
+}
+
 fn main() {
+    rims();
     run("o_known", |_| true);
     run("o_partial", |i| i % 4 == 0);
     run("o_half", |i| i % 2 == 0);

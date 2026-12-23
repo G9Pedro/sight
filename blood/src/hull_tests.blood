@@ -293,3 +293,13 @@ test "a hull with no known cameras recovers them as Rust does" {
         })
     }
 }
+
+test "a rim is accepted for the same views as in Rust" {
+    provide { std.tasks.PoolTasks, sight.scheduler.Lanes.Of(4), std.sys.SystemFs } {
+        let packet = render_scene("/tmp/sight_blood_hull_rims", cameras())
+        let (outlines, bases) = silhouettes(packet, sight.auto_types.SparseModel {})
+        assert(outlines.len() == 20)
+        // Only view 12 fits a circle closer than two of its radii.
+        for i in 0..20u64 { assert(fit_rim(outlines[i], bases[i]).is_some() == (i != 12)) }
+    }
+}

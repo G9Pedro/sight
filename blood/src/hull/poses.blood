@@ -57,7 +57,7 @@ priv fn fit_rim(outline: Outline, pose: sight.auto_types.CameraPose) -> Option<C
     let (solution, cost) = sight.geom.lm_small(start, 36, |p| rim_residual(p, samples, pose.focal, start_pitch, start[2]))
     let (center, normal) = circle_of(solution)
     let error = (cost / samples.len().to_f64()).sqrt()
-    if error.is_finite() && center[2] > 1.0 {
+    if error.is_finite() && center[2] > 2.0 {
         .Some(Circle { center_camera: center, axis_camera: normal, error })
     } else {
         .None
