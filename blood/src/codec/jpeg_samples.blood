@@ -170,6 +170,28 @@ priv fn Rows.new(c: Component, f: Frame) -> Rows {
     Rows { width, height, pad, tag: [std.u64.MAX; 2], data: Vec.filled(pad * 16, 0.0f32), map }
 }
 
+/// Fills `dst` with the two samples between each neighbouring pair of `u + t * (v - u)`.
+priv fn widen(u: [f32], v: [f32], t: f32, mut dst: [f32]) {
+    let pairs = dst.len() / 2
+    let u0: view [f32] = u[0..pairs]
+    let u1: view [f32] = u[1..pairs + 1]
+    let v0: view [f32] = v[0..pairs]
+    let v1: view [f32] = v[1..pairs + 1]
+    for i in 0..pairs {
+        let near = u0[i] + t * (v0[i] - u0[i])
+        let next = u1[i] + t * (v1[i] - u1[i])
+        dst[2 * i] = near * 0.75f32 + next * 0.25f32
+        dst[2 * i + 1] = near * 0.25f32 + next * 0.75f32
+    }
+}
+
+priv fn round_pairs(mut dst: [f32]) {
+    for i in 0..dst.len() / 2 {
+        dst[2 * i] = (dst[2 * i] + 0.4375f32).floor()
+        dst[2 * i + 1] = (dst[2 * i + 1] + 0.5f32).floor()
+    }
+}
+
 /// Writes output row `y` of the component into `dst`, in the range -128 to 127.
 priv fn Rows.row(mut r: Rows, c: Component, f: Frame, y: u64, mut dst: [f32]) fails { sight.Error } {
     let (a, b, t) = coord(y, r.height, c.v, f.mv)
@@ -185,7 +207,7 @@ priv fn Rows.row(mut r: Rows, c: Component, f: Frame, y: u64, mut dst: [f32]) fa
             let values = if integer { idct_int_float(c.blocks[index], c.quant) } else { idct_float(c.blocks[index], c.quant) }
             for line in 0..8u64 {
                 let to = (slot * 8 + line) * r.pad + j * 8
-                for k in 0..8u64 { r.data[to + k] = values[line][k] }
+                std.simd.f32x8.store_slice(std.simd.f32x8.from_array(values[line]), mut r.data, to)
             }
         }
     }
@@ -201,17 +223,14 @@ priv fn Rows.row(mut r: Rows, c: Component, f: Frame, y: u64, mut dst: [f32]) fa
         let near = u[0] + t * (v[0] - u[0])
         dst[0] = if fancy { (near + 0.5f32).floor() } else { near }
         let pairs = std.num.min((n - 1) / 2, r.width - 1)
-        for i in 0..pairs {
-            let next = u[i + 1] + t * (v[i + 1] - u[i + 1])
-            let left = near * 0.75f32 + next * 0.25f32
-            let right = near * 0.25f32 + next * 0.75f32
-            // The 4:2:0 triangle filter has weights 9:3:3:1. Round once, alternating the half
-            // way tie as in fancy upsampling.
-            dst[2 * i + 1] = if fancy { (left + 0.4375f32).floor() } else { left }
-            dst[2 * i + 2] = if fancy { (right + 0.5f32).floor() } else { right }
-            near = next
+        widen(u[..pairs + 1], v[..pairs + 1], t, mut dst[1..2 * pairs + 1])
+        // The 4:2:0 triangle filter has weights 9:3:3:1. Round once, alternating the half way
+        // tie as in fancy upsampling.
+        if fancy { round_pairs(mut dst[1..2 * pairs + 1]) }
+        if n % 2 == 0 {
+            let last = u[pairs] + t * (v[pairs] - u[pairs])
+            dst[n - 1] = if fancy { (last + 0.4375f32).floor() } else { last }
         }
-        if n % 2 == 0 { dst[n - 1] = if fancy { (near + 0.4375f32).floor() } else { near } }
     } else if r.map.len() == 0 && t == 0.0f32 {
         let _ = std.slice.copy_from(mut dst, u)
     } else if r.map.len() == 0 {
@@ -226,17 +245,83 @@ priv fn Rows.row(mut r: Rows, c: Component, f: Frame, y: u64, mut dst: [f32]) fa
     }
 }
 
+/// `v` limited to 0..=255 without the calls of `std.num.clamp`, so that loops become vectors.
+@inline
+priv fn byte_range(v: f32) -> f32 {
+    let v = if v > 0.0f32 { v } else { 0.0f32 }
+    if v < 255.0f32 { v } else { 255.0f32 }
+}
+
+/// `v` rounded half up into a byte, in a word. At 2^23 one unit in the last place is one
+/// level, and taking off what that rounding added truncates as [[channel]] does.
+@inline
+@overflow(wrap)
+priv fn channel_bits(v: f32) -> u32 {
+    let x = byte_range(v + 0.5f32)
+    let shifted = x + 8388608.0f32
+    let up: u32 = if shifted - 8388608.0f32 > x { 1 } else { 0 }
+    ((shifted.to_bits() & 511) - up) & 255
+}
+
+@overflow(wrap)
+priv fn gray_line(rows: [f32], mut packed: [u32]) {
+    let n = packed.len()
+    let rows: view [f32] = rows[0..n]
+    for x in 0..n { packed[x] = channel_bits(rows[x] + 128.0f32) * 65793 }
+}
+
+priv fn gray_luma(rows: [f32], mut luma: [f32]) {
+    let n = luma.len()
+    let rows: view [f32] = rows[0..n]
+    for x in 0..n { luma[x] = byte_range(rows[x] + 128.0f32) / 255.0f32 }
+}
+
+priv fn rgb_line(r: [f32], g: [f32], b: [f32], mut packed: [u32]) {
+    let n = packed.len()
+    let r: view [f32] = r[0..n]
+    let g: view [f32] = g[0..n]
+    let b: view [f32] = b[0..n]
+    for x in 0..n {
+        let red = channel_bits(r[x] + 128.0f32)
+        let green = channel_bits(g[x] + 128.0f32)
+        packed[x] = red | (green << 8) | (channel_bits(b[x] + 128.0f32) << 16)
+    }
+}
+
+priv fn rgb_luma(r: [f32], g: [f32], b: [f32], mut luma: [f32]) {
+    let n = luma.len()
+    let r: view [f32] = r[0..n]
+    let g: view [f32] = g[0..n]
+    let b: view [f32] = b[0..n]
+    for x in 0..n {
+        let l = luma_of(r[x] + 128.0f32, g[x] + 128.0f32, b[x] + 128.0f32)
+        luma[x] = byte_range(l) / 255.0f32
+    }
+}
+
+/// Full range BT.601 with the reference decoder's 16 bit coefficients.
+priv fn ycc_float_line(y: [f32], cb: [f32], cr: [f32], mut packed: [u32]) {
+    let n = packed.len()
+    let y: view [f32] = y[0..n]
+    let cb: view [f32] = cb[0..n]
+    let cr: view [f32] = cr[0..n]
+    for x in 0..n {
+        let l = y[x] + 128.0f32
+        let r = level(l + cr[x] * (91881.0f32 / 65536.0f32))
+        let g = level(l - (cb[x] * (22554.0f32 / 65536.0f32) + cr[x] * (46802.0f32 / 65536.0f32)))
+        let b = level(l + cb[x] * (116130.0f32 / 65536.0f32))
+        packed[x] = r | (g << 8) | (b << 16)
+    }
+}
+
 /// `v` rounded half up into a byte.
 @inline
 priv fn channel(v: f32) -> u8 { (v + 0.5f32).to_u8() }
 
 /// `v` clamped to a byte and rounded half to even: at 2^23 one unit in the last place is one
-/// channel level. Also returns the rounded value.
+/// channel level.
 @inline
-priv fn level(v: f32) -> (u8, f32) {
-    let shifted = std.num.clamp(v, 0.0f32, 255.0f32) + 8388608.0f32
-    ((shifted.to_bits() & 255).to_u8(), shifted - 8388608.0f32)
-}
+priv fn level(v: f32) -> u32 { (byte_range(v) + 8388608.0f32).to_bits() & 255 }
 
 /// Adobe stores inverted CMYK. Its YCCK transform instead encodes ink amounts in the first
 /// three channels, with K still inverted. A device space conversion only, without ICC.
@@ -299,9 +384,7 @@ priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails {
     if planar(f) { return render_planes(f, with_luma)? }
     let w = f.w
     let h = f.h
-    let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
-    let luma: Vec<f32> = []
-    if with_luma { luma = Vec.filled(w * h, 0.0f32) }
+    let out = Picture.new(w, h, with_luma)
     // Some cameras store monochrome pictures as YCbCr. A component with no coefficients
     // contributes zero at every sampling ratio, so it needs no cache.
     let used: [bool; 3] = [false; 3]
@@ -316,44 +399,46 @@ priv fn render(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) fails {
         caches.push(Rows.new(f.comps[i], f))
     }
     let rows: Vec<f32> = Vec.filled(3 * w, 0.0f32)
+    let packed: Vec<u32> = Vec.filled(w, 0u32)
     for y in 0..h {
         for i in 0..count {
             if used[i] { caches[i].row(f.comps[i], f, y, mut rows[i * w..(i + 1) * w])? }
         }
-        let base = y * w
-        for x in 0..w {
-            let i = base + x
-            if count == 1 {
-                let v = rows[x]
-                let gray = channel(v + 128.0f32)
-                px[3 * i] = gray
-                px[3 * i + 1] = gray
-                px[3 * i + 2] = gray
-                if with_luma { luma[i] = std.num.clamp(v + 128.0f32, 0.0f32, 255.0f32) / 255.0f32 }
-            } else if f.rgb {
-                let r = rows[x] + 128.0f32
-                let g = rows[w + x] + 128.0f32
-                let b = rows[2 * w + x] + 128.0f32
-                px[3 * i] = channel(r)
-                px[3 * i + 1] = channel(g)
-                px[3 * i + 2] = channel(b)
-                if with_luma { luma[i] = std.num.clamp(luma_of(r, g, b), 0.0f32, 255.0f32) / 255.0f32 }
-            } else {
-                // Full range BT.601 with the reference decoder's 16 bit coefficients.
-                let l = rows[x] + 128.0f32
-                let cb = rows[w + x]
-                let cr = rows[2 * w + x]
-                let (r, fr) = level(l + cr * (91881.0f32 / 65536.0f32))
-                let (g, fg) = level(l - (cb * (22554.0f32 / 65536.0f32) + cr * (46802.0f32 / 65536.0f32)))
-                let (b, fb) = level(l + cb * (116130.0f32 / 65536.0f32))
-                px[3 * i] = r
-                px[3 * i + 1] = g
-                px[3 * i + 2] = b
-                if with_luma { luma[i] = luma_of(fr, fg, fb) / 255.0f32 }
-            }
+        let a: view [f32] = rows[0..w]
+        let b: view [f32] = rows[w..2 * w]
+        let c: view [f32] = rows[2 * w..3 * w]
+        if count == 1 {
+            gray_line(a, mut packed)
+            if with_luma { gray_luma(a, mut out.light) }
+        } else if f.rgb {
+            rgb_line(a, b, c, mut packed)
+            if with_luma { rgb_luma(a, b, c, mut out.light) }
+        } else {
+            ycc_float_line(a, b, c, mut packed)
+            if with_luma { luma_line(packed, mut out.light) }
         }
+        out.push(packed)
     }
-    (sight.image.Img { w, h, px }, luma)
+    (sight.image.Img { w, h, px: move out.px }, move out.luma)
+}
+
+/// The picture as its rows arrive. Appending each finished row touches the big buffers once,
+/// where filling them first would touch them twice.
+priv struct Picture { px: Vec<u8>, luma: Vec<f32>, line: Vec<u8>, light: Vec<f32> }
+
+priv fn Picture.new(w: u64, h: u64, with_luma: bool) -> Picture {
+    let lit = if with_luma { w } else { 0 }
+    Picture {
+        px: Vec.with_capacity(3 * w * h), luma: Vec.with_capacity(lit * h),
+        line: Vec.filled(3 * w, 0u8), light: Vec.filled(lit, 0.0f32),
+    }
+}
+
+/// Appends a row of packed pixels, and of luma whatever `light` holds.
+priv fn Picture.push(mut p: Picture, packed: [u32]) {
+    store_rgb(packed, mut p.line)
+    p.px.push_bytes(p.line)
+    p.luma.append_copy(p.light)
 }
 
 /// Whether [[render_planes]] handles the picture: YCbCr, luma at full size and each chroma
@@ -491,34 +576,23 @@ priv fn ycc_line(y: [u8], cb: [u8], cr: [u8], mut packed: [u32]) {
     }
 }
 
-/// Stores packed pixels as RGB8, eight at a time in three words.
-@overflow(wrap)
+/// Stores packed pixels as RGB8. Four at a time drop their high bytes, and the next store
+/// covers the four bytes left over.
 priv fn store_rgb(packed: [u32], mut px: [u8]) {
     let n = packed.len()
+    let order = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255])
+    let four: [u8; 16] = [0u8; 16]
     let x: u64 = 0
-    while x + 8 <= n {
-        let p: view [u32] = packed[x..x + 8]
-        let a = p[0].to_u64() | (p[1].to_u64() << 24) | (p[2].to_u64() << 48)
-        let b = (p[2].to_u64() >> 16) | (p[3].to_u64() << 8) | (p[4].to_u64() << 32) | (p[5].to_u64() << 56)
-        let c = (p[5].to_u64() >> 8) | (p[6].to_u64() << 16) | (p[7].to_u64() << 40)
-        put_words(a, b, c, mut px[3 * x..3 * x + 24])
-        x += 8
+    while x + 6 <= n {
+        std.simd.u32x4.store(std.simd.u32x4.load_slice(packed, x), mut four, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(four, 0), order), mut px, 3 * x)
+        x += 4
     }
     while x < n {
         px[3 * x] = packed[x].to_u8()
         px[3 * x + 1] = (packed[x] >> 8).to_u8()
         px[3 * x + 2] = (packed[x] >> 16).to_u8()
         x += 1
-    }
-}
-
-/// Three little-endian words; the byte stores merge into three of the machine's.
-@overflow(wrap)
-priv fn put_words(a: u64, b: u64, c: u64, mut d: [u8]) {
-    for i in 0..8u64 {
-        d[i] = (a >> (8 * i)).to_u8()
-        d[8 + i] = (b >> (8 * i)).to_u8()
-        d[16 + i] = (c >> (8 * i)).to_u8()
     }
 }
 
@@ -536,9 +610,7 @@ priv fn render_planes(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) 
     let h = f.h
     let planes: Vec<Plane> = []
     for c in f.comps { planes.push(Plane.new(c, f)) }
-    let px: Vec<u8> = Vec.filled(w * h * 3, 0u8)
-    let luma: Vec<f32> = []
-    if with_luma { luma = Vec.filled(w * h, 0.0f32) }
+    let out = Picture.new(w, h, with_luma)
     let packed: Vec<u32> = Vec.filled(w, 0u32)
     let scratch: Vec<Upsampled> = []
     for p in planes { scratch.push(Upsampled.new(p.width)) }
@@ -551,10 +623,10 @@ priv fn render_planes(f: Frame, with_luma: bool) -> (sight.image.Img, Vec<f32>) 
         let cb: view [u8] = chroma(planes[1], scratch[1], y)
         let cr: view [u8] = chroma(planes[2], scratch[2], y)
         ycc_line(planes[0].data[first..first + w], cb, cr, mut packed)
-        if with_luma { luma_line(packed, mut luma[y * w..(y + 1) * w]) }
-        store_rgb(packed, mut px[y * w * 3..(y + 1) * w * 3])
+        if with_luma { luma_line(packed, mut out.light) }
+        out.push(packed)
     }
-    (sight.image.Img { w, h, px }, luma)
+    (sight.image.Img { w, h, px: move out.px }, move out.luma)
 }
 
 priv fn chroma(p: Plane, u: Upsampled, y: u64) -> [u8] from { p, u } {

@@ -68,10 +68,25 @@ priv fn Writer.segment(mut w: Writer, tag: u8, bytes: [u8]) {
     w.out.push(n.to_u8())
     w.out.push_bytes(bytes)
 }
+/// Adds the low `n` bits, at most 32, of `v`. Bytes leave four at a time.
 @inline
+@overflow(wrap)
 priv fn Writer.put(mut w: Writer, v: u64, n: u64) {
-    w.bits = ((w.bits << n) | v) & 0xffffffff
+    w.bits = (w.bits << n) | v
     w.n += n
+    if w.n < 32 { return }
+    w.n -= 32
+    let four = (w.bits >> w.n).to_u32()
+    // Whether no byte is 255, which a zero byte must follow.
+    if ((~four).wrapping_sub(0x01010101) & four & 0x80808080) == 0 {
+        w.out.push_u32_be(four)
+    } else {
+        w.n += 32
+        w.flush()
+    }
+}
+/// Writes out the whole bytes held.
+priv fn Writer.flush(mut w: Writer) {
     while w.n >= 8 {
         w.n -= 8
         let x = (w.bits >> w.n).to_u8()
@@ -89,11 +104,22 @@ priv fn amplitude(v: i32) -> (u64, u64) {
 @inline
 priv fn Writer.dc_value(mut w: Writer, v: i32) {
     let (n, low) = amplitude(v)
-    w.put(w.dc[n].bits, w.dc[n].len)
-    w.put(low, n)
+    w.put((w.dc[n].bits << n) | low, w.dc[n].len + n)
 }
 @inline
 priv fn Writer.ac_code(mut w: Writer, symbol: u64) { w.put(w.ac[symbol].bits, w.ac[symbol].len) }
+
+/// `v / q` rounded to the nearest, halves away from zero.
+@overflow(wrap)
+priv fn quantize(v: [f32; 8], q: [f32; 8]) -> [i32; 8] {
+    let x = std.simd.f32x8.from_array(v) / std.simd.f32x8.from_array(q)
+    let whole = std.simd.f32x8.to_i32(x)
+    let rest = x - std.simd.i32x8.to_f32(whole)
+    let none = std.simd.i32x8.splat(0)
+    let up = std.simd.i32x8.select(rest >= std.simd.f32x8.splat(0.5f32), std.simd.i32x8.splat(1), none)
+    let down = std.simd.i32x8.select(rest <= std.simd.f32x8.splat(-0.5f32), std.simd.i32x8.splat(1), none)
+    std.simd.i32x8.to_array(whole + up - down)
+}
 
 /// Transposes while transforming so both passes use contiguous rows, without changing the
 /// accumulation order of a single output coefficient.
@@ -109,29 +135,52 @@ priv fn transform(src: [[f32; 8]; 8], b: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
     dst
 }
 
-priv fn Writer.block(mut w: Writer, m: [[f32; 8]; 8], basis: [[f32; 8]; 8], q: [u8; 64], mut pred: i32) {
+/// `q` holds the quantizers by row, as the coefficients are.
+priv fn Writer.block(mut w: Writer, m: [[f32; 8]; 8], basis: [[f32; 8]; 8], q: [[f32; 8]; 8], mut pred: i32) {
     let coeff = transform(transform(m, basis), basis)
-    let quantized: [i32; 64] = [0i32; 64]
-    for i in 0..64 { quantized[i] = (coeff[ZZ[i] / 8][ZZ[i] % 8] / q[i].to_f32()).round().to_i32() }
-    w.dc_value(quantized[0] - pred)
-    pred = quantized[0]
-    let run: u64 = 0
-    for i in 1..64 {
-        let v = quantized[i]
-        if v == 0 {
-            run += 1
-            continue
-        }
+    let quantized: [[i32; 8]; 8] = [[0i32; 8]; 8]
+    for i in 0..8 { quantized[i] = quantize(coeff[i], q[i]) }
+    w.dc_value(quantized[0][0] - pred)
+    pred = quantized[0][0]
+    // One bit for each coefficient, in zigzag order, that is not zero.
+    let left: u64 = 0
+    for i in 1..64u64 {
+        let set: u64 = if quantized[ZZ[i] / 8][ZZ[i] % 8] != 0 { 1 } else { 0 }
+        left |= set << i
+    }
+    let next: u64 = 1
+    while left != 0 {
+        let i = left.trailing_zeros()
+        left &= left - 1
+        let run = i - next
         while run >= 16 {
             w.ac_code(240)
             run -= 16
         }
-        let (n, low) = amplitude(v)
-        w.ac_code(run * 16 + n)
-        w.put(low, n)
-        run = 0
+        let (n, low) = amplitude(quantized[ZZ[i] / 8][ZZ[i] % 8])
+        let code: view Code = w.ac[run * 16 + n]
+        w.put((code.bits << n) | low, code.len + n)
+        next = i + 1
     }
-    if run != 0 { w.ac_code(0) }
+    if next != 64 { w.ac_code(0) }
+}
+
+/// The components of sixteen pixels: luma less 128, and a quarter of each chroma.
+priv fn components(px: [u8], mut y: [f32; 16], mut cb: [f32; 16], mut cr: [f32; 16]) {
+    let px: view [u8] = px[0..48]
+    for i in 0..16 {
+        let r = px[3 * i].to_f32()
+        let g = px[3 * i + 1].to_f32()
+        let b = px[3 * i + 2].to_f32()
+        y[i] = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b - 128.0f32
+        cb[i] = 0.25f32 * (-0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b)
+        cr[i] = 0.25f32 * (0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b)
+    }
+}
+
+/// Adds each pair of `quarters` to its chroma sample, first one, then the other.
+priv fn add_pairs(quarters: [f32; 16], mut sums: [f32; 8]) {
+    for i in 0..8 { sums[i] = sums[i] + quarters[2 * i] + quarters[2 * i + 1] }
 }
 
 /// A JPEG of `w * h` RGB8 pixels at `quality` 1 to 100. Partial edge blocks repeat the last
@@ -140,17 +189,21 @@ pub fn encode_jpeg(img: sight.image.Img, quality: u8) -> Vec<u8> fails { sight.E
     let w = img.w
     let h = img.h
     if w > 65535 || h > 65535 || pixels(w, h)? * 3 != img.px.len() { fail bad("invalid JPEG input") }
-    let writer = Writer { out: [255u8, 216u8], bits: 0, n: 0, dc: codes(DC_CODES), ac: codes(AC_CODES) }
+    let out: Vec<u8> = Vec.with_capacity(w * h / 4 + 1024)
+    out.push(255)
+    out.push(216)
+    let writer = Writer { out: move out, bits: 0, n: 0, dc: codes(DC_CODES), ac: codes(AC_CODES) }
     writer.segment(224, "JFIF\0\u{1}\u{1}\0\0\u{1}\0\u{1}\0\0")
     let level = std.num.clamp(quality, 1u8, 100u8).to_u32()
     let scale = if level < 50 { 5000 / level } else { 200 - 2 * level }
-    let q: [[u8; 64]; 2] = [[0u8; 64]; 2]
+    let q: [[[f32; 8]; 8]; 2] = [[[0.0f32; 8]; 8]; 2]
     for t in 0..2u64 {
-        for i in 0..64 {
-            q[t][i] = std.num.clamp((QUANT[t][ZZ[i]] * scale + 50) / 100, 1u32, 255u32).to_u8()
-        }
         let seg: Vec<u8> = [t.to_u8()]
-        seg.push_bytes(q[t])
+        for i in ZZ {
+            let step = std.num.clamp((QUANT[t][i] * scale + 50) / 100, 1u32, 255u32).to_u8()
+            seg.push(step)
+            q[t][i / 8][i % 8] = step.to_f32()
+        }
         writer.segment(219, seg)
     }
     let frame: [u8; 15] = [8, (h >> 8).to_u8(), h.to_u8(), (w >> 8).to_u8(), w.to_u8(), 3, 1, 34, 0, 2, 17, 1, 3, 17, 1]
@@ -168,6 +221,8 @@ pub fn encode_jpeg(img: sight.image.Img, quality: u8) -> Vec<u8> fails { sight.E
         for x in 0..8 { basis[x][k] = std.f32.from_bits(BASIS[k][x]) }
     }
     let pred: [i32; 3] = [0; 3]
+    let edge: [u8; 48] = [0u8; 48]
+    let (light, blue, red) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
     let top: u64 = 0
     while top < h {
         let left: u64 = 0
@@ -176,15 +231,22 @@ pub fn encode_jpeg(img: sight.image.Img, quality: u8) -> Vec<u8> fails { sight.E
             let cb: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
             let cr: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
             for j in 0..16u64 {
-                for i in 0..16u64 {
-                    let at = (std.num.min(top + j, h - 1) * w + std.num.min(left + i, w - 1)) * 3
-                    let r = img.px[at].to_f32()
-                    let g = img.px[at + 1].to_f32()
-                    let b = img.px[at + 2].to_f32()
-                    y[j / 8 * 2 + i / 8][j % 8][i % 8] = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b - 128.0f32
-                    cb[j / 2][i / 2] += 0.25f32 * (-0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b)
-                    cr[j / 2][i / 2] += 0.25f32 * (0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b)
+                let row = std.num.min(top + j, h - 1) * w
+                if left + 16 <= w {
+                    components(img.px[(row + left) * 3..(row + left + 16) * 3], mut light, mut blue, mut red)
+                } else {
+                    for i in 0..16u64 {
+                        let at = (row + std.num.min(left + i, w - 1)) * 3
+                        for k in 0..3u64 { edge[3 * i + k] = img.px[at + k] }
+                    }
+                    components(edge, mut light, mut blue, mut red)
                 }
+                for i in 0..8 {
+                    y[j / 8 * 2][j % 8][i] = light[i]
+                    y[j / 8 * 2 + 1][j % 8][i] = light[8 + i]
+                }
+                add_pairs(blue, mut cb[j / 2])
+                add_pairs(red, mut cr[j / 2])
             }
             for k in 0..4 { writer.block(y[k], basis, q[0], mut pred[0]) }
             writer.block(cb, basis, q[1], mut pred[1])
@@ -194,7 +256,8 @@ pub fn encode_jpeg(img: sight.image.Img, quality: u8) -> Vec<u8> fails { sight.E
         top += 16
     }
     writer.put(127, 7)
+    writer.flush()
     writer.out.push(255)
     writer.out.push(217)
-    writer.out.clone()
+    move writer.out
 }
