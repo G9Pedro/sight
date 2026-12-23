@@ -195,3 +195,8 @@ sight capture capture.json
 sight motion motion.json
 sight overlay capture.json a --out o.png
 sight render cloud.ply --out f.png >/dev/null; sight init s.json >/dev/null; sight view s.json a --frame f.png >/dev/null; sight snap s.json a 500,500 --mode corner; sight snap f.png 500,500 300,300 --mode edge
+# tests/cli_contract.rs
+sight cad --help >a; sight help cad >b; sight cad -h >c; cmp a b && cmp a c && cat a
+sight prove --help; sight motion --help --json; sight grabb --help; sight cad --help --json; sight cadd --help
+sight auto --input nowhere --out out --pretty; sight gpu-bench --device cpu
+q() { python3 -I -c 'import json;s=json.load(open("prove.json"))["scene"];[s["points"][p].pop(v) for p,v in [a.split("@") for a in "'"$1"'".split()]];json.dump(s,open("s.json","w"))'; }; for drop in "" p3@b "p3@b p7@c"; do q "$drop"; sight solve s.json --dry --strict >o; echo $?; grep -o '"reliability":{[^}]*}' o; sight explain s.json --strict >o; echo $?; grep -o '"reliability":{[^}]*}' o; done; rm o

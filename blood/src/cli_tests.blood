@@ -116,3 +116,20 @@ test "the CAD tool arguments reach the parser" {
     assert c.voxel == .Some(0.05)
     assert c.units == .Some("m")
 }
+
+test "an MCP refusal is a tool error with structured evidence" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { std.tasks.PoolTasks } {
+                provide { sight.scheduler.Lanes.Of(1), sight.gpu.Gpu.Cpu } {
+                    let ctx = Ctx { priors: sight.priors.Priors.builtin()?, no_solve: false, pretty: false, full: false }
+                    let call = sight.json.parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sight_prove","arguments":{"scene":{}}}}"#)?
+                    let .Some(reply) = sight.mcp.handle_request(call, ctx) else { return assert false }
+                    let text = reply.compact()?
+                    assert text.contains("\"isError\":true")
+                    assert text.contains("\"structuredContent\":{") && text.contains("\"status\":\"unavailable\"")
+                }
+            }
+        }
+    }
+}
