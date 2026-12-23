@@ -24,10 +24,19 @@ struct Cell { x: i64, y: i64, z: i64 }
 @derive(Copy)
 struct Run { start: u32, end: u32 }
 
-/// Points bucketed by cell of side `step`.
+/// Points bucketed by cell of side `step`. The coordinates, normals and confidences are kept a
+/// second time in `indices` order, one array per field, so a cell reads as consecutive lanes; each
+/// array ends in seven spare zeroes, so reading eight at a time never runs out.
 struct FlatGrid {
     map: Map<Cell, Run>,
     indices: Vec<u32>,
+    x: Vec<f32>,
+    y: Vec<f32>,
+    z: Vec<f32>,
+    nx: Vec<f32>,
+    ny: Vec<f32>,
+    nz: Vec<f32>,
+    conf: Vec<f32>,
     step: f64,
 }
 
@@ -49,24 +58,81 @@ priv fn FlatGrid.build(pts: [ConsolPt], subset: [u64], step: f64) -> FlatGrid {
         pairs.push(CellPoint { x: c.x, y: c.y, z: c.z, idx: idx.to_u32() })
     }
     sort_cells(mut pairs[..])
-    let map: Map<Cell, Run> = Map.new()
-    let indices: Vec<u32> = Vec.with_capacity(pairs.len())
-    let s: u64 = 0
-    while s < pairs.len() {
-        let k = pairs[s]
-        let start = indices.len().to_u32()
-        while s < pairs.len() && pairs[s].x == k.x && pairs[s].y == k.y && pairs[s].z == k.z {
-            indices.push(pairs[s].idx)
-            s += 1
-        }
-        map.insert(Cell { x: k.x, y: k.y, z: k.z }, Run { start, end: indices.len().to_u32() })
+    let n = pairs.len()
+    let g = FlatGrid {
+        map: Map.new(),
+        indices: Vec.with_capacity(n),
+        x: Vec.with_capacity(n + 7),
+        y: Vec.with_capacity(n + 7),
+        z: Vec.with_capacity(n + 7),
+        nx: Vec.with_capacity(n + 7),
+        ny: Vec.with_capacity(n + 7),
+        nz: Vec.with_capacity(n + 7),
+        conf: Vec.with_capacity(n + 7),
+        step,
     }
-    FlatGrid { map, indices, step }
+    let start: u64 = 0
+    for s in 0..n {
+        let k = pairs[s]
+        g.indices.push(k.idx)
+        g.lay(pts[k.idx.to_u64()])
+        if s + 1 == n || pairs[s + 1].x != k.x || pairs[s + 1].y != k.y || pairs[s + 1].z != k.z {
+            g.map.insert(Cell { x: k.x, y: k.y, z: k.z }, Run { start: start.to_u32(), end: (s + 1).to_u32() })
+            start = s + 1
+        }
+    }
+    for _ in 0..7 { g.lay(ConsolPt { xyz: [0.0; 3], normal: [0.0; 3], conf: 0.0 }) }
+    g
+}
+
+priv fn FlatGrid.lay(mut g: FlatGrid, p: ConsolPt) {
+    g.x.push(p.xyz[0])
+    g.y.push(p.xyz[1])
+    g.z.push(p.xyz[2])
+    g.nx.push(p.normal[0])
+    g.ny.push(p.normal[1])
+    g.nz.push(p.normal[2])
+    g.conf.push(p.conf)
 }
 
 @inline
 priv fn FlatGrid.cell(g: FlatGrid, x: i64, y: i64, z: i64) -> Run {
     g.map.get_cloned(Cell { x, y, z }) ?? Run { start: 0, end: 0 }
+}
+
+/// The runs of the cells within `r` of the cells last asked about. Points are visited cell by
+/// cell, so most of them find their neighbourhood here instead of in the grid's map. There is one
+/// slot per parity of the coordinates: the eight half-size cells inside a cell never collide.
+struct Near { r: i64, block: u64, keys: [Option<Cell>; 8], runs: Vec<Run> }
+
+priv fn Near.new(r: i64) -> Near {
+    let side = (2 * r + 1).to_u64()
+    let block = side * side * side
+    Near { r, block, keys: [.None; 8], runs: Vec.filled(8 * block, Run { start: 0, end: 0 }) }
+}
+
+/// Where in `runs` the neighbourhood of `c` starts; it is ordered by z, then y, then x.
+@inline
+priv fn Near.find(mut n: Near, grid: FlatGrid, c: Cell) -> u64 {
+    let slot = ((c.x & 1) | ((c.y & 1) << 1) | ((c.z & 1) << 2)).to_u64()
+    if n.keys[slot] is .Some(k) {
+        if k.x == c.x && k.y == c.y && k.z == c.z { return slot * n.block }
+    }
+    n.fill(grid, c, slot)
+    slot * n.block
+}
+
+priv fn Near.fill(mut n: Near, grid: FlatGrid, c: Cell, slot: u64) {
+    let at = slot * n.block
+    for dz in -n.r..n.r + 1 {
+        for dy in -n.r..n.r + 1 {
+            for dx in -n.r..n.r + 1 {
+                n.runs[at] = grid.cell(c.x + dx, c.y + dy, c.z + dz)
+                at += 1
+            }
+        }
+    }
+    n.keys[slot] = .Some(c)
 }
 
 /// The running sums one point gathers from its neighbours.
@@ -102,38 +168,70 @@ priv fn reach_of(h_rad: f32, pitch: f64, pass: SmoothingPass) -> Reach {
     }
 }
 
-priv fn gather(
-    mut g: Gather, pts: [ConsolPt], grid: FlatGrid, run: Run, i: u64, pi: ConsolPt, reach: Reach,
-) {
+/// No position in a grid: the point being visited is not in it.
+const NOWHERE: u64 = 1 << 62
+
+@inline(always)
+priv fn splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// The bits of the lanes of a block at `at` that lie before `end`.
+@inline(always)
+priv fn lanes_before(at: u64, end: u64) -> u32 {
+    if end - at >= 8 { 255 } else { (1u32 << (end - at).to_u32()) - 1 }
+}
+
+/// Adds what the points of `run` contribute, in order. `me` is where the visited point itself sits
+/// in the grid. Eight candidates are weighed at once; the sums still grow one point at a time.
+priv fn gather(mut g: Gather, grid: FlatGrid, run: Run, me: u64, pi: ConsolPt, reach: Reach) {
     let at = run.start.to_u64()
     let end = run.end.to_u64()
+    let one = splat8(1.0)
+    let pnx = splat8(pi.normal[0])
+    let pny = splat8(pi.normal[1])
+    let pnz = splat8(pi.normal[2])
     while at < end {
-        let j = grid.indices[at].to_u64()
-        at += 1
-        let pj = pts[j]
-        let cn = dot32(pi.normal, pj.normal)
-        if cn < reach.min_cn { continue }
-        let dv: [f32; 3] = [pj.xyz[0] - pi.xyz[0], pj.xyz[1] - pi.xyz[1], pj.xyz[2] - pi.xyz[2]]
-        let d2 = dot32(dv, dv)
-        if d2 > reach.h_rad2 { continue }
-        let n_avg: [f32; 3] = [
-            pi.normal[0] + pj.normal[0],
-            pi.normal[1] + pj.normal[1],
-            pi.normal[2] + pj.normal[2],
-        ]
-        let delta = dot32(dv, n_avg) / (1.0 + cn)
-        if delta.abs() > reach.normal_gate { continue }
-        let t2 = std.f32.max(d2 - delta * delta, 0.0)
-        let cn2 = cn * cn
-        let wa = cn2 * cn2 * cn2
-        let wt = fast_exp_neg(t2 * reach.inv_2st2 + delta * delta * reach.inv_2sn2) * wa
-        let wj = wt * pj.conf * if j == i { reach.self_scale } else { 1.0 }
-        g.w_sum += wj
-        g.delta_sum += wj * delta
-        g.n_sum[0] += wj * pj.normal[0]
-        g.n_sum[1] += wj * pj.normal[1]
-        g.n_sum[2] += wj * pj.normal[2]
-        g.cnt += 1
+        let nx = std.simd.f32x8.load_slice(grid.nx[..], at)
+        let ny = std.simd.f32x8.load_slice(grid.ny[..], at)
+        let nz = std.simd.f32x8.load_slice(grid.nz[..], at)
+        let cn = pnx * nx + pny * ny + pnz * nz
+        let dx = std.simd.f32x8.load_slice(grid.x[..], at) - splat8(pi.xyz[0])
+        let dy = std.simd.f32x8.load_slice(grid.y[..], at) - splat8(pi.xyz[1])
+        let dz = std.simd.f32x8.load_slice(grid.z[..], at) - splat8(pi.xyz[2])
+        let d2 = dx * dx + dy * dy + dz * dz
+        let live = lanes_before(at, end)
+            & (!(cn < splat8(reach.min_cn)) & !(d2 > splat8(reach.h_rad2))).bitmask()
+        if live != 0 {
+            let delta = (dx * (pnx + nx) + dy * (pny + ny) + dz * (pnz + nz)) / (one + cn)
+            live = live & (!(std.simd.f32x8.abs(delta) > splat8(reach.normal_gate))).bitmask()
+            if live != 0 {
+                let t2 = std.simd.f32x8.max(d2 - delta * delta, splat8(0.0))
+                let cn2 = cn * cn
+                let x = t2 * splat8(reach.inv_2st2) + delta * delta * splat8(reach.inv_2sn2)
+                let wt = one / (one + x + splat8(0.5) * x * x) * (cn2 * cn2 * cn2)
+                let wj = wt * std.simd.f32x8.load_slice(grid.conf[..], at)
+                if me >= at && me < at + 8 {
+                    let scale: [f32; 8] = [1.0; 8]
+                    scale[me - at] = reach.self_scale
+                    wj = wj * std.simd.f32x8.from_array(scale)
+                }
+                let w: [f32; 8] = std.simd.f32x8.to_array(wj)
+                let d: [f32; 8] = std.simd.f32x8.to_array(wj * delta)
+                let sx: [f32; 8] = std.simd.f32x8.to_array(wj * nx)
+                let sy: [f32; 8] = std.simd.f32x8.to_array(wj * ny)
+                let sz: [f32; 8] = std.simd.f32x8.to_array(wj * nz)
+                g.cnt += live.popcount().to_u64()
+                while live != 0 {
+                    let k = live.trailing_zeros().to_u64()
+                    live = live & (live - 1)
+                    g.w_sum += w[k]
+                    g.delta_sum += d[k]
+                    g.n_sum[0] += sx[k]
+                    g.n_sum[1] += sy[k]
+                    g.n_sum[2] += sz[k]
+                }
+            }
+        }
+        at += 8
     }
 }
 
@@ -158,10 +256,8 @@ priv fn settle(g: Gather, pi: ConsolPt, reach: Reach) -> ConsolPt {
     ConsolPt { xyz, normal, conf: pi.conf }
 }
 
-priv fn pn_uniform(
-    pts: [ConsolPt], grid: FlatGrid, i: u64, pitch: f64, pass: SmoothingPass,
-) -> ConsolPt {
-    let pi = pts[i]
+/// The point at position `me` of the grid, moved by its neighbours.
+priv fn pn_uniform(grid: FlatGrid, mut near: Near, me: u64, pi: ConsolPt, pitch: f64, pass: SmoothingPass) -> ConsolPt {
     let inv_step = 1.0 / grid.step
     let inv_step_f = inv_step.to_f32()
     let h_rad = std.f64.max(pitch * pass.radius_mult, 1e-9).to_f32()
@@ -170,27 +266,21 @@ priv fn pn_uniform(
     let ux = pi.xyz[0].to_f64() * inv_step
     let uy = pi.xyz[1].to_f64() * inv_step
     let uz = pi.xyz[2].to_f64() * inv_step
-    let kx = ux.floor().to_i64()
-    let ky = uy.floor().to_i64()
-    let kz = uz.floor().to_i64()
-    let fx = (ux - kx.to_f64()).to_f32()
-    let fy = (uy - ky.to_f64()).to_f32()
-    let fz = (uz - kz.to_f64()).to_f32()
+    let key = Cell { x: ux.floor().to_i64(), y: uy.floor().to_i64(), z: uz.floor().to_i64() }
+    let fx = (ux - key.x.to_f64()).to_f32()
+    let fy = (uy - key.y.to_f64()).to_f32()
+    let fz = (uz - key.z.to_f64()).to_f32()
+    let ex: [f32; 3] = [fx * fx, 0.0, (1.0 - fx) * (1.0 - fx)]
+    let ey: [f32; 3] = [fy * fy, 0.0, (1.0 - fy) * (1.0 - fy)]
+    let ez: [f32; 3] = [fz * fz, 0.0, (1.0 - fz) * (1.0 - fz)]
+    let at = near.find(grid, key)
     let g = Gather.empty()
-    for dz in -1i64..2 {
-        let ez = if dz < 0 { fz } else if dz > 0 { 1.0 - fz } else { 0.0 }
-        let ez2 = ez * ez
-        if ez2 > r_ratio2 { continue }
-        for dy in -1i64..2 {
-            let ey = if dy < 0 { fy } else if dy > 0 { 1.0 - fy } else { 0.0 }
-            let eyz2 = ez2 + ey * ey
-            if eyz2 > r_ratio2 { continue }
-            for dx in -1i64..2 {
-                let ex = if dx < 0 { fx } else if dx > 0 { 1.0 - fx } else { 0.0 }
-                if eyz2 + ex * ex > r_ratio2 { continue }
-                gather(mut g, pts, grid, grid.cell(kx + dx, ky + dy, kz + dz), i, pi, reach)
-            }
-        }
+    for k in 0..27 {
+        let run = near.runs[at + k]
+        if run.start == run.end { continue }
+        // Cells no part of which is within reach.
+        if ez[k / 9] + ey[k / 3 % 3] + ex[k % 3] > r_ratio2 { continue }
+        gather(mut g, grid, run, me, pi, reach)
     }
     settle(g, pi, reach)
 }
@@ -241,25 +331,20 @@ priv fn OctaveGrids.build(pts: [ConsolPt], reaches: [f64]) -> OctaveGrids {
     OctaveGrids { of_point, octaves, grids }
 }
 
+/// The point at position `me` of the grid of octave `oct`, moved by its neighbours in that octave
+/// and the ones beside it.
 priv fn pn_octaves(
-    pts: [ConsolPt], grids: OctaveGrids, i: u64, pitch: f64, pass: SmoothingPass,
+    grids: OctaveGrids, mut near: [Near; 3], oct: i32, me: u64, pi: ConsolPt, pitch: f64, pass: SmoothingPass,
 ) -> ConsolPt {
-    let pi = pts[i]
     let h_rad = std.f64.max(pitch * pass.radius_mult, 1e-9).to_f32()
     let reach = reach_of(h_rad, pitch, pass)
-    let oct_i = grids.of_point[i]
     let g = Gather.empty()
-    for d_oct in -1i32..2 {
-        let .Some(at) = find_octave(grids.octaves, oct_i + d_oct) else { continue }
-        let grid: view FlatGrid = grids.grids[at]
-        let key = cell_of(pi.xyz, 1.0 / grid.step)
-        let r: i64 = if d_oct < 0 { 2 } else { 1 }
-        for dz in -r..r + 1 {
-            for dy in -r..r + 1 {
-                for dx in -r..r + 1 {
-                    gather(mut g, pts, grid, grid.cell(key.x + dx, key.y + dy, key.z + dz), i, pi, reach)
-                }
-            }
+    for o in 0..3u64 {
+        let .Some(which) = find_octave(grids.octaves, oct + o.to_i32() - 1) else { continue }
+        let grid: view FlatGrid = grids.grids[which]
+        let at = near[o].find(grid, cell_of(pi.xyz, 1.0 / grid.step))
+        for k in at..at + near[o].block {
+            gather(mut g, grid, near[o].runs[k], if o == 1 { me } else { NOWHERE }, pi, reach)
         }
     }
     settle(g, pi, reach)
@@ -271,19 +356,59 @@ priv fn all_indexes(n: u64) -> Vec<u64> {
     out
 }
 
+/// How many consecutive grid positions one parallel task visits.
+const VISIT_BLOCK: u64 = 1024
+
+/// `f` of every block of grid positions, put back at the indexes the grid holds there.
+priv fn scatter<T: Copy>(grid: FlatGrid, move blocks: Vec<Vec<T>>, mut out: Vec<T>) {
+    let at: u64 = 0
+    for block in move blocks {
+        for v in move block {
+            out[grid.indices[at].to_u64()] = v
+            at += 1
+        }
+    }
+}
+
+priv fn blocks_of(n: u64) -> u64 { (n + VISIT_BLOCK - 1) / VISIT_BLOCK }
+
 priv fn run_pn_pass(
     pts: [ConsolPt], pitches: [f64], uniform: bool, p90: f64, pass: SmoothingPass,
 ) -> Vec<ConsolPt> needs { sight.Par } {
+    let next: Vec<ConsolPt> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() { next.push(pts[i]) }
     if uniform {
         let max_h = std.f64.max(p90 * pass.radius_mult * 1.12, 1e-9)
         let grid = FlatGrid.build(pts, all_indexes(pts.len()), max_h)
-        sight.scheduler.map_min(pts.len(), 256, |i| pn_uniform(pts, grid, i, pitches[i], pass))
-    } else {
-        let reaches: Vec<f64> = Vec.with_capacity(pitches.len())
-        for i in 0..pitches.len() { reaches.push(std.f64.max(pitches[i] * pass.radius_mult, 1e-9)) }
-        let grids = OctaveGrids.build(pts, reaches)
-        sight.scheduler.map_min(pts.len(), 256, |i| pn_octaves(pts, grids, i, pitches[i], pass))
+        let moved: Vec<Vec<ConsolPt>> = sight.scheduler.map_dynamic(blocks_of(pts.len()), 1, |b| {
+            let near = Near.new(1)
+            let out: Vec<ConsolPt> = Vec.with_capacity(VISIT_BLOCK)
+            for me in b * VISIT_BLOCK..std.num.min((b + 1) * VISIT_BLOCK, grid.indices.len()) {
+                let i = grid.indices[me].to_u64()
+                out.push(pn_uniform(grid, mut near, me, pts[i], pitches[i], pass))
+            }
+            out
+        })
+        scatter(grid, move moved, mut next)
+        return next
     }
+    let reaches: Vec<f64> = Vec.with_capacity(pitches.len())
+    for i in 0..pitches.len() { reaches.push(std.f64.max(pitches[i] * pass.radius_mult, 1e-9)) }
+    let grids = OctaveGrids.build(pts, reaches)
+    for o in 0..grids.grids.len() {
+        let own: view FlatGrid = grids.grids[o]
+        let moved: Vec<Vec<ConsolPt>> = sight.scheduler.map_dynamic(blocks_of(own.indices.len()), 1, |b| {
+            let near: [Near; 3] = [Near.new(2), Near.new(1), Near.new(1)]
+            let out: Vec<ConsolPt> = Vec.with_capacity(VISIT_BLOCK)
+            for me in b * VISIT_BLOCK..std.num.min((b + 1) * VISIT_BLOCK, own.indices.len()) {
+                let i = own.indices[me].to_u64()
+                out.push(pn_octaves(grids, mut near, grids.octaves[o], me, pts[i], pitches[i], pass))
+            }
+            out
+        })
+        scatter(own, move moved, mut next)
+    }
+    next
 }
 
 @derive(Copy)
@@ -310,29 +435,32 @@ priv fn widen3(v: [f32; 3]) -> [f64; 3] { [v[0].to_f64(), v[1].to_f64(), v[2].to
 @derive(Copy)
 struct Support { total: u64, plane: u64 }
 
+/// Counts the points of `run` within `r2` of `p`, and those of them on its plane.
 priv fn count_support(
-    mut s: Support, pts: [ConsolPt], grid: FlatGrid, run: Run, i: u64, p: ConsolPt, r2: f32, p_tol: f32,
+    mut s: Support, grid: FlatGrid, run: Run, me: u64, p: ConsolPt, r2: f32, p_tol: f32,
 ) {
     let at = run.start.to_u64()
     let end = run.end.to_u64()
+    let pnx = splat8(p.normal[0])
+    let pny = splat8(p.normal[1])
+    let pnz = splat8(p.normal[2])
     while at < end {
-        let j = grid.indices[at].to_u64()
-        at += 1
-        if j == i { continue }
-        let pj = pts[j]
-        let dv: [f32; 3] = [pj.xyz[0] - p.xyz[0], pj.xyz[1] - p.xyz[1], pj.xyz[2] - p.xyz[2]]
-        if dot32(dv, dv) <= r2 {
-            s.total += 1
-            let cn = dot32(p.normal, pj.normal)
-            if cn >= 0.72 {
-                let n_avg: [f32; 3] = [
-                    p.normal[0] + pj.normal[0],
-                    p.normal[1] + pj.normal[1],
-                    p.normal[2] + pj.normal[2],
-                ]
-                if (dot32(dv, n_avg) / (1.0 + cn)).abs() <= p_tol { s.plane += 1 }
-            }
+        let dx = std.simd.f32x8.load_slice(grid.x[..], at) - splat8(p.xyz[0])
+        let dy = std.simd.f32x8.load_slice(grid.y[..], at) - splat8(p.xyz[1])
+        let dz = std.simd.f32x8.load_slice(grid.z[..], at) - splat8(p.xyz[2])
+        let live = lanes_before(at, end) & (dx * dx + dy * dy + dz * dz <= splat8(r2)).bitmask()
+        if me >= at && me < at + 8 { live = live & (255 ^ (1u32 << (me - at).to_u32())) }
+        if live != 0 {
+            let nx = std.simd.f32x8.load_slice(grid.nx[..], at)
+            let ny = std.simd.f32x8.load_slice(grid.ny[..], at)
+            let nz = std.simd.f32x8.load_slice(grid.nz[..], at)
+            let cn = pnx * nx + pny * ny + pnz * nz
+            let off = (dx * (pnx + nx) + dy * (pny + ny) + dz * (pnz + nz)) / (splat8(1.0) + cn)
+            let flat = (cn >= splat8(0.72)) & (std.simd.f32x8.abs(off) <= splat8(p_tol))
+            s.total += live.popcount().to_u64()
+            s.plane += (live & flat.bitmask()).popcount().to_u64()
         }
+        at += 8
     }
 }
 
@@ -345,51 +473,57 @@ priv fn prune(
 ) -> Vec<sight.auto_types.DensePoint> needs { sight.Par } {
     let pts: Vec<ConsolPt> = Vec.with_capacity(out.len())
     for i in 0..out.len() { pts.push(ConsolPt { xyz: out[i].xyz, normal: out[i].normal, conf: 1.0 }) }
-    let keep: Vec<bool> = if uniform {
+    let keep: Vec<bool> = Vec.filled(pts.len(), false)
+    if uniform {
         let step = std.f64.max(p90 * 3.1, 1e-9)
         let grid = FlatGrid.build(pts, all_indexes(pts.len()), step)
-        sight.scheduler.map_min(pts.len(), 256, |i| {
-            let p = pts[i]
-            let r = std.f64.max(pitches[i] * 3.0, 1e-9).to_f32()
-            let p_tol = pitches[i].to_f32() * plane_prune_mult
-            let key = cell_of(p.xyz, 1.0 / grid.step)
-            let s = Support { total: 0, plane: 0 }
-            for dz in -1i64..2 {
-                for dy in -1i64..2 {
-                    for dx in -1i64..2 {
-                        let run = grid.cell(key.x + dx, key.y + dy, key.z + dz)
-                        count_support(mut s, pts, grid, run, i, p, r * r, p_tol)
-                    }
-                }
+        let found: Vec<Vec<bool>> = sight.scheduler.map_dynamic(blocks_of(pts.len()), 1, |b| {
+            let near = Near.new(1)
+            let kept: Vec<bool> = Vec.with_capacity(VISIT_BLOCK)
+            for me in b * VISIT_BLOCK..std.num.min((b + 1) * VISIT_BLOCK, grid.indices.len()) {
+                let i = grid.indices[me].to_u64()
+                let p = pts[i]
+                let r = std.f64.max(pitches[i] * 3.0, 1e-9).to_f32()
+                let p_tol = pitches[i].to_f32() * plane_prune_mult
+                let at = near.find(grid, cell_of(p.xyz, 1.0 / grid.step))
+                let s = Support { total: 0, plane: 0 }
+                for k in at..at + near.block { count_support(mut s, grid, near.runs[k], me, p, r * r, p_tol) }
+                kept.push(supported(s))
             }
-            supported(s)
+            kept
         })
+        scatter(grid, move found, mut keep)
     } else {
         let reaches: Vec<f64> = Vec.with_capacity(pitches.len())
         for i in 0..pitches.len() { reaches.push(std.f64.max(pitches[i] * 3.0, 1e-9)) }
         let grids = OctaveGrids.build(pts, reaches)
-        sight.scheduler.map_min(pts.len(), 256, |i| {
-            let p = pts[i]
-            let r = std.f64.max(pitches[i] * 3.0, 1e-9).to_f32()
-            let p_tol = pitches[i].to_f32() * plane_prune_mult
-            let oct_i = grids.of_point[i]
-            let s = Support { total: 0, plane: 0 }
-            for d_oct in -1i32..2 {
-                let .Some(at) = find_octave(grids.octaves, oct_i + d_oct) else { continue }
-                let grid: view FlatGrid = grids.grids[at]
-                let key = cell_of(p.xyz, 1.0 / grid.step)
-                let rc: i64 = if d_oct < 0 { 2 } else { 1 }
-                for dz in -rc..rc + 1 {
-                    for dy in -rc..rc + 1 {
-                        for dx in -rc..rc + 1 {
-                            let run = grid.cell(key.x + dx, key.y + dy, key.z + dz)
-                            count_support(mut s, pts, grid, run, i, p, r * r, p_tol)
+        for own_at in 0..grids.grids.len() {
+            let own: view FlatGrid = grids.grids[own_at]
+            let found: Vec<Vec<bool>> = sight.scheduler.map_dynamic(blocks_of(own.indices.len()), 1, |b| {
+                let near: [Near; 3] = [Near.new(2), Near.new(1), Near.new(1)]
+                let kept: Vec<bool> = Vec.with_capacity(VISIT_BLOCK)
+                for me in b * VISIT_BLOCK..std.num.min((b + 1) * VISIT_BLOCK, own.indices.len()) {
+                    let i = own.indices[me].to_u64()
+                    let p = pts[i]
+                    let r = std.f64.max(pitches[i] * 3.0, 1e-9).to_f32()
+                    let p_tol = pitches[i].to_f32() * plane_prune_mult
+                    let s = Support { total: 0, plane: 0 }
+                    for o in 0..3u64 {
+                        let oct = grids.octaves[own_at] + o.to_i32() - 1
+                        let .Some(which) = find_octave(grids.octaves, oct) else { continue }
+                        let grid: view FlatGrid = grids.grids[which]
+                        let at = near[o].find(grid, cell_of(p.xyz, 1.0 / grid.step))
+                        let here = if o == 1 { me } else { NOWHERE }
+                        for k in at..at + near[o].block {
+                            count_support(mut s, grid, near[o].runs[k], here, p, r * r, p_tol)
                         }
                     }
+                    kept.push(supported(s))
                 }
-            }
-            supported(s)
-        })
+                kept
+            })
+            scatter(own, move found, mut keep)
+        }
     }
     let kept: Vec<sight.auto_types.DensePoint> = []
     for i in 0..out.len() {
