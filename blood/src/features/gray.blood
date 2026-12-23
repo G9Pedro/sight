@@ -117,14 +117,13 @@ pub fn Gray.sample_bicubic_with_grad(g: Gray, x: f64, y: f64) -> (f64, f64, f64)
     (val, gx, gy)
 }
 
-/// Normalized Gaussian taps for `-r..=r`. `exp` is taken in `f64` and rounded once, which gives
-/// the bits of the correctly rounded `expf` the reference links.
+/// Normalized Gaussian taps for `-r..=r`.
 priv fn gaussian_kernel(sigma: f32, r: u64) -> Vec<f32> {
     let k: Vec<f32> = Vec.with_capacity(2 * r + 1)
     for n in 0..2 * r + 1 {
         let i = n.to_i64() - r.to_i64()
         let arg = (-(i * i)).to_f32() / (2.0 * sigma * sigma)
-        k.push(std.f64.exp(arg.to_f64()).to_f32())
+        k.push(sight.splat.exp32(arg))
     }
     let s: f32 = -0.0
     for v in k { s += v }
@@ -132,56 +131,88 @@ priv fn gaussian_kernel(sigma: f32, r: u64) -> Vec<f32> {
     k
 }
 
-/// `dst[at + x] += kv * src[from + x]` for `x < n`.
 @inline
-priv fn add_scaled(mut dst: [f32], at: u64, src: [f32], from: u64, n: u64, kv: f32) {
+priv fn store32(mut dst: [f32], a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) {
+    std.simd.f32x8.store_slice(a, mut dst, 0)
+    std.simd.f32x8.store_slice(b, mut dst, 8)
+    std.simd.f32x8.store_slice(c, mut dst, 16)
+    std.simd.f32x8.store_slice(d, mut dst, 24)
+}
+
+/// `dst[x] = sum(k[i] * v[at[i] + x])` for every `x`, each sum taken in the order of `i`. Whole
+/// blocks of pixels stay in registers over all taps.
+priv fn weigh(v: [f32], at: [u64], k: [f32], mut dst: [f32]) {
+    let taps = std.num.min(k.len(), at.len())
+    let n = dst.len()
     let x: u64 = 0
-    let kvs = std.simd.f32x8.splat(kv)
+    while x + 32 <= n {
+        let a = std.simd.f32x8.splat(0.0)
+        let b = a
+        let c = a
+        let d = a
+        for i in 0..taps {
+            let from = at[i] + x
+            let row = v[from..from + 32]
+            let kv = std.simd.f32x8.splat(k[i])
+            a += kv * std.simd.f32x8.load_slice(row, 0)
+            b += kv * std.simd.f32x8.load_slice(row, 8)
+            c += kv * std.simd.f32x8.load_slice(row, 16)
+            d += kv * std.simd.f32x8.load_slice(row, 24)
+        }
+        store32(mut dst[x..x + 32], a, b, c, d)
+        x += 32
+    }
     while x + 8 <= n {
-        let v = std.simd.f32x8.load_slice(dst, at + x) + kvs * std.simd.f32x8.load_slice(src, from + x)
-        std.simd.f32x8.store_slice(v, mut dst, at + x)
+        let a = std.simd.f32x8.splat(0.0)
+        for i in 0..taps { a += std.simd.f32x8.splat(k[i]) * std.simd.f32x8.load_slice(v, at[i] + x) }
+        std.simd.f32x8.store_slice(a, mut dst, x)
         x += 8
     }
     while x < n {
-        dst[at + x] += kv * src[from + x]
+        let acc: f32 = 0.0
+        for i in 0..taps { acc += k[i] * v[at[i] + x] }
+        dst[x] = acc
         x += 1
     }
 }
 
-/// Separable Gaussian blur with clamped borders.
+/// Separable Gaussian blur with clamped borders. Rows are blurred along `x` only when the first
+/// output row needs them, into a ring that holds the rows under the taps.
 pub fn blur(g: Gray, sigma: f32) -> Gray {
     if sigma < 0.05 { return g.clone() }
     let r = std.f32.max((3.0 * sigma).ceil(), 1.0).to_u64()
     let k = gaussian_kernel(sigma, r)
     let w = g.w
     let h = g.h
-    let start = std.num.min(r, w)
-    let end = std.num.max(w.saturating_sub(r), start)
-    let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
-    for y in 0..h {
-        let row = y * w
-        for x in 0..start { tmp[row + x] = edge_tap(g.v, row, w, x, k) }
-        for x in end..w { tmp[row + x] = edge_tap(g.v, row, w, x, k) }
-        if start < end {
-            for i in 0..k.len() { add_scaled(mut tmp, row + start, g.v, row + i, end - start, k[i]) }
-        }
-    }
+    let slots = std.num.min(k.len(), h)
+    // One row with its ends repeated under the taps.
+    let line: Vec<f32> = Vec.filled(w + 2 * r, 0.0f32)
+    let shifts = Vec.from_fn(k.len(), |i| i)
+    let ring: Vec<f32> = Vec.filled(w * slots, 0.0f32)
     let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let at: Vec<u64> = Vec.filled(k.len(), 0u64)
+    let ready: u64 = 0
     for y in 0..h {
-        for i in 0..k.len() {
-            let yy = std.num.min((y + i).saturating_sub(r), h - 1)
-            add_scaled(mut out, y * w, tmp, yy * w, w, k[i])
+        while ready < std.num.min(y + r + 1, h) {
+            let row = g.v[ready * w..(ready + 1) * w]
+            let to = ready % slots * w
+            for x in 0..r {
+                line[x] = row[0]
+                line[r + w + x] = row[w - 1]
+            }
+            let x: u64 = 0
+            while x < w {
+                store8(load8(row, x), mut line, r + x, w - x)
+                x += 8
+            }
+            weigh(line, shifts, k, mut ring[to..to + w])
+            ready += 1
         }
+        for i in 0..k.len() { at[i] = std.num.min((y + i).saturating_sub(r), h - 1) % slots * w }
+        weigh(ring, at, k, mut out[y * w..(y + 1) * w])
     }
     Gray { w, h, v: out }
 }
-priv fn edge_tap(v: [f32], row: u64, w: u64, x: u64, k: [f32]) -> f32 {
-    let r = k.len() / 2
-    let acc: f32 = 0.0
-    for i in 0..k.len() { acc += k[i] * v[row + std.num.min((x + i).saturating_sub(r), w - 1)] }
-    acc
-}
-
 /// Every second pixel of every second row.
 pub fn downsample(g: Gray) -> Gray {
     let w = std.num.max(g.w / 2, 1)
@@ -199,6 +230,20 @@ priv fn midpoint(a: f32, b: f32, c: f32, d: f32) -> f32 {
     std.f32.clamp((-a + 9.0 * b + 9.0 * c - d) * 0.0625, 0.0, 1.0)
 }
 
+/// `midpoint` between eight neighbours of the four rows starting at `at`.
+@inline
+priv fn midpoints(v: [f32], at: [u64; 4]) -> simd<f32, 8> {
+    let nine = std.simd.f32x8.splat(9.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let a = std.simd.f32x8.load_slice(v, at[0]) * std.simd.f32x8.splat(-1.0)
+    let b = std.simd.f32x8.load_slice(v, at[1])
+    let c = std.simd.f32x8.load_slice(v, at[2])
+    let d = std.simd.f32x8.load_slice(v, at[3])
+    let m = (a + nine * b + nine * c - d) * std.simd.f32x8.splat(0.0625)
+    std.simd.f32x8.select(m < zero, zero, std.simd.f32x8.select(m > one, one, m))
+}
+
 pub fn upsample_bicubic(g: Gray) -> Gray {
     let sw = g.w
     let sh = g.h
@@ -208,12 +253,25 @@ pub fn upsample_bicubic(g: Gray) -> Gray {
     for y in 0..sh {
         let src = y * sw
         let dst = y * w
-        for x in 0..sw {
+        let x: u64 = 0
+        while x < sw {
+            if x >= 1 && x + 10 <= sw {
+                let at = src + x
+                let m = std.simd.f32x8.to_array(midpoints(g.v, [at - 1, at, at + 1, at + 2]))
+                let own = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(g.v, at))
+                let low = std.simd.f32x8.from_array([own[0], m[0], own[1], m[1], own[2], m[2], own[3], m[3]])
+                let high = std.simd.f32x8.from_array([own[4], m[4], own[5], m[5], own[6], m[6], own[7], m[7]])
+                std.simd.f32x8.store_slice(low, mut tmp, dst + 2 * x)
+                std.simd.f32x8.store_slice(high, mut tmp, dst + 2 * x + 8)
+                x += 8
+                continue
+            }
             tmp[dst + 2 * x] = g.v[src + x]
             let xm1 = x.saturating_sub(1)
             let xp1 = std.num.min(x + 1, sw - 1)
             let xp2 = std.num.min(x + 2, sw - 1)
             tmp[dst + 2 * x + 1] = midpoint(g.v[src + xm1], g.v[src + x], g.v[src + xp1], g.v[src + xp2])
+            x += 1
         }
     }
     let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
@@ -222,9 +280,17 @@ pub fn upsample_bicubic(g: Gray) -> Gray {
         let r0 = y * w
         let r1 = std.num.min(y + 1, sh - 1) * w
         let r2 = std.num.min(y + 2, sh - 1) * w
-        for x in 0..w {
-            out[2 * y * w + x] = tmp[r0 + x]
-            out[(2 * y + 1) * w + x] = midpoint(tmp[rm1 + x], tmp[r0 + x], tmp[r1 + x], tmp[r2 + x])
+        let even = 2 * y * w
+        let odd = even + w
+        let whole = w / 8 * 8
+        for i in 0..w / 8 {
+            let x = 8 * i
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(tmp, r0 + x), mut out, even + x)
+            std.simd.f32x8.store_slice(midpoints(tmp, [rm1 + x, r0 + x, r1 + x, r2 + x]), mut out, odd + x)
+        }
+        for x in whole..w {
+            out[even + x] = tmp[r0 + x]
+            out[odd + x] = midpoint(tmp[rm1 + x], tmp[r0 + x], tmp[r1 + x], tmp[r2 + x])
         }
     }
     Gray { w, h, v: out }
