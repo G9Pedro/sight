@@ -349,14 +349,14 @@ priv fn solve(
         if hull is .Some(h) {
             let r = try { sight.dense.reconstruct_dense_with_hull(packet, model, h, args.quality)? }
             st.end("dense", began)
-            if st.soft("dense", move r) is .Some(made) {
+            if move st.soft("dense", move r) is .Some(made) {
                 if made.note != "" { model.notes.push(made.note.clone()) }
-                dense = kept(made.cloud.clone())
+                dense = kept(move made.cloud)
             }
         } else {
             let r = try { sight.dense.reconstruct_dense(packet, model, args.quality)? }
             st.end("dense", began)
-            if st.soft("dense", move r) is .Some(made) { dense = kept(made.clone()) }
+            if move st.soft("dense", move r) is .Some(made) { dense = kept(move made) }
         }
     }
     if outline_start && hull.is_some() { st.warnings.push(OUTLINE_WARNING.clone()) }
@@ -382,7 +382,7 @@ priv fn choose(
                 let source: str = if d.kind == "visual hull" { "visual hull" } else { "stereo with visual hull" }
                 Chosen { cloud: move d, hull_iou: .Some(iou), source }
             } else {
-                Chosen { cloud: h.cloud.clone(), hull_iou: .Some(iou), source: "visual hull" }
+                Chosen { cloud: move h.cloud, hull_iou: .Some(iou), source: "visual hull" }
             }
         },
         .None => {
@@ -415,8 +415,8 @@ priv fn report(
     args: sight.auto_types.AutoArgs, packet: sight.auto_types.IngestedPacket, move solved: Solved,
     move cams: Vec<sight.auto_types.AutoCamera>, mut st: Stages,
 ) -> sight.json.Value needs { Host } fails { sight.Error } {
-    let model = solved.model.clone()
-    let chosen = choose(solved.hull.clone(), solved.dense.clone(), model)
+    let Solved { model, hull, dense, capture } = move solved
+    let chosen = choose(move hull, move dense, model)
     let cloud: view sight.auto_types.DenseCloud = chosen.cloud
     if chosen.source == "visual hull" {
         st.warnings.push("No stereo points retained. The visual hull cannot resolve hidden concavities.")
@@ -465,7 +465,7 @@ priv fn report(
     runtime.put("registered", model.registered_count())
     runtime.put("tracks", model.tracks.len())
     runtime.put("inlierTracks", model.inlier_tracks)
-    runtime.put("captureDiagnostics", solved.capture)
+    runtime.put("captureDiagnostics", capture)
     let reproj: Option<f64> = if model.mean_reproj_px.is_finite() && model.tracks.len() != 0 {
         .Some(model.mean_reproj_px)
     } else {
@@ -521,9 +521,8 @@ priv fn failure(error: str) -> sight.json.Value {
 /// Runs the whole reconstruction, writes `result.json` and answers its summary.
 pub fn run(args: sight.auto_types.AutoArgs) -> sight.json.Value needs { Host } fails { sight.Error } {
     let st = Stages { start: std.sys.Clock.now(), timings: sight.json.Map.new(), warnings: [], progress: args.progress }
-    let out: sight.json.Value = match try { pipeline(args, mut st)? } {
-        .Ok(found) => {
-            let v = found.clone()
+    let out: sight.json.Value = match move try { pipeline(args, mut st)? } {
+        .Ok(v) => {
             v.put("cost", st.cost())
             v
         },
@@ -597,9 +596,8 @@ pub fn write_tiles(out_dir: str, mut summary: sight.json.Value) -> () needs { Ho
         return
     }
     let opts = sight.tiles.TileOptions.new(std.path.join(out_dir, name), std.path.join(out_dir, "tiles"))
-    let report: sight.json.Value = match try { sight.tiles.tile(opts)? } {
-        .Ok(made) => {
-            let r = made.clone()
+    let report: sight.json.Value = match move try { sight.tiles.tile(opts)? } {
+        .Ok(r) => {
             let tileset = sight.tiles.TILESET_FILE
             r.put("path", "tiles/$tileset")
             r
