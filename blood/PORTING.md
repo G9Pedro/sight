@@ -26,8 +26,17 @@ agree.
    several, without changing the answer. Compare release builds on the same input, alternating the
    two, at least five runs each, and report the best wall and CPU time of both. When a gap remains,
    profile it and improve the algorithm, the memory layout, allocation, parallelism or `std.simd`.
-   The binary must still run on any x86-64 machine: detect wider instructions at run time.
-6. **Own your files.** Edit only the files in your brief. If a shared file (`json*`, `linalg*`,
+   Blood compiles for x86-64-v3, so AVX2 needs no run-time check. The VPS is often overloaded:
+   take `flock ~/dev/sight-blood/bench.lock` around a measurement, trust CPU time over wall time,
+   and run everything there under `nice -n 15`.
+6. **Blood's libraries first.** Before writing or tuning a general routine, look in `std` and in
+   Blood's packages (`~/dev/sight-blood/blood-src/pkg`, README.md there lists them): `pkg/image`
+   (PNG, JPEG, resampling; PNG decodes 3x faster than libpng), `std.compress` (deflate, zlib),
+   `std.json` (`std.json.Doc`, about as fast as yyjson), `pkg/math`, `pkg/blas`. Replace our own
+   code when theirs gives the same answer and is faster. A PNG or zlib stream may differ in its
+   bytes if it decodes to the same pixels and is no more than 5% larger; a JPEG may not, unless
+   every sample is the same.
+7. **Own your files.** Edit only the files in your brief. If a shared file (`json*`, `linalg*`,
    `geom*`, `image*`, `scheduler*`, `fmt*`, `error*`, `package.blood`) has a bug or lacks a small
    general helper, make the smallest change, commit it alone, and mention it in your report.
 
