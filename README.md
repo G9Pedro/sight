@@ -92,6 +92,18 @@ sight auto --input capture --out comparison --frame-lenses
 
 Inspect `runtime.captureDiagnostics` for per-view lens values, residual patterns and repetitive features. For unmasked captures, Sight tests focal drift and optical-center shifts after subpixel alignment. The default treats supplied intrinsics as nominal. Set `"fixed": true` in `intrinsics.json` to lock them. The optional `--frame-lenses` flag (MCP `frameLenses`) also tests joint focal and center changes earlier in the solve on uncalibrated inputs. A selected adjustment triggers a review warning. See [calibration selection and its limits](docs/native-media.md#automatic-lens-drift-checks).
 
+## Focused development checks
+
+For a cold build of a small correctness test, use the unoptimized `quick` profile.
+It preserves debug assertions and overflow checks but omits debug symbols.
+
+```sh
+cargo test --locked --profile quick --test cli_contract help_is_scoped_and_unknown_topics_fail
+```
+
+Use the normal optimized test profile for compute-heavy suites and release builds
+for performance measurements. The quick profile has its own build directory.
+
 ## Benchmark against known geometry
 
 The [reference benchmark](bench/reference.py) renders twelve 512 × 384 views of four textured rectangular panels. It runs the release CLI twice per seed, with light sensor noise and then with stronger noise, blur and exposure changes. Each input contains only PNG images, fixed lens intrinsics and a known 760 mm camera baseline. The scorer keeps the geometry and camera poses separately.
