@@ -41,6 +41,13 @@ class PairedTest(unittest.TestCase):
         subprocess.run(["rustc", stub, "-o", cls.bins[0]], check=True)
         shutil.copy2(*cls.bins)
 
+    def test_repeat_build_is_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            second = paired.build(Path(tmp))
+            self.assertEqual(second.parent, Path(tmp))
+            self.assertFalse(second.samefile(self.driver))
+            self.assertEqual(second.read_bytes(), self.driver.read_bytes())
+
     def test_order_and_tool_isolation(self):
         root = self.root / "trial outputs"
         rows = list(paired.trials(self.driver, self.bins, root, 3, 2, ["--input", "x"]))
