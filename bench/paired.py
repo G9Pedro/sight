@@ -2,13 +2,23 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 
 def build(root):
     binary = root / ("paired.exe" if os.name == "nt" else "paired")
-    source = Path(__file__).with_suffix(".rs")
-    subprocess.run(["rustc", "--edition=2021", "-O", source, "-o", binary], check=True)
+    manifest = Path(__file__).resolve().parent / "driver" / "Cargo.toml"
+    # Keep Cargo's build cache across runs, but give each trial group a private executable.
+    run = subprocess.run(
+        ["cargo", "build", "--manifest-path", manifest, "--release", "--locked",
+         "--offline", "--quiet", "--message-format=json-render-diagnostics"],
+        check=True, stdout=subprocess.PIPE, text=True, encoding="utf8",
+    )
+    artifacts = (json.loads(line) for line in run.stdout.splitlines())
+    executable, = (row["executable"] for row in artifacts
+                   if row["reason"] == "compiler-artifact" and row.get("executable"))
+    shutil.copy2(executable, binary)
     return binary
 
 

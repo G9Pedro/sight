@@ -31,6 +31,7 @@ def run(args):
         ("shutter_truth", [args.candidate, "--jobs", jobs]),
     ]
     files = [*binaries, args.video, HERE / "reference.py", HERE / "paired.rs", HERE / "paired.py", HERE / "qualify_native.py",
+             HERE / "driver/Cargo.toml", HERE / "driver/Cargo.lock",
              *(HERE / (name + ".py") for name, _ in probes)]
     hashes = {str(p): fingerprint(p) for p in files}
     if hashes[str(args.baseline)] == hashes[str(args.candidate)]:

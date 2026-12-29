@@ -1,0 +1,11 @@
+[package]
+name = "sight-paired"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "paired"
+path = "../paired.rs"
+
+[workspace]
