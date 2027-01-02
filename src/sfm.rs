@@ -3,6 +3,7 @@
 mod bootstrap;
 mod bundle;
 mod merge;
+pub(crate) mod path_gate;
 mod pose;
 mod registration;
 mod rotations;

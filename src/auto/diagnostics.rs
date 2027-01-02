@@ -211,7 +211,8 @@ pub(super) fn screen(
         warnings.push("Estimated per-frame lens variation. Verify focal length, crop and scale independently before relying on metric geometry.".into());
     }
     let fixed = !adjusted && packet.intrinsics.as_ref().is_some_and(|lens| lens.fixed);
-    json!({"views":views,"fixedIntrinsicsAssumed":fixed,"opticalDriftAdjusted":adjusted,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."})
+    let path = crate::sfm::path_gate::screen(packet, model, warnings);
+    json!({"views":views,"path":path,"fixedIntrinsicsAssumed":fixed,"opticalDriftAdjusted":adjusted,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."})
 }
 
 #[cfg(test)]

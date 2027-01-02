@@ -137,6 +137,8 @@ Use local MP4/MOV files. URL downloads are unsupported. The decoder selects inde
 
 `--max-frames N` is the keyframe budget (default 72). Each take gets a share of it by how far its picture moves, is cut into that many slots, and gives the sharpest frame of each slot. Frames that barely differ from the one before (hovering, a static shot) are dropped, and hard cuts inside one video split it into takes (`clip-t01`, `clip-t02`). `warnings` in `result.json` says what was decoded, kept and dropped.
 
+Repeated structure can fold the solved camera path back on itself with low reprojection error. Sight blocks a take with repeated folds (`foldedPath`) and reports each one in `runtime.captureDiagnostics.path`. See [camera path check](docs/native-media.md#camera-path-check).
+
 `result.json` carries a `scene` block that says how to stand the reconstruction upright and frame it. Geometry and camera poses stay in the engine's frame; `scene` only reports the transform.
 
 | Field | Meaning |
