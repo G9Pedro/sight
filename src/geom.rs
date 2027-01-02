@@ -1,6 +1,8 @@
 #[path = "geom/frames.rs"]
 mod frames;
 pub use frames::{CameraPoint, Degrees, NormalizedRay, Pixel, Radians, WorldPoint, WorldToCamera};
+#[path = "geom/geodesy.rs"]
+pub mod geodesy;
 #[path = "geom/projection.rs"]
 mod projection;
 pub use projection::{CameraJacobian, ProjectedPoint, WorldJacobian};

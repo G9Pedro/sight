@@ -3,6 +3,7 @@
 | Responsibility | Entry point | Invariant |
 | --- | --- | --- |
 | Camera convention | `src/geom/frames.rs` | Row-major world to camera, positive depth, pixel Y down. Apply distortion after projection. |
+| Geographic frames | `src/geom/geodesy.rs`, `src/problem/geo.rs` | Convert WGS84 to east-north-up through ECEF. See [Geographic frames](#geographic-frames). |
 | Scene validation | `src/problem/compile.rs` | Resolve names once. Contradictory distances on an unordered edge fail before fitting. |
 | Fitting and uncertainty | `src/solve/measurement.rs`, `src/solve/uncertainty.rs`, `src/solve/evidence.rs` | Use analytic measurement gradients where defined. A widened error cannot repair a singular covariance. |
 | Output | `src/solve/reporting.rs`, `src/solve/planning.rs` | Explain reuses the report fit and lens scan. Attribution describes the local linear fit. |
@@ -25,6 +26,22 @@ A `CameraJacobian` maps a displacement in camera coordinates to a pixel change. 
 Use `TrackObservation` with `refine_track` for borrowed camera, lens and pixel inputs. The positional `refine_point_3d` interface delegates to the same kernel. For capture planning, `Camera::linearize_visible` checks depth and lens inversion before returning pose and point derivatives.
 
 Named measurements resolve to coordinates, diameters, lengths and angles in `src/solve/measurement.rs`. Use `Fit::measurement_gradient` for those quantities and `Fit::parameter_error` for individual fitted parameters. Undefined derivatives and invalid variances cannot establish precision. `Fit::grad` remains a numerical fallback for arbitrary functions and an independent check for analytic derivatives.
+
+## Geographic frames
+
+`src/geom/geodesy.rs` holds the one conversion between WGS84 and a local east-north-up frame. It goes through ECEF in f64 and agrees with PROJ `topocentric`. Heights given to it are ellipsoidal. Apply datum shifts and geoid corrections before passing coordinates in.
+
+Manual scenes place `lngLat` control about `geoOrigin`:
+
+- `"geoOrigin": [lng, lat, h]` declares the origin's ellipsoidal height `h` in metres. Control `z` given with `lngLat` is then a height above that surface, so `z: 0` lies at ellipsoidal height `h`. The solver converts `[lng, lat, h + z]` in 3D, which includes the drop of the Earth's surface below the tangent plane (about 7.9 m at 10 km). Control without `z` is placed at height `h`.
+- `"geoOrigin": [lng, lat]`, or no origin (the mean of the control), puts the frame on the ellipsoid and uses `z` unchanged. When the ignored drop exceeds a control's `zSigma` (or `sigma`), the report adds the caution `earthCurvature`.
+- Control given as `xy` is always in scene metres. Level groups in a scene are in scene metres too.
+
+Points files accept the same `geoOrigin`. With a declared height, `sight eval` position checks follow the same rule. Level groups that a points file or an eval check creates without a position take the drop at the mean of the control.
+
+`sight auto` reads `location.originHeightM` beside `location.lngLat` in `inputs.json` and matches footprints at that height.
+
+`sight map` and `sight model` read GeoJSON as WGS84 unless a CRS is declared with `--crs`, a top-level `crs` (a name or the legacy GeoJSON object) or `properties.crs`. Accepted values are `EPSG:4326`, `EPSG:4979`, `CRS84`, `WGS84` and `local`. The origin comes from `--origin LON,LAT[,H]` or an `origin` object `{latDeg, lonDeg, altM}`, and its height from `--origin-height` or `originHeightM`. Flags override the file. Without a declared origin the frame is centred on the coordinates at height 0. Plan coordinates are computed at the origin's height.
 
 ## Input ownership
 

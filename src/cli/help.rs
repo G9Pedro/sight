@@ -80,8 +80,10 @@ JSON is already a scene.
         [--steps N] [--max-gaussians N] [--width N] [--lr F]
   sight map <draw|align|inspect> <scan | plan.json | map.geojson>  floor plans, GeoJSON map alignment & CAD blueprints
         [--footprints <map.geojson>] [--out <dir>]
+        [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]
   sight model <plan.json | map.geojson | scan-dir> --out <dir>     one-command 3D model builder & universal exporter
         [--formats glb,obj,stl,usda,dxf,geojson]
+        [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]
   sight prove | capture | motion | edge-cad <request.json|->  audit proposals, plan views, fit tracks or STEP
   sight gpu-bench [--n N]                              benchmark zero-dependency native GPU compute vs CPU
   sight inspect <path>                                 universal inspector (auto run, PLY, mesh, CAD, tiles, scene, img)

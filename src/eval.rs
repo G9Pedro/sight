@@ -3,7 +3,7 @@ use crate::json::IndexMap;
 use crate::json::{json, Value};
 use crate::points::is_points_file;
 use crate::priors::Priors;
-use crate::problem::enu;
+use crate::problem::geo::SceneFrame;
 use crate::scene::*;
 use crate::solve;
 use std::time::Instant;
@@ -36,6 +36,8 @@ pub struct Check {
     pub kind: String,
     pub truth: f64,
     pub truth_xy: Option<[f64; 2]>,
+    /// Input height of a position check, needed to invert its placement.
+    pub z: f64,
     pub truth_sigma: f64,
 }
 
@@ -58,16 +60,10 @@ fn on_level(sc: &mut Scene, group: &str, z: f64, pts: &[String]) {
 }
 
 pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Check>> {
-    let origin = sc.geo_origin.or_else(|| {
-        let ll: Vec<[f64; 2]> = sc.control.iter().filter_map(|k| k.lng_lat).collect();
-        (!ll.is_empty()).then(|| {
-            [
-                ll.iter().map(|q| q[0]).sum::<f64>() / ll.len() as f64,
-                ll.iter().map(|q| q[1]).sum::<f64>() / ll.len() as f64,
-            ]
-        })
-    });
-    sc.geo_origin = origin;
+    let frame = SceneFrame::of(sc)?;
+    sc.geo_origin = frame.map(|f| f.origin());
+    let curved = frame.filter(SceneFrame::is_3d);
+    let unlocated = |sc: &Scene, z: f64| curved.map_or(z, |f| f.unlocated_up(sc, z));
     let mut out = vec![];
     for (i, ch) in raw.iter().enumerate() {
         let kind = ch["kind"].as_str().unwrap_or("").to_string();
@@ -82,7 +78,16 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
             "position" => {
                 let q = v2(&ch["image"]).ok_or_else(|| format!("{name}: image"))?;
                 pick(sc, &id, q);
-                on_level(sc, "ground", ch["z"].as_f64().unwrap_or(0.0), std::slice::from_ref(&id));
+                let z = ch["z"].as_f64().unwrap_or(0.0);
+                let truth = v2(&ch["lngLat"]).or_else(|| v2(&ch["truthLngLat"]));
+                match (curved, truth) {
+                    // Each position has its own curvature drop.
+                    (Some(f), Some(ll)) => on_level(sc, &id, f.place(ll, z)[2], std::slice::from_ref(&id)),
+                    _ => {
+                        let up = unlocated(sc, z);
+                        on_level(sc, "ground", up, std::slice::from_ref(&id));
+                    }
+                }
                 sc.measures.push(MeasureSpec {
                     name: Some(format!("{name}#x")),
                     kind: "x".into(),
@@ -99,12 +104,12 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     c: None,
                     truth: None,
                 });
-                let o = origin.as_ref().ok_or("position checks need map control")?;
-                let t = v2(&ch["lngLat"])
-                    .or_else(|| v2(&ch["truthLngLat"]))
-                    .map(|ll| enu(o, &ll))
-                    .unwrap_or([f64::NAN; 2]);
-                out.push(Check { name, kind, truth: 0.0, truth_xy: Some(t), truth_sigma: ts });
+                let f = frame.ok_or("position checks need map control")?;
+                let t = truth.map_or([f64::NAN; 2], |ll| {
+                    let [e, n, _] = f.place(ll, z);
+                    [e, n]
+                });
+                out.push(Check { name, kind, truth: 0.0, truth_xy: Some(t), z, truth_sigma: ts });
             }
             "distance" | "short" | "length" => {
                 let (a, b) = (
@@ -114,7 +119,8 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                 let (na, nb) = (format!("{id}.a"), format!("{id}.b"));
                 pick(sc, &na, a);
                 pick(sc, &nb, b);
-                on_level(sc, &id, ch["z"].as_f64().unwrap_or(0.0), &[na.clone(), nb.clone()]);
+                let up = unlocated(sc, ch["z"].as_f64().unwrap_or(0.0));
+                on_level(sc, &id, up, &[na.clone(), nb.clone()]);
                 sc.measures.push(MeasureSpec {
                     name: Some(name.clone()),
                     kind: "distance".into(),
@@ -128,6 +134,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     kind,
                     truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
                     truth_xy: None,
+                    z: 0.0,
                     truth_sigma: ts,
                 });
             }
@@ -139,7 +146,8 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                 let (na, nb) = (format!("{id}.base"), format!("{id}.top"));
                 pick(sc, &na, a);
                 pick(sc, &nb, b);
-                on_level(sc, "ground", ch["baseZ"].as_f64().unwrap_or(0.0), std::slice::from_ref(&na));
+                let up = unlocated(sc, ch["baseZ"].as_f64().unwrap_or(0.0));
+                on_level(sc, "ground", up, std::slice::from_ref(&na));
                 sc.vertical.push(VerticalSpec::Pair([na.clone(), nb.clone()]));
                 sc.measures.push(MeasureSpec {
                     name: Some(name.clone()),
@@ -154,6 +162,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     kind,
                     truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
                     truth_xy: None,
+                    z: 0.0,
                     truth_sigma: ts,
                 });
             }
@@ -170,7 +179,8 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     id.clone(),
                     CircleSpec { rim: r, diameter: None, sigma: None, orientation: None },
                 );
-                on_level(sc, &id, ch["z"].as_f64().unwrap_or(0.0), &[format!("{id}.center")]);
+                let up = unlocated(sc, ch["z"].as_f64().unwrap_or(0.0));
+                on_level(sc, &id, up, &[format!("{id}.center")]);
                 sc.measures.push(MeasureSpec {
                     name: Some(name.clone()),
                     kind: "diameter".into(),
@@ -184,6 +194,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     kind,
                     truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
                     truth_xy: None,
+                    z: 0.0,
                     truth_sigma: ts,
                 });
             }
@@ -209,6 +220,7 @@ pub fn case(f: &str, priors: &Priors) -> crate::error::Result<Value> {
                 kind: c["kind"].as_str().unwrap_or("length").into(),
                 truth: c["truth"].as_f64().unwrap_or(f64::NAN),
                 truth_xy: None,
+                z: 0.0,
                 truth_sigma: c["truthSigmaM"].as_f64().unwrap_or(0.0),
             })
             .collect()
@@ -286,11 +298,11 @@ pub fn points_case(f: &str, priors: &Priors) -> crate::error::Result<Value> {
             .find(|x| x["name"].as_str() == Some(n))
             .map(|x| (x["value"].as_f64(), x["errorM"].as_f64()))
     };
-    let origin = sc.geo_origin;
+    let origin = sc.geo_origin.map(SceneFrame::new);
     let out: Vec<Value> = checks.iter().map(|c| {
         if c.truth_xy.is_some() {
             match (get(&format!("{}#x", c.name)), get(&format!("{}#y", c.name)), origin) {
-                (Some((Some(x), ex)), Some((Some(y), ey)), Some(o)) => json!({ "kind": c.kind, "lngLat": crate::problem::lnglat(&o, &[x, y]), "errorM": r3(ex.unwrap_or(f64::NAN).hypot(ey.unwrap_or(f64::NAN))) }),
+                (Some((Some(x), ex)), Some((Some(y), ey)), Some(o)) => json!({ "kind": c.kind, "lngLat": o.lng_lat([x, y], c.z), "errorM": r3(ex.unwrap_or(f64::NAN).hypot(ey.unwrap_or(f64::NAN))) }),
                 _ => json!({ "kind": c.kind, "value": null, "errorM": null }),
             }
         } else {

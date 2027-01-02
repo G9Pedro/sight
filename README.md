@@ -201,13 +201,17 @@ sight splat run --frames capture/frames --out run/splat --steps 60
 
 ### Floor plans, WGS84 GeoJSON maps & universal 3D model export (`sight map`, `sight model`)
 
-Exact WGS84 ellipsoid ↔ local tangent plane ENU projection (sub-mm roundtrip), scan-to-map Sim(2) georeferencing, vector architectural drafting, and one-command watertight 3D export into 6 industry formats simultaneously:
+Exact WGS84 ↔ local tangent plane ENU conversion through ECEF ([frames](docs/solver.md#geographic-frames)), scan-to-map Sim(2) georeferencing, vector architectural drafting, and one-command watertight 3D export into 6 industry formats simultaneously:
 
 ```bash
 sight map draw run --out run/blueprints                   # floorplan.svg, elevations.svg, floorplan.dxf, floorplan.geojson
 sight map align run --footprints site.geojson --out run   # Sim(2) scan-to-GeoJSON georeferencing
 sight model site.geojson --out model-pack                 # exports .glb, .obj+.mtl, .stl, .usda, .dxf, .geojson + SVGs
+sight map draw site.geojson --origin-height 1500          # frame origin at 1500 m ellipsoidal height
+sight map draw plan.geojson --crs local                   # coordinates already in local metres
 ```
+
+GeoJSON without a declared CRS is read as WGS84 (RFC 7946). Declare `crs` in the file or with `--crs`, and set the frame with `--origin LON,LAT[,H]` or `--origin-height M`.
 
 ### Local video keyframe extraction (`sight grab`)
 

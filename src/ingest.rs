@@ -771,8 +771,14 @@ pub fn ingest_packet(args: &AutoArgs) -> crate::error::Result<IngestedPacket> {
     };
     let ortho_path = root.as_ref().map(|r| r.join("orthoscene.jpg")).filter(|p| p.is_file());
     let ortho_meta = root.as_ref().and_then(|r| read_json(&r.join("orthoscene.json")).ok().flatten());
-    let location = (lng_lat.is_some() || fp_path.is_some() || ortho_path.is_some() || ortho_meta.is_some())
-        .then(|| GeoLocation { lng_lat, footprints_path: fp_path.clone(), ortho_path, ortho_meta });
+    let origin_height_m = match loc_meta.and_then(|l| l.get("originHeightM")) {
+        None | Some(Value::Null) => None,
+        Some(h) => Some(h.as_f64().ok_or("ingest: location.originHeightM must be a number of metres")?),
+    };
+    let location =
+        (lng_lat.is_some() || fp_path.is_some() || ortho_path.is_some() || ortho_meta.is_some()).then(|| {
+            GeoLocation { lng_lat, origin_height_m, footprints_path: fp_path.clone(), ortho_path, ortho_meta }
+        });
     let n = frames.len();
     if n == 0 {
         warnings.push("no frames found".into());
