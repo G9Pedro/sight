@@ -1,4 +1,5 @@
 //! Eliminate independent three-coordinate landmarks from the normal equations.
+use super::direct::{SparseCov, SparseSchur};
 use super::landmark::LandmarkInverse;
 use super::{
     analyze_normalized_rank, chol_inverse, chol_solve, cholesky, cholesky_ridged, pinv_sym, qr_solve_square,
@@ -102,7 +103,7 @@ pub(crate) fn invert_point_block([xx, xy, xz, yy, yz, zz]: [f64; 6], min_abs_det
     inverse.iter().all(|x| x.is_finite()).then_some(inverse)
 }
 
-fn pinv3_sym(m: &[f64; 9], rel_tol: f64) -> ([f64; 9], bool) {
+pub(super) fn pinv3_sym(m: &[f64; 9], rel_tol: f64) -> ([f64; 9], bool) {
     if let Some(inv) = inv3_sym(m) {
         return (inv, false);
     }
@@ -287,17 +288,25 @@ impl SchurSystem {
 #[derive(Clone, Debug)]
 pub struct SchurCov {
     pub part: SchurPartition,
+    /// Dense inverse of the reduced system. Empty when `sparse` holds it;
+    /// read the covariance through `mul_vec`, `quad_form` or `to_dense`.
     pub sigma_aa: Mat,
     pub v_invs: Vec<[f64; 9]>,
     pub w_blocks: Vec<Vec<(usize, [f64; 3])>>,
     pub degenerate_blocks: Vec<usize>,
     pub ridge: f64,
     pub rank_diag: Option<RankDiag>,
+    /// Factored inverse of the reduced system on the sparse path.
+    pub sparse: Option<SparseCov>,
 }
 
 impl SchurCov {
     pub fn build(sys: &SchurSystem, compute_rank_diag: bool) -> Option<SchurCov> {
         let n_a = sys.part.n_a;
+        // Dense Jacobi is cubic; beyond this size use the sparse backend.
+        if n_a > 260 {
+            return SparseSchur::from_dense(sys).covariance(compute_rank_diag);
+        }
         let mut s = sys.h_aa.clone();
         let mut v_invs = Vec::with_capacity(sys.blocks.len());
         let mut w_blocks = Vec::with_capacity(sys.blocks.len());
@@ -311,18 +320,15 @@ impl SchurCov {
             v_invs.push(vi);
             w_blocks.push(blk.w.clone());
         }
-        let rank_diag =
-            if compute_rank_diag && n_a <= 260 { Some(analyze_normalized_rank(&s, 1e-8)) } else { None };
+        let rank_diag = compute_rank_diag.then(|| analyze_normalized_rank(&s, 1e-8));
         let (sigma_aa, ridge) = if let Some((l, r)) = cholesky_ridged(&s) {
             (chol_inverse(&l), r)
-        } else if n_a <= 260 {
+        } else {
             let (pinv, rank, _) = pinv_sym(&s, 1e-10);
             if rank == 0 {
                 return None;
             }
             (pinv, 0.0)
-        } else {
-            return None;
         };
         Some(SchurCov {
             part: sys.part.clone(),
@@ -332,6 +338,7 @@ impl SchurCov {
             degenerate_blocks,
             ridge,
             rank_diag,
+            sparse: None,
         })
     }
 
@@ -351,7 +358,10 @@ impl SchurCov {
                 r_a[ia] -= wi[0] * vb[0] + wi[1] * vb[1] + wi[2] * vb[2];
             }
         }
-        let u_a = self.sigma_aa.mul_vec(&r_a);
+        let u_a = match &self.sparse {
+            Some(cov) => cov.mul_vec(&r_a),
+            None => self.sigma_aa.mul_vec(&r_a),
+        };
         let mut u = vec![0.0; self.part.p];
         for (ia, &k) in self.part.global_of.iter().enumerate() {
             u[k] = u_a[ia];
@@ -369,6 +379,9 @@ impl SchurCov {
     }
 
     pub fn quad_form(&self, g: &[f64]) -> f64 {
+        if let Some(cov) = &self.sparse {
+            return self.sparse_quad(cov, g);
+        }
         let u = self.mul_vec(g);
         g.iter().zip(&u).map(|(a, b)| a * b).sum()
     }
