@@ -11,6 +11,7 @@ use crate::ba::self_cal::{
 };
 use crate::ba::{BaCamera, BaLens, BaObs, BaProblem, FocalPrior, LensCalibration};
 use crate::scheduler::prelude::*;
+use std::collections::HashSet;
 
 /// Field of view, as focal length over the long side, at which the default
 /// triangulation gate applies.
@@ -205,6 +206,27 @@ impl Split {
         Some(Split { train: thin(train, views, GROWTH_TRACKS), test })
     }
 
+    /// `matches` without the correspondences of withheld tracks, so that
+    /// initial poses are fitted without them too. Indices are preserved.
+    fn visible(&self, matches: &[MatchPair]) -> Vec<MatchPair> {
+        let mut hidden: HashSet<(usize, u32)> = HashSet::new();
+        for t in &self.test {
+            hidden.extend(t.obs.iter().map(|&(v, k)| (v as usize, k)));
+        }
+        matches
+            .iter()
+            .map(|m| MatchPair {
+                correspondences: m
+                    .correspondences
+                    .iter()
+                    .copied()
+                    .filter(|c| !hidden.contains(&(m.i, c[0])) && !hidden.contains(&(m.j, c[1])))
+                    .collect(),
+                ..*m
+            })
+            .collect()
+    }
+
     fn whole(tracks: &[Track]) -> Split {
         Split { train: tracks.to_vec(), test: Vec::new() }
     }
@@ -312,6 +334,8 @@ pub(super) fn search(
     let split = split.unwrap_or_else(|| Split::whole(tracks));
     let bases: Vec<Recon> =
         seeds.iter().map(|&s| Recon::seeded(packet, features, &split.train, s, prior)).collect();
+    let visible = split.visible(matches);
+    let matches = visible.as_slice();
     let plans = plans(&seeds, &bases, matches, compared);
     let runs: Vec<Option<(Recon, usize)>> =
         plans.par_iter().map(|p| bases[p.base].grow_from(matches, &p.pairs)).collect();
@@ -357,13 +381,17 @@ pub(super) fn search_known(
         .ok_or("sfm: every initial pair failed to triangulate")?;
     let usual = Start { base, rc, init_k, calibration: Vec::new() };
     let Some(split) = Split::new(tracks, n) else { return Ok(usual) };
+    let visible = split.visible(matches);
+    let matches = visible.as_slice();
     let mut probe = usual.base.clone();
     probe.reset_tracks(split.train);
     probe.min_angle *= gate_scale(probe.focal_over_side());
     let rivals = diverse_starts(&probe.start_candidates(matches), matches, n, STARTS);
-    let Some(first) = pairs.iter().copied().find(|p| p.0 == init_k).filter(|_| !rivals.is_empty()) else {
+    if rivals.is_empty() {
         return Ok(usual);
-    };
+    }
+    let Some((score, r, t)) = probe.evaluate_pair(&matches[init_k]) else { return Ok(usual) };
+    let first = (init_k, score, r, t);
     // The usual start grows again on the same tracks, so that none has seen the withheld ones.
     let starts: Vec<Vec<Ranked>> = std::iter::once(vec![first]).chain(single(rivals)).collect();
     let runs: Vec<Option<(Recon, usize)>> = starts.par_iter().map(|s| probe.grow_from(matches, s)).collect();
@@ -398,4 +426,26 @@ pub(super) fn search_known(
     rc.min_angle = usual.base.min_angle;
     rc.adopt(&grown[choice.winner], &choice.problem, tracks);
     Ok(Start { base: usual.base, rc, init_k, calibration: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withheld_tracks_are_hidden_from_initial_poses() {
+        let track = Track {
+            obs: vec![(0, 1), (1, 5), (2, 7)],
+            xyz: [0.0; 3],
+            has: false,
+            active: vec![false; 3],
+            tried_with: 0,
+            angle: 0.0,
+            pnp_weight: 1.0,
+        };
+        let split = Split { train: Vec::new(), test: vec![track] };
+        let m = MatchPair { i: 0, j: 1, correspondences: vec![[0, 4], [1, 5]], ..Default::default() };
+        let visible = split.visible(&[m]);
+        assert_eq!(visible[0].correspondences, vec![[0, 4]]);
+    }
 }

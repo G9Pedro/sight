@@ -151,7 +151,10 @@ fn unregistered_model(packet: &IngestedPacket) -> SparseModel {
             ..Default::default()
         })
         .collect();
-    SparseModel { poses, notes: vec!["texture SfM produced no model".into()], ..Default::default() }
+    let mut model =
+        SparseModel { poses, notes: vec!["texture SfM produced no model".into()], ..Default::default() };
+    crate::ba::self_cal::hold_prior(packet, &mut model);
+    model
 }
 
 fn sparse_cloud(model: &SparseModel) -> DenseCloud {
@@ -555,6 +558,19 @@ mod tests {
 
     fn flags(kv: &[(&str, &str)]) -> crate::json::IndexMap<String, Option<String>> {
         kv.iter().map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect()
+    }
+
+    #[test]
+    fn fallback_cameras_hold_the_focal_prior() {
+        let frame = crate::auto_types::FrameEntry { width: 1280, height: 720, ..Default::default() };
+        let packet = IngestedPacket {
+            frames: vec![frame; 2],
+            focal_prior: Some(crate::ba::FocalPrior { focal_px: 3000.0, sigma_rel: 0.03 }),
+            ..Default::default()
+        };
+        let model = unregistered_model(&packet);
+        assert!(model.poses.iter().all(|p| p.focal == 3000.0));
+        assert_eq!(model.calibration[0].verdict, crate::ba::Verdict::PriorDominated);
     }
 
     #[test]

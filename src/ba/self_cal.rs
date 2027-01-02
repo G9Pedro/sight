@@ -75,6 +75,21 @@ pub(crate) fn prior_of(packet: &IngestedPacket) -> crate::error::Result<Option<F
     Ok(Some(prior))
 }
 
+/// Give cameras that texture matching could not solve the supplied prior,
+/// which is then all that supports their focal length.
+pub(crate) fn hold_prior(packet: &IngestedPacket, model: &mut SparseModel) {
+    let (Some(prior), Some(f)) = (packet.focal_prior, packet.frames.first()) else { return };
+    for pose in &mut model.poses {
+        pose.focal = prior.focal_px;
+    }
+    let ph = PhysicalLens::new(f.width as f64, f.height as f64);
+    let mut c = LensCalibration::pending(0, &ph, prior.focal_px, Some(prior));
+    (c.parts.formal, c.parts.robust) = (f64::INFINITY, f64::INFINITY);
+    verdict::decide(&mut c, vec!["no matched surface detail".into()], Some(prior));
+    c.model = if c.observable() { "f(prior)" } else { "fixed(unobservable)" }.into();
+    model.calibration = vec![c];
+}
+
 /// Lens used while SfM grows: focal length near its seed and, with enough
 /// views, k1. Centre and higher terms wait for the evidence in [`calibrate`].
 pub(crate) fn growth_lens(

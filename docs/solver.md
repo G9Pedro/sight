@@ -49,7 +49,7 @@ A blocked run still writes its cameras and geometry.
 
 **Per-frame variation.** Focus breathing and stabilization bias a shared fit. When held-out observations support per-frame lenses, the focal length common to all frames is judged again with that variation removed. Automatic drift is kept only if the focal length is then determined.
 
-**Focal prior.** `--focal-prior 5100:3%` (MCP `focalPrior`, Rust `IngestedPacket::focal_prior`) gives an independent focal length in pixels of the decoded frames and one standard deviation as a fraction. It applies to captures with one image size and no intrinsics. Only a prior of 5% or tighter can carry an otherwise unobservable lens.
+**Focal prior.** `--focal-prior 5100:3%` (MCP `focalPrior`, Rust `IngestedPacket::focal_prior`) gives an independent focal length in pixels of the decoded frames and one standard deviation as a fraction. It applies to captures with one image size and no intrinsics. Cameras recovered from outlines alone hold its focal length. Only a prior of 5% or tighter can carry an otherwise unobservable lens.
 
 **Output.** `runtime.captureDiagnostics.calibration` holds one entry per lens, in pixels of the decoded frames. Unmeasured values are omitted.
 
