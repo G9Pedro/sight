@@ -49,6 +49,7 @@ impl Args {
 mod args;
 mod edit;
 mod help;
+mod model;
 mod outcome;
 mod process;
 mod shared;
@@ -126,6 +127,7 @@ fn dispatch(a: Args, argv: &[String], ctx: &Ctx) -> Result<Value, FailureKind> {
         "solve" => {
             let path = a.need(1, "scene path")?.to_string();
             let (mut sc, imported) = storage::read_scene(&path)?;
+            model::apply_flag(&mut sc, &path, &a)?;
             if a.flags.contains_key("dry") || imported {
                 let sizes = sizes(&sc, &path)?;
                 let (solved, snapped) = crate::snap::auto(&sc, &path);

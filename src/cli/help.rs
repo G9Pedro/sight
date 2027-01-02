@@ -52,6 +52,7 @@ JSON is already a scene.
   sight validate <scene>                               handedness, mirror-order & epipolar tie audit
   sight predict <scene> [view] [--apply]               epipolar & 3D correspondence transfer
   sight solve <scene> [--full]                         solve and print (--full adds points, bars)
+        [--model <model.json|run dir|none>]            start from cameras solved by `sight auto`
   sight explain <scene> [measure]                      what sets each error, share by share
   sight next <scene> [measure] [--top N]               actions ranked by predicted error drop
   sight batch <scene> <file|->                         many commands (one per line), one solve

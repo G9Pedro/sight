@@ -143,7 +143,6 @@ impl Compiled {
     pub fn initialize(&self, hints: &[Hint], seed: usize, seed_tilt: f64, seed_roll: f64) -> R<Start> {
         let nv = self.nv();
         let n = self.n();
-        let mut notes = vec![];
         let mut wps: Vec<Option<Wp>> = vec![None; nv];
         let sp: Vec<V2> = self.seen[seed].values().copied().collect();
         let mean = |p: &[V2]| -> V2 {
@@ -364,10 +363,26 @@ impl Compiled {
             x = triangulate_all(&wps, &done);
         }
         let wps = wps.into_iter().collect::<Option<Vec<_>>>().ok_or("incomplete camera initialization")?;
+        self.complete(seed, wps, x, None)
+    }
+
+    /// Place the remaining points, classify the unsupported ones and bring
+    /// the guess to metres about the origin. `rays` replaces the parallel
+    /// rays of `wps` when the cameras are known in perspective.
+    pub(super) fn complete(
+        &self,
+        seed: usize,
+        wps: Vec<Wp>,
+        mut x: Vec<Option<V3>>,
+        rays: Option<&super::known::Rays>,
+    ) -> R<Start> {
+        let (nv, n) = (self.nv(), self.n());
+        let mut notes = vec![];
         let view_of = |r: usize| (0..nv).find(|&v| self.seen[v].contains_key(&r));
         let ray_of = |r: usize| {
             let v = view_of(r)?;
-            Some(wp_ray(&wps[v], self.seen[v].get(&r)?))
+            let q = self.seen[v].get(&r)?;
+            Some(rays.map_or_else(|| wp_ray(&wps[v], q), |known| known.ray(v, q)))
         };
         let on_plane = |r: usize, z: f64| -> Option<V3> {
             let (a, d) = ray_of(r)?;
@@ -654,7 +669,8 @@ impl Compiled {
             }
         }
         ratios.sort_by(|a, b| a.total_cmp(b));
-        let k = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
+        let keep = rays.is_some_and(|known| known.keep_frame);
+        let k = if keep { 1.0 } else { ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN) };
         if !(k > 0.0 && k.is_finite()) {
             return Err("the bars or scale anchors have no length in the first guess: their end points fall on each other".into());
         }
@@ -666,6 +682,7 @@ impl Compiled {
             None => 0.0,
         };
         let rw = rz(-turn);
+        let (shift, rw) = if keep { ([0.0; 3], rz(0.0)) } else { (shift, rw) };
         let mut out_opt: Vec<Option<V3>> = (0..n)
             .map(|r| {
                 if self.unpicked.contains(&r) {
@@ -681,6 +698,7 @@ impl Compiled {
             .iter()
             .map(|c| Wp { r: mul3(&c.r, &tr3(&rw)), s: c.s / k, o: wp_project(c, &shift) })
             .collect();
+        let placed = rays.map(|known| known.placed(&shift, &rw, k));
         Ok(Start {
             wps: cams,
             x: out,
@@ -689,7 +707,7 @@ impl Compiled {
             loose,
             notes,
             ranges: None,
-            cams: None,
+            cams: placed,
         })
     }
 }

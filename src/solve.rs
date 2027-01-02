@@ -7,6 +7,7 @@ use crate::priors::Priors;
 use crate::problem::*;
 use crate::scene::*;
 use crate::scheduler::prelude::*;
+use std::cell::Cell;
 
 #[path = "solve/evidence.rs"]
 mod evidence;
@@ -14,12 +15,17 @@ mod evidence;
 mod initialize;
 #[path = "solve/measurement.rs"]
 mod measurement;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/model_start.rs"]
+pub mod model_start;
 #[path = "solve/optimize.rs"]
 mod optimize;
 #[path = "solve/planning.rs"]
 mod planning;
 #[path = "solve/reporting.rs"]
 mod reporting;
+#[path = "solve/search.rs"]
+mod search;
 #[path = "solve/uncertainty.rs"]
 mod uncertainty;
 
@@ -31,6 +37,7 @@ pub use planning::next;
 pub use reporting::fit_rejecting;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reporting::report;
+pub use search::StartReport;
 
 use crate::error::Result as R;
 pub type Func<'a> = Box<dyn Fn(&[f64]) -> f64 + Sync + 'a>;
@@ -50,6 +57,8 @@ pub struct Fit {
     pub labels: Vec<Label>,
     pub data_rows: usize,
     pub ms: f64,
+    /// Set when the scene names a `model`.
+    pub start: Option<StartReport>,
 }
 
 struct Cand {
@@ -140,6 +149,21 @@ pub fn fit(
     warm: Option<&State>,
 ) -> R<Fit> {
     #[cfg(not(target_arch = "wasm32"))]
+    if let Some(model) = sc.model.as_ref().filter(|_| !inner) {
+        return model_start::fit(sc, model, sizes, priors, warm);
+    }
+    fit_from(sc, sizes, priors, inner, warm, &mut search::Search::default())
+}
+
+fn fit_from(
+    sc: &Scene,
+    sizes: &IndexMap<String, [f64; 2]>,
+    priors: &Priors,
+    inner: bool,
+    warm: Option<&State>,
+    search: &mut search::Search,
+) -> R<Fit> {
+    #[cfg(not(target_arch = "wasm32"))]
     let t_start = std::time::Instant::now();
     let c = Compiled::new(sc, sizes, priors)?;
     let hints = c.hints();
@@ -177,7 +201,8 @@ pub fn fit(
         cands.sort_by(|a, b| a.cost.total_cmp(&b.cost));
         (cands, err)
     };
-    let (mut cands, err) = make(&inits);
+    let (mut cands, err) = search.candidates(&c, || make(&inits));
+    let cold = !search.seeded_only();
     let bare = Start {
         wps: vec![],
         x: vec![[0.0; 3]; c.n()],
@@ -189,7 +214,8 @@ pub fn fit(
         cams: None,
     };
     let like = cands.first().map(|cd| cd.st.clone()).unwrap_or(bare);
-    for (i, st) in control_starts(&c, &like).into_iter().enumerate() {
+    let from_control = if cold { control_starts(&c, &like) } else { vec![] };
+    for (i, st) in from_control.into_iter().enumerate() {
         let prob = Problem::build(&c, &st, None);
         let cost = cost_of(&c, &prob, &prob.start);
         if cost.is_finite() {
@@ -204,7 +230,7 @@ pub fn fit(
         });
     }
     let spare: Vec<Cand> = if cands.len() > 4 { cands.split_off(4) } else { vec![] };
-    if !inner && c.nv() > 1 && fovs.len() > 1 {
+    if cold && !inner && c.nv() > 1 && fovs.len() > 1 {
         if let Some((st, fov)) = one_view_start(sc, &c, sizes, priors, seed, &like) {
             let prob = Problem::build(&c, &st, Some(fov));
             let cost = cost_of(&c, &prob, &prob.start);
@@ -213,7 +239,7 @@ pub fn fit(
             }
         }
     }
-    if let Some(state) = warm {
+    if let Some(state) = warm.filter(|_| cold) {
         if let Some(st) = warm_start(&c, state, &like) {
             let prob = Problem::build(&c, &st, None);
             let cost = cost_of(&c, &prob, &prob.start);
@@ -222,7 +248,9 @@ pub fn fit(
             }
         }
     }
+    let tried = Cell::new(0);
     let run = |cands: Vec<Cand>| -> Option<(Start, Problem, Vec<f64>, f64)> {
+        tried.set(tried.get() + cands.len());
         let fits: Vec<(Start, Problem, Vec<f64>, f64)> = cands
             .into_par_iter()
             .map(|cd| {
@@ -255,7 +283,7 @@ pub fn fit(
             }
         }
     }
-    if h0.has_ellipse && c.specs[seed].tilt_deg.is_none() && misfit(&best.1, &best.2) > 4.0 {
+    if cold && h0.has_ellipse && c.specs[seed].tilt_deg.is_none() && misfit(&best.1, &best.2) > 4.0 {
         let mut rolls = vec![h0.rolls[0]];
         if !h0.sure {
             rolls.extend([0.0, -8.0, 8.0]);
@@ -270,6 +298,7 @@ pub fn fit(
             }
         }
     }
+    search.starts += tried.get();
     let (st, mut prob, mut p, _) = best;
     if c.robust && !c.obs.is_empty() {
         for _ in 0..5 {
@@ -333,6 +362,7 @@ pub fn fit(
         labels,
         data_rows,
         ms,
+        start: None,
     })
 }
 

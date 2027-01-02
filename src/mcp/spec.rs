@@ -158,6 +158,7 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["init", "batch", "solve", "explain", "next", "validate", "predict"] },
                     "commands": { "type": "string", "description": "Newline-separated scene commands when action is 'batch'" },
                     "full": { "type": "boolean" },
+                    "model": { "type": "string", "description": "model.json to start the solve from, or 'none' (action 'solve')" },
                     "top": { "type": "integer" }
                 },
                 "required": ["scene", "action"]

@@ -36,7 +36,12 @@ impl<'a> Params<'a> {
                     argv.push(format!("--top={top}"));
                 }
             }
-            "init" | "solve" | "explain" | "validate" | "predict" => {}
+            "solve" => {
+                if let Some(model) = self.optional::<String>("model")? {
+                    argv.push(format!("--model={model}"));
+                }
+            }
+            "init" | "explain" | "validate" | "predict" => {}
             other => {
                 return Err(crate::Error::InvalidInput(format!("unknown sight_scene action \"{other}\"")))
             }
