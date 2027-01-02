@@ -70,7 +70,8 @@ The report gains a `start` object:
 | `resectedViews` | Views placed from their picks, when there are any |
 | `fallback` | Why the usual search ran |
 
-The usual search runs when no start can be built, when the fit from the model has no covariance,
+The usual search runs when no start can be built, when the model's cameras miss the picks by a
+median of more than 30 click sigmas, when the fit from the model has no covariance,
 or when its variance factor exceeds 4, the same limit at which the search tries further guesses.
 The better of the two fits is kept, so `from` can be `model` with `multistart` true.
 

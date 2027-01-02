@@ -19,7 +19,7 @@ impl Ray {
     }
 
     /// Angle between the ray and the direction to `x`.
-    fn miss(&self, x: &V3) -> f64 {
+    pub fn miss(&self, x: &V3) -> f64 {
         norm(&cross(&unit(&sub(x, &self.o)), &self.d))
     }
 }

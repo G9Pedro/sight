@@ -341,6 +341,16 @@ fn a_wrong_model_falls_back_to_multistart() {
 }
 
 #[test]
+fn a_poor_fit_from_the_model_also_runs_multistart() {
+    let mut w = world(6, 20);
+    w.scene["level"]["floor"] = json!(["g0", "g1", "g2", "g3", "t1"]);
+    let fit = w.fit();
+    let start = fit.start.as_ref().unwrap();
+    assert!(start.fallback.as_ref().unwrap().starts_with("the fit from the model"), "{start:?}");
+    assert!(start.starts > 1, "{start:?}");
+}
+
+#[test]
 fn unusable_models_are_errors() {
     let mut w = world(6, 10);
     let sc = w.scene();

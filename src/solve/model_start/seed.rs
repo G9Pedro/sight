@@ -14,6 +14,9 @@ use crate::solve::initialize::pnp;
 const STRAY_SIGMAS: f64 = 10.0;
 /// Largest reprojection error, in sigmas, of a resected view.
 const RESECT_SIGMAS: f64 = 10.0;
+/// Median miss, in sigmas, of picks from the points the model's cameras give.
+/// Optimizing from cameras this far off is slow and rarely recovers.
+const MISFIT_SIGMAS: f64 = 30.0;
 
 pub(super) struct Seed {
     pub start: Start,
@@ -241,6 +244,7 @@ pub(super) fn build(c: &Compiled, doc: &ModelDocument, views: &[Option<ModelView
     let mut cams: Vec<Option<Camera>> =
         views.iter().enumerate().map(|(v, m)| m.as_ref().map(|m| m.camera(c, v))).collect();
     let focal = cams.iter().flatten().map(|k| k.f).next().ok_or("no view has a camera in the model")?;
+    let mut misses = vec![];
     let x: Vec<Option<V3>> = seen
         .iter()
         .map(|obs| {
@@ -248,9 +252,14 @@ pub(super) fn build(c: &Compiled, doc: &ModelDocument, views: &[Option<ModelView
                 .iter()
                 .filter_map(|(v, q)| views[*v].as_ref().map(|m| Ray { o: m.center, d: m.ray(q) }))
                 .collect();
-            triangulate(&rays, stray_angle(c, focal))
+            let at = triangulate(&rays, stray_angle(c, focal))?;
+            misses.extend(rays.iter().map(|r| r.miss(&at) * focal));
+            Some(at)
         })
         .collect();
+    if let Some(miss) = align::median(misses).filter(|m| *m > MISFIT_SIGMAS * c.click.max(0.5)) {
+        return Err(format!("the model's cameras disagree with the picks by a median {miss:.0} px"));
+    }
     if x.iter().flatten().count() < 2 {
         return Err("fewer than two points are seen by two of the model's cameras".into());
     }
