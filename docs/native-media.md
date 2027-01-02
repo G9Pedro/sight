@@ -54,7 +54,8 @@ from the local plane, the dominant scene plane and the viewing direction and
 then tilted to maximize correlation across the widest views. Views align
 coarse to fine through that plane and once more against the mean of all
 aligned patches. Observations with correlation below 0.75 or inconsistent
-geometry keep their detected position and a quarter of the weight. When fewer
+geometry leave their track. Tracks that cannot be refined keep their detected
+positions at about a quarter of the weight. When fewer
 than a quarter of all observations align, Sight falls back to two passes of
 7×7 multi-scale alignment.
 

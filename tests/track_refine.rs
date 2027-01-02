@@ -1,6 +1,8 @@
+use sight::auto_types::{FrameEntry, IngestedPacket, Intrinsics};
 use sight::ba::{self, BaCamera, BaLens, BaObs, BaProblem, RefinedTrack};
 use sight::features::Gray;
 use sight::geom::{add, dot, mv3, norm, sub, tr3, Camera, Rng, V2, V3};
+use sight::image::Img;
 use std::sync::Arc;
 
 const W: usize = 320;
@@ -188,4 +190,52 @@ fn unusable_input_yields_no_tracks() {
 fn refinement_is_deterministic() {
     let f = fixture(20, 0.5, 0.01);
     assert_eq!(ba::refine_tracks(&f.problem, &f.grays), ba::refine_tracks(&f.problem, &f.grays));
+}
+
+#[test]
+fn bundle_adjustment_uses_refined_tracks() {
+    let f = fixture(1, 0.0, 0.005);
+    let dir = std::env::temp_dir().join(format!("sight-track-refine-{}", std::process::id()));
+    let frames = f
+        .grays
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, g)| {
+            let path = dir.join(format!("f{i}.png"));
+            let px = g.v.iter().flat_map(|v| [(v * 255.0).round() as u8; 3]).collect();
+            sight::image::save_png(&Img { w: W, h: H, px }, path.to_str().unwrap()).unwrap();
+            FrameEntry {
+                id: format!("f{i}"),
+                path,
+                width: W as u32,
+                height: H as u32,
+                sharpness: 1.0,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let intrinsics = Intrinsics {
+        width: W as u32,
+        height: H as u32,
+        focal: LENS[0],
+        cx: LENS[1],
+        cy: LENS[2],
+        fixed: true,
+        ..Default::default()
+    };
+    let packet =
+        IngestedPacket { frames, masks: vec![None; 6], intrinsics: Some(intrinsics), ..Default::default() };
+    let (features, matches) = sight::features::extract_and_match(&packet).unwrap();
+    let mut model = sight::sfm::reconstruct_sparse(&packet, &features, &matches).unwrap();
+    let before = model.mean_reproj_px;
+    ba::bundle_adjust(&packet, &mut model).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(model.registered_count(), 6);
+    assert!(model.mean_reproj_px < 0.5 * before, "{before} -> {}", model.mean_reproj_px);
+    // Only the shared-normal pass reports a first-pass median shift this large.
+    let note = model.notes.iter().find(|n| n.starts_with("bundle adjustment:")).unwrap();
+    let shift: f64 = note.split("(med ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(shift > 0.1, "{note}");
 }
