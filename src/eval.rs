@@ -36,7 +36,7 @@ pub struct Check {
     pub kind: String,
     pub truth: f64,
     pub truth_xy: Option<[f64; 2]>,
-    /// Input height of a position check, needed to invert its placement.
+    /// Input height that the check's level group holds.
     pub z: f64,
     pub truth_sigma: f64,
 }
@@ -59,11 +59,65 @@ fn on_level(sc: &mut Scene, group: &str, z: f64, pts: &[String]) {
     }
 }
 
+/// In a 3D frame each check gets its own level group, because the curvature
+/// drop depends on where the check is. The group starts at the drop over the
+/// control and never reads the held-out truth.
+fn check_level(sc: &mut Scene, curved: Option<SceneFrame>, id: &str, group: &str, z: f64, pts: &[String]) {
+    match curved {
+        Some(f) => {
+            let up = f.unlocated_up(sc, z);
+            on_level(sc, id, up, pts);
+        }
+        None => on_level(sc, group, z, pts),
+    }
+}
+
+/// Move each check's level to the drop at its fitted position. Returns
+/// whether any level moved.
+fn follow_curvature(sc: &mut Scene, checks: &[Check], fitted: &State) -> bool {
+    let Some(frame) = sc.geo_origin.map(SceneFrame::new).filter(SceneFrame::is_3d) else {
+        return false;
+    };
+    let mut moved = false;
+    for (i, c) in checks.iter().enumerate() {
+        let Some(LevelSpec::Full { points, z: Some(z), .. }) = sc.level.get_mut(&format!("chk{i}")) else {
+            continue;
+        };
+        let at: Vec<_> = points.iter().filter_map(|p| fitted.positions.get(p)).collect();
+        if at.is_empty() {
+            continue;
+        }
+        let n = at.len() as f64;
+        let xy = [at.iter().map(|p| p[0]).sum::<f64>() / n, at.iter().map(|p| p[1]).sum::<f64>() / n];
+        let up = frame.up_at(xy, c.z);
+        if (up - *z).abs() > 1e-4 {
+            *z = up;
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// Solve, then refit until each check's level follows the curvature where
+/// the fit puts it. Two-element origins solve once.
+fn solve_checks(sc: &Scene, checks: &[Check], f: &str, priors: &Priors) -> crate::error::Result<Value> {
+    let sz = sizes(sc, f)?;
+    let mut rep = solve::report(sc, &sz, priors, false)?;
+    let mut sc = sc.clone();
+    for _ in 0..5 {
+        if !follow_curvature(&mut sc, checks, &rep.state) {
+            break;
+        }
+        sc.state = Some(rep.state);
+        rep = solve::report(&sc, &sz, priors, false)?;
+    }
+    Ok(rep.json)
+}
+
 pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Check>> {
     let frame = SceneFrame::of(sc)?;
     sc.geo_origin = frame.map(|f| f.origin());
     let curved = frame.filter(SceneFrame::is_3d);
-    let unlocated = |sc: &Scene, z: f64| curved.map_or(z, |f| f.unlocated_up(sc, z));
     let mut out = vec![];
     for (i, ch) in raw.iter().enumerate() {
         let kind = ch["kind"].as_str().unwrap_or("").to_string();
@@ -80,14 +134,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                 pick(sc, &id, q);
                 let z = ch["z"].as_f64().unwrap_or(0.0);
                 let truth = v2(&ch["lngLat"]).or_else(|| v2(&ch["truthLngLat"]));
-                match (curved, truth) {
-                    // Each position has its own curvature drop.
-                    (Some(f), Some(ll)) => on_level(sc, &id, f.place(ll, z)[2], std::slice::from_ref(&id)),
-                    _ => {
-                        let up = unlocated(sc, z);
-                        on_level(sc, "ground", up, std::slice::from_ref(&id));
-                    }
-                }
+                check_level(sc, curved, &id, "ground", z, std::slice::from_ref(&id));
                 sc.measures.push(MeasureSpec {
                     name: Some(format!("{name}#x")),
                     kind: "x".into(),
@@ -119,8 +166,8 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                 let (na, nb) = (format!("{id}.a"), format!("{id}.b"));
                 pick(sc, &na, a);
                 pick(sc, &nb, b);
-                let up = unlocated(sc, ch["z"].as_f64().unwrap_or(0.0));
-                on_level(sc, &id, up, &[na.clone(), nb.clone()]);
+                let z = ch["z"].as_f64().unwrap_or(0.0);
+                check_level(sc, curved, &id, &id, z, &[na.clone(), nb.clone()]);
                 sc.measures.push(MeasureSpec {
                     name: Some(name.clone()),
                     kind: "distance".into(),
@@ -134,7 +181,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     kind,
                     truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
                     truth_xy: None,
-                    z: 0.0,
+                    z,
                     truth_sigma: ts,
                 });
             }
@@ -146,8 +193,8 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                 let (na, nb) = (format!("{id}.base"), format!("{id}.top"));
                 pick(sc, &na, a);
                 pick(sc, &nb, b);
-                let up = unlocated(sc, ch["baseZ"].as_f64().unwrap_or(0.0));
-                on_level(sc, "ground", up, std::slice::from_ref(&na));
+                let z = ch["baseZ"].as_f64().unwrap_or(0.0);
+                check_level(sc, curved, &id, "ground", z, std::slice::from_ref(&na));
                 sc.vertical.push(VerticalSpec::Pair([na.clone(), nb.clone()]));
                 sc.measures.push(MeasureSpec {
                     name: Some(name.clone()),
@@ -162,7 +209,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     kind,
                     truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
                     truth_xy: None,
-                    z: 0.0,
+                    z,
                     truth_sigma: ts,
                 });
             }
@@ -179,8 +226,8 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     id.clone(),
                     CircleSpec { rim: r, diameter: None, sigma: None, orientation: None },
                 );
-                let up = unlocated(sc, ch["z"].as_f64().unwrap_or(0.0));
-                on_level(sc, &id, up, &[format!("{id}.center")]);
+                let z = ch["z"].as_f64().unwrap_or(0.0);
+                check_level(sc, curved, &id, &id, z, &[format!("{id}.center")]);
                 sc.measures.push(MeasureSpec {
                     name: Some(name.clone()),
                     kind: "diameter".into(),
@@ -194,7 +241,7 @@ pub fn map_checks(sc: &mut Scene, raw: &[Value]) -> crate::error::Result<Vec<Che
                     kind,
                     truth: ch["truth"].as_f64().unwrap_or(f64::NAN),
                     truth_xy: None,
-                    z: 0.0,
+                    z,
                     truth_sigma: ts,
                 });
             }
@@ -211,7 +258,8 @@ pub fn case(f: &str, priors: &Priors) -> crate::error::Result<Value> {
     let rc = raw.get("checks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut sc = load(f)?;
     let inner = raw.get("points").filter(|p| p.is_object()).unwrap_or(&raw);
-    let checks: Vec<Check> = if is_points_file(inner) || rc.iter().any(|c| c.get("measure").is_none()) {
+    let mapped = is_points_file(inner) || rc.iter().any(|c| c.get("measure").is_none());
+    let checks: Vec<Check> = if mapped {
         map_checks(&mut sc, &rc)?
     } else {
         rc.iter()
@@ -227,10 +275,10 @@ pub fn case(f: &str, priors: &Priors) -> crate::error::Result<Value> {
     };
     let t = Instant::now();
     let sc = crate::snap::auto(&sc, f).0;
-    let rep = sizes(&sc, f).and_then(|s| solve::report(&sc, &s, priors, false));
+    let rep = solve_checks(&sc, if mapped { &checks } else { &[] }, f, priors);
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let rep = match rep {
-        Ok(r) => r.json,
+        Ok(r) => r,
         Err(e) => {
             return Ok(
                 json!({ "name": name, "error": e, "checks": checks.iter().map(|c| json!({ "measure": c.name, "kind": c.kind, "error": "not solved" })).collect::<Vec<_>>() }),
@@ -289,8 +337,7 @@ pub fn points_case(f: &str, priors: &Priors) -> crate::error::Result<Value> {
         .collect();
     let checks = map_checks(&mut sc, &rc)?;
     let t = Instant::now();
-    let sz = sizes(&sc, f)?;
-    let rep = solve::report(&sc, &sz, priors, false)?.json;
+    let rep = solve_checks(&sc, &checks, f, priors)?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let list = rep["measures"].as_array().cloned().unwrap_or_default();
     let get = |n: &str| {

@@ -37,7 +37,7 @@ Manual scenes place `lngLat` control about `geoOrigin`:
 - `"geoOrigin": [lng, lat]`, or no origin (the mean of the control), puts the frame on the ellipsoid and uses `z` unchanged. When the ignored drop exceeds a control's `zSigma` (or `sigma`), the report adds the caution `earthCurvature`.
 - Control given as `xy` is always in scene metres. Level groups in a scene are in scene metres too.
 
-Points files accept the same `geoOrigin`. With a declared height, `sight eval` position checks follow the same rule. Level groups that a points file or an eval check creates without a position take the drop at the mean of the control.
+Points files accept the same `geoOrigin`. With a declared height, `sight eval` position checks follow the same rule. Each eval check's level takes the drop where the fit places the check, so held-out truth never enters the fit. Level groups that a points file creates take the drop at the mean of the control.
 
 `sight auto` reads `location.originHeightM` beside `location.lngLat` in `inputs.json` and matches footprints at that height.
 

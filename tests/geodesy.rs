@@ -242,19 +242,27 @@ fn eval_checks_follow_the_declared_frame() {
     let mut sc = sight::points::to_scene(&file).unwrap();
     let checks = sight::eval::map_checks(&mut sc, std::slice::from_ref(&check)).unwrap();
     assert!(dist2(&checks[0].truth_xy.unwrap(), &plan(want)) < MM);
-    let LevelSpec::Full { z: Some(z), .. } = &sc.level["chk0"] else { panic!("no level") };
-    assert!((z - want[2]).abs() < MM);
+    let level = |sc: &Scene| match &sc.level["chk0"] {
+        LevelSpec::Full { z: Some(z), .. } => *z,
+        other => panic!("no level: {other:?}"),
+    };
+    // The fitted constraint must not depend on the held-out truth.
+    let mut other = sight::points::to_scene(&file).unwrap();
+    let moved = json!({"kind": "position", "image": cam.project(&want).0, "lngLat": plan(ORIGIN)});
+    sight::eval::map_checks(&mut other, &[moved]).unwrap();
+    assert_eq!(level(&sc), level(&other));
 
     let dir = Scratch::new("eval");
-    // A blind check takes the drop at the centre of the control.
-    let centre = mean_lng_lat(&ground.iter().map(|(g, _)| plan(*g)).collect::<Vec<_>>()).unwrap();
-    let centre = [centre[0], centre[1], ORIGIN[2]];
-    let blind = json!({"kind": "position", "image": cam.project(&EnuFrame::new(ORIGIN).to_enu(centre)).0});
-    let path = dir.write("case.json", &json!({"points": file, "checks": [blind]}));
-    let out = sight::eval::points_case(path.to_str().unwrap(), &Priors::load(&[]).unwrap()).unwrap();
+    let priors = Priors::load(&[]).unwrap();
+    let blind = json!({"kind": "position", "image": cam.project(&want).0});
+    let path = dir.write("blind.json", &json!({"points": file, "checks": [blind]}));
+    let out = sight::eval::points_case(path.to_str().unwrap(), &priors).unwrap();
     let ll: V2 = sight::json::from_value(out["checks"][0]["lngLat"].clone()).unwrap();
-    // `eval-points` inverts coordinates rounded to 1 mm.
-    assert!(geo_gap([ll[0], ll[1], ORIGIN[2]], centre) < 2.0 * MM, "{out}");
+    // `eval` reads coordinates rounded to 1 mm.
+    assert!(geo_gap([ll[0], ll[1], ORIGIN[2]], [g[0], g[1], ORIGIN[2]]) < 2.0 * MM, "{out}");
+    let path = dir.write("scored.json", &json!({"points": file, "checks": [check]}));
+    let out = sight::eval::case(path.to_str().unwrap(), &priors).unwrap();
+    assert!(out["checks"][0]["miss"].as_f64().unwrap() <= MM, "{out}");
 }
 
 #[test]

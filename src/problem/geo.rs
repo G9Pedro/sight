@@ -86,6 +86,15 @@ impl SceneFrame {
         [g[0], g[1]]
     }
 
+    /// Scene `up` of input height `z` at the plan position `xy`.
+    pub fn up_at(&self, xy: V2, z: f64) -> f64 {
+        if !self.is_3d() {
+            return z;
+        }
+        let g = self.frame.to_geo_at_height(xy[0], xy[1], self.frame.origin()[2] + z);
+        self.frame.to_enu(g)[2]
+    }
+
     /// Scene `xy` and `z` of one control.
     pub fn control(frame: Option<&Self>, k: &ControlSpec) -> (Option<V2>, Option<f64>) {
         match (frame, placed_by_lng_lat(k)) {
