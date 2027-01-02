@@ -1,6 +1,6 @@
 //! Adapt registered frames and tracks to BA, refine and publish the updated sparse model.
 use super::calibration::rot_span_rad;
-use super::photometric::polish_problem_photometric_anchored;
+use super::photometric::Polisher;
 use super::{
     build_point_csr, calibrate_lens, covariances, fix_gauge, lens_aspect, lens_params, obs_errors,
     point_cloud_thickness, project_px_aspect, project_px_lens, refine_point_3d, roll_span_rad, solve_robust,
@@ -245,8 +245,8 @@ pub fn bundle_adjust_with_frame_lenses(
     let grays: Vec<Option<std::sync::Arc<crate::features::Gray>>> =
         reg.iter().map(|&pi| packet.frame_gray(model.poses[pi].frame_idx)).collect();
     let mut raw_anchors: Vec<[f64; 2]> = prob.obs.iter().map(|o| o.px).collect();
-    let (mut polished_n, mut polished_med, mut polished_mask) =
-        polish_problem_photometric_anchored(&mut prob, &raw_anchors, &grays);
+    let mut polisher = Polisher::new(&grays);
+    let (mut polished_n, mut polished_med, mut polished_mask) = polisher.polish(&mut prob, &mut raw_anchors);
     let obs_weights1: Option<Vec<f64>> = if polished_n > 0 {
         retriangulate_problem_points(&mut prob, thr);
         Some(polished_mask.iter().map(|&pm| if pm { 1.0 } else { 0.30 }).collect())
@@ -259,8 +259,8 @@ pub fn bundle_adjust_with_frame_lenses(
         RobustLoss::Huber(0.55),
         obs_weights1.as_deref(),
     );
-    if polished_n > 0 {
-        let (pn2, pm2, mask2) = polish_problem_photometric_anchored(&mut prob, &raw_anchors, &grays);
+    if polished_n > 0 && polisher.repeats() {
+        let (pn2, pm2, mask2) = polisher.polish(&mut prob, &mut raw_anchors);
         if pn2 > 0 {
             polished_n = pn2;
             polished_med = pm2;
@@ -349,15 +349,16 @@ pub fn bundle_adjust_with_frame_lenses(
             Ok((mut candidate, evidence)) => {
                 // Re-align only with an independently supplied calibration.
                 // Otherwise a third image warp can reinforce focal-depth ambiguity.
+                let mut prior_mask = polished_mask.clone();
                 let (n, med, mask) = if center.is_none() {
-                    polish_problem_photometric_anchored(&mut candidate, &raw_anchors, &grays)
+                    polisher.repolish(&mut candidate, &mut raw_anchors, &mut prior_mask)
                 } else {
                     (0, 0., Vec::new())
                 };
                 if n > 0 {
                     let weights: Vec<_> = mask
                         .iter()
-                        .zip(&polished_mask)
+                        .zip(&prior_mask)
                         .map(|(&a, &b)| if a || b { 1.0 } else { 0.25 })
                         .collect();
                     solve_robust_weighted(
@@ -371,6 +372,7 @@ pub fn bundle_adjust_with_frame_lenses(
                     if n > 0 {
                         polished_n = n;
                         polished_med = med;
+                        polished_mask = prior_mask;
                         for (pm, update) in polished_mask.iter_mut().zip(mask) {
                             *pm |= update;
                         }
