@@ -419,6 +419,7 @@ pub struct CadModel {
     pub rejected_by_reason: Histogram,
     pub search_stop: SearchStop,
     pub unassigned_fraction: f64,
+    pub solids: Value,
     pub exports: Map<String, Value>,
     pub timings: Map<String, Value>,
 }
@@ -438,6 +439,7 @@ crate::json::record!(write CadModel {
     rejected_by_reason: "rejectedByReason" field always,
     search_stop: "searchStop" field always,
     unassigned_fraction: "unassignedFraction" field always,
+    solids: "solids" field always,
     exports: "exports" field always,
     timings: "timings" field always,
 });

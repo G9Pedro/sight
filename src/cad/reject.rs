@@ -52,6 +52,11 @@ reasons! {
     FaceTaken => "faceTaken",
     BoxTooThin => "boxTooThin",
     FaceAreaMismatch => "faceAreaMismatch",
+    // Solid candidates.
+    AxisDrift => "axisDrift",
+    FilledInterior => "filledInterior",
+    OtherShape => "otherShape",
+    AbruptTurn => "abruptTurn",
 }
 
 impl Encode for Reason {
@@ -133,7 +138,7 @@ pub(super) fn summarize(mut all: Vec<Rejected>) -> Report {
 /// Most frequent reasons first within each kind; kinds in a fixed order.
 fn histogram(all: &[Rejected]) -> Histogram {
     let mut out = Histogram::new();
-    for kind in ["plane", "cylinder", "sphere", "box"] {
+    for kind in ["plane", "cylinder", "sphere", "box", "panel"] {
         let mut counts: Vec<(Reason, usize)> = vec![];
         for r in all.iter().filter(|r| r.kind == kind) {
             match counts.iter_mut().find(|(c, _)| *c == r.code) {

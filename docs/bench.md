@@ -1,8 +1,8 @@
 # Comparing builds
 
 `sight bench` scores one or more `sight` binaries on accuracy, completeness and speed. It runs each
-binary as a black box and reads only its `result.json` and point cloud, so any build can be
-compared with any other.
+binary as a black box and reads only its `result.json`, point cloud and, on `tanks`, `cad.json`,
+so any build can be compared with any other.
 
 ```sh
 sight bench --bin main=old/sight --bin new=target/release/sight --repeats 2 --out scorecard
@@ -59,7 +59,7 @@ There are three kinds of scene:
 
 | Kind | Flag | Compared with |
 | --- | --- | --- |
-| Rendered | `--scenes tower,yard,model,mug,drum` | the exact surface, in millimetres |
+| Rendered | `--scenes tower,yard,model,mug,drum,tanks` | the exact surface, in millimetres |
 | Laser scanned | `--eth3d <scene dir>` | a laser scan, in millimetres |
 | Photo sequence | `--real <frames dir>` | itself: the even frames against the odd ones |
 
@@ -79,3 +79,24 @@ comes from Schöps et al., A Multi-View Stereo Benchmark with High-Resolution Im
 Multi-Camera Videos, CVPR 2017.
 
 `bench/reference.py` is the smaller fixed check that continuous integration runs.
+
+## Solid recovery
+
+`--scenes tanks` scores the solids that `sight cad` recovers. The scene runs only when named. It
+holds six tanks and four buildings seen over a 60 degree arc in 30 frames, so every solid hides a
+side. The harness adds `--cad` to each run.
+
+```sh
+sight bench --bin main=old/sight --bin new=target/release/sight --scenes tanks --width 1280 --repeats 1
+```
+
+A solid is found when a candidate of the same shape lies within its radius or half its longer side
+and every dimension is between half and twice the truth. Each candidate counts once; the rest are
+extras. A side is unseen when no two cameras see it, and a cylinder has one unseen side, in the
+middle of its longest hidden stretch. The side counts as flagged when a `derived` face of the
+candidate covers that direction. Unseen sides of missed solids count as unflagged.
+
+`scorecard.json` holds `solids.truth`, `solids.found`, `solids.recall`, `solids.extra`,
+`solids.unseenSides`, `solids.flaggedSides`, `solids.flaggedShare` and `solids.errMedianM`, and
+`scorecard.md` adds one line per solid. For a build that writes no `solids` block, the harness reads the cylinders and boxes
+in `primitives` and treats `"extent"` bounds as flags.

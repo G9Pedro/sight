@@ -25,12 +25,20 @@ const LEVEL_DEG: f64 = 10.;
 pub struct SceneContext {
     pub scene: Option<SceneFrame>,
     pub views: Vec<View>,
+    /// Tangent of half the horizontal field of view.
+    pub half_view: Option<f64>,
 }
 
 impl SceneContext {
     pub fn new(scene: Option<SceneFrame>, cameras: &[AutoCamera]) -> Self {
         let views = cameras.iter().filter_map(|c| view(c.center, c.qxyzw?)).collect();
-        SceneContext { scene, views }
+        SceneContext { scene, views, half_view: None }
+    }
+
+    /// Take the field of view from the lens records of `runtime.captureDiagnostics`.
+    pub fn with_lens(mut self, diagnostics: &Value) -> Self {
+        self.half_view = super::solids::half_width(diagnostics);
+        self
     }
 
     /// Read `scene` and `cameras` from a `result.json`. Missing or malformed parts are skipped.
@@ -39,7 +47,8 @@ impl SceneContext {
             .as_array()
             .map(|cams| cams.iter().filter_map(|c| view(read(&c["center"])?, read(&c["qxyzw"])?)).collect())
             .unwrap_or_default();
-        SceneContext { scene: read_scene(&result["scene"]), views }
+        SceneContext { scene: read_scene(&result["scene"]), views, half_view: None }
+            .with_lens(&result["runtime"]["captureDiagnostics"])
     }
 
     pub fn is_empty(&self) -> bool {
