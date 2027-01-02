@@ -10,6 +10,7 @@ mod registration;
 mod relative_pose;
 mod rotations;
 mod starts;
+mod shot_lenses;
 mod tracks;
 mod two_view;
 
@@ -164,12 +165,13 @@ pub fn lens_groups(packet: &IngestedPacket) -> Vec<usize> {
     if !packet.frame_focals_px.is_empty() {
         return (0..packet.frames.len()).collect();
     }
-    let mut keys: Vec<(u32, u32)> = vec![];
+    let mut keys: Vec<(u32, u32, Option<&str>)> = vec![];
     packet
         .frames
         .iter()
-        .map(|f| {
-            let k = (f.width, f.height);
+        .enumerate()
+        .map(|(i, f)| {
+            let k = (f.width, f.height, shot_lenses::lens_take(packet, i));
             match keys.iter().position(|x| *x == k) {
                 Some(i) => i,
                 None => {
@@ -508,7 +510,7 @@ pub fn reconstruct_sparse(
                 sub_base.focal_priors = sub_base.lenses.iter().map(|l| l[0]).collect();
                 sub_base.update_norm();
             }
-            let sub_lens_free = !known && !shared_calibrated;
+            let sub_lens_free = !known && (!shared_calibrated || components[0].0.lacks_lens_for(&rem_mask));
             let sub_pairs = rank_init_pairs_masked(&sub_base, matches, Some(&rem_mask), 40);
             let Some((mut sub_rc, sub_k)) =
                 attempt(&sub_base, matches, &sub_pairs, n, sub_lens_free, 3, Some(&rem_mask))
@@ -696,6 +698,7 @@ pub fn reconstruct_sparse(
         "sfm lens: focal {:.1}/{:.1} px, principal ({:.1}, {:.1}), k1 {:.4}, k2 {:.4}",
         l0[0], fy0, l0[1], l0[2], l0[3], l0[4]
     ));
+    notes.extend(rc.lens_summary());
     let mean = if cnt > 0 { sum / cnt as f64 } else { rc.mean_error() };
     Ok(SparseModel {
         poses,

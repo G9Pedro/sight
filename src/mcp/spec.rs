@@ -227,7 +227,7 @@ pub(super) fn tools_spec() -> Vec<Value> {
         }),
         json!({
             "name": "sight_grab",
-            "description": "Select local video keyframes near timestamps or in a time window.",
+            "description": "Select local video keyframes near timestamps or in a time window. With select=parallax, split at cuts and choose keyframes by overlap and parallax.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,7 +238,17 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "end": { "type": "string", "description": "End timestamp" },
                     "every": { "type": "number", "description": "Sampling interval in seconds (default: 5)" },
                     "res": { "type": "string", "description": "Resolution mode: native, 4k, 1080, 720 (default: native)" },
-                    "maxFrames": { "type": "integer", "description": "Max frames to extract (default: 24)" }
+                    "maxFrames": { "type": "integer", "description": "Max frames to extract (default: 24, or 60 per shot with parallax)" },
+                    "select": { "type": "string", "enum": ["time", "parallax"], "description": "Selection mode (default: time). parallax also reads a frame directory and writes one packet per shot plus keyframes.json" },
+                    "offset": { "type": "number", "description": "parallax: seconds into the original video at the file start" },
+                    "parallax": { "type": "number", "description": "parallax: degrees between keyframes (default: 2)" },
+                    "overlap": { "type": "number", "description": "parallax: overlap kept between keyframes (default: 0.8)" },
+                    "minFrames": { "type": "integer", "description": "parallax: fewest keyframes per moving shot (default: 8)" },
+                    "focal": { "type": "number", "description": "parallax: known focal length in source pixels" },
+                    "review": { "type": "string", "description": "parallax: comma-separated timestamps held out for review" },
+                    "target": { "type": "string", "description": "parallax: [ID=]TS,X,Y,W,H regions in source pixels, separated by ;" },
+                    "mask": { "type": "string", "description": "parallax: X,Y,W,H regions to ignore, separated by ;" },
+                    "spec": { "type": "string", "description": "parallax: path to a capture spec JSON file" }
                 },
                 "required": ["source", "out"]
             }

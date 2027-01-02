@@ -148,9 +148,9 @@ pub fn command_catalog() -> Vec<Value> {
         json!({
             "name": "grab",
             "category": "3d-reconstruction",
-            "summary": "Select local video keyframes near timestamps or in a time window",
-            "usage": "sight grab <video> --out <dir> [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080] [--ffmpeg]",
-            "examples": ["sight grab clip.mp4 --at 12:34,15:02,18:45 --res native --out frames"]
+            "summary": "Select local video keyframes near timestamps, in a time window, or by overlap and parallax per shot",
+            "usage": "sight grab <video> --out <dir> [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080] [--ffmpeg] | sight grab <video|dir> --select parallax --out <dir> [--offset S] [--start TS --end TS] [--every S] [--parallax DEG] [--overlap F] [--min-frames N] [--max-frames N] [--focal PX] [--at TS,...] [--review TS,...] [--target [ID=]TS,X,Y,W,H;...] [--mask X,Y,W,H;...] [--spec FILE] [--res RES] [--prefix NAME]",
+            "examples": ["sight grab clip.mp4 --at 12:34,15:02,18:45 --res native --out frames", "sight grab clip.mp4 --select parallax --out shots"]
         }),
         json!({
             "name": "inspect",

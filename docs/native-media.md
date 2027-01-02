@@ -34,6 +34,8 @@ SIGHT_FFMPEG=1 sight auto --video flyover.webm --out scan
 
 Sight still reads the container and chooses the samples. For each group of pictures it sends only the compressed samples from the sync sample to the last requested picture over a pipe, and receives only the requested pictures. FFmpeg is given no file path and is limited to the `pipe` protocol. Colour range and matrix come from the bitstream; untagged high-definition video is treated as BT.709. High bit depth and other chroma layouts are converted to 8-bit 4:2:0, and an odd last row or column is dropped. `sight inspect` reads WebM and MKV without FFmpeg. Directory inputs include `.webm` and `.mkv` files only when FFmpeg is enabled.
 
+`sight grab --select parallax` splits footage at cuts and chooses keyframes by overlap and parallax. See [keyframes](keyframes.md).
+
 ## Rotational deskew
 
 Use `--intrinsics file.json` with a calibrated pinhole camera at the decoded resolution. An optional `rollingShutter` object enables correction. The following values illustrate the schema only. Replace every value with measured calibration for the specific recording.
@@ -85,7 +87,8 @@ compression, and need `ffmpeg` with libx264. Runs `a` and `b` use JPEG.
 
 ## Automatic lens drift checks
 
-Unmasked captures start with a shared lens for each raster size. The CLI treats
+Unmasked captures start with a shared lens for each raster size. Without
+supplied intrinsics, each `take` gets its own lens. The CLI treats
 `intrinsics.json` as nominal unless it contains `"fixed": true`. To preserve
 a measured calibration, include that field alongside `size`, `focal` and
 `principal`. A gyro correction or an explicit `calibratedXmp` contract also
