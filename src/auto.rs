@@ -287,7 +287,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
             crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, None, pre_feats)
         });
         let hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
-        let dense = if model.registered_count() >= 2 && !args.sparse_only {
+        let dense = if model.registered_count() >= 2 {
             if let Some(h) = hull.as_ref() {
                 let r = st.time("dense", || {
                     crate::dense::reconstruct_dense_with_hull(&packet, &model, h, args.quality)
@@ -307,7 +307,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         };
         (hull, dense)
     } else {
-        let dense = if model.registered_count() >= 2 {
+        let dense = if model.registered_count() >= 2 && !args.sparse_only {
             let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model, args.quality));
             st.soft("dense", r).filter(|c| !c.points.is_empty())
         } else {

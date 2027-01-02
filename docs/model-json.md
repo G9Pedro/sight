@@ -12,8 +12,9 @@ sight auto --input capture --out run --sparse-only
 ```
 
 `--sparse-only` (MCP `sparseOnly`) stops after the cameras and tracks are solved. It skips dense
-reconstruction and measurement and writes `sparse.ply`. The cameras are the same as in a full run.
-It cannot be combined with masks, `--mesh` or `--cad`.
+reconstruction and measurement and writes `sparse.ply`. The cameras, `model.json` and the capture
+diagnostics are the same as in a full run. `--quality` is accepted and has no effect. The flag
+cannot be combined with masks, measurement requests, `--mesh` or `--cad`.
 
 ## Layout
 

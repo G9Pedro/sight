@@ -139,7 +139,20 @@ fn align(a: &[V3], b: &[V3]) -> (V3, [f64; 7]) {
 #[test]
 fn free_datum_matches_monte_carlo() {
     // A radius far from 1 exposes unit errors in the datum.
-    let truth = sized_scene(6, 60, 8.0);
+    let chi = free_datum_chi(&sized_scene(6, 60, 8.0));
+    assert!((chi - 1.0).abs() < 0.25, "normalized chi2 {chi}");
+}
+
+#[test]
+fn free_datum_holds_with_partial_views_and_a_free_focal() {
+    let mut truth = sized_scene(8, 90, 0.2);
+    truth.obs.retain(|o| (o.point * 8 / 90).abs_diff(o.cam) <= 2);
+    truth.lenses[0].free[0] = true;
+    let chi = free_datum_chi(&truth);
+    assert!((chi - 1.0).abs() < 0.3, "normalized chi2 {chi}");
+}
+
+fn free_datum_chi(truth: &BaProblem) -> f64 {
     let (mut chi, mut n) = (0.0, 0.0);
     for seed in 0..40 {
         let mut start = truth.clone();
@@ -157,7 +170,7 @@ fn free_datum_matches_monte_carlo() {
             n += 1.0;
         }
     }
-    assert!((chi / n / 6.0 - 1.0).abs() < 0.25, "normalized chi2 {}", chi / n / 6.0);
+    chi / n / 6.0
 }
 
 #[test]

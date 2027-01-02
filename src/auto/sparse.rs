@@ -13,10 +13,14 @@ pub(super) fn check_args(args: &AutoArgs) -> crate::error::Result<()> {
 }
 
 /// Masked captures take cameras from outlines, so skipping that stage would change the solve.
+/// A `--requests` file that only gives scale hints is accepted.
 pub(super) fn check_packet(args: &AutoArgs, packet: &IngestedPacket) -> crate::error::Result<()> {
     check_args(args)?;
     if args.sparse_only && packet.has_masks {
         return Err("--sparse-only cannot solve masked captures".into());
+    }
+    if args.sparse_only && !packet.requests.is_empty() {
+        return Err("--sparse-only cannot answer measurement requests".into());
     }
     Ok(())
 }
@@ -44,5 +48,14 @@ mod tests {
         let masked = IngestedPacket { has_masks: true, ..Default::default() };
         assert!(check_packet(&args, &masked).is_err());
         assert!(check_packet(&AutoArgs::default(), &masked).is_ok());
+    }
+
+    #[test]
+    fn sparse_only_accepts_solve_options_and_refuses_measurements() {
+        let args = parse(&["--quality", "draft", "--frame-lenses", "--requests", "r.json"]).unwrap();
+        assert!(args.sparse_only && args.frame_lenses);
+        let asked = IngestedPacket { requests: vec![Default::default()], ..Default::default() };
+        assert!(check_packet(&args, &asked).is_err());
+        assert!(check_packet(&AutoArgs::default(), &asked).is_ok());
     }
 }
