@@ -59,6 +59,7 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "video": { "type": "array", "items": { "type": "string" }, "description": "Local video files or directories" },
                     "out": { "type": "string", "description": "Output directory" },
                     "quality": { "type": "string", "enum": ["draft", "standard", "high", "ultra"], "description": "Dense reconstruction quality preset (default: standard)" },
+                    "roi": { "type": "string", "description": "Path to a region of interest JSON that confines dense reconstruction" },
                     "frameLenses": { "type": "boolean", "description": "Try per-frame focal length and principal point refinement with held-out validation" },
                     "maxFrames": { "type": "integer", "description": "Keyframe budget for video ingest" },
                     "mesh": { "type": "boolean", "description": "Reconstruct surface mesh (mesh.glb)" },

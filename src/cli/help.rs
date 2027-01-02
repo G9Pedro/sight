@@ -63,7 +63,7 @@ JSON is already a scene.
   sight auto --input <dir> --out <dir>                 automatic reconstruction pipeline
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
         [--video <file|dir> ...] [--start TS --end TS] [--max-frames N] [--video-height PX]
-        [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra]
+        [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra] [--roi <file>]
         [--tiles] [--render] [--report] [--splat] [--progress]
   sight grab <video> --out <dir>                   select local video keyframes
         [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080|720] [--max-frames N]

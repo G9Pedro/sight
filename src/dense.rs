@@ -8,10 +8,12 @@ mod matching;
 mod neighbours;
 mod pipeline;
 mod pyramid;
+mod roi;
 mod specimen;
 mod surfels;
 
 pub use pipeline::{reconstruct_dense, reconstruct_dense_with_hull};
+pub use roi::{reconstruct_dense_in_roi, PickFrame, RoiPick, RoiShape, RoiSpacing, RoiSpec, ROI_FILE};
 
 use crate::auto_types::CameraPose;
 use crate::geom::{mv3, tr3, V3};
@@ -143,6 +145,9 @@ struct HullBounds {
     inv_min: Vec<f32>,
     inv_max: Vec<f32>,
     front_normal: Vec<F3>,
+    /// True when the near bound is a surface estimate. Otherwise the bounds
+    /// only enclose a volume and the search starts from the view's seed depth.
+    on_surface: bool,
 }
 
 type F3 = [f32; 3];

@@ -5,7 +5,7 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "auto",
             "category": "3d-reconstruction",
             "summary": "Automatic end-to-end 3D reconstruction from overlapping images or videos",
-            "usage": "sight auto (--input <dir> | --video <file|dir>...) --out <dir> [--frame-lenses] [--quality draft|standard|high|ultra] [--mesh] [--cad] [--tiles] [--render] [--report] [--progress]",
+            "usage": "sight auto (--input <dir> | --video <file|dir>...) --out <dir> [--frame-lenses] [--quality draft|standard|high|ultra] [--roi <file>] [--mesh] [--cad] [--tiles] [--render] [--report] [--progress]",
             "flags": {
                 "--input": "Directory with frames/ (and optional intrinsics.json, masks/, inputs.json)",
                 "--video": "Repeatable local MP4/MOV file or directory",
@@ -19,6 +19,7 @@ pub fn command_catalog() -> Vec<Value> {
                 "--splat": "Also train a Gaussian splat model",
                 "--frame-lenses": "Validate per-frame focal length and principal point on held-out observations",
                 "--quality": "draft | standard (default) | high | ultra",
+                "--roi": "Region of interest JSON that confines dense reconstruction (default: roi.json in the input)",
                 "--max-frames": "Keyframe budget for video ingest (default 72)",
                 "--video-height": "Max video decode height in pixels (default 1080)",
                 "--mesh": "Also reconstruct surface mesh (mesh.glb)",
