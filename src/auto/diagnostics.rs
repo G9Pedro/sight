@@ -172,6 +172,7 @@ pub(super) fn screen(
     // Compare only cameras sharing a physical raster. Explicit per-frame
     // calibration is supplied data and is not an inferred lens adjustment.
     let mut grouped = std::collections::BTreeMap::new();
+    let lens_of = crate::sfm::lens_groups(packet);
     let mut adjusted = false;
     let mut counts = [0usize; 4];
     for (i, frame) in packet.frames.iter().enumerate() {
@@ -189,7 +190,7 @@ pub(super) fn screen(
         let lens = poses[i].map(|p| {
             let params = [p.focal, p.fy(), p.cx, p.cy];
             if packet.frame_focals_px.is_empty() {
-                let reference = grouped.entry((frame.width, frame.height)).or_insert(params);
+                let reference = grouped.entry(lens_of[i]).or_insert(params);
                 adjusted |= params != *reference;
             }
             json!({"focalPx":[p.focal, p.fy()],"principalPx":[p.cx,p.cy]})

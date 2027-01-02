@@ -23,6 +23,8 @@ sight auto --video flight.mp4 --max-frames 24 --out scan --mesh --cad
 - Auto decodes candidates in memory, retaining up to 128 MiB of candidate rasters before re-decoding uncached winners. Selected RGB and float luma stay in the packet. At 1920 × 1080, these two buffers alone need about 14 MiB per retained frame. Lower the frame budget or decode height for large clips. Grab explicitly exports PNG files.
 - Inspect reports track counts and recorded axes. The library exposes GoPro GPMF, DJI timed text and supported WM169 fields, and keyed QuickTime metadata. Raw device readout ticks have no assumed timebase. Unsupported tracks remain labelled. Accelerometers measure specific force. The library method `Telemetry::stationary_up` requires a caller-confirmed rest interval and a calibrated accelerometer-to-camera rotation. It rejects gaps, non-SI units, rotation, unstable specific force and implausible magnitude. Sustained acceleration can still mimic gravity. It never silently rotates a reconstruction.
 
+`sight grab --select parallax` splits footage at cuts and chooses keyframes by overlap and parallax. See [keyframes](keyframes.md).
+
 ## Rotational deskew
 
 Use `--intrinsics file.json` with a calibrated pinhole camera at the decoded resolution. An optional `rollingShutter` object enables correction. The following values illustrate the schema only. Replace every value with measured calibration for the specific recording.
@@ -48,7 +50,8 @@ The image reader accepts 8-bit sequential and progressive grayscale, RGB and YCb
 
 ## Automatic lens drift checks
 
-Unmasked captures start with a shared lens for each raster size. The CLI treats
+Unmasked captures start with a shared lens for each raster size. Without
+supplied intrinsics, each `take` gets its own lens. The CLI treats
 `intrinsics.json` as nominal unless it contains `"fixed": true`. To preserve
 a measured calibration, include that field alongside `size`, `focal` and
 `principal`. A gyro correction or an explicit `calibratedXmp` contract also

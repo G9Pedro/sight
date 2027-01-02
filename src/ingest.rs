@@ -827,5 +827,7 @@ pub fn ingest_packet(args: &AutoArgs) -> crate::error::Result<IngestedPacket> {
 mod grab;
 pub use grab::{build_grab_timestamps, parse_timestamp_s, run_grab_cli};
 
+pub mod keyframes;
+
 #[cfg(test)]
 mod tests;
