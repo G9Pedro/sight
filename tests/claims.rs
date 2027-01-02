@@ -61,6 +61,9 @@ fn rig() -> Rig {
             [x + rng.range(0.2, 0.6), y + rng.range(-0.5, 0.5), rng.range(1.4, 1.8)],
         );
     }
+    for i in 0..5 {
+        truth.insert(format!("r{i}"), [0.4 + 0.8 * i as f64, 1.5, 1.0]);
+    }
     for (name, p) in &truth {
         let picks = cams
             .iter()
@@ -99,6 +102,16 @@ impl Rig {
             holdout_id: None,
             evidence: vec![],
         }
+    }
+
+    fn bar(&self, a: &str, b: &str) -> BarSpec {
+        let length = json!(norm(&sub(&self.truth[a], &self.truth[b])));
+        BarSpec { name: None, a: a.into(), b: b.into(), length, sigma: Some(0.003) }
+    }
+
+    fn equal(&self, a: (&str, &str), b: (&str, &str)) -> PairSpec {
+        let edge = |(p, q): (&str, &str)| [p.to_string(), q.to_string()];
+        PairSpec { name: None, a: edge(a), b: edge(b), sigma: Some(0.5) }
     }
 
     fn with(&self, checks: Vec<CheckSpec>) -> Scene {
@@ -177,17 +190,84 @@ fn evidence_used_by_the_fit_is_void() {
     checks[0] = CheckSpec { a: "k0".into(), b: Some("k1".into()), expected_m: 4.0, ..rig.check(0) };
     rig.withheld(&rig.with(checks), "already fix");
 
-    // A chain of two bars fixes the third side.
-    let bar = |a: &str, b: &str| BarSpec {
-        name: None,
-        a: a.into(),
-        b: b.into(),
-        length: json!(norm(&sub(&rig.truth[a], &rig.truth[b]))),
-        sigma: Some(0.003),
-    };
+    // An equal-length pair carries a bar over to another edge.
     let mut scene = rig.with(rig.checks(5));
-    scene.bars = vec![bar("a0", "a6"), bar("a6", "b0")];
+    scene.bars = vec![rig.bar("a6", "b6")];
+    scene.equal = vec![rig.equal(("a6", "b6"), ("a0", "b0"))];
     rig.withheld(&scene, "already fix");
+}
+
+#[test]
+fn ties_follow_the_constraint_graph() {
+    let rig = rig();
+    // Two bars leave the third side free to swing.
+    let mut scene = rig.with(rig.checks(5));
+    scene.bars = vec![rig.bar("a0", "a6"), rig.bar("a6", "b0")];
+    let out = rig.solve(&scene).unwrap();
+    assert!(out["holdout"]["checks"][0]["void"].is_null(), "{}", out["holdout"]);
+
+    // A stated pitch fixes every spacing in a bay; a free pitch couples them.
+    let along = |i: usize, j: usize| CheckSpec {
+        a: format!("r{i}"),
+        b: Some(format!("r{j}")),
+        expected_m: 0.8 * (j - i) as f64,
+        ..rig.check(i)
+    };
+    let mut checks = rig.checks(5);
+    checks[0] = along(0, 1);
+    checks[2] = along(2, 4);
+    let mut scene = rig.with(checks);
+    scene.bays = vec![BaySpec {
+        name: None,
+        points: (0..5).map(|i| format!("r{i}")).collect(),
+        indices: None,
+        pitch: None,
+        sigma: Some(0.003),
+    }];
+    rig.withheld(&scene, "4 independent");
+    scene.bays[0].pitch = Some(json!(0.8));
+    rig.withheld(&scene, "already fix");
+
+    // Lengths held equal to each other count once.
+    let mut scene = rig.with(rig.checks(5));
+    scene.equal = vec![rig.equal(("a0", "b0"), ("a1", "b1"))];
+    rig.withheld(&scene, "4 independent");
+
+    // A shared level leaves horizontal spacing independent.
+    let mut scene = rig.with(rig.checks(5));
+    scene.level.insert(
+        "feet".into(),
+        LevelSpec::Full {
+            points: (0..5).map(|i| format!("a{i}")).collect(),
+            sigma: Some(0.5),
+            z: None,
+            z_sigma: None,
+        },
+    );
+    let out = rig.solve(&scene).unwrap();
+    assert_eq!(out["holdout"]["groups"][0]["n"], 5, "{}", out["holdout"]);
+
+    // Heights above one datum stay independent until a level joins them.
+    let heights = (0..5)
+        .map(|i| CheckSpec {
+            kind: "z".into(),
+            a: format!("b{i}"),
+            b: None,
+            expected_m: rig.truth[&format!("b{i}")][2],
+            ..rig.check(i)
+        })
+        .collect();
+    let mut scene = rig.with(heights);
+    scene.datum = Some("k0".into());
+    let out = rig.solve(&scene).unwrap();
+    assert_eq!(out["holdout"]["groups"][1]["quantity"], "height", "{}", out["holdout"]);
+    assert_eq!(out["holdout"]["groups"][1]["n"], 5, "{}", out["holdout"]);
+    scene.level.insert(
+        "tops".into(),
+        LevelSpec::Full { points: vec!["b0".into(), "b1".into()], sigma: Some(0.5), z: None, z_sigma: None },
+    );
+    let out = rig.solve(&scene).unwrap();
+    assert_eq!(out["holdout"]["groups"][1]["n"], 4, "{}", out["holdout"]);
 }
 
 #[test]
@@ -242,6 +322,18 @@ fn absolute_checks_need_a_fixed_frame_and_free_points() {
         .to_vec();
     let out = rig.solve(&scene).unwrap();
     assert_eq!(out["measures"][0]["subInchReady"], true, "{out}");
+
+    // A length from a control point to a free point is still evidence.
+    let mut from_control = scene.clone();
+    let mut checks = rig.checks(5);
+    checks[0] = CheckSpec {
+        a: "k0".into(),
+        expected_m: norm(&sub(&rig.truth["k0"], &rig.truth["b0"])),
+        ..rig.check(0)
+    };
+    from_control.holdout.as_mut().unwrap().checks = checks;
+    let out = rig.solve(&from_control).unwrap();
+    assert_eq!(out["holdout"]["groups"][0]["n"], 5, "{}", out["holdout"]);
 
     scene.holdout.as_mut().unwrap().checks[0] = place("k1", "x", 0);
     rig.withheld(&scene, "already fix");
