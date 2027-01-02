@@ -111,7 +111,9 @@ pub(crate) fn largest(search: &Search, op: &mut dyn FnMut(&[f64]) -> Vec<f64>) -
         }
         false
     };
-    for _ in 0..block {
+    // Start wide enough to hold every wanted pair, so that a basis cut
+    // short by the step budget still has them all.
+    for _ in 0..block.max(want) {
         fresh(&mut v);
     }
     let mut steps = 0;
@@ -127,7 +129,9 @@ pub(crate) fn largest(search: &Search, op: &mut dyn FnMut(&[f64]) -> Vec<f64>) -
                 steps += 1;
             }
             since += 1;
-            let full = v.len() + block > limit || steps >= search.max_steps;
+            // The expansion below truncates a block that would pass `limit`.
+            let full = v.len() >= limit
+                || (v.len() >= want && (v.len() + block > limit || steps >= search.max_steps));
             if full || (v.len() >= want && since % 3 == 0) {
                 let (values, coefs) = project(&v, &w, &mut cache);
                 let done = v.len() == n
@@ -154,12 +158,13 @@ pub(crate) fn largest(search: &Search, op: &mut dyn FnMut(&[f64]) -> Vec<f64>) -
             }
             if v.len() == start && !fresh(&mut v) {
                 let (values, coefs) = project(&v, &w, &mut cache);
-                break (values, coefs, true);
+                let complete = values.len() >= want;
+                break (values, coefs, complete);
             }
             from = start;
         };
         let take = want.min(values.len());
-        if done || steps >= search.max_steps {
+        if done || take < want || steps >= search.max_steps {
             return Ritz {
                 vectors: coefs[..take].iter().map(|c| combine(&v, c, n)).collect(),
                 values: values[..take].to_vec(),

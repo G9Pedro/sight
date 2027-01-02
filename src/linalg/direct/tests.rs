@@ -229,6 +229,20 @@ fn spectrum_applies_an_absolute_threshold() {
 }
 
 #[test]
+fn spectrum_returns_more_modes_than_one_krylov_block() {
+    for n in [9, 10, 15, 17, 40] {
+        let diagonal: Vec<_> = (0..n).map(|i| (i, i, 0.25)).collect();
+        let a = SparseSym::from_triplets(n, &diagonal);
+        for want in [9, n - 1, n] {
+            let s = spectrum(&a, &vec![1.0; n], 1.0, want).unwrap();
+            assert_eq!((s.weak, s.modes.len()), (n, want.min(n)));
+            let values: Vec<f64> = s.modes.iter().map(|m| m.0).collect();
+            close(&values, &vec![0.25; values.len()], 1e-6);
+        }
+    }
+}
+
+#[test]
 fn empty_and_singular_inputs() {
     let empty = SparseSym::zeros(0);
     assert_eq!(normalized_rank(&empty, 1e-8).unwrap().rank, 0);
