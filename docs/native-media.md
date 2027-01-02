@@ -8,7 +8,7 @@ cargo test --locked --offline
 cargo build --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --release --locked --offline
 ```
 
-The compiler and target must already be installed. On x86-64 Linux GNU and Windows MSVC, set `RUSTFLAGS="-C target-feature=+crt-static"` before building for static CRT linkage. This uses the platform runtime supplied by the Rust toolchain. Sight ships no third-party media library or decoder executable. The optional benchmark command launches binaries explicitly supplied for comparison.
+The compiler and target must already be installed. On x86-64 Linux GNU and Windows MSVC, set `RUSTFLAGS="-C target-feature=+crt-static"` before building for static CRT linkage. This uses the platform runtime supplied by the Rust toolchain. Sight ships no third-party media library or decoder executable and starts none unless asked to (see [VP9 and AV1](#vp9-and-av1-through-ffmpeg)). The optional benchmark command launches binaries explicitly supplied for comparison.
 
 ## Local movies
 
@@ -20,8 +20,19 @@ sight auto --video flight.mp4 --max-frames 24 --out scan --mesh --cad
 
 - Use MP4, M4V or MOV with progressive 8-bit 4:2:0 H.264 IDR samples. Baseline, Main and High are supported within that subset. JPEG and PNG sync samples are also accepted. Fragmented MP4 supports self-contained initialization and media segments with one sample description per track. Mixed regular and fragmented samples in a single track are unsupported. HEVC, interlace, custom scaling lists, non-IDR predictive pictures and URL downloads are unsupported.
 - Selection uses presentation times and sync sample sizes, followed by image-based sharpness, duplicate and cut checks. Byte count only breaks ties. When there are more sync frames than slots, native AVC selection probes the first P picture per gap and blends elapsed time with area-weighted coded displacement. B pictures are skipped. Missing or unsupported probes restore timestamp selection with a warning. Encoded displacement is not a calibrated camera trajectory. Long GOPs limit temporal coverage. Grab records the requested and actual times.
-- Auto decodes candidates in memory, retaining up to 128 MiB of candidate rasters before re-decoding uncached winners. Selected RGB and float luma stay in the packet. At 1920 × 1080, these two buffers alone need about 14 MiB per retained frame. Lower the frame budget or decode height for large clips. Grab explicitly exports PNG files.
+- Auto decodes independent groups of pictures in parallel, up to `SIGHT_THREADS` at once. Each group is decoded once per pass. Candidates stay in memory: up to 128 MiB of the rasters costliest to decode again are retained, and uncached winners are re-decoded. Selected RGB and float luma stay in the packet. At 1920 × 1080, these two buffers alone need about 14 MiB per retained frame. Lower the frame budget or decode height for large clips. Grab explicitly exports PNG files.
 - Inspect reports track counts and recorded axes. The library exposes GoPro GPMF, DJI timed text and supported WM169 fields, and keyed QuickTime metadata. Raw device readout ticks have no assumed timebase. Unsupported tracks remain labelled. Accelerometers measure specific force. The library method `Telemetry::stationary_up` requires a caller-confirmed rest interval and a calibrated accelerometer-to-camera rotation. It rejects gaps, non-SI units, rotation, unstable specific force and implausible magnitude. Sustained acceleration can still mimic gravity. It never silently rotates a reconstruction.
+
+## VP9 and AV1 through FFmpeg
+
+Sight has no built-in VP9 or AV1 decoder. Pass `--ffmpeg`, or set `SIGHT_FFMPEG=1`, to decode these codecs in MP4, WebM and MKV files with the `ffmpeg` executable on `PATH`. `SIGHT_FFMPEG` also accepts the path of an executable. Library callers use `video::enable_ffmpeg()`. Codecs with a native decoder never use FFmpeg.
+
+```sh
+sight grab flyover.webm --at 2.5,5.5 --out frames --ffmpeg
+SIGHT_FFMPEG=1 sight auto --video flyover.webm --out scan
+```
+
+Sight still reads the container and chooses the samples. For each group of pictures it sends only the compressed samples from the sync sample to the last requested picture over a pipe, and receives only the requested pictures. FFmpeg is given no file path and is limited to the `pipe` protocol. Colour range and matrix come from the bitstream; untagged high-definition video is treated as BT.709. High bit depth and other chroma layouts are converted to 8-bit 4:2:0, and an odd last row or column is dropped. `sight inspect` reads WebM and MKV without FFmpeg. Directory inputs include `.webm` and `.mkv` files only when FFmpeg is enabled.
 
 ## Rotational deskew
 

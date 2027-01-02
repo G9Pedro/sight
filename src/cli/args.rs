@@ -40,6 +40,7 @@ const SWITCHES: &[&str] = &[
     "apply",
     "splat",
     "joint",
+    "ffmpeg",
 ];
 
 pub fn parse(args: &[String]) -> Args {

@@ -261,7 +261,7 @@ pub fn inspect_path(target: &str, ctx: &Ctx) -> R<Value> {
             Ok(stats)
         }
         "glb" | "stl" | "obj" => inspect_mesh_file(path),
-        "mp4" | "mov" | "m4v" => {
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" => {
             let mut movie = crate::video::Movie::open(path)?;
             let metadata = match movie.telemetry() {
                 Ok(t) => json!({
@@ -398,6 +398,7 @@ pub fn schema_json(cmd: Option<&str>) -> R<Value> {
         "globalFlags": {
             "--pretty": "Pretty-print JSON output",
             "--device auto|gpu|cpu": "Select the compute backend",
+            "--ffmpeg": "Decode VP9 and AV1 video in MP4, WebM or MKV through an external FFmpeg process",
             "--strict": "Exit 3 on blocked or review results from solve, explain or auto",
             "--no-solve": "Save scene changes without running the joint solver",
             "--full": "Include full point/bar/camera breakdown in solve output",

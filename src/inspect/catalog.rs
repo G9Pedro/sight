@@ -23,6 +23,7 @@ pub fn command_catalog() -> Vec<Value> {
                 "--quality": "draft | standard (default) | high | ultra",
                 "--roi": "Region of interest JSON that confines dense reconstruction (default: roi.json in the input)",
                 "--max-frames": "Keyframe budget for video ingest (default 72)",
+                "--ffmpeg": "Decode VP9/AV1 video (MP4, WebM, MKV) through an external FFmpeg process",
                 "--video-height": "Max video decode height in pixels (default 1080)",
                 "--mesh": "Also reconstruct surface mesh (mesh.glb)",
                 "--cad": "Also run scan-to-CAD (cad.json, cad.step, cad.dxf)",
@@ -147,7 +148,7 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "grab",
             "category": "3d-reconstruction",
             "summary": "Select local video keyframes near timestamps or in a time window",
-            "usage": "sight grab <video> --out <dir> [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080]",
+            "usage": "sight grab <video> --out <dir> [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080] [--ffmpeg]",
             "examples": ["sight grab clip.mp4 --at 12:34,15:02,18:45 --res native --out frames"]
         }),
         json!({

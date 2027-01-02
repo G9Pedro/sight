@@ -56,6 +56,9 @@ fn invoke(
     if strict && !matches!(cmd, "solve" | "explain" | "auto") {
         return Err(FailureKind::Usage("--strict is supported for solve, explain and auto".into()));
     }
+    if a.flags.contains_key("ffmpeg") {
+        crate::video::enable_ffmpeg();
+    }
     if cmd == "mcp" {
         if let Some(dev) = a.get("device") {
             crate::gpu::set_device_preference(dev)?;
