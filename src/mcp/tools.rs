@@ -78,6 +78,7 @@ impl<'a> Params<'a> {
                         ("input", "input", Text),
                         ("quality", "quality", Text),
                         ("frameLenses", "frame-lenses", Switch),
+                        ("sparseOnly", "sparse-only", Switch),
                         ("maxFrames", "max-frames", Count),
                         ("mesh", "mesh", Switch),
                         ("cad", "cad", Switch),

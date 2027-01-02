@@ -760,6 +760,7 @@ pub fn reconstruct_sparse(
         poses,
         inlier_tracks: out_tracks.len(),
         tracks: out_tracks,
+        evidence: Default::default(),
         frame: FrameKind::ArbitraryScale,
         mean_reproj_px: mean,
         notes,

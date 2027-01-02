@@ -453,6 +453,17 @@ pub fn bundle_adjust_with_frame_lenses(
             obs,
         });
     }
+    model.evidence = super::evidence::record(
+        &super::evidence::Fitted {
+            problem: &prob,
+            errors: &errs,
+            refined: &polished_mask,
+            frame_of_cam: &frame_of_cam,
+            track_of_point: &track_of_point,
+            keypoints: &kp_lookup,
+        },
+        model,
+    );
     model.tracks = tracks;
     model.inlier_tracks = model.tracks.len();
     model.mean_reproj_px = if count > 0 { sum / count as f64 } else { f64::NAN };

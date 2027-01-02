@@ -2,6 +2,8 @@ use crate::json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod evidence;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoArgs {
     pub input: Option<PathBuf>,
@@ -21,6 +23,8 @@ pub struct AutoArgs {
     pub quality: crate::dense::DenseQuality,
     pub progress: bool,
     pub frame_lenses: bool,
+    /// Stop after the cameras and sparse tracks are solved.
+    pub sparse_only: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -334,6 +338,8 @@ impl FrameKind {
 pub struct SparseModel {
     pub poses: Vec<CameraPose>,
     pub tracks: Vec<Track3D>,
+    /// Fitted observations and pose uncertainty behind `poses` and `tracks`.
+    pub evidence: evidence::SolveEvidence,
     pub frame: FrameKind,
     pub mean_reproj_px: f64,
     pub inlier_tracks: usize,

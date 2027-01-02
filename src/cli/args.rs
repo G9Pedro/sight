@@ -31,6 +31,7 @@ const SWITCHES: &[&str] = &[
     "report",
     "progress",
     "frame-lenses",
+    "sparse-only",
     "no-cameras",
     "no-cad",
     "no-grid",
