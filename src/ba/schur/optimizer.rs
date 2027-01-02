@@ -23,6 +23,12 @@ fn prior_cost(p: &BaProblem) -> f64 {
     let mut s = 0.0;
     for l in &p.lenses {
         for k in 0..LENS_FULL {
+            if l.physical.is_some() && k < crate::ba::LENS_PARAMS {
+                if let Some((w, r)) = l.prior_term(k).filter(|_| l.is_free(k)) {
+                    s += w * r * r;
+                }
+                continue;
+            }
             let sig = l.sigma_at(k);
             if l.is_free(k) && sig > 0.0 {
                 let d = (l.param(k) - l.prior_at(k)) / sig;

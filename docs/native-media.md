@@ -60,7 +60,9 @@ the shared model, and compares it with per-frame focal lengths and optical
 centers. A complete calibrated focal series gets first consideration.
 With no supplied intrinsics, the alternative starts from a centered pinhole
 and can vary both focal length and center. The optional `--frame-lenses`
-flag also tests a joint model earlier on uncalibrated inputs.
+flag also tests a joint model earlier on uncalibrated inputs. Without
+intrinsics, the focal length is judged again with the variation removed
+(see [self-calibration](solver.md#self-calibration-of-unknown-lenses)).
 
 The comparison needs at least five registered views at one resolution, depth
 variation, parallax and training observations in all four image quadrants.

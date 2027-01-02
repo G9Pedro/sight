@@ -5,7 +5,7 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "auto",
             "category": "3d-reconstruction",
             "summary": "Automatic end-to-end 3D reconstruction from overlapping images or videos",
-            "usage": "sight auto (--input <dir> | --video <file|dir>...) --out <dir> [--frame-lenses] [--quality draft|standard|high|ultra] [--mesh] [--cad] [--tiles] [--render] [--report] [--progress]",
+            "usage": "sight auto (--input <dir> | --video <file|dir>...) --out <dir> [--focal-prior <px>:<sigma>] [--frame-lenses] [--quality draft|standard|high|ultra] [--mesh] [--cad] [--tiles] [--render] [--report] [--progress]",
             "flags": {
                 "--input": "Directory with frames/ (and optional intrinsics.json, masks/, inputs.json)",
                 "--video": "Repeatable local MP4/MOV file or directory",
@@ -13,6 +13,7 @@ pub fn command_catalog() -> Vec<Value> {
                 "--requests": "Measurement requests JSON",
                 "--footprints": "Footprint data file",
                 "--intrinsics": "Camera calibration file",
+                "--focal-prior": "Independent focal length in pixels of the decoded frames and its relative sigma, such as 5100:3%",
                 "--masks": "Directory of per-frame masks",
                 "--start": "First video timestamp",
                 "--end": "Last video timestamp",

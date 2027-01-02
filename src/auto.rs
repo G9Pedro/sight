@@ -72,6 +72,10 @@ pub fn parse_inputs(
         quality,
         progress: flags.contains_key("progress"),
         frame_lenses: flags.contains_key("frame-lenses"),
+        focal_prior: match flags.get("focal-prior") {
+            Some(v) => Some(crate::ba::FocalPrior::parse(v.as_deref().unwrap_or_default())?),
+            None => None,
+        },
     })
 }
 
@@ -249,6 +253,7 @@ pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
 
 fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let packet = st.time("ingest", || crate::ingest::ingest_packet(args))?;
+    crate::ba::self_cal::prior_of(&packet)?;
     if packet.frames.is_empty() {
         return Err("no frames found in the input packet".into());
     }
@@ -311,12 +316,13 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     if outline_start && hull.is_some() {
         st.warnings.push(OUTLINE_WARNING.into());
     }
-    let capture_diagnostics = diagnostics::screen(
+    let mut capture_diagnostics = diagnostics::screen(
         &packet,
         &model,
         fm.as_ref().map_or(&[], |(sets, _)| sets.as_slice()),
         &mut st.warnings,
     );
+    crate::ba::self_cal::publish(&model, &mut capture_diagnostics);
     let cams = cameras(&model);
     if cams.is_empty() {
         return Err(crate::Error::Geometry(format!(
