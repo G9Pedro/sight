@@ -120,11 +120,17 @@ pub fn lm_sparse(c: &Compiled, prob: &Problem, start: &[f64], iters: usize) -> (
     let mut lambda = 1e-3;
     let mut nu = 2.0;
     for _ in 0..iters {
-        let (rows, _, _) = prob.linearize_sparse(c, &p, false);
-        let sys = SchurSystem::assemble(prob.partition.clone(), &rows);
+        let (rows, _, data_rows) = prob.linearize_sparse(c, &p, false);
+        let mut bounded = bounds::ActiveSet::new(c, prob, &p, &rows, data_rows);
+        let sys = bounded.is_none().then(|| SchurSystem::assemble(prob.partition.clone(), &rows));
         let mut improved = false;
         for _ in 0..14 {
-            let Some(d) = sys.solve_damped(lambda) else {
+            let step = match (&sys, bounded.as_mut()) {
+                (Some(sys), _) => sys.solve_damped(lambda),
+                (None, Some(set)) => set.step(c, prob, &p, lambda),
+                (None, None) => None,
+            };
+            let Some(d) = step else {
                 lambda = (lambda * 8.0).min(1e12);
                 continue;
             };
@@ -132,7 +138,7 @@ pub fn lm_sparse(c: &Compiled, prob: &Problem, start: &[f64], iters: usize) -> (
             let cq = cost_of(c, prob, &q);
             if cq.is_finite() && cq < cost {
                 let mut lin_gain = 0.0;
-                for row in &rows {
+                for row in bounded.as_ref().map_or(&rows[..], |set| set.model()) {
                     let w2 = row.weight * row.weight;
                     if w2.is_nan() || w2 <= 0.0 {
                         continue;

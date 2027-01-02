@@ -115,12 +115,7 @@ pub fn apply(sc: &mut Scene, a: &Args) -> R<String> {
             let l1 = xy(a.need(4, "L1 X,Y")?)?;
             let r0 = xy(a.need(5, "R0 X,Y")?)?;
             let r1 = xy(a.need(6, "R1 X,Y")?)?;
-            let c = sc.cylinders.entry(name.clone()).or_insert(CylinderSpec {
-                limbs: IndexMap::new(),
-                diameter: None,
-                sigma: None,
-                axis_point: None,
-            });
+            let c = sc.cylinders.entry(name.clone()).or_default();
             c.limbs.insert(view, [[l0, l1], [r0, r1]]);
             if let Some(d) = a.get("diameter") {
                 c.diameter = Some(length_value(d)?);

@@ -31,7 +31,7 @@ pub(super) fn one_view_start(
     for cy in sub.cylinders.values_mut() {
         cy.limbs.retain(|k, _| k == name);
     }
-    sub.cylinders.retain(|_, cy| !cy.limbs.is_empty());
+    factors::restrict_to_view(&mut sub, name);
     let one = fit(&sub, sizes, priors, true, None).ok()?;
     let cam0 = one.prob.cam(&one.c, &one.p, 0);
     let x: Vec<V3> = c

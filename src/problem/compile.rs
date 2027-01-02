@@ -1,5 +1,6 @@
 //! Resolve named observations, constraints, scale anchors and per-view metadata.
 
+use super::factors::{compile_silhouettes, Factors, Names};
 use super::{
     enu, Bar, Bay, Circ, Compiled, Coplanar, Ctl, Curve, CurveKind, Cyl, CylLimb, Level, Obs, Pair, Plane,
     Rect, RectOrient, Rim, RobustMode, Shadow, R,
@@ -180,6 +181,13 @@ impl Compiled {
                 if let Some(ap) = &cy.axis_point {
                     ensure_ref(ap);
                 }
+                for p in cy.axis_ends.iter().flatten() {
+                    ensure_ref(p);
+                }
+            }
+            for e in &sc.edges {
+                ensure_ref(&e.a);
+                ensure_ref(&e.b);
             }
         }
         let n = refs.len();
@@ -415,11 +423,12 @@ impl Compiled {
                 sigma,
             });
         }
+        let names = Names { views: &vi, point: &rf, click };
         let mut cylinders = vec![];
         for (name, cy) in &sc.cylinders {
-            if cy.limbs.is_empty() {
+            if cy.limbs.is_empty() && cy.silhouettes.values().all(Vec::is_empty) {
                 return Err(crate::Error::InvalidInput(format!(
-                    "cylinder \"{name}\": give limb edges in at least one view"
+                    "cylinder \"{name}\": give limb edges or silhouettes in at least one view"
                 )));
             }
             let mut limbs = vec![];
@@ -440,15 +449,20 @@ impl Compiled {
                 Some(ap) => Some(rf(ap, &format!("cylinder \"{name}\""))?),
                 None => None,
             };
-            cylinders.push(Cyl {
+            let mut compiled = Cyl {
                 name: name.clone(),
                 limbs,
                 diameter,
                 source,
                 sigma: cy.sigma.or(prior_sigma).unwrap_or(0.05),
                 axis_point,
-            });
+                axis_end: None,
+                silhouettes: vec![],
+            };
+            compile_silhouettes(&mut compiled, cy, &names)?;
+            cylinders.push(compiled);
         }
+        let factors = Factors::compile(sc, &names, &circles, &cylinders)?;
         if bars.is_empty()
             && rects.is_empty()
             && !circles.iter().any(|c| c.diameter.is_some())
@@ -470,7 +484,7 @@ impl Compiled {
             }
         }
         for (v, nm) in views.iter().enumerate() {
-            let has_cyl = cylinders.iter().any(|cy| cy.limbs.iter().any(|l| l.v == v));
+            let has_cyl = cylinders.iter().any(|cy| cy.seen_in(v));
             if seen[v].is_empty() && !has_cyl {
                 return Err(crate::Error::InvalidInput(format!("view \"{nm}\" has no points")));
             }
@@ -615,6 +629,7 @@ impl Compiled {
             curves,
             bays,
             cylinders,
+            factors,
             unpicked,
             horizons,
             held,
@@ -636,7 +651,7 @@ impl Compiled {
             || !self.planes.is_empty()
             || !self.circles.is_empty()
             || !self.curves.is_empty()
-            || !self.cylinders.is_empty()
+            || self.cylinders.iter().any(Cyl::upright)
             || self.rects.iter().any(|r| r.orient != RectOrient::Any)
             || self.abs_z
             || self.specs.iter().any(|s| s.tilt_deg.is_some())

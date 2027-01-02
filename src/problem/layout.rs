@@ -364,6 +364,12 @@ impl Problem {
             .collect();
         let mut cyl_limb_flip = Vec::with_capacity(c.cylinders.len());
         for (cyi, cy) in c.cylinders.iter().enumerate() {
+            if cy.limbs.is_empty() {
+                // seed_silhouettes places this cylinder once the problem exists.
+                start[cyl_rad_idx[cyi]] = cy.diameter.map_or(1.0, |d| 0.5 * d);
+                cyl_limb_flip.push(vec![]);
+                continue;
+            }
             let mut limb_rays: Vec<(V3, V2, f64, usize)> = vec![];
             for limb in &cy.limbs {
                 let cam = &cams_init[limb.v];
@@ -460,7 +466,7 @@ impl Problem {
             cyl_limb_flip.push(flips);
         }
         let partition = Self::make_partition(c, xo, p, yaw_ref, &orphans, &loose);
-        Problem {
+        let mut prob = Problem {
             r0,
             t0,
             start,
@@ -481,10 +487,16 @@ impl Problem {
             cyl_xy_idx,
             cyl_rad_idx,
             cyl_limb_flip,
+            cyl_sides: vec![],
             p,
             weights: vec![],
             partition,
-        }
+        };
+        let mut start = std::mem::take(&mut prob.start);
+        prob.seed_edge_points(c, &mut start, &cams_init);
+        prob.seed_silhouettes(c, &mut start, &cams_init);
+        prob.start = start;
+        prob
     }
 
     pub(crate) fn make_partition(
@@ -588,6 +600,9 @@ impl Problem {
             if let Some(ar) = cy.axis_point {
                 mark(ar);
             }
+        }
+        for r in c.factor_points() {
+            mark(r);
         }
         if !c.abs_z {
             for &r in orphans {

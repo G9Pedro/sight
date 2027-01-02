@@ -48,3 +48,22 @@ standard deviations. MCP returns the same failure in `structuredContent`
 and text. A well-formed proof request may return `status: unavailable`
 when observations cannot support a measurement. Check status before using
 dimensions or tolerances.
+
+## Edge factors and bounds
+
+`sight solve` accepts observations that lie anywhere on an edge, and limits on lengths. Each pixel below is one residual row. `px` takes one `[x, y]` or a list, and `sigmaPx` defaults to the scene's `clickPx`. `source` is optional and is echoed in the report.
+
+```json
+"cylinders": {
+  "tank": { "axisPoint": "cap", "silhouettes": { "A": [{ "px": [[812, 400], [810, 640]], "sigmaPx": 0.7 }] } },
+  "pipe": { "axisEnds": ["p0", "p1"], "silhouettes": { "A": [{ "px": [500, 300], "inside": [0, 1] }] } }
+},
+"edges": [{ "name": "eave", "a": "ta", "b": "tb", "seen": { "A": { "px": [[400, 310], [700, 330]] } } }],
+"bounds": [{ "name": "clear height", "kind": "rise", "a": "a", "b": "ta", "minM": 12.2, "sigmaM": 0.1, "source": "permit" }]
+```
+
+- **Silhouettes.** One silhouette fixes the radius of a cylinder whose axis is known. `axisPoint` gives an upright axis and `axisEnds` an axis in any direction. `inside` is the image direction from the silhouette toward the body. Without it the side is read from the axis. A cylinder with no axis needs `inside` on each silhouette, unless a `limbs` pair places it, and enough silhouettes from different views to fix position and radius. A `limbs` entry holding a single edge is read as one silhouette.
+- **Edges.** Samples lie on the infinite line through `a` and `b`. A point needs no pick of its own when edges in several views, or edges and other constraints, fix it.
+- **Bounds.** `kind` is `distance` (default), `length`, `plan`, `rise`, `height`, `z` or `diameter`, with the meaning it has in `measures`. Give `minM`, `maxM` or both, and `sigmaM`. A bound costs nothing inside its interval and `(excess / sigmaM)²` outside it. Bounds do not supply scale. They are left out of chi-squared, degrees of freedom, rank and covariance, so reported errors describe the evidence alone. The report lists each bound as `clear`, `held` or `conflict`. An excess above 3σ blocks the result with `boundConflict`.
+
+Compilation is in `src/problem/factors.rs` and `src/problem/bounds.rs`, geometry in `src/problem/tangents.rs` and seeding in `src/problem/factor_seed.rs`. `src/problem/factor_rows.rs` emits these rows just before the gauge rows for both objective paths. `src/solve/bounds.rs` solves each step against an active set so that a step foresees the limits it would cross.
