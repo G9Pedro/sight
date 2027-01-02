@@ -39,6 +39,7 @@ const SWITCHES: &[&str] = &[
     "json",
     "apply",
     "splat",
+    "joint",
 ];
 
 pub fn parse(args: &[String]) -> Args {

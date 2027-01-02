@@ -329,8 +329,7 @@ fn fit_from(
     let chi2: f64 = rows[..data_rows].iter().map(|r| (r.res * r.weight).powi(2)).sum();
     let dof = data_rows as i64 - (prob.p as i64 - gauge as i64);
     let vf = if dof > 0 { (chi2 / dof as f64).max(1.0) } else { 1.0 };
-    let sys = SchurSystem::assemble(prob.partition.clone(), &rows);
-    let scov = SchurCov::build(&sys, !inner);
+    let scov = SchurCov::from_rows(&prob.partition, &rows, !inner);
     let cov = if prob.p <= 400 { scov.as_ref().map(|sc| sc.to_dense()) } else { None };
     let cols = if prob.p <= 400 {
         let mut cs = vec![vec![0.0; rows.len()]; prob.p];

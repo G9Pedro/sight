@@ -8,7 +8,9 @@
 | Fitting and uncertainty | `src/solve/measurement.rs`, `src/solve/uncertainty.rs`, `src/solve/evidence.rs` | Use analytic measurement gradients where defined. A widened error cannot repair a singular covariance. |
 | Output | `src/solve/reporting.rs`, `src/solve/planning.rs` | Explain reuses the report fit and lens scan. Attribution describes the local linear fit. |
 | Automatic cameras | `src/sfm.rs`, `src/ba/bundle.rs`, `src/ba/frame_lenses.rs` | Compare alternative lens fits on reserved observations. Keep original observation order for final refinement. |
+| Control registration | `src/fusion/control.rs`, `src/fusion/control/` | Every control item states sigma and group. Holdout drops whole groups. See [control](control.md). |
 | Projection and elimination | `src/geom/projection.rs`, `src/linalg/landmark.rs`, `src/linalg/schur.rs` | Use the same camera convention and point inverse. Preserve each graph's parameter ordering. |
+| Sparse rank and covariance | `src/linalg/direct/` | Rank and covariance have no size limit. Read covariance through `SchurCov` methods, because `sigma_aa` is empty on the sparse path. |
 | CLI and MCP | `src/cli/outcome.rs`, `src/mcp.rs` | Keep transport errors distinct from an unavailable measurement. Reuse command dispatch. |
 | GPU transfer | `src/gpu.rs`, `src/gpu/compute.rs`, `src/gpu/kernels.cl` | Only sealed numeric values cross the FFI boundary. Finish writes into borrowed memory before returning. Keep packed offsets exactly representable. |
 | Mesh and tile ingestion | `src/ply.rs`, `src/mesh_io.rs`, `src/tiles/layout.rs` | Share header and stride checks. Use `decode_ply` to match on `PlyError`. `parse_ply` returns the shared library error. |
@@ -26,6 +28,22 @@ A `CameraJacobian` maps a displacement in camera coordinates to a pixel change. 
 Use `TrackObservation` with `refine_track` for borrowed camera, lens and pixel inputs. The positional `refine_point_3d` interface delegates to the same kernel. For capture planning, `Camera::linearize_visible` checks depth and lens inversion before returning pose and point derivatives.
 
 Named measurements resolve to coordinates, diameters, lengths and angles in `src/solve/measurement.rs`. Use `Fit::measurement_gradient` for those quantities and `Fit::parameter_error` for individual fitted parameters. Undefined derivatives and invalid variances cannot establish precision. `Fit::grad` remains a numerical fallback for arbitrary functions and an independent check for analytic derivatives.
+
+## Sparse rank and covariance
+
+`sight solve` assembles, steps and analyzes its normal equations with the sparse direct backend in `src/linalg/direct/`. Independent points are still eliminated through `LandmarkInverse`, so `diagnostics.dim` and `schurBlocks` keep their meaning. The reduced system is ordered by approximate minimum degree and factored by supernodal LDLᵀ. One symbolic analysis serves every Levenberg-Marquardt iteration that keeps the same pattern.
+
+The rank criterion is unchanged: an eigenvalue of the unit-diagonal reduced matrix at or below 1e-8 of the largest is null. The number of such eigenvalues comes from the inertia of the shifted matrix. The smallest eigenvalue and up to eight weak directions come from shift-invert block Lanczos. If no trustworthy count exists, the rank stays unverified.
+
+Covariance is applied on demand. `SchurCov::quad_sparse` and `quad_form` return gᵀΣg from a partial forward solve, and switch to a tabulated selected inverse once repeated queries justify it. `quad_pair` returns [aᵀΣa, aᵀΣb, bᵀΣb] for two rows and `gram` returns GΣGᵀ for several. `sight next` scores candidate views at every size. `Fit.cov` and `Fit.cols` remain optional dense copies filled only up to 400 parameters; use `Fit.scov` and `Fit.rows` instead. `SchurCov::build` keeps the dense path up to 260 reduced parameters and uses the sparse backend above that.
+
+Other graphs can use the backend directly:
+
+- `SparseSym::normal(n, rows)` builds JᵀJ and Jᵀr. `add_diag` applies damping.
+- `Symbolic::new` and `Factor::with_symbolic` factor and solve, reusing one analysis.
+- `SparseCov` applies the inverse, with `variance`, `block`, `quad_form`, `quad_sparse` and `quad_pair`.
+- `spectrum(a, scale, threshold, max_modes)` counts and returns the eigenvalues of S A S at or below an absolute threshold. With `scale` holding each parameter's largest tolerable standard deviation and `threshold` 1, a weak mode is one whose uncertainty exceeds that tolerance.
+- `normalized_rank(a, tol)` is the sparse form of `analyze_normalized_rank`.
 
 ## Input ownership
 

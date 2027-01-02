@@ -119,9 +119,10 @@ pub fn lm_sparse(c: &Compiled, prob: &Problem, start: &[f64], iters: usize) -> (
     }
     let mut lambda = 1e-3;
     let mut nu = 2.0;
+    let mut plan = direct::Plan::default();
     for _ in 0..iters {
         let (rows, _, _) = prob.linearize_sparse(c, &p, false);
-        let sys = SchurSystem::assemble(prob.partition.clone(), &rows);
+        let sys = direct::SparseSchur::assemble(&prob.partition, &rows, &mut plan);
         let mut improved = false;
         for _ in 0..14 {
             let Some(d) = sys.solve_damped(lambda) else {

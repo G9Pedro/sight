@@ -42,6 +42,7 @@ pub mod dense;
 pub mod features;
 pub mod fusion;
 pub mod gpu;
+pub mod graph;
 pub mod hull;
 pub mod ingest;
 pub mod orient;
