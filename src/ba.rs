@@ -15,7 +15,8 @@ pub use calibration::{
 };
 pub(crate) use photometric::polish_problem_photometric_detailed;
 pub use photometric::{
-    align_patch, align_patch_iclk, polish_problem_photometric, AlignmentLimits, TemplateGradients,
+    align_patch, align_patch_iclk, polish_problem_photometric, refine_tracks, AlignmentLimits,
+    RefinedObservation, RefinedTrack, TemplateGradients,
 };
 pub use projection::{
     distort, project_px, project_px_aspect, project_px_lens, refine_point_3d, refine_track, undistort,

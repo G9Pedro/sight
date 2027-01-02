@@ -3,6 +3,7 @@ type ProjectedPoint = (Pixel, WorldJacobian);
 type AlignedPatch = ([f64; 2], [f64; PATCH_N], f64, usize);
 
 mod patch;
+mod refine;
 
 use super::calibration::sym3_eigenvalues_and_min_vec;
 use super::projection::project_jac_point;
@@ -13,6 +14,8 @@ pub use patch::{align_patch, align_patch_iclk, AlignmentLimits, TemplateGradient
 use patch::{
     extract_patch_template_stride, patch_weights, project_template_grads, sample_warped_patch_norm, PATCH_N,
 };
+pub(super) use refine::Polisher;
+pub use refine::{refine_tracks, RefinedObservation, RefinedTrack};
 
 #[inline]
 fn tangent_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
