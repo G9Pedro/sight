@@ -189,6 +189,9 @@ impl Evaluation<'_> {
                 });
             }
         }
+        self.problem.factor_rows(scene, params, &self.cameras, &mut |res, e, class, item| {
+            out.push(res, e, class, || item)
+        });
         let data_rows = out.rows.len();
         let mut push_gauge =
             |res, entries, name: &str| out.push(res, entries, Class::Gauge, || name.to_owned());

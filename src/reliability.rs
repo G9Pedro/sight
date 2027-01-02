@@ -57,6 +57,9 @@ impl Assessment {
         if scale_conflict {
             check.block("scaleConflict");
         }
+        if fit.bound_conflict() {
+            check.block("boundConflict");
+        }
         if fit.catalog_only() {
             check.block("unverifiedObjectScale");
         }

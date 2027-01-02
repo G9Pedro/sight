@@ -296,6 +296,7 @@ pub(super) fn report_with_fit(
         }
     }
 
+    warnings.extend(factors::bound_warnings(&fit));
     let rank_verified = fit.verified_rank();
     let scale_witnesses: Vec<_> = fit
         .rows
@@ -795,8 +796,14 @@ pub(super) fn report_with_fit(
                     let eye = cams[limb.v].center();
                     ranges.insert(c.views[limb.v].clone(), r3((cx - eye[0]).hypot(cy_y - eye[1])));
                 }
+                let extra = fit.prob.silhouette_misfit(c, &fit.p, &cams, cyi);
+                ss_px += extra.sum_sq;
+                n_px += extra.count;
+                for (v, range) in extra.ranges {
+                    ranges.insert(c.views[v].clone(), r3(range));
+                }
                 let rms_px = (ss_px / n_px.max(1) as f64).sqrt();
-                json!({
+                let mut o = json!({
                     "name": cy.name,
                     "cx": r3(cx),
                     "cy": r3(cy_y),
@@ -804,11 +811,14 @@ pub(super) fn report_with_fit(
                     "errorM": r3(diam_err),
                     "rmsPx": r3(rms_px),
                     "rangeM": ranges,
-                })
+                });
+                factors::describe_cylinder(&fit, cyi, &mut o);
+                o
             })
             .collect();
         out["cylinders"] = json!(cyl_out);
     }
+    factors::report_factors(&fit, &cams, &mut out);
     let state = State {
         solves,
         measures: mstate,

@@ -10,6 +10,10 @@ pub use model::ModelSpec;
 pub mod holdout;
 pub use holdout::HoldoutSpec;
 
+#[path = "scene/factors.rs"]
+pub mod factors;
+use factors::{BoundSpec, EdgeSpec, SilhouetteSpec};
+
 #[derive(Clone, Copy, Debug)]
 pub struct EdgePick {
     pub xy: V2,
@@ -356,18 +360,22 @@ crate::json::record!(both BaySpec {
     sigma: "sigma" optional some,
 });
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CylinderSpec {
     pub limbs: IndexMap<String, [[V2; 2]; 2]>,
     pub diameter: Option<Value>,
     pub sigma: Option<f64>,
     pub axis_point: Option<String>,
+    pub axis_ends: Option<[String; 2]>,
+    pub silhouettes: IndexMap<String, Vec<SilhouetteSpec>>,
 }
-crate::json::record!(both CylinderSpec {
+crate::json::record!(write CylinderSpec {
     limbs: "limbs" field always,
     diameter: "diameter" optional some,
     sigma: "sigma" optional some,
     axis_point: "axisPoint" alias some "axis_point",
+    axis_ends: "axisEnds" optional some,
+    silhouettes: "silhouettes" optional nonempty,
 });
 
 #[derive(Clone, Debug)]
@@ -425,6 +433,8 @@ pub struct Scene {
     pub curves: Vec<CurveSpec>,
     pub bays: Vec<BaySpec>,
     pub cylinders: IndexMap<String, CylinderSpec>,
+    pub edges: Vec<EdgeSpec>,
+    pub bounds: Vec<BoundSpec>,
     pub datums: IndexMap<String, f64>,
     pub geo_origin: Option<GeoOriginSpec>,
     pub origin: Option<String>,
@@ -462,6 +472,8 @@ crate::json::record!(both Scene {
     curves: "curves" optional nonempty,
     bays: "bays" optional nonempty,
     cylinders: "cylinders" optional nonempty,
+    edges: "edges" optional nonempty,
+    bounds: "bounds" optional nonempty,
     datums: "datums" optional nonempty,
     geo_origin: "geoOrigin" optional some,
     origin: "origin" optional some,
