@@ -902,8 +902,10 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
             }
             limbs.insert((*vn).to_string(), e);
         }
-        sc.cylinders
-            .insert("booster".into(), CylinderSpec { limbs, diameter: None, sigma: None, axis_point: None });
+        sc.cylinders.insert(
+            "booster".into(),
+            CylinderSpec { limbs, diameter: None, sigma: None, axis_point: None, ..Default::default() },
+        );
         sc.measures.push(MeasureSpec {
             name: Some("hull_diam".into()),
             kind: "diameter".into(),
@@ -974,6 +976,7 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
                 diameter: Some(json!(diam_true)),
                 sigma: Some(0.01),
                 axis_point: Some("hull_base".into()),
+                ..Default::default()
             },
         );
         sc.measures.push(MeasureSpec {
@@ -1036,6 +1039,7 @@ fn vertical_cylinder_limbs_recover_diameter_and_range() {
                 diameter: Some(json!(diam_true)),
                 sigma: Some(0.01),
                 axis_point: Some("hull_base".into()),
+                ..Default::default()
             },
         );
         sc.measures.push(MeasureSpec {
@@ -1259,7 +1263,13 @@ fn new_constraints_jacobian_matches_central_finite_differences() {
     }
     sc.cylinders.insert(
         "cyl_free".into(),
-        CylinderSpec { limbs: limbs_free, diameter: Some(json!(5.0)), sigma: Some(0.02), axis_point: None },
+        CylinderSpec {
+            limbs: limbs_free,
+            diameter: Some(json!(5.0)),
+            sigma: Some(0.02),
+            axis_point: None,
+            ..Default::default()
+        },
     );
     sc.cylinders.insert(
         "cyl_tied".into(),
@@ -1268,6 +1278,7 @@ fn new_constraints_jacobian_matches_central_finite_differences() {
             diameter: Some(json!(3.6)),
             sigma: Some(0.02),
             axis_point: Some("ax0".into()),
+            ..Default::default()
         },
     );
 

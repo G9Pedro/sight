@@ -8,8 +8,12 @@ use crate::problem::*;
 use crate::scene::*;
 use crate::scheduler::prelude::*;
 
+#[path = "solve/bounds.rs"]
+mod bounds;
 #[path = "solve/evidence.rs"]
 mod evidence;
+#[path = "solve/factors.rs"]
+mod factors;
 #[path = "solve/initialize.rs"]
 mod initialize;
 #[path = "solve/measurement.rs"]
@@ -246,6 +250,7 @@ pub fn fit(
         let r = prob.residuals(&c, p, Some(&mut labels));
         let m = labels.iter().filter(|l| l.class != Class::Gauge).count();
         let g = r.len() - m;
+        let m = prob.first_bound_row(&c, m);
         r[..m].iter().map(|x| x * x).sum::<f64>() / ((m as f64) - (prob.p as f64 - g as f64)).max(1.0)
     };
     if !spare.is_empty() && misfit(&best.1, &best.2) > 4.0 {
@@ -271,6 +276,7 @@ pub fn fit(
         }
     }
     let (st, mut prob, mut p, _) = best;
+    p = factors::resettle_silhouettes(&c, &mut prob, p);
     if c.robust && !c.obs.is_empty() {
         for _ in 0..5 {
             let (w, any) = irls_weights(&c, &prob, &p, false);
@@ -295,7 +301,8 @@ pub fn fit(
             }
         }
     }
-    let (rows, labels, data_rows) = prob.linearize_sparse(&c, &p, true);
+    let (mut rows, mut labels, data_rows) = prob.linearize_sparse(&c, &p, true);
+    let data_rows = prob.take_bounds(&c, &mut rows, &mut labels, data_rows);
     let gauge = rows.len() - data_rows;
     let chi2: f64 = rows[..data_rows].iter().map(|r| (r.res * r.weight).powi(2)).sum();
     let dof = data_rows as i64 - (prob.p as i64 - gauge as i64);

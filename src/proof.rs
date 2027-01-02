@@ -182,6 +182,9 @@ fn quality(f: &Fit) -> crate::error::Result<()> {
     if f.catalog_only() {
         return Err("unverified catalog scale: supply an independent measured anchor".into());
     }
+    if f.bound_conflict() {
+        return Err("a bound disagrees with the evidence: check its limit and source".into());
+    }
     if f.dof <= 0 || !f.verified_rank() || !f.prob.orphans.is_empty() || !f.prob.loose.is_empty() {
         return Err("unverified rank or weak geometry: add independent cross-view controls".into());
     }

@@ -62,6 +62,9 @@ impl Compiled {
                                 }
                             }
                         }
+                        let [ex, ey] = self.silhouette_up(v);
+                        sx += ex;
+                        sy += ey;
                     }
                     let h = sx.hypot(sy);
                     if h > 0.0 {
@@ -377,6 +380,7 @@ impl Compiled {
             Some(add(&a, &d, (z - a[2]) / d[2]))
         };
         let mut orphans = HashSet::new();
+        let edge_supported = self.edge_supported();
         let mut loose = HashSet::new();
         for _round in 0..(4 * n + 8) {
             let mut progress = false;
@@ -512,7 +516,7 @@ impl Compiled {
                     loose.insert(r);
                     let cname = &circle.name;
                     notes.push(format!("circle \"{cname}\" is tied to nothing else: its height above the datum is taken as 0 +- {LOOSE_M} m. Put \"{cname}.center\" (or \"{cname}\") in a level group"));
-                } else if lv.is_none() && !in_rect {
+                } else if lv.is_none() && !in_rect && !edge_supported.contains(&r) {
                     orphans.insert(r);
                     notes.push(format!("\"{}\" is in one view and in no level group or vertical pair: it has no depth. Its position is where its ray meets the datum's plane, and its z is not measured", self.refs[r]));
                 }
@@ -572,6 +576,7 @@ impl Compiled {
                 }
             }
         }
+        ratios.extend(self.silhouette_scale(&wps));
         for bay in &self.bays {
             if let Some(pitch) = bay.pitch {
                 for i in 0..bay.refs.len() {
