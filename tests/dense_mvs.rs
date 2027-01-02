@@ -340,8 +340,16 @@ fn specimen_hull_guided_mvs_recovers_textured_concavity() {
     std::fs::create_dir_all(&root.0).unwrap();
     let (packet, mut model) = render_specimen(&root, true);
     let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().unwrap();
-    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
+    let (dense, note) =
+        sight::dense::reconstruct_dense_with_hull_evidence(&packet, &model, &hull, DenseQuality::Standard)
+            .unwrap();
+    let cloud = dense.cloud;
     assert!(!note.is_empty());
+    assert_eq!(dense.evidence.len(), cloud.points.len());
+    let stereo = cloud.points.len() - parse_specimen_fallback(&note);
+    assert!(dense.evidence[..stereo].iter().all(|e| e.support >= 2));
+    assert!(dense.evidence[stereo..].iter().all(|e| e.support == 0));
+    assert!(dense.evidence.iter().all(|e| e.sigma.is_finite() && e.sigma > 0.0));
     assert!(cloud.points.len() > 2_000, "only {} points", cloud.points.len());
     assert_eq!(cloud.kind, "dense MVS");
     let cav_center = [0.0, 0.20, 0.0];
@@ -406,7 +414,11 @@ fn specimen_hull_guided_mvs_falls_back_on_textureless_object() {
     std::fs::create_dir_all(&root.0).unwrap();
     let (packet, mut model) = render_specimen(&root, false);
     let hull = solve_silhouette_poses_and_hull(&packet, &mut model, None).unwrap().unwrap();
-    let (cloud, note) = reconstruct_dense_with_hull(&packet, &model, &hull, DenseQuality::Standard).unwrap();
+    let (dense, note) =
+        sight::dense::reconstruct_dense_with_hull_evidence(&packet, &model, &hull, DenseQuality::Standard)
+            .unwrap();
+    assert!(dense.evidence.is_empty());
+    let cloud = dense.cloud;
     assert_eq!(parse_specimen_fallback(&note), hull.cloud.points.len());
     assert_eq!(hull.cloud.kind, "visual hull");
     assert_eq!(cloud.kind, "visual hull");
