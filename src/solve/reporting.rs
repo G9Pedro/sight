@@ -536,6 +536,9 @@ pub(super) fn report_with_fit(
     if !rank_info.is_null() {
         out["diagnostics"] = rank_info;
     }
+    if let Some(start) = &fit.start {
+        out["start"] = start.json();
+    }
     if !gone.is_empty() {
         out["rejected"] =
             json!(gone.iter().map(|(n, d)| json!({ "point": n, "chi2Drop": r3(*d) })).collect::<Vec<_>>());

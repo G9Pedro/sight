@@ -213,7 +213,7 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "solve",
             "category": "photo-metrology",
             "summary": "Jointly solve cameras, 3D points, and uncertainty-propagated measurements",
-            "usage": "sight solve <scene.json> [--full] [--dry]",
+            "usage": "sight solve <scene.json> [--full] [--dry] [--model <model.json|none>]",
             "examples": ["sight solve scene.json --full --pretty"]
         }),
         json!({

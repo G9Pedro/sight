@@ -109,7 +109,7 @@ pub(super) fn one_view_start(
     ))
 }
 
-fn pnp(world: &[V3], image: &[V2], w: f64, h: f64, fov: Option<f64>) -> Vec<(f64, Camera)> {
+pub(super) fn pnp(world: &[V3], image: &[V2], w: f64, h: f64, fov: Option<f64>) -> Vec<(f64, Camera)> {
     let n = world.len() as f64;
     let cen = [
         world.iter().map(|p| p[0]).sum::<f64>() / n,

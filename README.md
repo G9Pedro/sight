@@ -61,7 +61,7 @@ sight auto --input capture --out reconstruction
 
 Read `reconstruction/result.json` for camera poses, warnings and the relative path to any PLY geometry. A result with `status` equal to `unavailable` explains why the reconstruction failed. Check `runtime.geometrySource` for stereo, silhouette and sparse reconstruction details. The silhouette IoU measures the hull before stereo fusion.
 
-[`model.json`](docs/model-json.md) beside it holds the solved lenses with distortion, camera poses with covariance and timestamps, and the sparse tracks with their observed pixels. `--sparse-only` solves those without building a dense cloud.
+[`model.json`](docs/model-json.md) beside it holds the solved lenses with distortion, camera poses with covariance and timestamps, and the sparse tracks with their observed pixels. `--sparse-only` solves those without building a dense cloud. [`sight solve scene.json --model reconstruction`](docs/warm-start.md) starts a survey solve from those cameras.
 
 ## Measure a known feature
 

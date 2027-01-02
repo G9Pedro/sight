@@ -300,6 +300,7 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
     }
     scene.robust = Some("none".into());
     scene.state = None;
+    scene.model = None;
     let mut f = match solve::fit(&scene, &sizes, &Priors::load(&[])?, false, None) {
         Ok(f) => f,
         Err(e) => {

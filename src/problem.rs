@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 mod compile;
 #[path = "problem/initialize.rs"]
 mod initialize;
+#[path = "problem/known.rs"]
+mod known;
 #[path = "problem/layout.rs"]
 mod layout;
 #[path = "problem/linearize.rs"]

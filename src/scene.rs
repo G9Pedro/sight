@@ -2,6 +2,10 @@ use crate::geom::{Camera, V2, V3};
 use crate::json::IndexMap;
 use crate::json::Value;
 
+#[path = "scene/model.rs"]
+mod model;
+pub use model::ModelSpec;
+
 #[derive(Clone, Copy, Debug)]
 pub struct EdgePick {
     pub xy: V2,
@@ -383,6 +387,7 @@ pub struct Scene {
     pub control: Vec<ControlSpec>,
     pub reject: Option<bool>,
     pub snap: Option<bool>,
+    pub model: Option<ModelSpec>,
     pub shadows: Vec<ShadowSpec>,
     pub curves: Vec<CurveSpec>,
     pub bays: Vec<BaySpec>,
@@ -418,6 +423,7 @@ crate::json::record!(both Scene {
     control: "control" optional nonempty,
     reject: "reject" optional some,
     snap: "snap" optional some,
+    model: "model" optional some,
     shadows: "shadows" optional nonempty,
     curves: "curves" optional nonempty,
     bays: "bays" optional nonempty,
