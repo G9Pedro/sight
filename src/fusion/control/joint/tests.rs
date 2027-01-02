@@ -291,3 +291,12 @@ fn command_writes_adjusted_cameras_and_tracks() {
     assert!(TiedModel::parse(&bad, None).is_err());
     assert!(JointOptions::parse(&json!({ "joint": { "lens": "zoom" } })).is_err());
 }
+
+#[test]
+fn calibration_models_may_carry_notes() {
+    let read = |m: &str| super::build::calibrated(m).map(|t| crate::graph::terms_name(&t));
+    assert_eq!(read("f(prior)").as_deref(), Some("f"));
+    assert_eq!(read("f+k1+per-frame").as_deref(), Some("f+k1"));
+    assert_eq!(read("fixed(unobservable)").as_deref(), Some("fixed"));
+    assert_eq!(read("fisheye"), None);
+}

@@ -43,6 +43,16 @@ fn inferred(l: &Lens) -> [bool; graph::LENS_TERMS] {
     [true, off(l.cx, l.width), off(l.cy, l.height), l.k[0] != 0., l.k[1] != 0., p, p]
 }
 
+/// Terms of a calibration model, which may carry notes such as `f(prior)` or `f+k1+per-frame`.
+pub(super) fn calibrated(model: &str) -> Option<[bool; graph::LENS_TERMS]> {
+    let parts: Vec<&str> = model
+        .split('+')
+        .map(|t| t.split('(').next().unwrap_or_default().trim())
+        .filter(|&t| t != "per-frame")
+        .collect();
+    graph::parse_terms(&parts.join("+"))
+}
+
 fn terms(l: &Lens, v: Option<&Verdict>, cameras: usize, o: &JointOptions) -> [bool; graph::LENS_TERMS] {
     if let Some(t) = o.lens {
         return t;
@@ -52,7 +62,7 @@ fn terms(l: &Lens, v: Option<&Verdict>, cameras: usize, o: &JointOptions) -> [bo
     }
     match v {
         Some(v) if v.verdict == "unobservable" => [false; graph::LENS_TERMS],
-        Some(v) => graph::parse_terms(&v.model).unwrap_or_else(|| inferred(l)),
+        Some(v) => calibrated(&v.model).unwrap_or_else(|| inferred(l)),
         None => inferred(l),
     }
 }

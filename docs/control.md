@@ -107,7 +107,7 @@ The model must carry its tracks, as the `model.json` that `sight auto` writes do
 
 The solve first settles the tracks alone. It estimates the noise of the tracks from their residuals and widens it when clusters of tracks disagree more than independent noise explains. Control keeps its stated sigma. An item the similarity fit rejected returns when it agrees with the adjusted solve, and an item that stands out is dropped under the same limits. Each group is then left out in turn and the solve refitted.
 
-Lenses adjust the terms named in the model's `calibration[].model`, such as `f+k1`. Without that, focal length and any term the lens already uses are free. A lens shared by fewer than three cameras, or with verdict `unobservable`, stays fixed. A `prior` verdict adds `focalSigmaRel` as a prior on focal length. Per-frame lenses within 5% in focal length move together.
+Lenses adjust the terms named in the model's `calibration[].model`, such as `f+k1`. Without that, focal length and any term the lens already uses are free. A lens shared by fewer than three cameras, or with verdict `unobservable`, stays fixed. A `prior` verdict adds `focalSigmaRel` as a prior on focal length. Per-frame lenses within 5% in focal length move together. `model.json` does not record that intrinsics were given as known, so set `"lens": "fixed"` for those.
 
 A top-level `joint` section in the control file sets options. The similarity fit ignores it.
 
