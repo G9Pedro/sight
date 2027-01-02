@@ -7,7 +7,7 @@ use crate::geom::{add, dist2, dot, norm, sub, Camera, V2, V3};
 use crate::json::IndexMap;
 use crate::linalg::{solve_small, sym_eig};
 use crate::priors::Priors;
-use crate::problem::{Compiled, Obs, Problem};
+use crate::problem::{Compiled, Obs, Problem, RectOrient};
 use crate::scene::Scene;
 use std::collections::{HashMap, HashSet};
 
@@ -300,19 +300,39 @@ fn seen_from_opposite_sides(ev: &Evidence, points: &[usize], views: [usize; 2]) 
 }
 
 /// A mirrored picture of a flat scene fits exactly from the far side, so
-/// relief shared by both views or a declared orientation must rule that out.
+/// relief shared by both views or their declared tilts must rule that out.
 fn sides_are_fixed(ev: &Evidence, plane: &Plane, points: &[usize], views: [usize; 2]) -> bool {
     let c = &ev.fit.c;
-    let declared = |v: usize| c.specs[v].up.is_some() || c.held.iter().any(|h| h.0 == v);
-    if views.iter().all(|&v| declared(v)) {
+    let group: HashSet<usize> = points.iter().copied().collect();
+    if declared_level(c, &group) && views.iter().all(|&v| tilt_fixes_side(ev, v)) {
         return true;
     }
-    let group: HashSet<usize> = points.iter().copied().collect();
     c.seen[views[0]].keys().any(|r| {
         !group.contains(r)
             && c.seen[views[1]].contains_key(r)
             && plane.offset(&ev.fit.at(*r)).abs() > MIN_RELIEF * plane.extent
     })
+}
+
+/// Whether the scene itself holds these points level, so that the plane's
+/// inclination does not rest on the cameras' tilts.
+fn declared_level(c: &Compiled, group: &HashSet<usize>) -> bool {
+    let covers = |refs: &[usize]| group.iter().all(|r| refs.contains(r));
+    c.levels.iter().any(|l| covers(&l.refs))
+        || c.rects.iter().any(|r| r.orient == RectOrient::Horizontal && covers(&r.pts))
+}
+
+/// Whether the view's held tilt rules out the same picture mirrored and seen
+/// from the other side of a level plane. Across a wall that alternative keeps
+/// the tilt, and a declared `up` survives a mirror about some image axis.
+fn tilt_fixes_side(ev: &Evidence, v: usize) -> bool {
+    let Some(&(_, tilt, sigma)) = ev.fit.c.held.iter().find(|h| h.0 == v) else { return false };
+    let miss = |fwd: V3| {
+        let d = (fwd[0].hypot(fwd[1]).atan2(-fwd[2]) - tilt) / sigma;
+        d * d
+    };
+    let fwd = ev.cams[v].forward();
+    miss([fwd[0], fwd[1], -fwd[2]]) - miss(fwd) >= MIN_DROP * ev.fit.vf.max(1.0)
 }
 
 fn resolve(c: &Compiled, issue: &ValidationIssue) -> Option<([usize; 2], Vec<usize>, Remap)> {

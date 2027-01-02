@@ -8,7 +8,7 @@
 
 - A consistent fit that independently checks the points involved dismisses swap, reversal and epipolar proposals.
 - Otherwise a swap or reversal is refitted in each of the two views. It is reported only when the exchange lowers chi-squared decisively and leaves those points consistent. Swaps suggested by outlying picks are tested the same way.
-- A handedness flip is dismissed when the cameras clearly see the plane from opposite sides and off-plane points shared by both views, or a declared `up` or tilt on both, fix those sides.
+- A handedness flip is dismissed when the cameras clearly see the plane from opposite sides and something else fixes those sides: off-plane points shared by both views, or, for a level group or horizontal rectangle, a held tilt on both views that rules out a mirrored picture taken from the other side. A declared `up`, or a tilt across a wall, cannot tell the sides apart, so the warning stays.
 
 Without redundancy or a covariance the proposals are reported unchanged.
 

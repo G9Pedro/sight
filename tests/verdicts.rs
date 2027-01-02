@@ -171,3 +171,67 @@ fn a_reversed_sequence_is_confirmed_by_refitting() {
         warnings(&r)
     );
 }
+
+/// One rectangle seen by two views, each with its tilt held and its `up` given.
+fn rectangle_scene(corners: [V3; 4], orientation: &str, eyes: [V3; 2], mirror: bool) -> Scene {
+    let size = [1920.0, 1080.0];
+    let names = ["a", "b", "c", "d"];
+    let target: V3 = std::array::from_fn(|i| corners.iter().map(|p| p[i] / 4.0).sum());
+    let side = |p: V3, q: V3| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>().sqrt();
+    let mut sc = Scene { version: Some(1), click_px: Some(0.5), snap: Some(false), ..Default::default() };
+    for (v, eye) in eyes.into_iter().enumerate() {
+        let name = format!("v{v}");
+        let cam = Camera::look_at(eye, target, 1600.0, 960.0, 540.0);
+        sc.views.insert(
+            name.clone(),
+            ViewSpec {
+                size: Some(size),
+                fov_deg: Some(cam.hfov_deg(size[0])),
+                tilt_deg: Some(cam.tilt_from_nadir_deg()),
+                tilt_sigma_deg: Some(2.0),
+                up: Some([[960.0, 640.0], [960.0, 440.0]]),
+                ..Default::default()
+            },
+        );
+        for (p, x) in names.iter().zip(&corners) {
+            let mut q = cam.project(x).0;
+            if mirror && v == 1 {
+                q[0] = size[0] - q[0];
+            }
+            sc.points.entry(p.to_string()).or_default().insert(name.clone(), json!(q));
+        }
+    }
+    sc.rects.push(RectSpec {
+        name: Some("panel".into()),
+        points: names.map(String::from),
+        width: json!(side(corners[0], corners[1])),
+        height: json!(side(corners[0], corners[3])),
+        orientation: Some(orientation.into()),
+        sigma: Some(0.01),
+    });
+    sc
+}
+
+#[test]
+fn declared_orientation_does_not_fix_the_sides_of_a_wall() {
+    let wall = [[0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 0.0, 5.0], [0.0, 0.0, 5.0]];
+    let sc = rectangle_scene(wall, "vertical", [[-3.0, -12.0, 5.0], [10.0, -11.0, 6.0]], true);
+    assert!(validate_scene_correspondences(&sc).issues.iter().any(|i| i.kind == "handedness_flip"));
+    let r = report(&sc);
+    assert!(warns(&r, "HANDEDNESS FLIP"), "{:?}", warnings(&r));
+}
+
+#[test]
+fn held_tilts_fix_the_sides_of_a_level_plane() {
+    let floor = [[0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 6.0, 0.0], [0.0, 6.0, 0.0]];
+    let mut sc = rectangle_scene(floor, "horizontal", [[-4.0, -9.0, 8.0], [11.0, -8.0, -9.0]], false);
+    assert!(validate_scene_correspondences(&sc).issues.iter().any(|i| i.kind == "handedness_flip"));
+    let r = report(&sc);
+    assert!(!warns(&r, "HANDEDNESS FLIP"), "{:?}", warnings(&r));
+
+    for view in sc.views.values_mut() {
+        view.tilt_sigma_deg = Some(60.0);
+    }
+    let r = report(&sc);
+    assert!(warns(&r, "HANDEDNESS FLIP"), "{:?}", warnings(&r));
+}
