@@ -405,6 +405,7 @@ impl InterFixture {
             let frame = movie.decode_yuv(i).unwrap();
             assert_eq!(hash_planes(frame), self.hashes[i], "sample {i}");
         }
+        batch_matches(&mut movie, &self.hashes);
         let trimmed = self.movie(true);
         let mut movie = Movie::from_bytes(&trimmed).unwrap();
         assert_eq!(movie.video.samples.len(), 4);
@@ -416,9 +417,33 @@ impl InterFixture {
         bad[pos] = 0x7f;
         let mut movie = Movie::from_bytes(&bad).unwrap();
         assert!(movie.decode_yuv(1).is_err());
+        assert_eq!(movie.decode_each(&[0, 4, 2], |_, p| Ok(p)).err().unwrap().0, 1);
         assert_eq!(hash_planes(movie.decode_yuv(0).unwrap()), self.hashes[0]);
     }
 }
+/// Repeat the group three times and decode a shuffled request in parallel.
+fn batch_matches<T: Read + Seek + Send>(movie: &mut Movie<T>, hashes: &[u64; 7]) {
+    let (coded, order) = (movie.coded.clone(), movie.presentation.clone());
+    for g in 1..3 {
+        movie.coded.extend(coded.iter().map(|s| Sample { pts: s.pts + g as f64, ..s.clone() }));
+        movie.presentation.extend(order.iter().map(|i| i + 7 * g));
+    }
+    let request = [19, 7, 5, 0, 13, 5, 20, 2, 16, 9, 6];
+    for threads in [1, 3] {
+        let got = crate::scheduler::with_threads(threads, || {
+            movie.decode_each(&request, |slot, p| Ok((slot, hash_planes(p)))).unwrap()
+        });
+        let want: Vec<_> = request.iter().enumerate().map(|(k, &i)| (k, hashes[i % 7])).collect();
+        assert_eq!(got, want);
+    }
+    let only_sync = movie.decode_each(&[14, 0], |_, p| Ok(hash_planes(p))).unwrap();
+    assert_eq!(only_sync, [hashes[0]; 2]);
+    assert_eq!(movie.decode_costs(&[0, 3, 12]).unwrap(), [1, 2, 7]);
+    assert_eq!(movie.decode_each(&[0, 99], |_, _| Ok(())).unwrap_err().0, 1);
+    let failed = movie.decode_each(&[20, 3, 10], |k, _| if k > 0 { Err("no".into()) } else { Ok(()) });
+    assert_eq!(failed.unwrap_err().0, 1);
+}
+
 fn hash_planes(frame: Yuv420) -> u64 {
     frame
         .planes

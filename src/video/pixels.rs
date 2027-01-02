@@ -373,12 +373,17 @@ impl Plane {
                 continue;
             }
             let pos = base + j * along;
-            let [p3, p2, p1, p0, q0, q1, q2, q3] =
-                std::array::from_fn(|i| self.p[pos - 4 * d + i * d] as i32);
+            let [p0, q0] = [self.p[pos - d] as i32, self.p[pos] as i32];
             let gap = (p0 - q0).abs();
-            if gap >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+            if gap >= alpha {
                 continue;
             }
+            let [p1, q1] = [self.p[pos - 2 * d] as i32, self.p[pos + d] as i32];
+            if (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+                continue;
+            }
+            let [p3, p2, q2, q3] =
+                [pos - 4 * d, pos - 3 * d, pos + 2 * d, pos + 3 * d].map(|i| self.p[i] as i32);
             let ap = n == 16 && (p2 - p0).abs() < beta;
             let aq = n == 16 && (q2 - q0).abs() < beta;
             if bs == 4 {
@@ -411,47 +416,6 @@ impl Plane {
                     self.p[pos + d] = (q1 + ((q2 + midpoint - 2 * q1) >> 1).clamp(-c, c)) as u16
                 }
             }
-        }
-    }
-}
-
-// 8.4.2.2. Edge extension is applied before the six-tap filter. Keep the
-// intermediate horizontal results unrounded for the diagonal half sample.
-impl Plane {
-    #[inline]
-    fn get(&self, x: i32, y: i32) -> i32 {
-        let x = x.clamp(0, self.w as i32 - 1) as usize;
-        let y = y.clamp(0, (self.p.len() / self.w) as i32 - 1) as usize;
-        self.p[y * self.w + x] as i32
-    }
-    pub fn chroma(&self, a: i32, b: i32) -> i32 {
-        let (x, y, dx, dy) = (a >> 3, b >> 3, a & 7, b & 7);
-        let line = |y| (8 - dx) * self.get(x, y) + dx * self.get(x + 1, y);
-        ((8 - dy) * line(y) + dy * line(y + 1) + 32) >> 6
-    }
-    pub fn qpel(&self, a: i32, b: i32) -> i32 {
-        let (x, y, dx, dy) = (a >> 2, b >> 2, a & 3, b & 3);
-        if dx == 0 && dy == 0 {
-            return self.get(x, y);
-        }
-        let clip = |z: i32| z.clamp(0, (1 << self.depth) - 1);
-        fn filter(f: impl Fn(i32) -> i32) -> i32 {
-            f(-2) + f(3) - 5 * (f(-1) + f(2)) + 20 * (f(0) + f(1))
-        }
-        let row = |y| filter(|i| self.get(x + i, y));
-        let h = || clip((row(y + (dy >> 1)) + 16) >> 5);
-        let v = || clip((filter(|j| self.get(x + (dx >> 1), y + j)) + 16) >> 5);
-        let d = || clip((filter(|j| row(y + j)) + 512) >> 10);
-        let avg = |u, v| (u + v + 1) >> 1;
-        match (dx, dy) {
-            (2, 0) => h(),
-            (0, 2) => v(),
-            (2, 2) => d(),
-            (_, 0) => avg(h(), self.get(x + (dx >> 1), y)),
-            (0, _) => avg(v(), self.get(x, y + (dy >> 1))),
-            (2, _) => avg(d(), h()),
-            (_, 2) => avg(d(), v()),
-            _ => avg(h(), v()),
         }
     }
 }

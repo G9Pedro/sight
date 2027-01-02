@@ -133,7 +133,7 @@ sight auto --video take1.mp4 --video take2.mp4 --out scene     # each file is a 
 sight auto --video clips/ --out scene                          # every video in a directory
 ```
 
-Use local MP4/MOV files. URL downloads are unsupported. The decoder selects independently coded samples, so an exact requested timestamp may fall between available frames.
+Use local MP4/MOV files. URL downloads are unsupported. The decoder selects independently coded samples, so an exact requested timestamp may fall between available frames. Add `--ffmpeg` to decode VP9 or AV1 video in MP4, WebM or MKV through an installed FFmpeg.
 
 `--max-frames N` is the keyframe budget (default 72). Each take gets a share of it by how far its picture moves, is cut into that many slots, and gives the sharpest frame of each slot. Frames that barely differ from the one before (hovering, a static shot) are dropped, and hard cuts inside one video split it into takes (`clip-t01`, `clip-t02`). `warnings` in `result.json` says what was decoded, kept and dropped.
 

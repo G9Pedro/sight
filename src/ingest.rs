@@ -105,7 +105,7 @@ fn frame_metadata(meta: Option<&Value>) -> HashMap<String, FrameMeta> {
                     },
                     _ => continue,
                 };
-                let ts = ts.or_else(|| match (start, fps) {
+                let ts = ts.or(match (start, fps) {
                     (Some(s), Some(r)) => Some(s + k as f64 / r),
                     _ => None,
                 });
@@ -502,9 +502,10 @@ fn sanitize(s: &str) -> String {
 }
 
 pub fn is_video(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+    p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).is_some_and(|e| {
+        VIDEO_EXTS.contains(&e.as_str())
+            || matches!(e.as_str(), "webm" | "mkv") && crate::video::ffmpeg_enabled()
+    })
 }
 
 pub fn is_url(s: &str) -> bool {
@@ -559,6 +560,7 @@ fn resolve_videos(sources: &[PathBuf]) -> crate::error::Result<Vec<PathBuf>> {
 mod selection;
 pub use selection::{detect_cuts, select_keyframes, TakeSelection};
 
+mod decode;
 mod frames;
 use frames::{analyse_image, video_frames};
 

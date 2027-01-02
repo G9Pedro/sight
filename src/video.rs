@@ -7,14 +7,20 @@ use std::{
     path::Path,
 };
 mod avc;
+mod batch;
+mod external;
 mod fragments;
+mod headers;
 mod hevc;
+mod matroska;
 mod mpeg4;
-pub(crate) use avc::decode as decode_idr;
 mod selection;
+pub(crate) use external::handles as is_external;
+pub use external::{enable_ffmpeg, ffmpeg_enabled};
 pub use selection::{MotionSelection, PictureMotion};
 /// Native sensor raster, before track rotation and resizing. The three planes
 /// are tightly packed Y, Cb and Cr. Chroma dimensions are half the luma size.
+#[derive(Clone)]
 pub struct Yuv420 {
     pub width: usize,
     pub height: usize,
@@ -216,7 +222,7 @@ fn track(t: &[u8], movie: f64, ranges: &[(u64, u64)], remaining: &mut usize) -> 
     } else if !video {
         entry.to_vec()
     } else {
-        vec![]
+        external::config(&codec, entry)
     };
     let time = scale(get(m, b"mdhd")?)?;
     let (shift, start, end) = edits(t, movie, time)?;
@@ -342,6 +348,10 @@ fn read_at<T: Read + Seek>(t: &mut T, p: u64, n: usize) -> R<Vec<u8>> {
 impl<T: Read + Seek> Movie<T> {
     pub fn read(mut source: T) -> R<Self> {
         let len = source.seek(SeekFrom::End(0))?;
+        if matroska::sniff(&read_at(&mut source, 0, len.min(4) as usize)?) {
+            let video = matroska::index(&mut source, len)?;
+            return Self::assemble(source, (video, 0., f64::INFINITY), vec![]);
+        }
         let mut p = 0;
         let mut moov = None;
         let mut ranges = vec![];
@@ -398,7 +408,9 @@ impl<T: Read + Seek> Movie<T> {
                 }
             }
         }
-        let (mut video, start, end) = video.ok_or("no video track")?;
+        Self::assemble(source, video.ok_or("no video track")?, metadata)
+    }
+    fn assemble(source: T, (mut video, start, end): (Track, f64, f64), metadata: Vec<Track>) -> R<Self> {
         let coded = std::mem::take(&mut video.samples);
         // Decode hidden preroll and postroll when visible samples reference them.
         let mut presentation: Vec<_> =
@@ -435,10 +447,7 @@ impl<T: Read + Seek> Movie<T> {
             .filter(|(_, s)| s.sync && s.pts >= start && s.pts < end)
             .map(|(i, _)| i)
             .collect();
-        if inter
-            && ids.len() < want
-            && matches!(&self.video.codec, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v")
-        {
+        if inter && ids.len() < want && self.is_predictive() {
             ids = samples
                 .iter()
                 .enumerate()
@@ -543,11 +552,16 @@ impl<T: Read + Seek> Movie<T> {
         if matches!(&self.video.codec, b"hvc1" | b"hev1" | b"mp4v") {
             return self.predictive_yuv(index);
         }
+        if is_external(&self.video.codec) {
+            return self.external_yuv(index);
+        }
         Err("expected AVC, HEVC, or MPEG-4 video".into())
     }
     pub fn decode(&mut self, index: usize, max_height: Option<u32>) -> R<Img> {
         let img = match &self.video.codec {
-            b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" => self.decode_yuv(index)?.rgb(),
+            b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"vp09" | b"av01" => {
+                self.decode_yuv(index)?.rgb()
+            }
             b"jpeg" | b"png " => {
                 let s = self.video.samples.get(index).ok_or("video sample index")?.clone();
                 check(s.sync, "inter-frame decode unsupported")?;
