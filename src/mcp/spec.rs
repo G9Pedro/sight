@@ -199,6 +199,9 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["draw", "align", "inspect"] },
                     "input": { "type": "string", "description": "Scan directory, floorplan JSON, or GeoJSON path" },
                     "footprints": { "type": "string", "description": "Map GeoJSON path (required for action='align')" },
+                    "crs": { "type": "string", "description": "GeoJSON coordinates: EPSG:4326 (default) or local metres" },
+                    "origin": { "type": "string", "description": "LON,LAT[,H] of the local east-north-up frame" },
+                    "originHeight": { "type": "number", "description": "Ellipsoidal height of the frame origin in metres" },
                     "out": { "type": "string" }
                 },
                 "required": ["action", "input"]
@@ -212,6 +215,9 @@ pub(super) fn tools_spec() -> Vec<Value> {
                 "properties": {
                     "input": { "type": "string" },
                     "out": { "type": "string" },
+                    "crs": { "type": "string", "description": "GeoJSON coordinates: EPSG:4326 (default) or local metres" },
+                    "origin": { "type": "string", "description": "LON,LAT[,H] of the local east-north-up frame" },
+                    "originHeight": { "type": "number", "description": "Ellipsoidal height of the frame origin in metres" },
                     "formats": { "type": "string", "description": "Comma-separated formats (default: glb,obj,stl,usda,dxf,geojson)" }
                 },
                 "required": ["input", "out"]

@@ -1,5 +1,6 @@
 use crate::json::IndexMap;
 use crate::json::{json, Value};
+use crate::problem::geo::SceneFrame;
 use crate::scene::*;
 
 pub fn is_points_file(v: &Value) -> bool {
@@ -12,6 +13,8 @@ fn v2(v: &Value) -> Option<[f64; 2]> {
 
 pub fn to_scene(pf: &Value) -> crate::error::Result<Scene> {
     let mut sc = Scene { version: Some(1), reject: pf["reject"].as_bool(), ..Default::default() };
+    sc.geo_origin =
+        crate::json::from_value(pf["geoOrigin"].clone()).map_err(|e| format!("geoOrigin: {e}"))?;
     sc.click_px = Some(pf["clickPx"].as_f64().unwrap_or(1.0));
     let map_sigma = pf["mapSigmaM"].as_f64().unwrap_or(1.0);
     let mut view = ViewSpec {
@@ -122,6 +125,21 @@ pub fn to_scene(pf: &Value) -> crate::error::Result<Scene> {
             LevelSpec::Full { points: ground, sigma: None, z: Some(0.0), z_sigma: Some(0.05) },
         );
     }
+    lift_levels(&mut sc)?;
     sc.note = pf["note"].as_str().map(String::from);
     Ok(sc)
+}
+
+/// Level groups here have no map position, so a 3D origin lifts them by the
+/// curvature offset at the middle of the control.
+fn lift_levels(sc: &mut Scene) -> crate::error::Result<()> {
+    let Some(frame) = SceneFrame::of(sc)?.filter(SceneFrame::is_3d) else { return Ok(()) };
+    let mut levels = std::mem::take(&mut sc.level);
+    for level in levels.values_mut() {
+        if let LevelSpec::Full { z: Some(z), .. } = level {
+            *z = frame.unlocated_up(sc, *z);
+        }
+    }
+    sc.level = levels;
+    Ok(())
 }

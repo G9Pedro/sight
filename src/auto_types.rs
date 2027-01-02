@@ -146,12 +146,15 @@ impl Intrinsics {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GeoLocation {
     pub lng_lat: Option<[f64; 2]>,
+    /// Ellipsoidal height of the local frame at `lng_lat`.
+    pub origin_height_m: Option<f64>,
     pub footprints_path: Option<PathBuf>,
     pub ortho_path: Option<PathBuf>,
     pub ortho_meta: Option<Value>,
 }
 crate::json::record!(both GeoLocation {
     lng_lat: "lngLat" optional always,
+    origin_height_m: "originHeightM" optional some,
     footprints_path: "footprintsPath" optional always,
     ortho_path: "orthoPath" optional always,
     ortho_meta: "orthoMeta" optional always,

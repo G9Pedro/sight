@@ -275,6 +275,35 @@ crate::json::record!(both ControlSpec {
     source: "source" optional some,
 });
 
+/// `geoOrigin`: `[lng, lat]` or `[lng, lat, ellipsoidal height in metres]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeoOriginSpec {
+    pub lng_lat: V2,
+    pub height_m: Option<f64>,
+}
+impl crate::json::Encode for GeoOriginSpec {
+    fn encode(&self) -> Value {
+        let [lng, lat] = self.lng_lat;
+        match self.height_m {
+            Some(h) => [lng, lat, h].encode(),
+            None => self.lng_lat.encode(),
+        }
+    }
+}
+impl crate::json::Decode for GeoOriginSpec {
+    fn decode(v: &Value) -> crate::json::Result<Self> {
+        let origin = match Vec::<f64>::decode(v)?[..] {
+            [lng, lat] => Self { lng_lat: [lng, lat], height_m: None },
+            [lng, lat, h] => Self { lng_lat: [lng, lat], height_m: Some(h) },
+            _ => return Err("expected [lng, lat] or [lng, lat, ellipsoidalHeightM]".into()),
+        };
+        if !crate::geom::geodesy::is_lng_lat(origin.lng_lat) {
+            return Err("expected longitude in [-180, 180] and latitude in [-90, 90]".into());
+        }
+        Ok(origin)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ShadowSpec {
     pub top: String,
@@ -393,7 +422,7 @@ pub struct Scene {
     pub bays: Vec<BaySpec>,
     pub cylinders: IndexMap<String, CylinderSpec>,
     pub datums: IndexMap<String, f64>,
-    pub geo_origin: Option<V2>,
+    pub geo_origin: Option<GeoOriginSpec>,
     pub origin: Option<String>,
     pub datum: Option<String>,
     pub x_axis: Option<String>,

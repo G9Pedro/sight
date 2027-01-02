@@ -2,28 +2,6 @@
 
 use super::*;
 
-fn looks_like_wgs84(coords: &[V2]) -> bool {
-    if coords.is_empty() {
-        return false;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for &[x, y] in coords {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    // Typical WGS84 (lon, lat): within [-180..180, -90..90], tiny degree span (< 0.5 deg), non-zero coords
-    let in_range = min_x >= -180.0 && max_x <= 180.0 && min_y >= -90.0 && max_y <= 90.0;
-    let small_span =
-        (max_x - min_x) < 0.25 && (max_y - min_y) < 0.25 && (max_x - min_x).hypot(max_y - min_y) > 1e-6;
-    let non_origin = min_x.abs() > 1.0 || min_y.abs() > 1.0;
-    in_range && small_span && non_origin
-}
-
 fn parse_ring_coords(arr: &[Value]) -> Vec<V2> {
     let mut pts: Vec<V2> = arr
         .iter()
@@ -62,6 +40,11 @@ fn parse_height_prop(props: &Value, default_h: f64) -> f64 {
 
 /// Load a GeoJSON map or Floor Plan JSON into a unified `GeoModelPlan`.
 pub fn load_plan_or_geojson(path: &Path) -> R<GeoModelPlan> {
+    load_plan_with(path, &GeoInput::default())
+}
+
+/// Like [`load_plan_or_geojson`], with a declared CRS and origin for GeoJSON.
+pub fn load_plan_with(path: &Path, geo: &GeoInput) -> R<GeoModelPlan> {
     let raw = std::fs::read_to_string(path).map_err(|e| crate::Error::io(path, e))?;
     let v: Value = crate::json::from_str(crate::priors::strip_bom(&raw))
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -158,7 +141,11 @@ pub fn load_plan_or_geojson(path: &Path) -> R<GeoModelPlan> {
                 });
             }
         }
-        let origin = v.get("origin").and_then(|o| crate::json::from_value(o.clone()).ok());
+        geo.reject_for("a floor plan")?;
+        let origin = match &v["origin"] {
+            Value::Null => None,
+            o => Some(crs::read_origin(o).map_err(|e| e.context(path.display().to_string()))?),
+        };
         return Ok(GeoModelPlan {
             name,
             units: v["units"].as_str().unwrap_or("m").to_string(),
@@ -184,7 +171,6 @@ pub fn load_plan_or_geojson(path: &Path) -> R<GeoModelPlan> {
         }
     };
 
-    // Collect raw coordinates to detect WGS84 (lon, lat) vs local metric
     let mut raw_rings: Vec<(String, String, String, Vec<V2>, f64, f64)> = vec![];
     let mut raw_lines: Vec<(String, Vec<V2>, f64, f64)> = vec![];
     let mut all_coords: Vec<V2> = vec![];
@@ -254,21 +240,9 @@ pub fn load_plan_or_geojson(path: &Path) -> R<GeoModelPlan> {
         }
     }
 
-    let origin = if looks_like_wgs84(&all_coords) {
-        let n = all_coords.len() as f64;
-        let lon0 = all_coords.iter().map(|c| c[0]).sum::<f64>() / n;
-        let lat0 = all_coords.iter().map(|c| c[1]).sum::<f64>() / n;
-        Some(GeoOrigin { lat_deg: lat0, lon_deg: lon0, alt_m: 0.0 })
-    } else {
-        None
-    };
-
-    let proj = |p: V2| -> V2 {
-        match origin {
-            Some(o) => o.to_enu(p[0], p[1]),
-            None => p,
-        }
-    };
+    let origin = crs::resolve(&v, geo, &all_coords).map_err(|e| e.context(path.display().to_string()))?;
+    let frame = origin.map(|o| o.frame());
+    let proj = |p: V2| frame.map_or(p, |f| f.to_en(p));
 
     let palette: &[[u8; 3]] =
         &[[194, 208, 224], [176, 198, 222], [218, 186, 146], [154, 206, 182], [188, 174, 220]];

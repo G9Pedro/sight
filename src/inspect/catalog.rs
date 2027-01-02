@@ -109,7 +109,12 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "map",
             "category": "mapping-and-drafting",
             "summary": "Floor plan & GeoJSON map integration, scan-to-map Sim(2) georeferencing, and multi-sheet architectural blueprint drafting (SVG, DXF, GeoJSON)",
-            "usage": "sight map <draw|align|inspect> <scan-dir | plan.json | map.geojson> [--footprints <map.geojson>] [--out <dir>]",
+            "usage": "sight map <draw|align|inspect> <scan-dir | plan.json | map.geojson> [--footprints <map.geojson>] [--out <dir>] [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]",
+            "flags": {
+                "--crs": "GeoJSON coordinates: EPSG:4326 (default) or local metres",
+                "--origin": "LON,LAT[,H] of the local east-north-up frame",
+                "--origin-height": "Ellipsoidal height of the frame origin in metres"
+            },
             "examples": [
                 "sight map draw run --out run/blueprints",
                 "sight map align run --footprints campus.geojson --out run/georef"
@@ -119,7 +124,12 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "model",
             "category": "universal-3d-export",
             "summary": "Turn any GeoJSON map, Floor Plan JSON (with wall openings), or 3D scan into a watertight 3D model and export to GLB, OBJ+MTL, STL, USDA, DXF, GeoJSON, and SVG blueprints",
-            "usage": "sight model <plan.json | map.geojson | scan-dir> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson]",
+            "usage": "sight model <plan.json | map.geojson | scan-dir> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson] [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]",
+            "flags": {
+                "--crs": "GeoJSON coordinates: EPSG:4326 (default) or local metres",
+                "--origin": "LON,LAT[,H] of the local east-north-up frame",
+                "--origin-height": "Ellipsoidal height of the frame origin in metres"
+            },
             "examples": [
                 "sight model floorplan.json --out model-out",
                 "sight model campus.geojson --out campus-3d --formats glb,usda,obj,stl"

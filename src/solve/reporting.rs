@@ -509,6 +509,10 @@ pub(super) fn report_with_fit(
         );
     }
 
+    if let Some(w) = crate::problem::geo::curvature_warning(sc) {
+        assessment.review("earthCurvature");
+        warnings.push(w);
+    }
     if !warnings.is_empty() {
         assessment.review("warnings");
     }
