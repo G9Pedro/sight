@@ -189,7 +189,7 @@ pub fn kernel_tools() -> Vec<Value> {
     vec![
         json!({
           "name": "sight_edge_cad",
-          "description": "Fit a solid to calibrated image gradients and optionally write STEP",
+          "description": "Fit a seeded box, cylinder or sphere to image edges, or a solid to calibrated gradients with optional STEP",
           "inputSchema": {
             "type": "object",
             "properties": {
@@ -216,13 +216,22 @@ pub fn kernel_tools() -> Vec<Value> {
               },
               "stepPath": {
                 "type": "string"
-              }
+              },
+              "shape": {
+                "type": "object",
+                "description": "Seed box, cylinder or sphere. Selects the EdgeSolution fit; omit for the extrusion fit, which needs centerM, sizeM and sigmaPx"
+              },
+              "params": {"type": "object"},
+              "model": {"type": "object"},
+              "lenses": {"type": "array"},
+              "video": {"type": "object"},
+              "encoding": {"type": "string"},
+              "masks": {"type": "array"},
+              "maxViews": {"type": "integer"},
+              "options": {"type": "object"}
             },
             "required": [
-              "views",
-              "centerM",
-              "sizeM",
-              "sigmaPx"
+              "views"
             ],
             "additionalProperties": false
           }
