@@ -1,4 +1,6 @@
 use crate::scheduler::prelude::*;
+#[path = "linalg/direct/mod.rs"]
+pub mod direct;
 #[path = "linalg/landmark.rs"]
 pub(crate) mod landmark;
 #[path = "linalg/schur.rs"]

@@ -35,8 +35,18 @@ impl Fit {
     }
 
     fn gradient_error(&self, g: &[f64]) -> f64 {
-        let Some(cg) = self.cov_mul(g) else { return f64::NAN };
-        let variance = self.vf * g.iter().zip(&cg).map(|(a, b)| a * b).sum::<f64>();
+        let raw = match &self.scov {
+            Some(sc) if g.len() == self.p.len() => sc.quad_form(g),
+            _ => {
+                let Some(cg) = self.cov_mul(g) else { return f64::NAN };
+                g.iter().zip(&cg).map(|(a, b)| a * b).sum::<f64>()
+            }
+        };
+        self.deviation(raw)
+    }
+
+    fn deviation(&self, raw: f64) -> f64 {
+        let variance = self.vf * raw;
         // A negative or non-finite variance is a failed uncertainty estimate.
         // Clamping it to zero would imply perfect measurement precision.
         if variance.is_finite() && variance >= 0. {
@@ -47,6 +57,9 @@ impl Fit {
     }
 
     pub fn parameter_error(&self, parameter: usize) -> f64 {
+        if let Some(sc) = self.scov.as_ref().filter(|_| parameter < self.p.len()) {
+            return self.deviation(sc.quad_sparse(&[(parameter, 1.0)]));
+        }
         let mut g = vec![0.; self.p.len()];
         let Some(component) = g.get_mut(parameter) else { return f64::NAN };
         *component = 1.;
@@ -74,13 +87,8 @@ impl Fit {
     pub(super) fn prediction_sigma(&self, projected: &Reprojection) -> Option<V2> {
         let sc = self.scov.as_ref()?;
         let mut sigma = [0.; 2];
-        let mut gradient = vec![0.; self.p.len()];
         for (dst, row) in sigma.iter_mut().zip(&projected.rows) {
-            gradient.fill(0.);
-            for &(i, value) in row {
-                gradient[i] = value;
-            }
-            let variance = self.vf * sc.quad_form(&gradient);
+            let variance = self.vf * sc.quad_sparse(row);
             if !variance.is_finite() || variance < 0.0 {
                 return None;
             }
