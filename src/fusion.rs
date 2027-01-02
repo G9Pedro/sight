@@ -1,3 +1,5 @@
+pub mod control;
+
 use crate::auto_types::{FrameKind, IngestedPacket, SparseModel};
 use crate::geom::{add, dist2, dot, mul3, mv3, norm, sub, tr3, M3, V2, V3};
 use crate::linalg::solve_small;

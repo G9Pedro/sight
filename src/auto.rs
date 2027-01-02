@@ -54,7 +54,11 @@ pub fn parse_inputs(
         Some(s) => Some(crate::ingest::parse_timestamp_s(s)?),
         None => None,
     };
+    if matches!(flags.get("control"), Some(None)) {
+        return Err("--control needs a file".into());
+    }
     Ok(AutoArgs {
+        control: path("control"),
         input,
         out,
         requests: path("requests"),
@@ -248,6 +252,7 @@ pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
 }
 
 fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
+    let mut control = crate::fusion::control::Stage::load(args)?;
     let packet = st.time("ingest", || crate::ingest::ingest_packet(args))?;
     if packet.frames.is_empty() {
         return Err("no frames found in the input packet".into());
@@ -272,14 +277,21 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         }
         None => unregistered_model(&packet),
     };
-    let r = st.time("fusion", || crate::fusion::fuse_multimodal(&packet, &mut model));
-    st.soft("fusion", r);
+    let late = control.waits_for_hull(&packet, &model);
+    if !late {
+        let r = st.time("fusion", || control.run(&packet, &mut model));
+        st.soft("fusion", r);
+    }
     let (hull, dense) = if packet.has_masks {
         let pre_feats = fm.as_ref().map(|(f, _)| f.as_slice());
         let r = st.time("hull", || {
             crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, None, pre_feats)
         });
-        let hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
+        let mut hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
+        if late {
+            let r = st.time("fusion", || control.run_after_hull(&packet, &mut model, hull.as_mut()));
+            st.soft("fusion", r);
+        }
         let dense = if model.registered_count() >= 2 {
             if let Some(h) = hull.as_ref() {
                 let r = st.time("dense", || {
@@ -376,7 +388,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let result = AutoResult {
         frame: model.frame,
         cameras: Some(cams),
-        controls: None,
+        controls: control.controls(),
         dimensions: (!dimensions.is_empty()).then_some(dimensions),
         elements: (!elements.is_empty()).then_some(elements),
         measurement_protocol: (specimen && geometry.is_some()).then(|| "specimen-envelope".to_string()),
@@ -406,7 +418,9 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         })),
         scene,
     };
-    Ok(crate::json::to_value(&result)?)
+    let mut result = crate::json::to_value(&result)?;
+    control.attach(&args.out, &mut result)?;
+    Ok(result)
 }
 
 pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
@@ -443,6 +457,7 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
         "reason": out.get("reason"),
         "wallSeconds": out["cost"]["wallSeconds"],
     });
+    crate::fusion::control::summarize(&out, &mut summary);
     if let Some(code) = out.get("errorCode") {
         summary["errorCode"] = code.clone();
     }
