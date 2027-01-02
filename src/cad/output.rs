@@ -188,6 +188,7 @@ pub fn summary(model: &CadModel, out: &Path) -> Value {
         "out": out.display().to_string(),
         "exports": model.exports,
         "units": model.units,
+        "frame": model.frame,
         "workingPoints": model.source.working_points,
         "voxelSize": model.source.voxel_size,
         "tolerance": model.tolerances.distance,
@@ -198,7 +199,10 @@ pub fn summary(model: &CadModel, out: &Path) -> Value {
         "dimensions": model.dimensions.len(),
         "sections": model.sections.iter().map(|s| json!({ "id": s.id, "label": s.label, "polylines": s.polylines.len() })).collect::<Vec<_>>(),
         "rejected": model.rejected_count,
+        "rejectedByReason": model.rejected_by_reason,
+        "searchStop": model.search_stop,
         "unassignedFraction": model.unassigned_fraction,
+        "solids": super::solids::brief(&model.solids),
         "timings": model.timings,
     });
     round_floats(&mut v);

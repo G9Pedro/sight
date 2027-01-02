@@ -1,5 +1,6 @@
 //! Seeded reference geometry, illumination and camera paths.
 use super::material::mix;
+use super::tanks;
 use super::{look_at, Intr, Material, Prim, Scene, Shape};
 use crate::geom::V3;
 
@@ -56,11 +57,18 @@ fn crates(
 }
 
 pub const SCENES: [&str; 5] = ["tower", "yard", "model", "mug", "drum"];
+/// Scenes that run only when named.
+pub const OPT_IN_SCENES: [&str; 2] = [super::STRIP, tanks::TANKS];
+
+pub fn known_scenes() -> Vec<&'static str> {
+    SCENES.iter().chain(&OPT_IN_SCENES).copied().collect()
+}
 
 pub fn default_frames(name: &str) -> usize {
     match name {
         "tower" => 60,
         super::STRIP => super::strip::STRIP_FRAMES,
+        tanks::TANKS => 30,
         "mug" | "drum" => 84,
         _ => 48,
     }
@@ -213,6 +221,10 @@ pub fn build(name: &str, seed: u64, width: usize, frames: usize) -> crate::error
                 ));
             }
         }
+        tanks::TANKS => {
+            let t = tanks::layout(frames, |a, b| rng.range(a, b));
+            (prims, cams, sun, roi, about, lawn) = (t.prims, t.cams, t.sun, t.roi, t.about, [0.0; 4]);
+        }
         "mug" | "drum" => {
             scale = 0.02;
             lawn = [0.0; 4];
@@ -251,9 +263,8 @@ pub fn build(name: &str, seed: u64, width: usize, frames: usize) -> crate::error
         }
         _ => {
             return Err(crate::Error::InvalidInput(format!(
-                "bench scene \"{name}\": known scenes are {}, {}",
-                SCENES.join(", "),
-                super::STRIP
+                "bench scene \"{name}\": known scenes are {}",
+                known_scenes().join(", ")
             )))
         }
     }

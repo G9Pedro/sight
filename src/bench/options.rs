@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 pub const USAGE: &str = r#"sight bench: score sight binaries on accuracy, completeness and speed
   sight bench --bin [label=]<sight binary> [--engine-args "<flags>"] [--frame-scale 0.5]
               [--bin ...]                      more binaries: the first is the baseline of the deltas
-              [--scenes tower,yard,model,mug,drum,strip|none] rendered scenes with exact ground truth
-                                               (default: all but strip)
+              [--scenes tower,yard,model,mug,drum,strip,tanks|none] rendered scenes with exact ground truth
+                                               (default: all but strip and tanks, which scores CAD solids)
               [--control surveyed,coarse,map]  also compare post-hoc and joint registration to control
               [--eth3d <scene dir>]...         unpacked ETH3D scenes (laser-scan ground truth)
               [--eth3d-divisor 3]              ETH3D photos are fed shrunk by this whole factor
@@ -121,15 +121,10 @@ pub(super) fn parse_opts(argv: &[String]) -> R<Opts> {
             "--scenes" => {
                 o.scenes =
                     val.split(',').filter(|s| !s.is_empty() && *s != "none").map(str::to_string).collect();
-                if let Some(bad) = o
-                    .scenes
-                    .iter()
-                    .find(|s| !render::SCENES.contains(&s.as_str()) && s.as_str() != render::STRIP)
-                {
+                if let Some(bad) = o.scenes.iter().find(|s| !render::known_scenes().contains(&s.as_str())) {
                     return Err(crate::Error::InvalidInput(format!(
-                        "--scenes: no scene \"{bad}\" (have {}, {})",
-                        render::SCENES.join(", "),
-                        render::STRIP
+                        "--scenes: no scene \"{bad}\" (have {})",
+                        render::known_scenes().join(", ")
                     )));
                 }
             }

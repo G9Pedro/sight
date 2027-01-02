@@ -11,6 +11,9 @@ enum Kind {
     Length,
     Cuts,
     Units,
+    Path,
+    Direction,
+    Bounds,
 }
 use Kind::*;
 struct OptionSpec(&'static str, &'static str, Kind, &'static str);
@@ -24,6 +27,14 @@ const CAD: &[OptionSpec] = &[
     OptionSpec("voxel", "voxel", Length, "Positive sampling cell size in cloud units"),
     OptionSpec("max-points", "maxPoints", Count, "Maximum number of sampled points"),
     OptionSpec("units", "units", Units, "Declare the point cloud units"),
+    OptionSpec(
+        "scene",
+        "scene",
+        Path,
+        "Auto run directory or result.json that supplies the cloud's frame and up",
+    ),
+    OptionSpec("up", "up", Direction, "Up direction in the cloud's frame"),
+    OptionSpec("roi", "roi", Bounds, "Box x0,y0,z0,x1,y1,z1 in which to look for solid candidates"),
 ];
 
 pub fn cad_usage() -> String {
@@ -35,6 +46,9 @@ pub fn cad_usage() -> String {
             Length => " LENGTH",
             Cuts => " axis=value ...",
             Units => " m|arbitrary",
+            Path => " <auto-dir|result.json>",
+            Direction => " X,Y,Z",
+            Bounds => " X0,Y0,Z0,X1,Y1,Z1",
         };
         usage.push_str(&format!(" [--{key}{arg}]"));
     }
@@ -59,6 +73,9 @@ pub fn cad_mcp() -> Value {
             Length => json!({"type":"number","exclusiveMinimum":0}),
             Cuts => json!({"type":"array","items":{"type":"string"}}),
             Units => json!({"type":"string","enum":["m","arbitrary"]}),
+            Path => json!({"type":"string"}),
+            Direction => json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}),
+            Bounds => json!({"type":"array","items":{"type":"number"},"minItems":6,"maxItems":6}),
         };
         schema["description"] = json!(desc);
         props[field] = schema;
@@ -92,7 +109,15 @@ pub fn cad_argv(args: &Value) -> crate::error::Result<Vec<String>> {
             }
             Count => argv.push(format!("--{key}={}", v.as_u64().ok_or_else(invalid)?)),
             Length => argv.push(format!("--{key}={}", v.as_f64().ok_or_else(invalid)?)),
-            Units => argv.push(format!("--{key}={}", v.as_str().ok_or_else(invalid)?)),
+            Units | Path => argv.push(format!("--{key}={}", v.as_str().ok_or_else(invalid)?)),
+            Direction => {
+                let d: [f64; 3] = crate::json::from_value(v.clone()).map_err(|_| invalid())?;
+                argv.push(format!("--{key}={},{},{}", d[0], d[1], d[2]));
+            }
+            Bounds => {
+                let b: [f64; 6] = crate::json::from_value(v.clone()).map_err(|_| invalid())?;
+                argv.push(format!("--{key}={}", b.map(|x| x.to_string()).join(",")));
+            }
             Cuts => {
                 for cut in v.as_array().ok_or_else(invalid)? {
                     argv.push(format!("--{key}={}", cut.as_str().ok_or_else(invalid)?));
@@ -112,12 +137,15 @@ fn cad_surfaces_reach_parser() {
         assert!(tool["inputSchema"]["properties"].get(field).is_some());
     }
     let argv = cad_argv(&json!({"input":"a.ply","out":"out","step":false,"sections":["x=1","y=2"],
-        "maxPoints":120,"minInliers":8,"tolerance":0.01,"voxel":0.05,"units":"m"}))
+        "maxPoints":120,"minInliers":8,"tolerance":0.01,"voxel":0.05,"units":"m","scene":"run","up":[0,-2,0],"roi":[-1,0,0,1,2,3]}))
     .unwrap();
     let a = crate::cli::parse(&argv);
     let c = crate::cad::parse_args(&a.pos, &a.flags, &argv).unwrap();
     assert!(!c.export.step && c.export.dxf && !c.export.ply);
     assert_eq!(c.sections, ["x=1", "y=2"]);
+    assert_eq!(c.scene.as_deref(), Some(std::path::Path::new("run")));
+    assert_eq!(c.up, Some([0., -1., 0.]));
+    assert_eq!(c.roi, Some(([-1., 0., 0.], [1., 2., 3.])));
     assert_eq!(
         (c.max_points, c.min_inliers, c.tolerance, c.voxel, c.units.as_deref()),
         (Some(120), Some(8), Some(0.01), Some(0.05), Some("m"))

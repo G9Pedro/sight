@@ -2,7 +2,8 @@
 //! Local PCA roughness can underestimate long-range variation across a flat panel.
 
 use super::{
-    collect, fit_plane, largest_component, positions, validate, Fit, Found, Params, Shape, Tolerance, Work,
+    collect, fit_plane, largest_component, positions, validate, Failure, Fit, Found, Params, Shape,
+    Tolerance, Work,
 };
 
 pub(super) fn validate_patch(
@@ -13,7 +14,7 @@ pub(super) fn validate_patch(
     banned: &[bool],
     fit: Fit,
     patch: &[u32],
-) -> Result<Found, (String, usize, f64)> {
+) -> Result<Found, Failure> {
     let result = validate(work, params, fit, patch.to_vec());
     match mode {
         Tolerance::Explicit => result,

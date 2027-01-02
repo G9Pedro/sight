@@ -192,7 +192,7 @@ pub(super) fn screen(
                 let reference = grouped.entry((frame.width, frame.height)).or_insert(params);
                 adjusted |= params != *reference;
             }
-            json!({"focalPx":[p.focal, p.fy()],"principalPx":[p.cx,p.cy]})
+            json!({"focalPx":[p.focal, p.fy()],"principalPx":[p.cx,p.cy],"imagePx":[frame.width,frame.height]})
         });
         views.push(
             json!({"lens":lens,"id":frame.id,"registered":poses[i].is_some(),"observations":samples[i].len(),

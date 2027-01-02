@@ -1,5 +1,7 @@
 use super::cloud::{in_grid, morton, KeyMap, Work};
 use super::fit::{cylinder_from, fit_plane, frame, plane_from, refit, sphere_from, Fit, Shape};
+pub use super::reject::Rejected;
+use super::reject::{Reason, SearchStop, StopReason};
 use crate::geom::{dot, sub, Rng, V3};
 use crate::scheduler::prelude::*;
 
@@ -7,6 +9,7 @@ mod footprint;
 mod fragments;
 pub(super) use footprint::footprints;
 mod recovery;
+mod undersized;
 
 pub const KINDS: [&str; 3] = ["plane", "cylinder", "sphere"];
 
@@ -16,6 +19,9 @@ const MAX_AXIS_SIGMA_DEG: f64 = 1.5;
 const FACET_RATIO: f64 = 0.6;
 
 const MAX_NORMAL_SPREAD_DEG: f64 = 18.;
+
+const MAX_ROUNDS: usize = 240;
+const MAX_STALLS: usize = 4;
 
 #[derive(Clone, Copy)]
 pub struct Params {
@@ -37,12 +43,8 @@ pub struct Found {
     pub normal_spread: f64,
 }
 
-pub struct Rejected {
-    pub kind: &'static str,
-    pub reason: String,
-    pub inliers: usize,
-    pub rms: f64,
-}
+/// A failed validation: class, prose, inliers and RMS.
+type Failure = (Reason, String, usize, f64);
 
 fn coarse(c: &[i32; 3]) -> [i32; 3] {
     [c[0] >> 1, c[1] >> 1, c[2] >> 1]
@@ -207,18 +209,17 @@ fn quadric_rms(w: &Work, idx: &[u32], fit: &Fit) -> Option<f64> {
     Some((sse / rows.len() as f64).sqrt())
 }
 
-fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (String, usize, f64)> {
-    let fail = |why: String| Err((why, idx.len(), fit.rms));
+fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, Failure> {
+    let fail = |code: Reason, why: String| Err((code, why, idx.len(), fit.rms));
     if idx.len() < par.min_inliers {
-        return fail(format!(
-            "{} inliers after refinement, fewer than the minimum {}",
-            idx.len(),
-            par.min_inliers
-        ));
+        return fail(
+            Reason::FewInliers,
+            format!("{} inliers after refinement, fewer than the minimum {}", idx.len(), par.min_inliers),
+        );
     }
     let limit = if fit.shape.kind() == 0 { 0.5 } else { 0.42 };
     if fit.rms > limit * par.tol {
-        return fail(format!("RMS residual {:.4} is over {limit} of the tolerance {:.4}: the points fill the tolerance band instead of lying on a surface", fit.rms, par.tol));
+        return fail(Reason::HighResidual, format!("RMS residual {:.4} is over {limit} of the tolerance {:.4}: the points fill the tolerance band instead of lying on a surface", fit.rms, par.tol));
     }
     let normal_spread = (idx
         .iter()
@@ -228,7 +229,7 @@ fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (S
         .sqrt()
         .to_degrees();
     if normal_spread > MAX_NORMAL_SPREAD_DEG {
-        return fail(format!("local normals scatter {normal_spread:.0} deg about the fitted surface (limit {MAX_NORMAL_SPREAD_DEG}): rough or lumpy, not this surface"));
+        return fail(Reason::NormalSpread, format!("local normals scatter {normal_spread:.0} deg about the fitted surface (limit {MAX_NORMAL_SPREAD_DEG}): rough or lumpy, not this surface"));
     }
     let correlation = lag_correlation(w, &idx, &fit.shape);
     let inflation = inflation(correlation, idx.len());
@@ -237,11 +238,14 @@ fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (S
     match fit.shape {
         Shape::Plane { .. } => {
             if fit.spread[1] < 1.5 * w.cell {
-                return fail(format!("sliver: {:.4} wide, under 1.5 voxels", 2. * fit.spread[1]));
+                return fail(
+                    Reason::Sliver,
+                    format!("sliver: {:.4} wide, under 1.5 voxels", 2. * fit.spread[1]),
+                );
             }
             if let Some(curved) = quadric_rms(w, &idx, &fit) {
                 if curved < FACET_RATIO * fit.rms {
-                    return fail(format!("facet of a curved surface: a quadric leaves {curved:.4} RMS where the plane leaves {:.4}", fit.rms));
+                    return fail(Reason::CurvedFacet, format!("facet of a curved surface: a quadric leaves {curved:.4} RMS where the plane leaves {:.4}", fit.rms));
                 }
             }
         }
@@ -261,24 +265,31 @@ fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (S
             coverage = bins.iter().filter(|b| **b >= floor).count() as f64 * 10.;
             span = (lo, hi);
             if coverage < 100. {
-                return fail(format!("covers {coverage:.0} deg of arc; 100 deg are needed to fix a radius"));
+                return fail(
+                    Reason::ShortArc,
+                    format!("covers {coverage:.0} deg of arc; 100 deg are needed to fix a radius"),
+                );
             }
             if r * (1. - (coverage.to_radians() / 4.).cos()) < 2. * par.tol && coverage < 180. {
                 return fail(
+                    Reason::ShallowArc,
                     "arc is too shallow against the tolerance to tell a cylinder from a plane".into(),
                 );
             }
             if hi - lo < 3. * w.cell {
-                return fail(format!("only {:.4} long along the axis, under 3 voxels", hi - lo));
+                return fail(
+                    Reason::ShortAxis,
+                    format!("only {:.4} long along the axis, under 3 voxels", hi - lo),
+                );
             }
             let (sigma_r, sigma_axis) =
                 (fit.sigma_size * inflation, (fit.sigma_angle * inflation).to_degrees());
             if sigma_r > MAX_RADIUS_SIGMA * r || sigma_axis > MAX_AXIS_SIGMA_DEG {
-                return fail(format!("radius {r:.4} +- {sigma_r:.4} and axis +- {sigma_axis:.2} deg are not pinned down: a radius must be known to {:.0}% and an axis to {MAX_AXIS_SIGMA_DEG} deg", MAX_RADIUS_SIGMA * 100.));
+                return fail(Reason::UncertainFit, format!("radius {r:.4} +- {sigma_r:.4} and axis +- {sigma_axis:.2} deg are not pinned down: a radius must be known to {:.0}% and an axis to {MAX_AXIS_SIGMA_DEG} deg", MAX_RADIUS_SIGMA * 100.));
             }
             if let Some(flat) = fit_plane(&positions(w, &idx)) {
                 if flat.rms <= 1.5 * fit.rms {
-                    return fail("a plane explains the same points as well".into());
+                    return fail(Reason::PlaneExplains, "a plane explains the same points as well".into());
                 }
             }
         }
@@ -292,26 +303,32 @@ fn validate(w: &Work, par: &Params, fit: Fit, idx: Vec<u32>) -> Result<Found, (S
             }
             coverage = bins.iter().filter(|b| **b >= 2).count() as f64 / 128.;
             if coverage < 0.12 {
-                return fail(format!(
-                    "covers {:.0}% of the sphere; 12% is needed to fix a radius",
-                    coverage * 100.
-                ));
+                return fail(
+                    Reason::LowCoverage,
+                    format!("covers {:.0}% of the sphere; 12% is needed to fix a radius", coverage * 100.),
+                );
             }
             let sigma_r = fit.sigma_size * inflation;
             if sigma_r > MAX_RADIUS_SIGMA * r {
-                return fail(format!(
-                    "radius {r:.4} +- {sigma_r:.4} is not pinned down: a radius must be known to {:.0}%",
-                    MAX_RADIUS_SIGMA * 100.
-                ));
+                return fail(
+                    Reason::UncertainFit,
+                    format!(
+                        "radius {r:.4} +- {sigma_r:.4} is not pinned down: a radius must be known to {:.0}%",
+                        MAX_RADIUS_SIGMA * 100.
+                    ),
+                );
             }
         }
     }
     let contrast = contrast(w, &idx, &fit.shape, par.tol);
     if contrast < 0.6 {
-        return fail(format!(
+        return fail(
+            Reason::LowContrast,
+            format!(
             "only {:.0}% of the nearby points within 3 tolerances lie within 1: rough ground, not a surface",
             contrast * 100.
-        ));
+        ),
+        );
     }
     Ok(Found { fit, idx, correlation, inflation, contrast, coverage, span, normal_spread })
 }
@@ -324,11 +341,18 @@ fn collect(w: &Work, pool: &[u32], banned: &[bool], shape: &Shape, tol: f64, cos
 }
 
 pub fn detect(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
-    detect_inner(w, par, Tolerance::Explicit)
+    let d = detect_inner(w, par, Tolerance::Explicit);
+    (d.found, d.rejected)
 }
 
-pub(super) fn detect_automatic(w: &Work, par: &Params) -> (Vec<Found>, Vec<Rejected>) {
-    detect_inner(w, par, Tolerance::Automatic)
+pub(super) struct Detection {
+    pub found: Vec<Found>,
+    pub rejected: Vec<Rejected>,
+    pub stop: SearchStop,
+}
+
+pub(super) fn search(w: &Work, par: &Params, automatic: bool) -> Detection {
+    detect_inner(w, par, if automatic { Tolerance::Automatic } else { Tolerance::Explicit })
 }
 
 #[derive(Clone, Copy)]
@@ -337,7 +361,7 @@ enum Tolerance {
     Automatic,
 }
 
-fn detect_inner(w: &Work, par: &Params, mode: Tolerance) -> (Vec<Found>, Vec<Rejected>) {
+fn detect_inner(w: &Work, par: &Params, mode: Tolerance) -> Detection {
     let n = w.len();
     let mut active = vec![true; n];
     let mut banned = [vec![false; n], vec![false; n], vec![false; n]];
@@ -346,12 +370,16 @@ fn detect_inner(w: &Work, par: &Params, mode: Tolerance) -> (Vec<Found>, Vec<Rej
     let radii = (2. * w.cell, 2. * w.extent);
     let mut found = vec![];
     let mut rejected: Vec<Rejected> = vec![];
+    let mut small = undersized::Patches::new(n, par.min_inliers);
     let mut stall = 0;
-    for _round in 0..240 {
+    let (mut stop, mut rounds) = (StopReason::RoundLimit, 0);
+    for _round in 0..MAX_ROUNDS {
         let pool: Vec<u32> = (0..n as u32).filter(|i| active[*i as usize]).collect();
         if pool.len() < par.min_inliers {
+            stop = StopReason::Exhausted;
             break;
         }
+        rounds += 1;
         let pick = |rng: &mut Rng, len: usize| ((rng.next_f64() * len as f64) as usize).min(len - 1);
         let sample: Vec<u32> = if pool.len() <= 12_000 {
             pool.clone()
@@ -434,24 +462,28 @@ fn detect_inner(w: &Work, par: &Params, mode: Tolerance) -> (Vec<Found>, Vec<Rej
                 shortlist.push(candidates[*c]);
             }
         }
-        let measured: Vec<(usize, Shape, Vec<u32>)> = shortlist
+        let patches: Vec<(usize, Shape, Vec<u32>)> = shortlist
             .par_iter()
-            .filter_map(|shape| {
+            .map(|shape| {
                 let ban = &banned[shape.kind()];
                 let first = collect(w, &pool, ban, shape, par.tol, par.cos_strict);
                 let better = refit(shape, &positions(w, &first)).map_or(*shape, |f| f.shape);
                 let patch = largest_component(w, &collect(w, &pool, ban, &better, par.tol, par.cos_strict));
-                (patch.len() >= par.min_inliers).then_some((patch.len(), better, patch))
+                (patch.len(), better, patch)
             })
             .collect();
+        let (measured, undersized): (Vec<_>, Vec<_>) =
+            patches.into_iter().partition(|m| m.0 >= par.min_inliers);
         let best_of = |kind: usize| measured.iter().filter(|m| m.1.kind() == kind).max_by_key(|m| m.0);
         let (plane, cylinder, sphere) = (best_of(0), best_of(1), best_of(2));
         let size = |m: Option<&(usize, Shape, Vec<u32>)>| m.map_or(0., |m| m.0 as f64);
         let curved = if size(sphere) > size(cylinder) { sphere } else { cylinder };
         let winner = if plane.is_some() && size(plane) >= 0.85 * size(curved) { plane } else { curved };
         let Some((_, shape, patch)) = winner else {
+            small.record(w, undersized);
             stall += 1;
-            if stall >= 4 {
+            if stall >= MAX_STALLS {
+                stop = StopReason::Stalled;
                 break;
             }
             continue;
@@ -486,10 +518,10 @@ fn detect_inner(w: &Work, par: &Params, mode: Tolerance) -> (Vec<Found>, Vec<Rej
                         patch = final_patch;
                         recovery::validate_patch(mode, w, par, &pool, &banned[kind], f, &patch)
                     }
-                    None => Err(("least-squares refinement failed".to_string(), patch.len(), fit.rms)),
+                    None => Err(refinement_failed(patch.len(), fit.rms)),
                 }
             }
-            None => Err(("least-squares refinement failed".to_string(), patch.len(), 0.)),
+            None => Err(refinement_failed(patch.len(), 0.)),
         };
         match verdict {
             Ok(f) => {
@@ -498,14 +530,20 @@ fn detect_inner(w: &Work, par: &Params, mode: Tolerance) -> (Vec<Found>, Vec<Rej
                 }
                 found.push(f);
             }
-            Err((reason, inliers, rms)) => {
+            Err((code, reason, inliers, rms)) => {
                 for i in &patch {
                     banned[kind][*i as usize] = true;
                 }
-                rejected.push(Rejected { kind: KINDS[kind], reason, inliers, rms });
+                rejected.push(Rejected { kind: KINDS[kind], code, reason, inliers, rms });
             }
         }
     }
     fragments::merge(w, par, &mut found);
-    (found, rejected)
+    rejected.extend(small.into_rejected(&active));
+    let remaining_points = active.iter().filter(|a| **a).count();
+    Detection { found, rejected, stop: SearchStop { reason: stop, rounds, remaining_points } }
+}
+
+fn refinement_failed(inliers: usize, rms: f64) -> Failure {
+    (Reason::RefinementFailed, "least-squares refinement failed".to_string(), inliers, rms)
 }
