@@ -12,6 +12,7 @@ mod inverse;
 mod krylov;
 mod matrix;
 mod order;
+mod query;
 mod rank;
 mod reduced;
 mod symbolic;

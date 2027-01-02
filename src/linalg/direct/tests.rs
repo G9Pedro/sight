@@ -91,6 +91,13 @@ fn factor_and_inverse_match_dense() {
     g.iter().for_each(|&(i, v)| dense_g[i] = v);
     let want: f64 = dense_g.iter().zip(inv.mul_vec(&dense_g)).map(|(x, y)| x * y).sum();
     close(&[cov.quad_sparse(&g)], &[want], 1e-10);
+    let h = [(5, -0.3), (6, 1.1), (201, 0.8)];
+    let mut dense_h = vec![0.0; n];
+    h.iter().for_each(|&(i, v)| dense_h[i] = v);
+    let solved = inv.mul_vec(&dense_h);
+    let dot = |x: &[f64]| x.iter().zip(&solved).map(|(x, y)| x * y).sum::<f64>();
+    let pair = [want, dot(&dense_g), dot(&dense_h)];
+    close(&cov.quad_pair(&g, &h), &pair, 1e-10);
     let diag: Vec<f64> = (0..n).map(|i| inv.at(i, i)).collect();
     close(&cov.diagonal(), &diag, 1e-10);
     let z = cov.selected();
@@ -100,6 +107,7 @@ fn factor_and_inverse_match_dense() {
         }
     }
     close(&[cov.quad_sparse(&g)], &[want], 1e-10);
+    close(&cov.quad_pair(&g, &h), &pair, 1e-10);
     close(
         &[cov.quad_sparse(&g[1..3])],
         &[{
@@ -274,6 +282,7 @@ fn sparse_schur_matches_dense_schur() {
     close(&a.to_dense().a, &b.to_dense().a, 1e-8);
     let g = [(3, 1.0), (70, 0.5), (71, -2.0), (100, 1.5), (70, 0.25)];
     close(&[a.quad_sparse(&g)], &[b.quad_sparse(&g)], 1e-9);
+    close(&a.quad_pair(&g, &rows[8].entries), &b.quad_pair(&g, &rows[8].entries), 1e-9);
     let mut full = vec![0.0; part.p];
     g.iter().for_each(|&(i, v)| full[i] += v);
     close(&[a.quad_form(&full)], &[b.quad_form(&full)], 1e-9);
@@ -303,6 +312,15 @@ fn tabulated_landmark_queries_match_dense() {
         let both: Vec<_> = pair.iter().map(|r| r.entries.clone()).collect();
         let (a, b) = (sparse.gram(&both), dense.gram(&both));
         close(&a.concat(), &b.concat(), 1e-9);
+        close(&sparse.quad_pair(&both[0], &both[1]), &[b[0][0], b[0][1], b[1][1]], 1e-9);
+    }
+    for (x, y) in [(0, 6), (0, 30), (1, 245)] {
+        let (x, y) = (&rows[x].entries, &rows[y].entries);
+        close(&sparse.quad_pair(x, y), &dense.quad_pair(x, y), 1e-9);
+    }
+    for k in [3, 5] {
+        let many: Vec<_> = rows[..k].iter().map(|r| r.entries.clone()).collect();
+        close(&sparse.gram(&many).concat(), &dense.gram(&many).concat(), 1e-9);
     }
     for k in 72..part.p {
         close(&[sparse.quad_sparse(&[(k, 1.0)])], &[dense.quad_sparse(&[(k, 1.0)])], 1e-9);

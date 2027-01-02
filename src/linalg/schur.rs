@@ -289,7 +289,8 @@ impl SchurSystem {
 pub struct SchurCov {
     pub part: SchurPartition,
     /// Dense inverse of the reduced system. Empty when `sparse` holds it;
-    /// read the covariance through `mul_vec`, `quad_form` or `to_dense`.
+    /// read the covariance through `mul_vec`, `quad_form`, `quad_sparse`,
+    /// `quad_pair`, `gram` or `to_dense`.
     pub sigma_aa: Mat,
     pub v_invs: Vec<[f64; 9]>,
     pub w_blocks: Vec<Vec<(usize, [f64; 3])>>,

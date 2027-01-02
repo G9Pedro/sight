@@ -141,74 +141,69 @@ impl SelectedInverse {
         (0..self.sym.n).map(|i| self.diag(i)).collect()
     }
 
-    /// gᵀ A⁻¹ g when every pair of entries lies in the pattern.
-    pub(crate) fn quad_sparse(&self, g: &[(usize, f64)]) -> Option<f64> {
-        if let [(i, v)] = g {
-            return Some(v * v * self.diag(*i));
-        }
-        let mut order: Vec<(usize, f64)> = g.iter().map(|&(i, v)| (self.sym.inv[i], v)).collect();
-        order.sort_unstable_by_key(|e| e.0);
-        let mut total = 0.0;
-        for (x, &(lo, a)) in order.iter().enumerate() {
-            let node = &self.sym.nodes[self.sym.node_of[lo]];
-            let (h, c) = (node.height(), lo - node.start);
-            let col = &self.z[node.offset + c * h..node.offset + (c + 1) * h];
-            let mut sum = 0.0;
-            let mut r = 0;
-            for &(hi, b) in &order[x + 1..] {
-                let z = if hi < node.end() {
-                    col[hi - node.start]
-                } else {
-                    while r < node.below.len() && node.below[r] < hi {
-                        r += 1;
-                    }
-                    if node.below.get(r) != Some(&hi) {
-                        return None;
-                    }
-                    col[node.width + r]
-                };
-                sum += z * b;
-            }
-            total += a * (col[c] * a + 2.0 * sum);
-        }
-        Some(total)
-    }
-}
-
-impl SelectedInverse {
-    /// Σ W over the columns of W, when the pattern covers every pair.
-    pub(crate) fn cross(&self, w: &[(usize, [f64; 3])]) -> Option<Vec<[f64; 3]>> {
-        let mut order: Vec<(usize, usize)> =
-            w.iter().enumerate().map(|(x, e)| (self.sym.inv[e.0], x)).collect();
+    /// Visit every stored pair among `cols`, given in original numbering:
+    /// `visit(a, b, Σ[cols[a]][cols[b]])` once per unordered pair. False
+    /// when some pair lies outside the pattern.
+    fn pairs(
+        &self,
+        cols: impl ExactSizeIterator<Item = usize>,
+        mut visit: impl FnMut(usize, usize, f64),
+    ) -> bool {
+        let mut order: Vec<(usize, usize)> = cols.enumerate().map(|(x, i)| (self.sym.inv[i], x)).collect();
         order.sort_unstable();
-        let mut out = vec![[0.0; 3]; w.len()];
         for (x, &(lo, a)) in order.iter().enumerate() {
             let node = &self.sym.nodes[self.sym.node_of[lo]];
             let (h, c) = (node.height(), lo - node.start);
             let col = &self.z[node.offset + c * h..node.offset + (c + 1) * h];
-            let wa = w[a].1;
-            for k in 0..3 {
-                out[a][k] += col[c] * wa[k];
-            }
+            visit(a, a, col[c]);
             let mut r = 0;
             for &(hi, b) in &order[x + 1..] {
-                let z = if hi < node.end() {
-                    col[hi - node.start]
-                } else {
-                    while r < node.below.len() && node.below[r] < hi {
-                        r += 1;
+                if hi < node.end() {
+                    visit(a, b, col[hi - node.start]);
+                    continue;
+                }
+                while r < node.below.len() && node.below[r] < hi {
+                    r += 1;
+                }
+                if node.below.get(r) != Some(&hi) {
+                    return false;
+                }
+                visit(a, b, col[node.width + r]);
+            }
+        }
+        true
+    }
+
+    /// Gᵀ A⁻¹ G for K gradients over distinct columns, when the pattern
+    /// covers every pair of them.
+    pub(crate) fn gram<const K: usize>(&self, g: &[(usize, [f64; K])]) -> Option<[[f64; K]; K]> {
+        let mut out = [[0.0; K]; K];
+        let covered = self.pairs(g.iter().map(|e| e.0), |a, b, z| {
+            let (x, y) = (&g[a].1, &g[b].1);
+            for p in 0..K {
+                let zx = z * x[p];
+                for q in 0..K {
+                    out[p][q] += zx * y[q];
+                    if a != b {
+                        out[q][p] += zx * y[q];
                     }
-                    if node.below.get(r) != Some(&hi) {
-                        return None;
-                    }
-                    col[node.width + r]
-                };
-                for k in 0..3 {
-                    out[a][k] += z * w[b].1[k];
-                    out[b][k] += z * wa[k];
                 }
             }
-        }
-        Some(out)
+        });
+        covered.then_some(out)
+    }
+
+    /// Σ W over the columns of W, when the pattern covers every pair.
+    pub(crate) fn cross(&self, w: &[(usize, [f64; 3])]) -> Option<Vec<[f64; 3]>> {
+        let mut out = vec![[0.0; 3]; w.len()];
+        let covered = self.pairs(w.iter().map(|e| e.0), |a, b, z| {
+            for k in 0..3 {
+                out[a][k] += z * w[b].1[k];
+                if a != b {
+                    out[b][k] += z * w[a].1[k];
+                }
+            }
+        });
+        covered.then_some(out)
     }
 }

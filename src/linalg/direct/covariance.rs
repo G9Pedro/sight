@@ -2,7 +2,7 @@
 
 use super::factor::{Factor, Pivots};
 use super::inverse::SelectedInverse;
-use super::matrix::SparseSym;
+use super::matrix::{canonicalize, SparseSym};
 use super::symbolic::Symbolic;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -98,25 +98,41 @@ impl SparseCov {
 
     /// gᵀ Σ g for g given by its nonzero entries.
     pub fn quad_sparse(&self, g: &[(usize, f64)]) -> f64 {
+        let mut g: Vec<(usize, [f64; 1])> = g.iter().map(|&(i, v)| (i, [v])).collect();
+        canonicalize(&mut g, |a, b| a[0] += b[0]);
+        self.gram(&g)[0][0]
+    }
+
+    /// [aᵀ Σ a, aᵀ Σ b, bᵀ Σ b] for two sparse gradients.
+    pub fn quad_pair(&self, a: &[(usize, f64)], b: &[(usize, f64)]) -> [f64; 3] {
+        let mut g: Vec<(usize, [f64; 2])> =
+            a.iter().map(|&(i, v)| (i, [v, 0.0])).chain(b.iter().map(|&(i, v)| (i, [0.0, v]))).collect();
+        canonicalize(&mut g, |x, y| (0..2).for_each(|q| x[q] += y[q]));
+        let m = self.gram(&g);
+        [m[0][0], m[0][1], m[1][1]]
+    }
+
+    /// Gᵀ Σ G for K gradients over distinct columns.
+    pub(crate) fn gram<const K: usize>(&self, g: &[(usize, [f64; K])]) -> [[f64; K]; K] {
         if g.is_empty() {
-            return 0.0;
+            return [[0.0; K]; K];
         }
         let selected = self.table();
         if g.len() <= 128 {
-            if let Some(q) = selected.and_then(|z| z.quad_sparse(g)) {
-                return q;
+            if let Some(m) = selected.and_then(|z| z.gram(g)) {
+                return m;
             }
         }
-        let (q, visited) = WORK.with_borrow_mut(|work| {
-            if work.len() < self.dim() {
-                work.resize(self.dim(), 0.0);
+        let (m, visited) = WORK.with_borrow_mut(|work| {
+            if work.len() < K * self.dim() {
+                work.resize(K * self.dim(), 0.0);
             }
-            self.factor.quad_sparse(g, work)
+            self.factor.gram_sparse(g, work)
         });
         if selected.is_none() {
             self.spent.fetch_add(visited, Ordering::Relaxed);
         }
-        q
+        m
     }
 
     /// The tabulated inverse, once single queries have cost about as much

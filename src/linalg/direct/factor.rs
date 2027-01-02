@@ -242,28 +242,42 @@ impl Factor {
         }
     }
 
-    /// gᵀ A⁻¹ g for a sparse g, visiting only the elimination paths above
-    /// its entries. `work` must hold `dim()` zeros and is left zeroed.
-    /// Also returns the number of factor entries visited.
-    pub(crate) fn quad_sparse(&self, g: &[(usize, f64)], work: &mut [f64]) -> (f64, usize) {
+    /// Gᵀ A⁻¹ G for K sparse gradients over shared columns, visiting only
+    /// the elimination paths above them. `work` must hold `K * dim()` zeros
+    /// and is left zeroed. Also returns the number of entries visited.
+    pub(crate) fn gram_sparse<const K: usize>(
+        &self,
+        g: &[(usize, [f64; K])],
+        work: &mut [f64],
+    ) -> ([[f64; K]; K], usize) {
         let sym = &*self.sym;
+        let n = sym.n;
         let mut heap = BinaryHeap::with_capacity(g.len());
         for &(i, v) in g {
             let k = sym.inv[i];
-            work[k] += v;
+            for (q, x) in v.into_iter().enumerate() {
+                work[q * n + k] += x;
+            }
             heap.push(Reverse(sym.node_of[k]));
         }
-        let (mut total, mut visited) = (0.0, 0);
+        let (mut total, mut visited) = ([[0.0; K]; K], 0);
         while let Some(Reverse(s)) = heap.pop() {
             while heap.peek() == Some(&Reverse(s)) {
                 heap.pop();
             }
             let node = &sym.nodes[s];
-            self.forward(s, work);
-            visited += node.len();
+            for q in 0..K {
+                self.forward(s, &mut work[q * n..(q + 1) * n]);
+            }
+            visited += K * node.len();
             for k in node.start..node.end() {
-                total += work[k] * work[k] * self.inv_d[k];
-                work[k] = 0.0;
+                let x: [f64; K] = std::array::from_fn(|q| std::mem::take(&mut work[q * n + k]));
+                for p in 0..K {
+                    let scaled = x[p] * self.inv_d[k];
+                    for q in 0..K {
+                        total[p][q] += scaled * x[q];
+                    }
+                }
             }
             if node.parent != NONE {
                 heap.push(Reverse(node.parent));
