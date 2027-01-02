@@ -8,10 +8,18 @@ use crate::problem::*;
 use crate::scene::*;
 use crate::scheduler::prelude::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/correspondence.rs"]
+mod correspondence;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/elevation.rs"]
+mod elevation;
 #[path = "solve/evidence.rs"]
 mod evidence;
 #[path = "solve/initialize.rs"]
 mod initialize;
+#[path = "solve/leverage.rs"]
+mod leverage;
 #[path = "solve/measurement.rs"]
 mod measurement;
 #[path = "solve/optimize.rs"]
@@ -20,6 +28,12 @@ mod optimize;
 mod planning;
 #[path = "solve/reporting.rs"]
 mod reporting;
+#[path = "solve/statistics.rs"]
+pub mod statistics;
+#[path = "solve/support.rs"]
+mod support;
+#[path = "solve/tails.rs"]
+pub mod tails;
 #[path = "solve/uncertainty.rs"]
 mod uncertainty;
 
@@ -270,7 +284,8 @@ pub fn fit(
             }
         }
     }
-    let (st, mut prob, mut p, _) = best;
+    let (mut st, mut prob, mut p, _) = best;
+    support::release(&c, &mut st, &mut prob, &mut p, !inner);
     if c.robust && !c.obs.is_empty() {
         for _ in 0..5 {
             let (w, any) = irls_weights(&c, &prob, &p, false);

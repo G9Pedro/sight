@@ -185,10 +185,7 @@ fn quality(f: &Fit) -> crate::error::Result<()> {
     if f.dof <= 0 || !f.verified_rank() || !f.prob.orphans.is_empty() || !f.prob.loose.is_empty() {
         return Err("unverified rank or weak geometry: add independent cross-view controls".into());
     }
-    if !f.chi2.is_finite()
-        || f.vf > 4.
-        || f.rows[..f.data_rows].iter().any(|r| !r.res.is_finite() || r.res.abs() > 4.)
-    {
+    if !f.chi2.is_finite() || f.vf > 4. || f.has_gross_residual(4.) {
         return Err(
             "inconsistent reference observations: inspect residuals before proposing constraints".into()
         );
