@@ -9,13 +9,17 @@ pub(super) struct VideoSelection {
 
 use super::*;
 
-enum Raster {
+pub(super) enum Raster {
     Planar(crate::video::Yuv420),
     Packed(Img),
 }
 
 impl Raster {
-    fn read(movie: &mut Movie<std::fs::File>, index: usize, height: u32) -> crate::error::Result<Self> {
+    pub(super) fn read(
+        movie: &mut Movie<std::fs::File>,
+        index: usize,
+        height: u32,
+    ) -> crate::error::Result<Self> {
         if matches!(&movie.video.codec, b"avc1" | b"avc3") {
             movie.decode_yuv(index).map(Self::Planar)
         } else {
@@ -23,7 +27,7 @@ impl Raster {
         }
     }
 
-    fn analyse(&self, rotation: u16, height: u32) -> (Loaded, usize) {
+    pub(super) fn analyse(&self, rotation: u16, height: u32) -> (Loaded, usize) {
         match self {
             Self::Packed(img) => (analyse_image(img), img.px.len()),
             Self::Planar(p) => {
@@ -47,7 +51,7 @@ impl Raster {
         }
     }
 
-    fn display(self, rotation: u16, height: u32) -> (Img, Option<crate::features::Gray>) {
+    pub(super) fn display(self, rotation: u16, height: u32) -> (Img, Option<crate::features::Gray>) {
         match self {
             Self::Packed(img) => (img, None),
             Self::Planar(p) => {
@@ -155,60 +159,18 @@ pub(super) fn video_frames(
             ));
         }
         let indices = selection.indices;
-        let mut c = Vec::with_capacity(indices.len());
-        // Read once in sample order. IDR pictures have no reference dependency,
-        // so reconstruction and scoring can overlap without sharing a seek cursor.
-        // Probe the first frame serially to limit simultaneous large rasters.
         let sync_only = indices.iter().all(|&i| movie.video.samples[i].sync);
-        let avc = sync_only && matches!(&movie.video.codec, b"avc1" | b"avc3");
-        let mut batch_size = 1;
-        let mut pending = indices.as_slice();
-        while !pending.is_empty() {
-            let (batch, rest) = pending.split_at(batch_size.min(pending.len()));
-            pending = rest;
-            let decoded = if batch.len() == 1 {
-                let sample = batch[0];
-                let img = Raster::read(movie, sample, max_height)
-                    .map_err(|e| format!("{} sample {sample}: {e}", video.display()))?;
-                let stats = img.analyse(movie.video.rotation, max_height);
-                vec![Ok((img, stats))]
-            } else {
-                let mut packets = Vec::with_capacity(batch.len());
-                for &index in batch {
-                    let sample = movie.video.samples[index].clone();
-                    if !sample.sync {
-                        return Err("inter-frame decode unsupported".into());
-                    }
-                    packets.push(movie.sample_data(&sample)?);
-                }
-                let track = &movie.video;
-                packets
-                    .par_iter()
-                    .map(|data| {
-                        let img = Raster::Planar(crate::video::decode_idr(&track.config, data)?);
-                        let stats = img.analyse(track.rotation, max_height);
-                        Ok::<_, crate::Error>((img, stats))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            for (&sample, result) in batch.iter().zip(decoded) {
-                let (img, (loaded, bytes)) =
-                    result.map_err(|e| format!("{} sample {sample}: {e}", video.display()))?;
-                if avc {
-                    batch_size = ((32usize << 20) / bytes.max(1))
-                        .clamp(1, 6)
-                        .min(crate::scheduler::current_num_threads());
-                }
-                let image = if bytes <= cache_bytes {
-                    cache_bytes -= bytes;
-                    Some(img)
-                } else {
-                    None
-                };
-                let pts = Some(movie.video.samples[sample].pts);
-                c.push(Candidate { sample, image, pts, loaded });
-            }
-        }
+        let scored = super::decode::candidates(movie, video, &indices, max_height, &mut cache_bytes)?;
+        let mut c: Vec<Candidate> = indices
+            .iter()
+            .zip(scored)
+            .map(|(&sample, (loaded, image))| Candidate {
+                sample,
+                image,
+                pts: Some(movie.video.samples[sample].pts),
+                loaded,
+            })
+            .collect();
         let base = sanitize(&video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
         let mut stem = base.clone();
         let mut k = 2;
@@ -318,36 +280,34 @@ pub(super) fn video_frames(
     warnings.push(summary);
     let mut out_frames = vec![];
     let mut slots: Vec<Option<Candidate>> = cands.into_iter().map(Some).collect();
+    // Decode all winners of one video together so each group is read once.
+    let mut chosen: Vec<Vec<(usize, Option<Raster>)>> = videos.iter().map(|_| Vec::new()).collect();
+    let mut order = Vec::new();
     for (t, label) in takes.iter().zip(&labels) {
         for (k, &ci) in t.keys.iter().enumerate() {
-            let Some(c) = slots[ci].take() else { continue };
-            let id = format!("{label}-{:04}", k + 1);
-            let dst = PathBuf::from(format!("video/{ci}/{id}.png"));
-            let movie = &mut movies[video_of(ci)];
-            let raster = match c.image {
-                Some(raster) => raster,
-                None => Raster::read(movie, c.sample, max_height)?,
-            };
-            let (img, luma) = raster.display(movie.video.rotation, max_height);
-            let (img, luma) = if let Some(calibration) = shutter {
-                (
-                    calibration.correct(
-                        img,
-                        &sensors[video_of(ci)],
-                        c.pts.ok_or("missing frame timestamp")?,
-                    )?,
-                    None,
-                )
-            } else {
-                (img, luma)
-            };
-            cache.insert_source(dst.clone(), img, luma);
-            out_frames.push((
-                dst,
-                FrameMeta { id: Some(id), timestamp_s: c.pts, take: Some(label.clone()) },
-                c.loaded,
-            ));
+            let Some(mut c) = slots[ci].take() else { continue };
+            chosen[video_of(ci)].push((c.sample, c.image.take()));
+            order.push((format!("{label}-{:04}", k + 1), label, ci, c));
         }
+    }
+    let mut shown = Vec::with_capacity(videos.len());
+    for (movie, chosen) in movies.iter_mut().zip(chosen) {
+        shown.push(super::decode::winners(movie, chosen, max_height)?.into_iter());
+    }
+    for (id, label, ci, c) in order {
+        let dst = PathBuf::from(format!("video/{ci}/{id}.png"));
+        let (img, luma) = shown[video_of(ci)].next().ok_or("missing decoded keyframe")?;
+        let (img, luma) = if let Some(calibration) = shutter {
+            (calibration.correct(img, &sensors[video_of(ci)], c.pts.ok_or("missing frame timestamp")?)?, None)
+        } else {
+            (img, luma)
+        };
+        cache.insert_source(dst.clone(), img, luma);
+        out_frames.push((
+            dst,
+            FrameMeta { id: Some(id), timestamp_s: c.pts, take: Some(label.clone()) },
+            c.loaded,
+        ));
     }
     Ok(out_frames)
 }

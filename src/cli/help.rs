@@ -106,5 +106,5 @@ JSON is already a scene.
 
 For solve, explain and auto, --strict exits 3 on blocked or review results.
 Exit codes: 0 completed, 1 failed, 2 unavailable, 3 strict reliability check failed.
-Global flags: --priors <file> (more known objects; repeatable), --device auto|gpu|cpu, --no-solve, --pretty.
+Global flags: --priors <file> (more known objects; repeatable), --device auto|gpu|cpu, --ffmpeg (decode VP9/AV1 externally), --no-solve, --pretty.
 "#;
