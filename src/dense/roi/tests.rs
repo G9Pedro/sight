@@ -200,7 +200,7 @@ fn spacing_follows_the_request_within_native_detail_and_budget() {
     let s = select::samples(&r.region, &[]);
     let (views, _) = select::select(&cams, &r, &[], &s, 24).unwrap();
     let native = views[0].pitch;
-    let (_, [_, _, fine]) = views[0].layout(select::spacing(&views, None, 100, 1e9));
+    let (_, [_, _, fine]) = views[0].layout(select::spacing(&views, None, 100, 1e9), None).unwrap();
     assert!((100..=125).contains(&fine), "{fine}");
     assert!((select::spacing(&views, Some(2. * native), 100, 1e9) - 2. * native).abs() < 1e-12);
     assert!(select::spacing(&views, Some(1e-6), 100, 1e9) > 0.9 * native);
@@ -208,10 +208,18 @@ fn spacing_follows_the_request_within_native_detail_and_budget() {
     let total: usize = views
         .iter()
         .map(|v| {
-            let (c, w) = v.layout(tight);
+            let (c, w) = v.layout(tight, None).unwrap();
             let k = (w[2] - 1) as f64 / (c[2] - c[0]).max(c[3] - c[1]);
             ((c[2] - c[0]) * k * (c[3] - c[1]) * k) as usize
         })
         .sum();
     assert!(total <= 8 * 60 * 60, "{total}");
+
+    // Clipping the crop to a mask keeps the same shrink factor.
+    let (full, [_, _, wide]) = views[0].layout(2.0 * native, None).unwrap();
+    let half = [full[0], full[1], 0.5 * (full[0] + full[2]), 0.5 * (full[1] + full[3])];
+    let (clipped, [_, _, narrow]) = views[0].layout(2.0 * native, Some(half)).unwrap();
+    assert_eq!(clipped, half);
+    assert!((wide as f64 / narrow as f64 - 2.0).abs() < 0.05, "{wide} {narrow}");
+    assert!(views[0].layout(native, Some([0.0, 0.0, 4.0, 4.0])).is_none());
 }

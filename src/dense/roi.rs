@@ -158,14 +158,8 @@ fn searched(bounds: &HullBounds) -> [f64; 2] {
 fn load<'a>(packet: &IngestedPacket, c: &select::Candidate<'a>, spacing: f64) -> Option<View<'a>> {
     let (pose, mask) = (c.camera.pose, c.camera.mask);
     let img = packet.frame_rgb(pose.frame_idx)?;
-    let (mut crop, widths) = c.layout(spacing);
-    if mask.is_some() {
-        let m = image_bounds(&img, mask, pose)?;
-        crop = [crop[0].max(m[0]), crop[1].max(m[1]), crop[2].min(m[2]), crop[3].min(m[3])];
-        if crop[2] - crop[0] < 8.0 || crop[3] - crop[1] < 8.0 {
-            return None;
-        }
-    }
+    let limit = if mask.is_some() { Some(image_bounds(&img, mask, pose)?) } else { None };
+    let (crop, widths) = c.layout(spacing, limit)?;
     let levels = widths.map(|w| Level::new(&img, mask, pose, crop, w, false));
     Some(View::new(pose, img, levels))
 }

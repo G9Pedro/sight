@@ -214,6 +214,8 @@ fn spread(mut views: Vec<Candidate<'_>>, limit: usize) -> Vec<Candidate<'_>> {
 const MARGIN_PX: f64 = 8.0;
 /// Smallest long side of the coarsest level, so patches still fit.
 const MIN_COARSE_PX: f64 = 96.0;
+/// Smallest side of a crop left after clipping to a mask.
+const MIN_CLIPPED_PX: f64 = 8.0;
 
 fn long_side(c: &[f64; 4]) -> f64 {
     (c[2] - c[0]).max(c[3] - c[1])
@@ -230,19 +232,26 @@ impl Candidate<'_> {
             * ((self.crop[3] - self.crop[1]) / s + 2.0 * MARGIN_PX)
     }
 
-    /// Crop with context, and the long side of each pyramid level.
-    pub fn layout(&self, spacing: f64) -> ([f64; 4], [usize; 3]) {
+    /// Crop with context, clipped to `limit`, and the long side of each
+    /// pyramid level that keeps `spacing` over that final crop.
+    pub fn layout(&self, spacing: f64, limit: Option<[f64; 4]>) -> Option<([f64; 4], [usize; 3])> {
         let s = self.shrink(spacing);
         let (c, f, m) = (self.crop, self.camera.frame, MARGIN_PX * s);
-        let crop = [
+        let mut crop = [
             (c[0] - m).max(f[0]).floor(),
             (c[1] - m).max(f[1]).floor(),
             (c[2] + m).min(f[2]).ceil(),
             (c[3] + m).min(f[3]).ceil(),
         ];
+        if let Some(l) = limit {
+            crop = [crop[0].max(l[0]), crop[1].max(l[1]), crop[2].min(l[2]), crop[3].min(l[3])];
+            if crop[2] - crop[0] < MIN_CLIPPED_PX || crop[3] - crop[1] < MIN_CLIPPED_PX {
+                return None;
+            }
+        }
         let fine = (long_side(&crop) / s).round().max(2.0);
         let level = |div: f64| (fine / div).max(MIN_COARSE_PX.min(fine)).round() as usize;
-        (crop, [level(4.0), level(2.0), level(1.0)])
+        Some((crop, [level(4.0), level(2.0), level(1.0)]))
     }
 }
 
