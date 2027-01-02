@@ -2,12 +2,15 @@ use crate::json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod evidence;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoArgs {
     pub input: Option<PathBuf>,
     pub out: PathBuf,
     pub requests: Option<PathBuf>,
     pub footprints: Option<PathBuf>,
+    pub control: Option<PathBuf>,
     pub masks: Option<PathBuf>,
     pub intrinsics: Option<PathBuf>,
     pub video: Option<PathBuf>,
@@ -21,6 +24,11 @@ pub struct AutoArgs {
     pub quality: crate::dense::DenseQuality,
     pub progress: bool,
     pub frame_lenses: bool,
+    /// Stop after the cameras and sparse tracks are solved.
+    pub sparse_only: bool,
+    /// Region of interest for dense reconstruction. Defaults to `roi.json` in `input`.
+    pub roi: Option<PathBuf>,
+    pub focal_prior: Option<crate::ba::FocalPrior>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -141,12 +149,15 @@ impl Intrinsics {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GeoLocation {
     pub lng_lat: Option<[f64; 2]>,
+    /// Ellipsoidal height of the local frame at `lng_lat`.
+    pub origin_height_m: Option<f64>,
     pub footprints_path: Option<PathBuf>,
     pub ortho_path: Option<PathBuf>,
     pub ortho_meta: Option<Value>,
 }
 crate::json::record!(both GeoLocation {
     lng_lat: "lngLat" optional always,
+    origin_height_m: "originHeightM" optional some,
     footprints_path: "footprintsPath" optional always,
     ortho_path: "orthoPath" optional always,
     ortho_meta: "orthoMeta" optional always,
@@ -200,6 +211,8 @@ pub struct IngestedPacket {
     pub frames: Vec<FrameEntry>,
     pub masks: Vec<Option<MaskImage>>,
     pub intrinsics: Option<Intrinsics>,
+    /// Independent knowledge of the focal length when intrinsics are unknown.
+    pub focal_prior: Option<crate::ba::FocalPrior>,
     pub location: Option<GeoLocation>,
     pub footprints: Vec<FootprintPolygon>,
     pub requests: Vec<MeasurementRequest>,
@@ -334,10 +347,14 @@ impl FrameKind {
 pub struct SparseModel {
     pub poses: Vec<CameraPose>,
     pub tracks: Vec<Track3D>,
+    /// Fitted observations and pose uncertainty behind `poses` and `tracks`.
+    pub evidence: evidence::SolveEvidence,
     pub frame: FrameKind,
     pub mean_reproj_px: f64,
     pub inlier_tracks: usize,
     pub notes: Vec<String>,
+    /// Evidence per self-calibrated lens. Empty when intrinsics were supplied.
+    pub calibration: Vec<crate::ba::LensCalibration>,
 }
 
 impl SparseModel {

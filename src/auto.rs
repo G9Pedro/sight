@@ -4,7 +4,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod cloud_evidence;
 mod diagnostics;
+pub mod export;
+mod sparse;
 
 pub const RESULT_FILE: &str = "result.json";
 const MESH_TARGET_TRIANGLES: usize = 1_000_000;
@@ -54,7 +57,11 @@ pub fn parse_inputs(
         Some(s) => Some(crate::ingest::parse_timestamp_s(s)?),
         None => None,
     };
-    Ok(AutoArgs {
+    if matches!(flags.get("control"), Some(None)) {
+        return Err("--control needs a file".into());
+    }
+    let args = AutoArgs {
+        control: path("control"),
         input,
         out,
         requests: path("requests"),
@@ -72,7 +79,19 @@ pub fn parse_inputs(
         quality,
         progress: flags.contains_key("progress"),
         frame_lenses: flags.contains_key("frame-lenses"),
-    })
+        sparse_only: flags.contains_key("sparse-only"),
+        focal_prior: match flags.get("focal-prior") {
+            Some(v) => Some(crate::ba::FocalPrior::parse(v.as_deref().unwrap_or_default())?),
+            None => None,
+        },
+        roi: match flags.get("roi") {
+            Some(None) => return Err("--roi needs a JSON file".into()),
+            Some(Some(s)) if s.is_empty() => return Err("--roi needs a JSON file".into()),
+            _ => path("roi"),
+        },
+    };
+    sparse::check_args(&args)?;
+    Ok(args)
 }
 
 struct Stages {
@@ -80,6 +99,7 @@ struct Stages {
     timings: crate::json::Map<String, Value>,
     warnings: Vec<String>,
     progress: bool,
+    model: Option<export::ModelDocument>,
 }
 
 impl Stages {
@@ -147,7 +167,10 @@ fn unregistered_model(packet: &IngestedPacket) -> SparseModel {
             ..Default::default()
         })
         .collect();
-    SparseModel { poses, notes: vec!["texture SfM produced no model".into()], ..Default::default() }
+    let mut model =
+        SparseModel { poses, notes: vec!["texture SfM produced no model".into()], ..Default::default() };
+    crate::ba::self_cal::hold_prior(packet, &mut model);
+    model
 }
 
 fn sparse_cloud(model: &SparseModel) -> DenseCloud {
@@ -247,11 +270,23 @@ pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
     packet.full_optical && matches!(model.frame, FrameKind::ArbitraryScale)
 }
 
+fn load_roi(args: &AutoArgs) -> crate::error::Result<Option<crate::dense::RoiSpec>> {
+    args.roi
+        .clone()
+        .or_else(|| args.input.as_ref().map(|r| r.join(crate::dense::ROI_FILE)).filter(|p| p.is_file()))
+        .map(|p| crate::dense::RoiSpec::from_file(&p))
+        .transpose()
+}
+
 fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
+    let mut control = crate::fusion::control::Stage::load(args)?;
+    let roi = if args.sparse_only { None } else { load_roi(args)? };
     let packet = st.time("ingest", || crate::ingest::ingest_packet(args))?;
+    crate::ba::self_cal::prior_of(&packet)?;
     if packet.frames.is_empty() {
         return Err("no frames found in the input packet".into());
     }
+    sparse::check_packet(args, &packet)?;
     let fm = st.time("features", || crate::features::extract_and_match(&packet));
     let fm = st.soft("features", fm);
     let sparse = match &fm {
@@ -272,18 +307,40 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         }
         None => unregistered_model(&packet),
     };
-    let r = st.time("fusion", || crate::fusion::fuse_multimodal(&packet, &mut model));
-    st.soft("fusion", r);
-    let (hull, dense) = if packet.has_masks {
+    let late = roi.is_none() && control.waits_for_hull(&packet, &model);
+    if !late {
+        let r = st.time("fusion", || control.run(&packet, &mut model));
+        st.soft("fusion", r);
+    }
+    let mut roi_report = None;
+    let mut evidence = cloud_evidence::CloudEvidence::default();
+    let (hull, dense) = if let Some(spec) = &roi {
+        // A requested region never falls back to the whole scene.
+        if model.registered_count() >= 1 {
+            let (cloud, report) = st.time("dense", || {
+                crate::dense::reconstruct_dense_in_roi_with_evidence(&packet, &model, args.quality, spec)
+                    .map(|(c, r)| (evidence.take(c), r))
+            })?;
+            roi_report = Some(report);
+            (None, Some(cloud))
+        } else {
+            (None, None)
+        }
+    } else if packet.has_masks {
         let pre_feats = fm.as_ref().map(|(f, _)| f.as_slice());
         let r = st.time("hull", || {
             crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, None, pre_feats)
         });
-        let hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
+        let mut hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
+        if late {
+            let r = st.time("fusion", || control.run_after_hull(&packet, &mut model, hull.as_mut()));
+            st.soft("fusion", r);
+        }
         let dense = if model.registered_count() >= 2 {
             if let Some(h) = hull.as_ref() {
                 let r = st.time("dense", || {
-                    crate::dense::reconstruct_dense_with_hull(&packet, &model, h, args.quality)
+                    crate::dense::reconstruct_dense_with_hull_evidence(&packet, &model, h, args.quality)
+                        .map(|(c, note)| (evidence.take(c), note))
                 });
                 st.soft("dense", r).and_then(|(c, note)| {
                     if !note.is_empty() {
@@ -292,7 +349,10 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
                     (!c.points.is_empty()).then_some(c)
                 })
             } else {
-                let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model, args.quality));
+                let r = st.time("dense", || {
+                    crate::dense::reconstruct_dense_with_evidence(&packet, &model, args.quality)
+                        .map(|c| evidence.take(c))
+                });
                 st.soft("dense", r).filter(|c| !c.points.is_empty())
             }
         } else {
@@ -300,8 +360,11 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         };
         (hull, dense)
     } else {
-        let dense = if model.registered_count() >= 2 {
-            let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model, args.quality));
+        let dense = if model.registered_count() >= 2 && !args.sparse_only {
+            let r = st.time("dense", || {
+                crate::dense::reconstruct_dense_with_evidence(&packet, &model, args.quality)
+                    .map(|c| evidence.take(c))
+            });
             st.soft("dense", r).filter(|c| !c.points.is_empty())
         } else {
             None
@@ -311,12 +374,13 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     if outline_start && hull.is_some() {
         st.warnings.push(OUTLINE_WARNING.into());
     }
-    let capture_diagnostics = diagnostics::screen(
+    let mut capture_diagnostics = diagnostics::screen(
         &packet,
         &model,
         fm.as_ref().map_or(&[], |(sets, _)| sets.as_slice()),
         &mut st.warnings,
     );
+    crate::ba::self_cal::publish(&model, &mut capture_diagnostics);
     let cams = cameras(&model);
     if cams.is_empty() {
         return Err(crate::Error::Geometry(format!(
@@ -340,7 +404,9 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let geometry_kind = if cloud.kind == "sparse SfM" { "sparse SfM" } else { "dense MVS" };
     let specimen = is_specimen(&packet, &model);
     let scene = crate::orient::scene_frame(&model);
-    let measured = if cloud.points.is_empty() {
+    st.model =
+        export::build(&packet, &model, fm.as_ref().map_or(&[], |(sets, _)| sets.as_slice()), scene.as_ref());
+    let measured = if cloud.points.is_empty() || args.sparse_only {
         None
     } else {
         let r = st.time("measure", || crate::measure::measure_model(&packet, &model, &cloud));
@@ -353,6 +419,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         let r = st.time("write", || write_ply(&args.out.join(name), &cloud.points, &cloud.faces));
         st.soft("geometry", r).map(|_| AutoGeometry { path: name.into(), kind: geometry_kind.into() })
     };
+    evidence.write(st, &args.out, &cloud, geometry.as_ref());
     let mesh = if args.mesh && geometry.is_some() {
         let r = st.time("mesh", || surface_mesh(&cloud, &args.out.join(MESH_FILE)));
         st.soft("mesh", r)
@@ -362,7 +429,9 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let cad = match &geometry {
         Some(g) if args.cad => {
             let r = st.time("cad", || {
-                crate::cad::run_for_auto(&cloud.points, &args.out, model.frame.as_str(), &g.path)
+                let context =
+                    crate::cad::SceneContext::new(scene.clone(), &cams).with_lens(&capture_diagnostics);
+                crate::cad::run_for_auto(&cloud.points, &args.out, model.frame.as_str(), &g.path, context)
             });
             st.soft("cad", r)
         }
@@ -376,7 +445,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let result = AutoResult {
         frame: model.frame,
         cameras: Some(cams),
-        controls: None,
+        controls: control.controls(),
         dimensions: (!dimensions.is_empty()).then_some(dimensions),
         elements: (!elements.is_empty()).then_some(elements),
         measurement_protocol: (specimen && geometry.is_some()).then(|| "specimen-envelope".to_string()),
@@ -398,7 +467,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
             "geometryPoints": cloud.points.len(),
             "geometrySource": source,
             "denseQuality": args.quality.as_str(),
-            "computeBackend": crate::gpu::GpuContext::global().map(|g| format!("gpu:{}", g.info.name)).unwrap_or_else(|| "cpu".into()),
+            "computeBackend": crate::gpu::GpuContext::global().filter(|_| roi_report.is_none()).map(|g| format!("gpu:{}", g.info.name)).unwrap_or_else(|| "cpu".into()),
             "silhouetteIouSource": hull_iou.map(|_| "visual hull before stereo fusion"),
             "silhouetteIou": hull_iou.filter(|v| v.is_finite()),
             "stageSeconds": st.timings,
@@ -406,7 +475,13 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         })),
         scene,
     };
-    Ok(crate::json::to_value(&result)?)
+    let mut result = crate::json::to_value(&result)?;
+    if let Some(report) = roi_report {
+        result["runtime"]["roi"] = report;
+    }
+    evidence.describe(&mut result);
+    control.attach(&args.out, &mut result)?;
+    Ok(result)
 }
 
 pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
@@ -415,6 +490,7 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
         timings: crate::json::Map::new(),
         warnings: vec![],
         progress: args.progress,
+        model: None,
     };
     let mut out = match pipeline(args, &mut st) {
         Ok(mut v) => {
@@ -422,12 +498,14 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
             v
         }
         Err(reason) => {
+            let _ = crate::dense::clear_evidence(&args.out);
             let mut result = unavailable(&st, reason.to_string());
             result["errorCode"] = json!(reason.code());
             result
         }
     };
     out["reliability"] = crate::reliability::Assessment::reconstruction(&out).json();
+    let model = export::publish(&args.out, st.model.take(), &out["reliability"])?;
     let path = args.out.join(RESULT_FILE);
     write_json(&path, &out)?;
     let mut summary = json!({
@@ -443,6 +521,10 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
         "reason": out.get("reason"),
         "wallSeconds": out["cost"]["wallSeconds"],
     });
+    if let Some(model) = model {
+        summary["model"] = json!(model);
+    }
+    crate::fusion::control::summarize(&out, &mut summary);
     if let Some(code) = out.get("errorCode") {
         summary["errorCode"] = code.clone();
     }
@@ -549,6 +631,19 @@ mod tests {
 
     fn flags(kv: &[(&str, &str)]) -> crate::json::IndexMap<String, Option<String>> {
         kv.iter().map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect()
+    }
+
+    #[test]
+    fn fallback_cameras_hold_the_focal_prior() {
+        let frame = crate::auto_types::FrameEntry { width: 1280, height: 720, ..Default::default() };
+        let packet = IngestedPacket {
+            frames: vec![frame; 2],
+            focal_prior: Some(crate::ba::FocalPrior { focal_px: 3000.0, sigma_rel: 0.03 }),
+            ..Default::default()
+        };
+        let model = unregistered_model(&packet);
+        assert!(model.poses.iter().all(|p| p.focal == 3000.0));
+        assert_eq!(model.calibration[0].verdict, crate::ba::Verdict::PriorDominated);
     }
 
     #[test]

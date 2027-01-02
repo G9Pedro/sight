@@ -451,9 +451,39 @@ impl Frame {
                 self.motion[i][j][4 * y..4 * y + 4].copy_from_slice(&g[7 + 6 * y..11 + 6 * y]);
             }
         }
+        let motion = &self.motion[i];
+        let key = |k: usize| {
+            [0, 1].map(|j| {
+                let c = motion[j][k];
+                if c.tag >= 2 {
+                    (c.tag, c.mv)
+                } else {
+                    (0, [0; 2])
+                }
+            })
+        };
+        let keys: [[(u8, [i16; 2]); 2]; 16] = std::array::from_fn(key);
+        let mut done = 0u16;
         for k in 0..16 {
-            let pair = [self.motion[i][0][k], self.motion[i][1][k]];
-            pred.compensate(&mut self.planes, pair, x * 16 + k % 4 * 4, i / w * 16 + k / 4 * 4)?;
+            if done & (1 << k) != 0 {
+                continue;
+            }
+            let (cx, cy) = (k % 4, k / 4);
+            let same = |u: usize, v: usize| keys[v * 4 + u] == keys[k] && done & (1 << (v * 4 + u)) == 0;
+            let mut bw = 1;
+            if cx % 2 == 0 && same(cx + 1, cy) {
+                bw = if cx == 0 && same(2, cy) && same(3, cy) { 4 } else { 2 };
+            }
+            let mut bh = 1;
+            while cy + bh < 4 && (cx..cx + bw).all(|u| same(u, cy + bh)) {
+                bh += 1;
+            }
+            for v in cy..cy + bh {
+                done |= ((1u16 << bw) - 1) << (v * 4 + cx);
+            }
+            let pair = [motion[0][k], motion[1][k]];
+            let rect = (x * 16 + cx * 4, i / w * 16 + cy * 4, bw * 4, bh * 4);
+            pred.compensate(&mut self.planes, pair, rect)?;
         }
         Ok(allow)
     }
@@ -560,7 +590,12 @@ impl Prediction<'_> {
     fn reference(&self, j: usize, tag: u8) -> R<&Picture> {
         self.lists[j].get((tag - 2) as usize).copied().ok_or("unavailable AVC reference".into())
     }
-    fn compensate(&self, planes: &mut [Plane; 3], pair: [Cell; 2], x: usize, y: usize) -> R<()> {
+    fn compensate(
+        &self,
+        planes: &mut [Plane; 3],
+        pair: [Cell; 2],
+        (x, y, w, h): (usize, usize, usize, usize),
+    ) -> R<()> {
         let mut refs = [None; 2];
         for (j, c) in pair.iter().enumerate() {
             if c.tag >= 2 {
@@ -592,27 +627,27 @@ impl Prediction<'_> {
                 }
             }
             shift += both as usize;
-            let round = (1 << shift) >> 1;
             let offset = (weights[0].offset + weights[1].offset + both as i32) >> (both as i32);
             let div = if c == 0 { 1 } else { 2 };
-            let (u, v) = (x / div, y / div);
-            for r in 0..4 / div {
-                for t in 0..4 / div {
-                    let mut sum = round;
-                    for (j, pic) in refs.iter().enumerate() {
-                        if let Some(pic) = pic {
-                            let [dx, dy] = pair[j].mv.map(i32::from);
-                            let a = (u + t) as i32 * 4 * div as i32 + dx;
-                            let b = (v + r) as i32 * 4 * div as i32 + dy;
-                            let src = &pic.planes[c];
-                            let sample = if c == 0 { src.qpel(a, b) } else { src.chroma(a, b) };
-                            sum += sample * weights[j].factor;
-                        }
+            let rect = (x / div, y / div, w / div, h / div);
+            let origin = (rect.0 as i32 * 4 * div as i32, rect.1 as i32 * 4 * div as i32);
+            let source = |j: usize| {
+                refs[j].map(|pic| {
+                    let [dx, dy] = pair[j].mv.map(i32::from);
+                    (&pic.planes[c], origin.0 + dx, origin.1 + dy)
+                })
+            };
+            let (first, second, factor) = match (source(0), source(1)) {
+                (Some(s0), s1) => (s0, s1, [weights[0].factor, weights[1].factor]),
+                (None, Some(s1)) => (s1, None, [weights[1].factor, 0]),
+                (None, None) => {
+                    for r in 0..rect.3 {
+                        plane.p[(rect.1 + r) * plane.w + rect.0..][..rect.2].fill(0);
                     }
-                    plane.p[(v + r) * plane.w + u + t] =
-                        ((sum >> shift) + offset).clamp(0, (1 << plane.depth) - 1) as u16;
+                    continue;
                 }
-            }
+            };
+            Blend { factor, shift, offset }.predict(plane, c > 0, rect, first, second);
         }
         Ok(())
     }
@@ -756,4 +791,8 @@ pub(super) fn different(a: &Motion, i: usize, b: &Motion, j: usize) -> bool {
         |x: Cell, y: Cell| x.id == y.id && x.mv[0].abs_diff(y.mv[0]) < 4 && x.mv[1].abs_diff(y.mv[1]) < 4;
     !(equal(a[0][i], b[0][j]) && equal(a[1][i], b[1][j])
         || equal(a[0][i], b[1][j]) && equal(a[1][i], b[0][j]))
+}
+
+pub(super) fn uniform(a: &Motion) -> bool {
+    a.iter().all(|list| list.iter().all(|c| c.id == list[0].id && c.mv == list[0].mv))
 }

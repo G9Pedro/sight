@@ -2,6 +2,8 @@
 use super::{check, u16at, Img, Yuv420, R};
 #[path = "entropy.rs"]
 mod entropy;
+#[path = "interp.rs"]
+mod interp;
 #[path = "pixels.rs"]
 mod pixels;
 #[path = "tables.rs"]
@@ -9,6 +11,7 @@ mod tables;
 #[path = "vectors.rs"]
 mod vectors;
 use entropy::*;
+use interp::Blend;
 use pixels::*;
 pub(super) use vectors::probe;
 struct Bits<'a> {
@@ -553,7 +556,7 @@ pub(super) struct Decoder {
     serial: u32,
 }
 
-pub(crate) fn decode(cfg: &[u8], data: &[u8]) -> R<Yuv420> {
+pub(super) fn decode(cfg: &[u8], data: &[u8]) -> R<Yuv420> {
     Decoder::new(cfg)?.decode(data, true, false)?.ok_or("no AVC image".into())
 }
 
@@ -1063,9 +1066,11 @@ impl Frame {
                 continue;
             }
             let (x, y) = (i % stride * 16, i / stride * 16);
+            // Inner edges of an uncoded block with uniform motion have strength 0.
+            let flat = !m.intra && m.cbp & 15 == 0 && vectors::uniform(&self.motion[i]);
             for vertical in [true, false] {
                 let prev = if vertical { 1 } else { stride };
-                for edge in (0..16).step_by(if m.eight { 8 } else { 4 }) {
+                for edge in (0..if flat { 1 } else { 16 }).step_by(if m.eight { 8 } else { 4 }) {
                     if edge == 0 && (if vertical { x } else { y }) == 0 {
                         continue;
                     }

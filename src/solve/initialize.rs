@@ -31,7 +31,7 @@ pub(super) fn one_view_start(
     for cy in sub.cylinders.values_mut() {
         cy.limbs.retain(|k, _| k == name);
     }
-    sub.cylinders.retain(|_, cy| !cy.limbs.is_empty());
+    factors::restrict_to_view(&mut sub, name);
     let one = fit(&sub, sizes, priors, true, None).ok()?;
     let cam0 = one.prob.cam(&one.c, &one.p, 0);
     let x: Vec<V3> = c
@@ -109,7 +109,7 @@ pub(super) fn one_view_start(
     ))
 }
 
-fn pnp(world: &[V3], image: &[V2], w: f64, h: f64, fov: Option<f64>) -> Vec<(f64, Camera)> {
+pub(super) fn pnp(world: &[V3], image: &[V2], w: f64, h: f64, fov: Option<f64>) -> Vec<(f64, Camera)> {
     let n = world.len() as f64;
     let cen = [
         world.iter().map(|p| p[0]).sum::<f64>() / n,

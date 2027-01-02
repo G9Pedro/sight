@@ -37,12 +37,12 @@ pub fn explain(
         };
         let g = fit.measurement_gradient(m)?;
         let Some((total, parts)) = fit.gradient_contributions(&g) else {
-            o["subInchReady"] = json!(false);
+            super::claims::withdraw(&mut o);
             out.push(o);
             continue;
         };
         if !total.is_finite() || total <= 0. {
-            o["subInchReady"] = json!(false);
+            super::claims::withdraw(&mut o);
             out.push(o);
             continue;
         }
@@ -58,9 +58,16 @@ pub fn explain(
             };
             *by_item.entry((l.class, item)).or_insert(0.0) += v;
         }
-        let mut classes: Vec<(Class, f64)> = by_class.into_iter().collect();
+        let added = fit.systematic.variance(&g, total);
+        let total = total + added;
+        let mut classes: Vec<(&str, f64)> = by_class.into_iter().map(|(c, v)| (c.name(), v)).collect();
+        let mut items: Vec<((&str, String), f64)> =
+            by_item.into_iter().map(|((c, i), v)| ((c.name(), i), v)).collect();
+        if added > 0.0 {
+            classes.push(("systematic", added));
+            items.push((("systematic", fit.systematic.source().into()), added));
+        }
         classes.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut items: Vec<((Class, String), f64)> = by_item.into_iter().collect();
         items.sort_by(|a, b| b.1.total_cmp(&a.1));
         let chain: Vec<Value> = items
             .iter()
@@ -69,7 +76,7 @@ pub fn explain(
             .map(|((cl, it), v)| {
                 let local = (total - 0.75 * v).max(0.0).sqrt() * widen;
                 let halved = if err > total.sqrt() * widen * (1.0 + 1e-6) { err } else { local };
-                json!({ "source": format!("{}: {}", cl.name(), it), "share": r3(v / total), "ifHalved": r3(halved) })
+                json!({ "source": format!("{}: {}", cl, it), "share": r3(v / total), "ifHalved": r3(halved) })
             })
             .collect();
         let scale: Vec<Value> = fit
@@ -117,7 +124,7 @@ pub fn explain(
         o["byClass"] = json!(classes
             .iter()
             .filter(|(_, v)| *v / total > 0.005)
-            .map(|(c, v)| json!([c.name(), r3(v / total)]))
+            .map(|(c, v)| json!([c, r3(v / total)]))
             .collect::<Vec<_>>());
         o["chain"] = json!(chain);
         o["scaleFrom"] = json!(scale);
@@ -127,7 +134,7 @@ pub fn explain(
         out.push(o);
     }
     Ok(
-        json!({ "ok": true, "explain": out, "reliability": report.json["reliability"], "fit": report.json["fit"], "varianceFactor": r3(fit.vf), "scaleFusion": fit.scale_fusion_json(), "diagnostics": report.json["diagnostics"], "warnings": report.json["warnings"], "scaleResiduals":report.json["scaleResiduals"] }),
+        json!({ "ok": true, "explain": out, "reliability": report.json["reliability"], "fit": report.json["fit"], "varianceFactor": r3(fit.vf), "scaleFusion": fit.scale_fusion_json(), "diagnostics": report.json["diagnostics"], "warnings": report.json["warnings"], "scaleResiduals":report.json["scaleResiduals"], "holdout": report.json["holdout"] }),
     )
 }
 
@@ -139,24 +146,10 @@ struct Action {
 }
 
 fn gain(scov: &SchurCov, vf: f64, us: &[Vec<f64>], rows: &[Vec<(usize, f64)>]) -> Vec<f64> {
-    let k = rows.len();
-    let p = scov.part.p;
-    let ca: Vec<Vec<f64>> = rows
-        .iter()
-        .map(|r| {
-            let mut v = vec![0.0; p];
-            for &(j, val) in r {
-                v[j] = val;
-            }
-            scov.mul_vec(&v)
-        })
-        .collect();
     let dot_sparse = |r: &Vec<(usize, f64)>, x: &[f64]| r.iter().map(|(j, v)| v * x[*j]).sum::<f64>();
-    let mut s = vec![vec![0.0; k]; k];
-    for i in 0..k {
-        for j in 0..k {
-            s[i][j] = dot_sparse(&rows[i], &ca[j]) + if i == j { 1.0 } else { 0.0 };
-        }
+    let mut s = scov.gram(rows);
+    for (i, row) in s.iter_mut().enumerate() {
+        row[i] += 1.0;
     }
     us.iter()
         .map(|u| {
@@ -333,6 +326,8 @@ pub fn next(
         });
     }
 
+    // New picks shrink the noise share; systematic error found here stays.
+    let added: Vec<f64> = gs.iter().zip(&var0).map(|(g, v)| fit.with_systematic(g, *v) - v).collect();
     let scored: Vec<(f64, Vec<f64>, usize)> = acts
         .par_iter()
         .enumerate()
@@ -345,8 +340,12 @@ pub fn next(
                     .map(|(g, v)| (v - g).max(0.0))
                     .collect(),
             };
-            let score: f64 =
-                new.iter().zip(&var0).map(|(n, v)| if *v > 0.0 { 1.0 - (n / v).sqrt() } else { 0.0 }).sum();
+            let score: f64 = new
+                .iter()
+                .zip(&var0)
+                .zip(&added)
+                .map(|((n, v), a)| if *v > 0.0 { 1.0 - ((n + a) / (v + a)).sqrt() } else { 0.0 })
+                .sum();
             (score, new, i)
         })
         .collect();
@@ -362,8 +361,10 @@ pub fn next(
                 .iter()
                 .zip(new)
                 .zip(&funcs)
-                .zip(&var0)
-                .map(|(((m, n), (_, w)), v0)| json!([m.label(), r3(v0.sqrt() * w), r3(n.sqrt() * w)]))
+                .zip(var0.iter().zip(&added))
+                .map(|(((m, n), (_, w)), (v0, a))| {
+                    json!([m.label(), r3((v0 + a).sqrt() * w), r3((n + a).sqrt() * w)])
+                })
                 .collect();
             json!({ "do": a.what, "cmd": a.cmd, "gain": r3(*score), "errorM": after })
         })
@@ -377,17 +378,7 @@ fn new_view_variance(fit: &Fit, cam: &Camera, gs: &[Vec<f64>]) -> Option<Vec<f64
     let c = &fit.c;
     let p0 = fit.p.len();
     let pn = p0 + 7;
-    if pn > 420 {
-        return None;
-    }
-    let sys0 = SchurSystem::assemble(fit.prob.partition.clone(), &fit.rows);
-    let info = sys0.to_dense_normal();
-    let mut big = Mat::zeros(pn);
-    for i in 0..p0 {
-        for j in 0..p0 {
-            big.a[i * pn + j] = info.a[i * p0 + j];
-        }
-    }
+    let mut rows = fit.rows.clone();
     let xo = fit.prob.xo;
     for r in 0..c.n() {
         let Some(projection) = cam.linearize_visible(WorldPoint(fit.at(r)), 0.) else {
@@ -410,24 +401,20 @@ fn new_view_variance(fit: &Fit, cam: &Camera, gs: &[Vec<f64>]) -> Option<Vec<f64
                 };
                 (column, derivative / c.click)
             });
-            for &(i, a) in &row {
-                for &(j, b) in &row {
-                    big.a[i * pn + j] += a * b;
-                }
-            }
+            rows.push(SparseRow { res: 0.0, weight: 1.0, entries: row.to_vec() });
         }
     }
-    for j in 0..7 {
-        big.a[(p0 + j) * pn + p0 + j] += 1e-6;
+    rows.extend((0..7).map(|j| SparseRow { res: 0.0, weight: 1e-3, entries: vec![(p0 + j, 1.0)] }));
+    let cov = direct::SparseCov::new(&direct::SparseSym::normal(pn, &rows).0)?;
+    if cov.dropped > 0 {
+        return None;
     }
-    let (lb, _) = cholesky_ridged(&big)?;
     Some(
         gs.iter()
             .map(|g| {
                 let mut gg = g.clone();
                 gg.resize(pn, 0.0);
-                let x = chol_solve(&lb, &gg);
-                fit.vf * gg.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>()
+                fit.vf * cov.quad_form(&gg)
             })
             .collect(),
     )

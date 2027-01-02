@@ -243,7 +243,7 @@ pub fn run(input: Value) -> crate::error::Result<Value> {
 }
 
 pub fn solve_request(request: Request) -> crate::error::Result<Value> {
-    let Request { scene, mut sizes, measure, from, max_step_m, mut required } = request;
+    let Request { mut scene, mut sizes, measure, from, max_step_m, mut required } = request;
     let step = max_step_m.unwrap_or(0.5);
     if !(1e-6..=1e5).contains(&step) || !(scene.click()).gt(&(0.0)) {
         return Err("maxStepM must be 1e-6 to 1e5 metres and clickPx must be positive".into());
@@ -267,6 +267,7 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
         Some(name) => scene.views.get_index_of(&name).ok_or("unknown source view")?,
         None => scene.views.len().checked_sub(1).ok_or("no source view")?,
     };
+    scene.model = None;
     let fit = solve::fit(&scene, &sizes, &Priors::load(&[])?, false, scene.state.as_ref())?;
     let scov = fit.scov.as_ref().ok_or("no scene covariance")?;
     if fit.dof <= 0
@@ -338,7 +339,8 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
     if best.gain <= 1e-12 * var || best.gain >= var {
         return Err("no numerically reliable variance reduction".into());
     }
-    let interval = |gain: f64| 2.0 * widen * ((var - gain) * fit.vf).sqrt();
+    let added = fit.systematic.variance(&g, var * fit.vf);
+    let interval = |gain: f64| 2.0 * widen * ((var - gain) * fit.vf + added).sqrt();
     if !interval(0.0).is_finite() {
         return Err("unbounded metric uncertainty".into());
     }

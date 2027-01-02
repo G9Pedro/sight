@@ -2,10 +2,15 @@
 
 mod bootstrap;
 mod bundle;
+mod hypotheses;
 mod merge;
+pub(crate) mod path_gate;
 mod pose;
 mod registration;
+mod relative_pose;
 mod rotations;
+mod shot_lenses;
+mod starts;
 mod tracks;
 mod two_view;
 
@@ -25,7 +30,7 @@ use crate::auto_types::{
 use crate::ba;
 use crate::geom::{cross, dot, mul3, mv3, norm, sub, tr3, unit};
 use crate::scheduler::prelude::*;
-use bootstrap::{attempt, rank_init_pairs_masked, self_calibrate_focal};
+use bootstrap::{attempt, rank_init_pairs_masked};
 use merge::try_merge_component;
 use tracks::build_tracks;
 
@@ -160,12 +165,13 @@ pub fn lens_groups(packet: &IngestedPacket) -> Vec<usize> {
     if !packet.frame_focals_px.is_empty() {
         return (0..packet.frames.len()).collect();
     }
-    let mut keys: Vec<(u32, u32)> = vec![];
+    let mut keys: Vec<(u32, u32, Option<&str>)> = vec![];
     packet
         .frames
         .iter()
-        .map(|f| {
-            let k = (f.width, f.height);
+        .enumerate()
+        .map(|(i, f)| {
+            let k = (f.width, f.height, shot_lenses::lens_take(packet, i));
             match keys.iter().position(|x| *x == k) {
                 Some(i) => i,
                 None => {
@@ -215,6 +221,7 @@ struct Recon {
     lenses: Vec<[f64; 7]>,
     lens_aspects: Vec<f64>,
     focal_priors: Vec<f64>,
+    prior: Option<ba::FocalPrior>,
     lens_dims: Vec<(f64, f64)>,
     lens_known: bool,
     tracks: Vec<Track>,
@@ -315,6 +322,7 @@ impl Recon {
             time_key,
             has_time,
             focal_priors: lenses.iter().map(|l| l[0]).collect(),
+            prior: None,
             lenses,
             lens_aspects,
             lens_dims: dims,
@@ -463,82 +471,17 @@ pub fn reconstruct_sparse(
     }
     let mut notes = vec![format!("{} tracks from {} verified pairs", tracks.len(), matches.len())];
     let known = packet.intrinsics.is_some();
-    let d = packet.frames.iter().map(|f| f.width.max(f.height)).max().unwrap_or(1) as f64;
-    let focal = if known {
-        None
+    let hypotheses::Start { base, mut rc, init_k, calibration } = if known {
+        hypotheses::search_known(
+            packet,
+            Recon::new(packet, features, &tracks, None, 17),
+            matches,
+            &tracks,
+            &mut notes,
+        )?
     } else {
-        let sc = self_calibrate_focal(packet, matches);
-        let mut cands: Vec<f64> = vec![];
-        if let Some(f) = sc {
-            cands.push(f);
-        }
-        // Evaluate the median tagged field of view against image evidence.
-        // Keep the geometric candidates even if metadata is stale after cropping.
-        let mut tagged: Vec<_> = packet
-            .frames
-            .iter()
-            .enumerate()
-            .filter_map(|(i, frame)| {
-                Some(packet.focal_hint(i)? * d / frame.width.max(frame.height).max(1) as f64)
-            })
-            .collect();
-        tagged.sort_by(f64::total_cmp);
-        if let Some(&f) = tagged.get(tagged.len() / 2) {
-            notes.push(format!("lens metadata: {} frames, median focal seed {f:.1} px", tagged.len()));
-            if cands.iter().all(|c| (c / f - 1.0).abs() > 0.001) {
-                cands.push(f);
-            }
-        }
-        for k in [0.6, 0.85, 1.2, 1.7] {
-            let f = k * d;
-            if sc.is_none_or(|c| (c / f - 1.0).abs() > 0.12)
-                && cands.iter().all(|c| (c / f - 1.0).abs() > 0.001)
-            {
-                cands.push(f);
-            }
-        }
-        let probe = 6.min(n);
-        let results: Vec<(f64, f64, usize, f64)> = cands
-            .par_iter()
-            .map(|&f| {
-                let base = Recon::new(packet, features, &tracks, Some(f), 17);
-                let pairs = rank_init_pairs_masked(&base, matches, None, 24);
-                match attempt(&base, matches, &pairs, probe, false, 2, None) {
-                    Some((mut rc, _)) => {
-                        rc.polish(false);
-                        let err = rc.mean_error();
-                        (f, rc.inlier_score(), rc.registered(), if err.is_finite() { err } else { 1e9 })
-                    }
-                    None => (f, 0.0, 0, 1e9),
-                }
-            })
-            .collect();
-        let max_score = results.iter().map(|x| x.1).fold(0.0f64, f64::max);
-        let best = results
-            .iter()
-            .copied()
-            .filter(|x| x.1 >= 0.985 * max_score && x.1 > 0.0)
-            .min_by(|a, b| a.3.total_cmp(&b.3));
-        notes.push(format!(
-            "focal seeds: {}",
-            results
-                .iter()
-                .map(|(f, s, r, _)| format!("{f:.0}px score {s:.0} views {r}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-        if let Some(f) = sc {
-            notes.push(format!("self-calibrated focal {f:.1} px"));
-        }
-        Some(best.map(|b| b.0).unwrap_or(sc.unwrap_or(1.2 * d)))
+        hypotheses::search(packet, features, matches, &tracks, &mut notes)?
     };
-    let base = Recon::new(packet, features, &tracks, focal, 17);
-    let pairs = rank_init_pairs_masked(&base, matches, None, 60);
-    if pairs.is_empty() {
-        return Err("sfm: no image pair has enough parallax and inliers to initialise".into());
-    }
-    let (mut rc, init_k) = attempt(&base, matches, &pairs, n, !known, 6, None)
-        .ok_or("sfm: every initial pair failed to triangulate")?;
     rc.polish(!known);
     for _ in 0..3 {
         let before = rc.registered();
@@ -567,7 +510,7 @@ pub fn reconstruct_sparse(
                 sub_base.focal_priors = sub_base.lenses.iter().map(|l| l[0]).collect();
                 sub_base.update_norm();
             }
-            let sub_lens_free = !known && !shared_calibrated;
+            let sub_lens_free = !known && (!shared_calibrated || components[0].0.lacks_lens_for(&rem_mask));
             let sub_pairs = rank_init_pairs_masked(&sub_base, matches, Some(&rem_mask), 40);
             let Some((mut sub_rc, sub_k)) =
                 attempt(&sub_base, matches, &sub_pairs, n, sub_lens_free, 3, Some(&rem_mask))
@@ -755,13 +698,16 @@ pub fn reconstruct_sparse(
         "sfm lens: focal {:.1}/{:.1} px, principal ({:.1}, {:.1}), k1 {:.4}, k2 {:.4}",
         l0[0], fy0, l0[1], l0[2], l0[3], l0[4]
     ));
+    notes.extend(rc.lens_summary());
     let mean = if cnt > 0 { sum / cnt as f64 } else { rc.mean_error() };
     Ok(SparseModel {
         poses,
         inlier_tracks: out_tracks.len(),
         tracks: out_tracks,
+        evidence: Default::default(),
         frame: FrameKind::ArbitraryScale,
         mean_reproj_px: mean,
         notes,
+        calibration,
     })
 }

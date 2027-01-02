@@ -57,6 +57,9 @@ impl Assessment {
         if scale_conflict {
             check.block("scaleConflict");
         }
+        if fit.bound_conflict() {
+            check.block("boundConflict");
+        }
         if fit.catalog_only() {
             check.block("unverifiedObjectScale");
         }
@@ -68,6 +71,11 @@ impl Assessment {
         if result["status"] == "unavailable" {
             check.block("unavailable");
             return check;
+        }
+        match result["runtime"]["captureDiagnostics"]["path"]["verdict"].as_str() {
+            Some("folded") => check.block("foldedPath"),
+            Some("suspect") => check.review("pathFold"),
+            _ => {}
         }
         if result["frame"] == "arbitrary_scale" {
             check.review("unknownMetricScale");
@@ -83,6 +91,14 @@ impl Assessment {
         // A small fit residual cannot independently confirm a fixed-lens input.
         if runtime["captureDiagnostics"]["fixedIntrinsicsAssumed"] == true {
             check.review("verifyFixedIntrinsicsAcrossFrames");
+        }
+        for lens in runtime["captureDiagnostics"]["calibration"].as_array().into_iter().flatten() {
+            match lens["verdict"].as_str() {
+                Some("observed") if lens["splitHalfFocalPx"].is_null() => check.review("focalUnverified"),
+                Some("observed") => {}
+                Some("prior") => check.review("focalPriorDominated"),
+                _ => check.block("focalUnobservable"),
+            }
         }
         let views = runtime["captureDiagnostics"]["views"].as_array();
         if views.is_none_or(|v| v.is_empty()) {
@@ -133,6 +149,39 @@ mod tests {
         assert_eq!(report["cautions"][0], "verifyFixedIntrinsicsAcrossFrames");
         result["runtime"]["captureDiagnostics"]["fixedIntrinsicsAssumed"] = json!(false);
         assert_eq!(Assessment::reconstruction(&result).json()["status"], "conditional");
+    }
+
+    #[test]
+    fn repeated_path_folds_block_and_one_fold_asks_for_review() {
+        let assess = |verdict: &str| {
+            let r = json!({"runtime":{"captureDiagnostics":{"path":{"verdict":verdict},"views":[
+                {"registered":true,"affine":{},"repeatedDescriptorFraction":0.0,"flags":[]}
+            ]}}});
+            Assessment::reconstruction(&r).json()
+        };
+        assert_eq!(assess("folded")["status"], "blocked");
+        assert_eq!(assess("folded")["blockers"], json!(["foldedPath"]));
+        assert_eq!(assess("suspect")["cautions"], json!(["pathFold"]));
+        assert_eq!(assess("plausible")["status"], "conditional");
+        assert_eq!(assess("unknown")["status"], "conditional");
+    }
+
+    #[test]
+    fn an_unobservable_focal_length_blocks() {
+        let judge = |lens: Value| {
+            let views = json!([{"registered":true,"affine":{},"repeatedDescriptorFraction":0.0,"flags":[]}]);
+            let r = json!({"runtime":{"captureDiagnostics":{"views":views,"calibration":[lens]}}});
+            Assessment::reconstruction(&r).json()
+        };
+        let report = judge(json!({"verdict":"unobservable"}));
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["blockers"], json!(["focalUnobservable"]));
+        assert_eq!(
+            judge(json!({"verdict":"observed","splitHalfFocalPx":[1.0,1.0]}))["status"],
+            "conditional"
+        );
+        assert_eq!(judge(json!({"verdict":"observed"}))["cautions"], json!(["focalUnverified"]));
+        assert_eq!(judge(json!({"verdict":"prior"}))["cautions"], json!(["focalPriorDominated"]));
     }
 
     #[test]

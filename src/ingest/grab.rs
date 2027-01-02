@@ -88,6 +88,13 @@ pub fn run_grab_cli(
     source: &str,
     flags: &crate::json::IndexMap<String, Option<String>>,
 ) -> crate::error::Result<Value> {
+    match flags.get("select").map(|v| v.as_deref()) {
+        None | Some(Some("time")) => super::keyframes::reject_flags(flags)?,
+        Some(Some("parallax")) => return super::keyframes::run_cli(source, flags),
+        Some(other) => {
+            return Err(format!("--select \"{}\" is not time or parallax", other.unwrap_or("")).into())
+        }
+    }
     let out_dir = flags
         .get("out")
         .and_then(|v| v.as_deref())

@@ -2,6 +2,18 @@ use crate::geom::{Camera, V2, V3};
 use crate::json::IndexMap;
 use crate::json::Value;
 
+#[path = "scene/model.rs"]
+mod model;
+pub use model::ModelSpec;
+
+#[path = "scene/holdout.rs"]
+pub mod holdout;
+pub use holdout::HoldoutSpec;
+
+#[path = "scene/factors.rs"]
+pub mod factors;
+use factors::{BoundSpec, EdgeSpec, SilhouetteSpec};
+
 #[derive(Clone, Copy, Debug)]
 pub struct EdgePick {
     pub xy: V2,
@@ -271,6 +283,35 @@ crate::json::record!(both ControlSpec {
     source: "source" optional some,
 });
 
+/// `geoOrigin`: `[lng, lat]` or `[lng, lat, ellipsoidal height in metres]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeoOriginSpec {
+    pub lng_lat: V2,
+    pub height_m: Option<f64>,
+}
+impl crate::json::Encode for GeoOriginSpec {
+    fn encode(&self) -> Value {
+        let [lng, lat] = self.lng_lat;
+        match self.height_m {
+            Some(h) => [lng, lat, h].encode(),
+            None => self.lng_lat.encode(),
+        }
+    }
+}
+impl crate::json::Decode for GeoOriginSpec {
+    fn decode(v: &Value) -> crate::json::Result<Self> {
+        let origin = match Vec::<f64>::decode(v)?[..] {
+            [lng, lat] => Self { lng_lat: [lng, lat], height_m: None },
+            [lng, lat, h] => Self { lng_lat: [lng, lat], height_m: Some(h) },
+            _ => return Err("expected [lng, lat] or [lng, lat, ellipsoidalHeightM]".into()),
+        };
+        if !crate::geom::geodesy::is_lng_lat(origin.lng_lat) {
+            return Err("expected longitude in [-180, 180] and latitude in [-90, 90]".into());
+        }
+        Ok(origin)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ShadowSpec {
     pub top: String,
@@ -319,18 +360,22 @@ crate::json::record!(both BaySpec {
     sigma: "sigma" optional some,
 });
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CylinderSpec {
     pub limbs: IndexMap<String, [[V2; 2]; 2]>,
     pub diameter: Option<Value>,
     pub sigma: Option<f64>,
     pub axis_point: Option<String>,
+    pub axis_ends: Option<[String; 2]>,
+    pub silhouettes: IndexMap<String, Vec<SilhouetteSpec>>,
 }
-crate::json::record!(both CylinderSpec {
+crate::json::record!(write CylinderSpec {
     limbs: "limbs" field always,
     diameter: "diameter" optional some,
     sigma: "sigma" optional some,
     axis_point: "axisPoint" alias some "axis_point",
+    axis_ends: "axisEnds" optional some,
+    silhouettes: "silhouettes" optional nonempty,
 });
 
 #[derive(Clone, Debug)]
@@ -383,16 +428,20 @@ pub struct Scene {
     pub control: Vec<ControlSpec>,
     pub reject: Option<bool>,
     pub snap: Option<bool>,
+    pub model: Option<ModelSpec>,
     pub shadows: Vec<ShadowSpec>,
     pub curves: Vec<CurveSpec>,
     pub bays: Vec<BaySpec>,
     pub cylinders: IndexMap<String, CylinderSpec>,
+    pub edges: Vec<EdgeSpec>,
+    pub bounds: Vec<BoundSpec>,
     pub datums: IndexMap<String, f64>,
-    pub geo_origin: Option<V2>,
+    pub geo_origin: Option<GeoOriginSpec>,
     pub origin: Option<String>,
     pub datum: Option<String>,
     pub x_axis: Option<String>,
     pub measures: Vec<MeasureSpec>,
+    pub holdout: Option<HoldoutSpec>,
     pub robust: Option<String>,
     pub state: Option<State>,
 }
@@ -418,16 +467,20 @@ crate::json::record!(both Scene {
     control: "control" optional nonempty,
     reject: "reject" optional some,
     snap: "snap" optional some,
+    model: "model" optional some,
     shadows: "shadows" optional nonempty,
     curves: "curves" optional nonempty,
     bays: "bays" optional nonempty,
     cylinders: "cylinders" optional nonempty,
+    edges: "edges" optional nonempty,
+    bounds: "bounds" optional nonempty,
     datums: "datums" optional nonempty,
     geo_origin: "geoOrigin" optional some,
     origin: "origin" optional some,
     datum: "datum" optional some,
     x_axis: "xAxis" optional some,
     measures: "measures" optional nonempty,
+    holdout: "holdout" optional some,
     robust: "robust" optional some,
     state: "state" optional some,
 });

@@ -3,6 +3,8 @@ mod cache;
 mod geometry;
 mod material;
 mod scenes;
+mod strip;
+mod tanks;
 use crate::geom::{dot, norm, sub, M3, V3};
 use crate::image::Img;
 use crate::json::{json, Value};
@@ -10,7 +12,9 @@ use crate::scheduler::prelude::*;
 pub use cache::{ensure_rendered, read_samples_ply, save_jpeg, shrink, write_masks, write_samples_ply};
 pub use geometry::look_at;
 use material::{albedo, hash};
-pub use scenes::{build, default_frames, SCENES};
+pub use scenes::{build, default_frames, known_scenes, SCENES};
+pub use strip::STRIP;
+pub use tanks::TANKS;
 
 pub const RENDER_VERSION: u32 = 5;
 
@@ -215,6 +219,9 @@ impl Scene {
     }
 
     pub fn sample_spacing(&self) -> f64 {
+        if self.name == STRIP {
+            return strip::SPACING;
+        }
         0.05 * self.tex_scale
     }
 
@@ -298,14 +305,14 @@ impl Scene {
         json!({ "focal": i.f / d, "principal": [centre(i.cx), centre(i.cy)], "size": [i.w / divisor, i.h / divisor] })
     }
 
-    fn views_seeing(&self, p: &V3, n: &V3) -> usize {
+    pub fn views_seeing(&self, p: &V3, n: &V3) -> usize {
         let (w, h) = (self.intr.w as f64, self.intr.h as f64);
         self.cams
             .iter()
             .filter(|c| {
                 let v = sub(p, &c.center);
                 let dist = norm(&v);
-                if dot(n, &v) > -0.17 * dist {
+                if dot(n, &v) > -0.17 * dist || (self.name == STRIP && dist > strip::REACH) {
                     return false;
                 }
                 let Some((uv, _)) = self.intr.project(c, p) else { return false };
@@ -391,7 +398,7 @@ impl Scene {
         }
         raw.into_par_iter()
             .filter_map(|(p, n, pi)| {
-                if (p[0] - rx).hypot(p[1] - ry) > rr {
+                if (p[0] - rx).hypot(p[1] - ry) > rr || (self.name == STRIP && !strip::covers(&p)) {
                     return None;
                 }
                 let buried = self

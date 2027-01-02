@@ -135,12 +135,12 @@ pub(super) fn report_with_fit(
     priors: &Priors,
     full: bool,
 ) -> R<(Report, Fit)> {
-    let val_rep = crate::connect::validate_scene_correspondences(sc);
     let warm = sc.state.as_ref();
     let (fit, gone) = fit_rejecting(sc, sizes, priors, warm)?;
     let c = &fit.c;
     let nv = c.nv();
-    let mut warnings: Vec<String> = val_rep.issues.iter().map(|i| i.message.clone()).collect();
+    let stats = fit.residual_statistics();
+    let mut warnings = correspondence::adjudicate(sc, sizes, priors, &gone, &fit, &stats);
     warnings.extend(fit.notes.clone());
     for (name, d) in &gone {
         warnings.push(format!("set aside the map position of \"{name}\": the rest disagree with it (chi-squared drops {d:.0} without it). It is probably matched to a look-alike corner, or the corner moved: zoom on it in the frame and on the map, fix its match, or give \"reject\": false to keep it"));
@@ -154,24 +154,25 @@ pub(super) fn report_with_fit(
     let (diag_msgs, rank_info) = fit.geometry_diagnostics();
     warnings.extend(diag_msgs);
     let cams: Vec<Camera> = (0..nv).map(|v| fit.cam(v)).collect();
-    let sigma_limit = 3.0 * fit.vf.sqrt();
     let mut worst: Vec<(f64, String)> = vec![];
     for o in &c.obs {
         let q = cams[o.v].project(&fit.at(o.r)).0;
         let px = dist2(&q, &o.q);
         worst.push((px, format!("{}@{}", c.refs[o.r], c.views[o.v])));
-        let [rx, ry] = o.residual(q);
-        if rx.hypot(ry) > sigma_limit.max(3.5) && px > 3.0 {
-            warnings.push(format!(
-                "\"{}\" in view \"{}\" is {:.1} px from where the fit puts it ({:.0}, {:.0}): re-pick it, or run `sight pick {}@{}=-` to drop it if it is not the same feature as in the other views",
-                c.refs[o.r], c.views[o.v], px, q[0], q[1], c.refs[o.r], c.views[o.v]
-            ));
-        }
+    }
+    for outlier in &stats.outliers {
+        let o = &c.obs[outlier.obs];
+        let q = cams[o.v].project(&fit.at(o.r)).0;
+        warnings.push(format!(
+            "\"{}\" in view \"{}\" is {:.1} px from where the fit puts it ({:.0}, {:.0}): re-pick it, or run `sight pick {}@{}=-` to drop it if it is not the same feature as in the other views",
+            c.refs[o.r], c.views[o.v], outlier.px, q[0], q[1], c.refs[o.r], c.views[o.v]
+        ));
     }
     worst.sort_by(|a, b| b.0.total_cmp(&a.0));
     if fit.vf > 4.0 {
         warnings.push(format!("the picks and constraints disagree by {:.1} times their stated sigmas; every error is widened by that. Look at the largest residuals first", fit.vf.sqrt()));
     }
+    warnings.extend(fit.systematic.warning());
     let mut runaway = false;
     for (v, current_camera) in cams[..nv].iter().enumerate() {
         if c.specs[v].fov_deg.is_none() {
@@ -286,47 +287,24 @@ pub(super) fn report_with_fit(
             warnings.push(format!("TILT NOT FIXED: view {}. Long-lens views from two directions leave the tilt open, and every height and length along a view with it. Add a view from a third direction, a vertical pair of known rise, a known rectangle (`sight rect`), or `--tilt 0 --tilt-sigma 2` on a straight-down frame", loose.join(", ")));
         }
     }
-    for b in &c.bars {
-        let only: Vec<usize> =
-            (0..nv).filter(|v| c.seen[*v].contains_key(&b.a) || c.seen[*v].contains_key(&b.b)).collect();
-        if only.len() != 1 || !c.seen[only[0]].contains_key(&b.a) || !c.seen[only[0]].contains_key(&b.b) {
-            continue;
-        }
-        let stated = |r: usize| c.levels.iter().position(|l| l.refs.contains(&r) && l.z.is_some());
-        if let (Some(x), Some(y)) = (stated(b.a), stated(b.b)) {
-            if x != y {
-                continue;
-            }
-        }
-        if c.angles.iter().any(|t| t.contains(&b.a) && t.contains(&b.b)) {
-            continue;
-        }
-        let fwd = row(&cams[only[0]].r, 2);
-        let fh = fwd[0].hypot(fwd[1]);
-        let (pa, pb) = (fit.at(b.a), fit.at(b.b));
-        let plan = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
-        if fh < 1e-6 || plan < 1e-6 {
-            continue;
-        }
-        let along = (((pb[0] - pa[0]) * fwd[0] + (pb[1] - pa[1]) * fwd[1]) / (plan * fh)).abs();
-        let per_m = fh / fwd[2].abs().max(0.05) * along;
-        if per_m > 0.4 {
-            warnings.push(format!("BAR ALONG THE VIEW: bar \"{}\" is in view \"{}\" alone and runs along it: every 0.1 m its ends differ in height changes it by {:.2} m ({:.1}%), and every length scaled from it. Pick both ends at one height (tyres on the ground, both ends of a roof), put each end in a level group with its z, or take the scale from an object across the view", b.name, c.views[only[0]], per_m * 0.1, per_m * 10.0 / b.l));
-        }
-    }
+    warnings.extend(elevation::bar_warnings(&fit, &cams));
+    let scale_gate = fit.scale_gate();
     for b in &c.bars {
         let fitted = norm(&sub(&fit.at(b.a), &fit.at(b.b)));
-        if (fitted - b.l).abs() > 3.0 * b.sigma {
+        if (fitted - b.l).abs() > scale_gate * b.sigma {
             warnings.push(format!("bar \"{}\" is {} m but the fit makes it {:.2} m: the scale objects disagree, or this one is not what it was taken for", b.name, b.l, fitted));
         }
     }
 
+    warnings.extend(factors::bound_warnings(&fit));
     let rank_verified = fit.verified_rank();
     let scale_witnesses: Vec<_> = fit
         .rows
         .iter()
         .zip(&fit.labels)
-        .filter(|(row, label)| matches!(label.class, Class::Scale | Class::Rect) && row.res.abs() > 3.0)
+        .filter(|(row, label)| {
+            matches!(label.class, Class::Scale | Class::Rect) && row.res.abs() > scale_gate
+        })
         .map(|(row, label)| json!({"source":label.item,"residualSigma":row.res}))
         .collect();
     if !scale_witnesses.is_empty() {
@@ -336,7 +314,13 @@ pub(super) fn report_with_fit(
     if only_catalog_bar {
         warnings.push("UNVERIFIED OBJECT SCALE: catalog dimensions alone fix the scale. Pixels alone cannot detect a misidentified object. Supply an independent anchor".into());
     }
-    let mut assessment = crate::reliability::Assessment::fit(&fit, runaway, !scale_witnesses.is_empty());
+    let mut verdicts = fit.assess(&sc.measures);
+    let camera_blocks = runaway && (!rank_verified || verdicts.cameras_block());
+    let mut assessment =
+        crate::reliability::Assessment::fit(&fit, camera_blocks, !scale_witnesses.is_empty());
+    if runaway && !camera_blocks {
+        assessment.review("cameraFlagged");
+    }
     let reference =
         c.bars.iter().map(|b| b.l).chain(c.rects.iter().map(|r| r.w.max(r.h))).fold(0.0, f64::max);
     let mut measures = vec![];
@@ -350,7 +334,9 @@ pub(super) fn report_with_fit(
         let gradient = fit.measurement_gradient(m).ok();
         let err = gradient
             .as_ref()
-            .and_then(|g| fit.scov.as_ref().map(|cov| (fit.vf * cov.quad_form(g)).sqrt() * widen))
+            .and_then(|g| {
+                fit.scov.as_ref().map(|cov| fit.with_systematic(g, fit.vf * cov.quad_form(g)).sqrt() * widen)
+            })
             .unwrap_or(f64::NAN);
         values.push((m.label(), value, err, unit));
         let dom = gradient.map(|g| fit.dominant_gradient(&g, 3)).unwrap_or_default();
@@ -465,7 +451,10 @@ pub(super) fn report_with_fit(
         lens_scan = json!(all);
     }
 
-    for (item, (label, value, local_error, unit)) in measures.iter_mut().zip(&values) {
+    let mut eligible = vec![];
+    for ((item, (label, value, local_error, unit)), verdict) in
+        measures.iter_mut().zip(&values).zip(&mut verdicts.verdicts)
+    {
         let key = if *unit == "deg" { "errorDeg" } else { "errorM" };
         let sigma = item[key].as_f64().unwrap_or(f64::NAN);
         let valid = super::evidence::resolved(*value, *local_error, sigma);
@@ -482,23 +471,30 @@ pub(super) fn report_with_fit(
             assessment.review("extremeScaleRatio");
             warnings.push(format!("{label} is over 10,000 times the largest reference dimension. Check units, depth and camera geometry."));
         }
+        verdict.recheck(sigma);
         if item["value"].is_null() {
             assessment.block("unresolvedMeasurement");
+            verdict.withhold("the report withholds this value (see cannotTell)");
+        } else if verdict.status == status::Status::Unobservable {
+            assessment.review("unobservableMeasurement");
         }
-        item["subInchReady"] =
-            json!(!extreme && valid && *unit == "m" && item["value"].is_number() && sigma < 0.025);
+        verdict.write(item);
+        eligible.push(!extreme && valid && verdict.eligible() && !runaway && item["value"].is_number());
     }
 
+    if let Some(w) = crate::problem::geo::curvature_warning(sc) {
+        assessment.review("earthCurvature");
+        warnings.push(w);
+    }
     if !warnings.is_empty() {
         assessment.review("warnings");
     }
     if assessment.blocked() {
-        for item in &mut measures {
-            item["subInchReady"] = json!(false);
-        }
+        eligible.fill(false);
     }
+    let holdout = super::claims::apply(sc, &fit, &mut measures, &values, &eligible, !lens_scan.is_null())?;
 
-    let views: Vec<Value> = (0..nv)
+    let mut views: Vec<Value> = (0..nv)
         .map(|v| {
             let cam = &cams[v];
             let mine: Vec<f64> = c
@@ -520,6 +516,8 @@ pub(super) fn report_with_fit(
         })
         .collect();
 
+    views.iter_mut().zip(&verdicts.cameras).for_each(|(view, check)| check.write(view));
+
     let mut out = json!({
         "ok": true,
         "reliability": assessment.json(),
@@ -528,13 +526,24 @@ pub(super) fn report_with_fit(
         "measures": measures,
         "fit": { "chi2": r3(fit.chi2), "dof": fit.dof, "varianceFactor": r3(fit.vf) },
         "views": views,
+        "residualStatistics": stats.json(),
         "worstPx": worst.iter().take(3).map(|(px, n)| json!([n, r3(*px)])).collect::<Vec<_>>(),
         "scaleFusion": fit.scale_fusion_json(),
         "scaleResiduals": scale_witnesses,
+        "holdout": holdout,
         "warnings": warnings,
     });
+    if let Some(o) = verdicts.json() {
+        out["observability"] = o;
+    }
+    if let Some(found) = fit.systematic.json() {
+        out["fit"]["systematic"] = found;
+    }
     if !rank_info.is_null() {
         out["diagnostics"] = rank_info;
+    }
+    if let Some(start) = &fit.start {
+        out["start"] = start.json();
     }
     if !gone.is_empty() {
         out["rejected"] =
@@ -787,8 +796,14 @@ pub(super) fn report_with_fit(
                     let eye = cams[limb.v].center();
                     ranges.insert(c.views[limb.v].clone(), r3((cx - eye[0]).hypot(cy_y - eye[1])));
                 }
+                let extra = fit.prob.silhouette_misfit(c, &fit.p, &cams, cyi);
+                ss_px += extra.sum_sq;
+                n_px += extra.count;
+                for (v, range) in extra.ranges {
+                    ranges.insert(c.views[v].clone(), r3(range));
+                }
                 let rms_px = (ss_px / n_px.max(1) as f64).sqrt();
-                json!({
+                let mut o = json!({
                     "name": cy.name,
                     "cx": r3(cx),
                     "cy": r3(cy_y),
@@ -796,11 +811,14 @@ pub(super) fn report_with_fit(
                     "errorM": r3(diam_err),
                     "rmsPx": r3(rms_px),
                     "rangeM": ranges,
-                })
+                });
+                factors::describe_cylinder(&fit, cyi, &mut o);
+                o
             })
             .collect();
         out["cylinders"] = json!(cyl_out);
     }
+    factors::report_factors(&fit, &cams, &mut out);
     let state = State {
         solves,
         measures: mstate,

@@ -1,7 +1,7 @@
 //! Automatic silhouettes for noisy planar patches. A narrow distance band
 //! can split one warped reconstruction into several residual layers. Extra
 //! samples can extend its outline, never its fit, RMS or covariance.
-use super::{Found, Params, Rejected, Shape, Work};
+use super::{Found, Params, Reason, Rejected, Shape, Work};
 use crate::cad::{assemble::plane_with_boundary, outline, PlanePrim};
 use crate::geom::{dot, norm, sub};
 
@@ -176,6 +176,7 @@ pub(in crate::cad) fn footprints(
             let g = found.remove(i);
             rejected.push(Rejected {
                 kind: "plane",
+                code: Reason::ResidualLayer,
                 reason: "residual support on an existing plane".into(),
                 inliers: g.idx.len(),
                 rms: g.fit.rms,

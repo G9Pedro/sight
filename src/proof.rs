@@ -182,13 +182,13 @@ fn quality(f: &Fit) -> crate::error::Result<()> {
     if f.catalog_only() {
         return Err("unverified catalog scale: supply an independent measured anchor".into());
     }
+    if f.bound_conflict() {
+        return Err("a bound disagrees with the evidence: check its limit and source".into());
+    }
     if f.dof <= 0 || !f.verified_rank() || !f.prob.orphans.is_empty() || !f.prob.loose.is_empty() {
         return Err("unverified rank or weak geometry: add independent cross-view controls".into());
     }
-    if !f.chi2.is_finite()
-        || f.vf > 4.
-        || f.rows[..f.data_rows].iter().any(|r| !r.res.is_finite() || r.res.abs() > 4.)
-    {
+    if !f.chi2.is_finite() || f.vf > 4. || f.has_gross_residual(4.) {
         return Err(
             "inconsistent reference observations: inspect residuals before proposing constraints".into()
         );
@@ -300,6 +300,7 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
     }
     scene.robust = Some("none".into());
     scene.state = None;
+    scene.model = None;
     let mut f = match solve::fit(&scene, &sizes, &Priors::load(&[])?, false, None) {
         Ok(f) => f,
         Err(e) => {
@@ -326,7 +327,7 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
         let value = fun(&f.p);
         let gradient = f.measurement_gradient(m)?;
         let covariance = f.scov.as_ref().ok_or("missing reference covariance")?;
-        let half = 2. * (f.vf * covariance.quad_form(&gradient)).sqrt() * widen;
+        let half = 2. * f.with_systematic(&gradient, f.vf * covariance.quad_form(&gradient)).sqrt() * widen;
         if !value.is_finite() || !half.is_finite() || half <= 0. {
             return Ok(unavailable("undefined measurement variance"));
         }
@@ -404,8 +405,11 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
                 g[k] += x * a.scale
             }
             let cg = f.cov_mul(&g).ok_or("missing reference covariance")?;
+            let nominal: Vec<f64> = cg.iter().map(|v| f.vf * v).collect();
+            let added = f.systematic.mul_vec(&g, &nominal);
             for (j, &jx) in indices.iter().enumerate() {
                 cov[i][j] += f.vf * rows[jx].entries.iter().map(|&(k, x)| x * a.scale * cg[k]).sum::<f64>();
+                cov[i][j] += rows[jx].entries.iter().map(|&(k, x)| x * a.scale * added[k]).sum::<f64>();
             }
         }
         let [x, y] = residual;

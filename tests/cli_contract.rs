@@ -60,8 +60,9 @@ fn strict_checks_preserve_fit_and_diagnostics() {
     let path = file.to_str().unwrap();
     let mut request: Value = json::from_str(include_str!("../web/prove.json")).unwrap();
     let scene = &mut request["scene"];
+    // A misplaced pick of p3 in view b draws a warning.
+    scene["points"]["p3"]["b"][0] = json::json!(660.106416);
     fs::write(path, scene.to_string()).unwrap();
-    // The orientation validator warns about p3 and p5 across views a and b.
     let review = response(&["solve", path, "--dry", "--strict"], 3);
     assert_eq!(review["reliability"]["status"], "review");
     assert!(!review["warnings"].as_array().unwrap().is_empty());

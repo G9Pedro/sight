@@ -5,7 +5,7 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "auto",
             "category": "3d-reconstruction",
             "summary": "Automatic end-to-end 3D reconstruction from overlapping images or videos",
-            "usage": "sight auto (--input <dir> | --video <file|dir>...) --out <dir> [--frame-lenses] [--quality draft|standard|high|ultra] [--mesh] [--cad] [--tiles] [--render] [--report] [--progress]",
+            "usage": "sight auto (--input <dir> | --video <file|dir>...) --out <dir> [--focal-prior <px>:<sigma>] [--frame-lenses] [--sparse-only] [--quality draft|standard|high|ultra] [--roi <file>] [--mesh] [--cad] [--tiles] [--render] [--report] [--progress]",
             "flags": {
                 "--input": "Directory with frames/ (and optional intrinsics.json, masks/, inputs.json)",
                 "--video": "Repeatable local MP4/MOV file or directory",
@@ -13,13 +13,18 @@ pub fn command_catalog() -> Vec<Value> {
                 "--requests": "Measurement requests JSON",
                 "--footprints": "Footprint data file",
                 "--intrinsics": "Camera calibration file",
+                "--focal-prior": "Independent focal length in pixels of the decoded frames and its relative sigma, such as 5100:3%",
                 "--masks": "Directory of per-frame masks",
                 "--start": "First video timestamp",
                 "--end": "Last video timestamp",
                 "--splat": "Also train a Gaussian splat model",
+                "--control": "Control file (points, planes, scale bars, plumb lines with sigma and group) to register the solve to",
                 "--frame-lenses": "Validate per-frame focal length and principal point on held-out observations",
+                "--sparse-only": "Solve cameras and sparse tracks only, without dense reconstruction or measurement",
                 "--quality": "draft | standard (default) | high | ultra",
+                "--roi": "Region of interest JSON that confines dense reconstruction (default: roi.json in the input)",
                 "--max-frames": "Keyframe budget for video ingest (default 72)",
+                "--ffmpeg": "Decode VP9/AV1 video (MP4, WebM, MKV) through an external FFmpeg process",
                 "--video-height": "Max video decode height in pixels (default 1080)",
                 "--mesh": "Also reconstruct surface mesh (mesh.glb)",
                 "--cad": "Also run scan-to-CAD (cad.json, cad.step, cad.dxf)",
@@ -107,7 +112,12 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "map",
             "category": "mapping-and-drafting",
             "summary": "Floor plan & GeoJSON map integration, scan-to-map Sim(2) georeferencing, and multi-sheet architectural blueprint drafting (SVG, DXF, GeoJSON)",
-            "usage": "sight map <draw|align|inspect> <scan-dir | plan.json | map.geojson> [--footprints <map.geojson>] [--out <dir>]",
+            "usage": "sight map <draw|align|inspect> <scan-dir | plan.json | map.geojson> [--footprints <map.geojson>] [--out <dir>] [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]",
+            "flags": {
+                "--crs": "GeoJSON coordinates: EPSG:4326 (default) or local metres",
+                "--origin": "LON,LAT[,H] of the local east-north-up frame",
+                "--origin-height": "Ellipsoidal height of the frame origin in metres"
+            },
             "examples": [
                 "sight map draw run --out run/blueprints",
                 "sight map align run --footprints campus.geojson --out run/georef"
@@ -117,7 +127,12 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "model",
             "category": "universal-3d-export",
             "summary": "Turn any GeoJSON map, Floor Plan JSON (with wall openings), or 3D scan into a watertight 3D model and export to GLB, OBJ+MTL, STL, USDA, DXF, GeoJSON, and SVG blueprints",
-            "usage": "sight model <plan.json | map.geojson | scan-dir> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson]",
+            "usage": "sight model <plan.json | map.geojson | scan-dir> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson] [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]",
+            "flags": {
+                "--crs": "GeoJSON coordinates: EPSG:4326 (default) or local metres",
+                "--origin": "LON,LAT[,H] of the local east-north-up frame",
+                "--origin-height": "Ellipsoidal height of the frame origin in metres"
+            },
             "examples": [
                 "sight model floorplan.json --out model-out",
                 "sight model campus.geojson --out campus-3d --formats glb,usda,obj,stl"
@@ -133,9 +148,9 @@ pub fn command_catalog() -> Vec<Value> {
         json!({
             "name": "grab",
             "category": "3d-reconstruction",
-            "summary": "Select local video keyframes near timestamps or in a time window",
-            "usage": "sight grab <video> --out <dir> [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080]",
-            "examples": ["sight grab clip.mp4 --at 12:34,15:02,18:45 --res native --out frames"]
+            "summary": "Select local video keyframes near timestamps, in a time window, or by overlap and parallax per shot",
+            "usage": "sight grab <video> --out <dir> [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080] [--ffmpeg] | sight grab <video|dir> --select parallax --out <dir> [--offset S] [--start TS --end TS] [--every S] [--parallax DEG] [--overlap F] [--min-frames N] [--max-frames N] [--focal PX] [--at TS,...] [--review TS,...] [--target [ID=]TS,X,Y,W,H;...] [--mask X,Y,W,H;...] [--spec FILE] [--res RES] [--prefix NAME]",
+            "examples": ["sight grab clip.mp4 --at 12:34,15:02,18:45 --res native --out frames", "sight grab clip.mp4 --select parallax --out shots"]
         }),
         json!({
             "name": "inspect",
@@ -212,7 +227,7 @@ pub fn command_catalog() -> Vec<Value> {
             "name": "solve",
             "category": "photo-metrology",
             "summary": "Jointly solve cameras, 3D points, and uncertainty-propagated measurements",
-            "usage": "sight solve <scene.json> [--full] [--dry]",
+            "usage": "sight solve <scene.json> [--full] [--dry] [--model <model.json|none>]",
             "examples": ["sight solve scene.json --full --pretty"]
         }),
         json!({

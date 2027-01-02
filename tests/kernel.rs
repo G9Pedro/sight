@@ -124,11 +124,17 @@ fn compare_reports(input: Value) -> (Value, Value) {
     let report = sight::solve::report(&scene, &sizes, &priors, false).unwrap().json;
     let explanation = sight::solve::explain(&scene, &sizes, &priors, None).unwrap();
     for (i, m) in report["measures"].as_array().unwrap().iter().enumerate() {
-        for field in ["errorM", "errorDeg", "value", "subInchReady", "cannotTell"] {
+        for field in ["errorM", "errorDeg", "value", "subInchReady", "subInch", "cannotTell"] {
             assert_eq!(m[field], explanation["explain"][i][field], "{field}");
         }
     }
     (report, explanation)
+}
+
+fn assert_fit_withholds(measure: &Value) {
+    assert_eq!(measure["subInchReady"], false);
+    let why = measure["subInch"]["withheld"].as_str().unwrap();
+    assert!(why.starts_with("the fit does not support"), "{measure}");
 }
 
 #[test]
@@ -162,10 +168,12 @@ fn scale_contradiction_is_order_and_direction_independent() {
 fn zero_covariance_cannot_certify_and_explain_uses_report_error() {
     let mut scene = fixture()["scene"].take();
     let clean = compare_reports(scene.clone()).0;
-    assert_eq!(clean["measures"][0]["subInchReady"], true, "{clean}");
+    // The fit supports a claim; only held-out checks are missing.
+    let why = clean["measures"][0]["subInch"]["withheld"].as_str().unwrap();
+    assert!(why.contains("0 independent held-out checks"), "{clean}");
     scene["measures"][0]["b"] = json!("p4");
     let (report, explain) = compare_reports(scene);
-    assert_eq!(report["measures"][0]["subInchReady"], false);
+    assert_fit_withholds(&report["measures"][0]);
     assert!(explain["explain"][0]["errorM"].is_null());
     assert!(explain["explain"][0]["value"].is_null());
 }
@@ -178,7 +186,7 @@ fn single_catalog_bar_is_flagged_even_with_low_residuals() {
     scene["bars"] = json!([{"a":"p0","b":"p1","length":"pickup-f150-supercrew-55.wheelbase","sigma":0.001}]);
     let (report, explain) = compare_reports(scene);
     assert!(report["warnings"].to_string().contains("UNVERIFIED OBJECT SCALE"));
-    assert_eq!(explain["explain"][0]["subInchReady"], false);
+    assert_fit_withholds(&explain["explain"][0]);
 }
 
 #[test]
@@ -190,7 +198,7 @@ fn unresolved_depth_blocks_readiness_even_with_small_positive_sigma() {
     let measurement = &report["measures"][0];
     let sigma = measurement["errorM"].as_f64().unwrap();
     assert!(sigma > 0.0 && sigma < 0.025);
-    assert_eq!(measurement["subInchReady"], false);
+    assert_fit_withholds(measurement);
 }
 
 #[test]

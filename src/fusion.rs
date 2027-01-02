@@ -1,4 +1,7 @@
-use crate::auto_types::{FrameKind, IngestedPacket, SparseModel};
+pub mod control;
+
+use crate::auto_types::{FrameKind, GeoLocation, IngestedPacket, SparseModel};
+use crate::geom::geodesy::{is_geodetic, EnuFrame};
 use crate::geom::{add, dist2, dot, mul3, mv3, norm, sub, tr3, M3, V2, V3};
 use crate::linalg::solve_small;
 use crate::measure::{
@@ -162,18 +165,12 @@ pub(crate) fn hint_factor(
     Some((f.scale, f.sigma / f.scale))
 }
 
-fn enu(point: V2, origin: V2) -> V2 {
-    let eccentricity_squared = 6.6943799901413165e-3;
-    let ecef = |coordinate: V2| {
-        let (slat, clat) = coordinate[1].to_radians().sin_cos();
-        let (slon, clon) = coordinate[0].to_radians().sin_cos();
-        let radius = 6378137. / (1. - eccentricity_squared * slat * slat).sqrt();
-        [radius * clat * clon, radius * clat * slon, radius * (1. - eccentricity_squared) * slat]
-    };
-    let delta = sub(&ecef(point), &ecef(origin));
-    let (slat, clat) = origin[1].to_radians().sin_cos();
-    let (slon, clon) = origin[0].to_radians().sin_cos();
-    [dot(&delta, &[-slon, clon, 0.]), dot(&delta, &[-slat * clon, -slat * slon, clat])]
+/// Tangent frame in which footprints are matched. Footprint vertices lie at
+/// the origin's ellipsoidal height, or on the ellipsoid when none is given.
+pub fn footprint_frame(location: &GeoLocation) -> Option<EnuFrame> {
+    let [lng, lat] = location.lng_lat?;
+    let origin = [lng, lat, location.origin_height_m.unwrap_or(0.)];
+    is_geodetic(origin).then(|| EnuFrame::new(origin))
 }
 
 #[derive(Clone, Copy)]
@@ -308,14 +305,11 @@ fn match_footprint(packet: &IngestedPacket, walls: &[Segment], hint: Option<Fact
     if walls.len() < 3 {
         return None;
     }
-    let origin = packet.location.as_ref()?.lng_lat?;
-    if origin.iter().any(|x| !x.is_finite()) {
-        return None;
-    }
+    let frame = footprint_frame(packet.location.as_ref()?)?;
     let mut matches = Vec::new();
     for footprint in &packet.footprints {
         let Some(ring) = footprint.rings.first() else { continue };
-        let ring: Vec<_> = ring.iter().map(|p| enu(*p, origin)).collect();
+        let ring: Vec<_> = ring.iter().map(|p| frame.to_en(*p)).collect();
         if ring.len() < 3 || ring.len() > 256 || ring.iter().flatten().any(|v| !v.is_finite()) {
             continue;
         }

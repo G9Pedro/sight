@@ -105,7 +105,7 @@ fn frame_metadata(meta: Option<&Value>) -> HashMap<String, FrameMeta> {
                     },
                     _ => continue,
                 };
-                let ts = ts.or_else(|| match (start, fps) {
+                let ts = ts.or(match (start, fps) {
                     (Some(s), Some(r)) => Some(s + k as f64 / r),
                     _ => None,
                 });
@@ -502,9 +502,10 @@ fn sanitize(s: &str) -> String {
 }
 
 pub fn is_video(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+    p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).is_some_and(|e| {
+        VIDEO_EXTS.contains(&e.as_str())
+            || matches!(e.as_str(), "webm" | "mkv") && crate::video::ffmpeg_enabled()
+    })
 }
 
 pub fn is_url(s: &str) -> bool {
@@ -559,6 +560,7 @@ fn resolve_videos(sources: &[PathBuf]) -> crate::error::Result<Vec<PathBuf>> {
 mod selection;
 pub use selection::{detect_cuts, select_keyframes, TakeSelection};
 
+mod decode;
 mod frames;
 use frames::{analyse_image, video_frames};
 
@@ -771,8 +773,14 @@ pub fn ingest_packet(args: &AutoArgs) -> crate::error::Result<IngestedPacket> {
     };
     let ortho_path = root.as_ref().map(|r| r.join("orthoscene.jpg")).filter(|p| p.is_file());
     let ortho_meta = root.as_ref().and_then(|r| read_json(&r.join("orthoscene.json")).ok().flatten());
-    let location = (lng_lat.is_some() || fp_path.is_some() || ortho_path.is_some() || ortho_meta.is_some())
-        .then(|| GeoLocation { lng_lat, footprints_path: fp_path.clone(), ortho_path, ortho_meta });
+    let origin_height_m = match loc_meta.and_then(|l| l.get("originHeightM")) {
+        None | Some(Value::Null) => None,
+        Some(h) => Some(h.as_f64().ok_or("ingest: location.originHeightM must be a number of metres")?),
+    };
+    let location =
+        (lng_lat.is_some() || fp_path.is_some() || ortho_path.is_some() || ortho_meta.is_some()).then(|| {
+            GeoLocation { lng_lat, origin_height_m, footprints_path: fp_path.clone(), ortho_path, ortho_meta }
+        });
     let n = frames.len();
     if n == 0 {
         warnings.push("no frames found".into());
@@ -813,6 +821,7 @@ pub fn ingest_packet(args: &AutoArgs) -> crate::error::Result<IngestedPacket> {
         frames,
         masks,
         intrinsics,
+        focal_prior: args.focal_prior,
         location,
         footprints,
         requests,
@@ -826,6 +835,8 @@ pub fn ingest_packet(args: &AutoArgs) -> crate::error::Result<IngestedPacket> {
 
 mod grab;
 pub use grab::{build_grab_timestamps, parse_timestamp_s, run_grab_cli};
+
+pub mod keyframes;
 
 #[cfg(test)]
 mod tests;

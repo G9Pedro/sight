@@ -1,6 +1,6 @@
 //! Adapt registered frames and tracks to BA, refine and publish the updated sparse model.
 use super::calibration::rot_span_rad;
-use super::photometric::polish_problem_photometric_anchored;
+use super::photometric::Polisher;
 use super::{
     build_point_csr, calibrate_lens, covariances, fix_gauge, lens_aspect, lens_params, obs_errors,
     point_cloud_thickness, project_px_aspect, project_px_lens, refine_point_3d, roll_span_rad, solve_robust,
@@ -179,6 +179,10 @@ pub fn bundle_adjust_with_frame_lenses(
     }
     let anchor = (0..prob.cameras.len()).min_by_key(|&c| reg[c]).unwrap_or(0);
     fix_gauge(&mut prob, anchor);
+    let session = super::self_cal::Session::new(packet, &lens_of_group)?;
+    if let Some(s) = &session {
+        s.prepare(&mut prob);
+    }
     let mut variable = false;
     if frame_lenses {
         let fixed = packet.intrinsics.as_ref().is_some_and(|k| k.fixed);
@@ -245,8 +249,8 @@ pub fn bundle_adjust_with_frame_lenses(
     let grays: Vec<Option<std::sync::Arc<crate::features::Gray>>> =
         reg.iter().map(|&pi| packet.frame_gray(model.poses[pi].frame_idx)).collect();
     let mut raw_anchors: Vec<[f64; 2]> = prob.obs.iter().map(|o| o.px).collect();
-    let (mut polished_n, mut polished_med, mut polished_mask) =
-        polish_problem_photometric_anchored(&mut prob, &raw_anchors, &grays);
+    let mut polisher = Polisher::new(&grays);
+    let (mut polished_n, mut polished_med, mut polished_mask) = polisher.polish(&mut prob, &mut raw_anchors);
     let obs_weights1: Option<Vec<f64>> = if polished_n > 0 {
         retriangulate_problem_points(&mut prob, thr);
         Some(polished_mask.iter().map(|&pm| if pm { 1.0 } else { 0.30 }).collect())
@@ -259,8 +263,8 @@ pub fn bundle_adjust_with_frame_lenses(
         RobustLoss::Huber(0.55),
         obs_weights1.as_deref(),
     );
-    if polished_n > 0 {
-        let (pn2, pm2, mask2) = polish_problem_photometric_anchored(&mut prob, &raw_anchors, &grays);
+    if polished_n > 0 && polisher.repeats() {
+        let (pn2, pm2, mask2) = polisher.polish(&mut prob, &mut raw_anchors);
         if pn2 > 0 {
             polished_n = pn2;
             polished_med = pm2;
@@ -321,6 +325,9 @@ pub fn bundle_adjust_with_frame_lenses(
     } else {
         None
     };
+    if let (false, Some(s)) = (variable, &session) {
+        s.calibrate(&mut prob, model);
+    }
     let second = solve_robust_weighted(
         &mut prob,
         &BaOptions { max_iters: 35, huber_px: 0.5, rel_tol: 1e-10 },
@@ -335,8 +342,12 @@ pub fn bundle_adjust_with_frame_lenses(
             return bundle_adjust(packet, model);
         }
         model.notes.push(super::frame_lenses::summary(&prob));
+        if let Some(s) = &session {
+            s.judge_drift(&prob, model);
+        }
     }
-    if !variable && packet.allow_intrinsics_drift && !packet.has_masks {
+    let drift = session.as_ref().is_none_or(|s| s.allows_drift(model));
+    if !variable && drift && packet.allow_intrinsics_drift && !packet.has_masks {
         let frame =
             packet.frames.get(model.poses[reg[0]].frame_idx).ok_or("registered camera lacks a frame")?;
         let center = packet
@@ -349,15 +360,16 @@ pub fn bundle_adjust_with_frame_lenses(
             Ok((mut candidate, evidence)) => {
                 // Re-align only with an independently supplied calibration.
                 // Otherwise a third image warp can reinforce focal-depth ambiguity.
+                let mut prior_mask = polished_mask.clone();
                 let (n, med, mask) = if center.is_none() {
-                    polish_problem_photometric_anchored(&mut candidate, &raw_anchors, &grays)
+                    polisher.repolish(&mut candidate, &mut raw_anchors, &mut prior_mask)
                 } else {
                     (0, 0., Vec::new())
                 };
                 if n > 0 {
                     let weights: Vec<_> = mask
                         .iter()
-                        .zip(&polished_mask)
+                        .zip(&prior_mask)
                         .map(|(&a, &b)| if a || b { 1.0 } else { 0.25 })
                         .collect();
                     solve_robust_weighted(
@@ -367,10 +379,15 @@ pub fn bundle_adjust_with_frame_lenses(
                         Some(&weights),
                     );
                 }
-                if super::frame_lenses::bounded(&candidate) {
+                if !super::frame_lenses::bounded(&candidate) {
+                    model.notes.push("optical drift reverted: final fit exceeded calibration bounds".into());
+                } else if session.as_ref().is_some_and(|s| !s.accept_drift(&candidate, model)) {
+                    model.notes.push("optical drift reverted: focal length remains unobservable".into());
+                } else {
                     if n > 0 {
                         polished_n = n;
                         polished_med = med;
+                        polished_mask = prior_mask;
                         for (pm, update) in polished_mask.iter_mut().zip(mask) {
                             *pm |= update;
                         }
@@ -378,12 +395,13 @@ pub fn bundle_adjust_with_frame_lenses(
                     model.notes.push(evidence);
                     model.notes.push(super::frame_lenses::summary(&candidate));
                     prob = candidate;
-                } else {
-                    model.notes.push("optical drift reverted: final fit exceeded calibration bounds".into());
                 }
             }
             Err(reason) => model.notes.push(format!("optical drift skipped: {reason}")),
         }
+    }
+    if let Some(s) = &session {
+        s.finish(&prob, model);
     }
     let cov = covariances(&prob, 0.5);
     let errs = obs_errors(&prob);
@@ -453,6 +471,18 @@ pub fn bundle_adjust_with_frame_lenses(
             obs,
         });
     }
+    model.evidence = super::evidence::record(
+        &super::evidence::Fitted {
+            problem: &prob,
+            errors: &errs,
+            refined: &polished_mask,
+            frame_of_cam: &frame_of_cam,
+            track_of_point: &track_of_point,
+            keypoints: &kp_lookup,
+        },
+        model,
+    );
+    super::self_cal::export(packet, model);
     model.tracks = tracks;
     model.inlier_tracks = model.tracks.len();
     model.mean_reproj_px = if count > 0 { sum / count as f64 } else { f64::NAN };

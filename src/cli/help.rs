@@ -52,6 +52,7 @@ JSON is already a scene.
   sight validate <scene>                               handedness, mirror-order & epipolar tie audit
   sight predict <scene> [view] [--apply]               epipolar & 3D correspondence transfer
   sight solve <scene> [--full]                         solve and print (--full adds points, bars)
+        [--model <model.json|run dir|none>]            start from cameras solved by `sight auto`
   sight explain <scene> [measure]                      what sets each error, share by share
   sight next <scene> [measure] [--top N]               actions ranked by predicted error drop
   sight batch <scene> <file|->                         many commands (one per line), one solve
@@ -62,10 +63,12 @@ JSON is already a scene.
   sight eval-points <case.json>                        measure a points file case blind
   sight auto --input <dir> --out <dir>                 automatic reconstruction pipeline
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
+        [--focal-prior PX:SIGMA]
         [--video <file|dir> ...] [--start TS --end TS] [--max-frames N] [--video-height PX]
-        [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra]
-        [--tiles] [--render] [--report] [--splat] [--progress]
-  sight grab <video> --out <dir>                   select local video keyframes
+        [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra] [--roi <file>]
+        [--sparse-only] [--tiles] [--render] [--report] [--splat] [--progress] [--control <file>]
+  sight register <model.json> --control <file> [--out <file>] [--joint [--tracks <file>]]  register solved cameras to site control
+  sight grab <video> --out <dir>                   select local video keyframes (--select parallax for shots)
         [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080|720] [--max-frames N]
   sight render <cloud.ply | auto-dir> [--out <png|dir>] zero-GPU 3D contact sheets, diagnostic modes & turntables
         [--views sheet|modes|hero|top|front|side|turntable] [--color shaded|rgb|height|normal|cad]
@@ -80,8 +83,10 @@ JSON is already a scene.
         [--steps N] [--max-gaussians N] [--width N] [--lr F]
   sight map <draw|align|inspect> <scan | plan.json | map.geojson>  floor plans, GeoJSON map alignment & CAD blueprints
         [--footprints <map.geojson>] [--out <dir>]
+        [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]
   sight model <plan.json | map.geojson | scan-dir> --out <dir>     one-command 3D model builder & universal exporter
         [--formats glb,obj,stl,usda,dxf,geojson]
+        [--crs EPSG:4326|local] [--origin LON,LAT[,H]] [--origin-height M]
   sight prove | capture | motion | edge-cad <request.json|->  audit proposals, plan views, fit tracks or STEP
   sight gpu-bench [--n N]                              benchmark zero-dependency native GPU compute vs CPU
   sight inspect <path>                                 universal inspector (auto run, PLY, mesh, CAD, tiles, scene, img)
@@ -96,8 +101,10 @@ JSON is already a scene.
   sight cad <cloud.ply | auto-output-dir> --out <dir>  scan to CAD: planes, cylinders, spheres and boxes with 1-sigma
         [--step] [--dxf] [--ply]                       uncertainties, relationships and dimensions in cad.json
         [--section axis=value ...]                     (docs/cad-json.md); B-rep STEP, DXF outlines and section cuts
-        [--min-inliers N] [--tolerance M]              (x=, y=, z=, up=H above the main plane, or n=nx,ny,nz,d)
+        [--min-inliers N] [--tolerance M]              (x=, y=, z=, up=H above the ground, or n=nx,ny,nz,d)
         [--voxel LENGTH] [--max-points N] [--units m|arbitrary]
+        [--scene <auto-dir|result.json>] [--up X,Y,Z]
+        [--roi X0,Y0,Z0,X1,Y1,Z1]
   sight tile --input <cloud.ply> --out <dir>           point cloud to a streaming level-of-detail tile set
         [--normals] [--node-points N] [--memory-mb N]  (docs/tiles.md; view it with web/tiles-demo.html)
   sight bench --bin [label=]<sight binary>...          score binaries on accuracy, completeness and speed against
@@ -106,5 +113,5 @@ JSON is already a scene.
 
 For solve, explain and auto, --strict exits 3 on blocked or review results.
 Exit codes: 0 completed, 1 failed, 2 unavailable, 3 strict reliability check failed.
-Global flags: --priors <file> (more known objects; repeatable), --device auto|gpu|cpu, --no-solve, --pretty.
+Global flags: --priors <file> (more known objects; repeatable), --device auto|gpu|cpu, --ffmpeg (decode VP9/AV1 externally), --no-solve, --pretty.
 "#;

@@ -63,6 +63,7 @@ pub(super) fn query_calibrate(
     std::fs::create_dir_all(&out_dir).map_err(|e| crate::Error::io(&out_dir, e))?;
     let ply_name = ctx.ply_path.file_name().and_then(|s| s.to_str()).unwrap_or("dense.ply");
     let out_ply = out_dir.join(ply_name);
+    crate::auto::export::rescale(run_dir, &out_dir, scale)?;
     write_ply(&out_ply, &scaled_pts, &[])?;
 
     // Scale result.json cameras and scene hints

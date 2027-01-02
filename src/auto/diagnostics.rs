@@ -172,6 +172,7 @@ pub(super) fn screen(
     // Compare only cameras sharing a physical raster. Explicit per-frame
     // calibration is supplied data and is not an inferred lens adjustment.
     let mut grouped = std::collections::BTreeMap::new();
+    let lens_of = crate::sfm::lens_groups(packet);
     let mut adjusted = false;
     let mut counts = [0usize; 4];
     for (i, frame) in packet.frames.iter().enumerate() {
@@ -189,10 +190,10 @@ pub(super) fn screen(
         let lens = poses[i].map(|p| {
             let params = [p.focal, p.fy(), p.cx, p.cy];
             if packet.frame_focals_px.is_empty() {
-                let reference = grouped.entry((frame.width, frame.height)).or_insert(params);
+                let reference = grouped.entry(lens_of[i]).or_insert(params);
                 adjusted |= params != *reference;
             }
-            json!({"focalPx":[p.focal, p.fy()],"principalPx":[p.cx,p.cy]})
+            json!({"focalPx":[p.focal, p.fy()],"principalPx":[p.cx,p.cy],"imagePx":[frame.width,frame.height]})
         });
         views.push(
             json!({"lens":lens,"id":frame.id,"registered":poses[i].is_some(),"observations":samples[i].len(),
@@ -211,7 +212,8 @@ pub(super) fn screen(
         warnings.push("Estimated per-frame lens variation. Verify focal length, crop and scale independently before relying on metric geometry.".into());
     }
     let fixed = !adjusted && packet.intrinsics.as_ref().is_some_and(|lens| lens.fixed);
-    json!({"views":views,"fixedIntrinsicsAssumed":fixed,"opticalDriftAdjusted":adjusted,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."})
+    let path = crate::sfm::path_gate::screen(packet, model, warnings);
+    json!({"views":views,"path":path,"fixedIntrinsicsAssumed":fixed,"opticalDriftAdjusted":adjusted,"limits":"Original keypoint residuals after fitting. Null means insufficient support. Camera and scene errors may cancel. Flags indicate patterns, not proven causes or accuracy."})
 }
 
 #[cfg(test)]

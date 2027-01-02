@@ -59,7 +59,11 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "video": { "type": "array", "items": { "type": "string" }, "description": "Local video files or directories" },
                     "out": { "type": "string", "description": "Output directory" },
                     "quality": { "type": "string", "enum": ["draft", "standard", "high", "ultra"], "description": "Dense reconstruction quality preset (default: standard)" },
+                    "control": { "type": "string", "description": "Control file to register the solve to (see docs/control.md)" },
+                    "roi": { "type": "string", "description": "Path to a region of interest JSON that confines dense reconstruction" },
+                    "focalPrior": { "type": "string", "description": "Independent focal length in pixels of the decoded frames and its relative sigma, such as 5100:3%" },
                     "frameLenses": { "type": "boolean", "description": "Try per-frame focal length and principal point refinement with held-out validation" },
+                    "sparseOnly": { "type": "boolean", "description": "Solve cameras and sparse tracks only, without dense reconstruction or measurement" },
                     "maxFrames": { "type": "integer", "description": "Keyframe budget for video ingest" },
                     "mesh": { "type": "boolean", "description": "Reconstruct surface mesh (mesh.glb)" },
                     "cad": { "type": "boolean", "description": "Extract scan-to-CAD primitives, STEP, and DXF" },
@@ -157,6 +161,7 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["init", "batch", "solve", "explain", "next", "validate", "predict"] },
                     "commands": { "type": "string", "description": "Newline-separated scene commands when action is 'batch'" },
                     "full": { "type": "boolean" },
+                    "model": { "type": "string", "description": "model.json to start the solve from, or 'none' (action 'solve')" },
                     "top": { "type": "integer" }
                 },
                 "required": ["scene", "action"]
@@ -196,6 +201,9 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["draw", "align", "inspect"] },
                     "input": { "type": "string", "description": "Scan directory, floorplan JSON, or GeoJSON path" },
                     "footprints": { "type": "string", "description": "Map GeoJSON path (required for action='align')" },
+                    "crs": { "type": "string", "description": "GeoJSON coordinates: EPSG:4326 (default) or local metres" },
+                    "origin": { "type": "string", "description": "LON,LAT[,H] of the local east-north-up frame" },
+                    "originHeight": { "type": "number", "description": "Ellipsoidal height of the frame origin in metres" },
                     "out": { "type": "string" }
                 },
                 "required": ["action", "input"]
@@ -209,6 +217,9 @@ pub(super) fn tools_spec() -> Vec<Value> {
                 "properties": {
                     "input": { "type": "string" },
                     "out": { "type": "string" },
+                    "crs": { "type": "string", "description": "GeoJSON coordinates: EPSG:4326 (default) or local metres" },
+                    "origin": { "type": "string", "description": "LON,LAT[,H] of the local east-north-up frame" },
+                    "originHeight": { "type": "number", "description": "Ellipsoidal height of the frame origin in metres" },
                     "formats": { "type": "string", "description": "Comma-separated formats (default: glb,obj,stl,usda,dxf,geojson)" }
                 },
                 "required": ["input", "out"]
@@ -216,7 +227,7 @@ pub(super) fn tools_spec() -> Vec<Value> {
         }),
         json!({
             "name": "sight_grab",
-            "description": "Select local video keyframes near timestamps or in a time window.",
+            "description": "Select local video keyframes near timestamps or in a time window. With select=parallax, split at cuts and choose keyframes by overlap and parallax.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -227,7 +238,17 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "end": { "type": "string", "description": "End timestamp" },
                     "every": { "type": "number", "description": "Sampling interval in seconds (default: 5)" },
                     "res": { "type": "string", "description": "Resolution mode: native, 4k, 1080, 720 (default: native)" },
-                    "maxFrames": { "type": "integer", "description": "Max frames to extract (default: 24)" }
+                    "maxFrames": { "type": "integer", "description": "Max frames to extract (default: 24, or 60 per shot with parallax)" },
+                    "select": { "type": "string", "enum": ["time", "parallax"], "description": "Selection mode (default: time). parallax also reads a frame directory and writes one packet per shot plus keyframes.json" },
+                    "offset": { "type": "number", "description": "parallax: seconds into the original video at the file start" },
+                    "parallax": { "type": "number", "description": "parallax: degrees between keyframes (default: 2)" },
+                    "overlap": { "type": "number", "description": "parallax: overlap kept between keyframes (default: 0.8)" },
+                    "minFrames": { "type": "integer", "description": "parallax: fewest keyframes per moving shot (default: 8)" },
+                    "focal": { "type": "number", "description": "parallax: known focal length in source pixels" },
+                    "review": { "type": "string", "description": "parallax: comma-separated timestamps held out for review" },
+                    "target": { "type": "string", "description": "parallax: [ID=]TS,X,Y,W,H regions in source pixels, separated by ;" },
+                    "mask": { "type": "string", "description": "parallax: X,Y,W,H regions to ignore, separated by ;" },
+                    "spec": { "type": "string", "description": "parallax: path to a capture spec JSON file" }
                 },
                 "required": ["source", "out"]
             }

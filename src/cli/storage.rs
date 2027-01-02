@@ -22,7 +22,8 @@ pub(super) fn read_scene(path: &str) -> R<(Scene, bool)> {
     if crate::points::is_points_file(data) {
         return crate::points::to_scene(data).map(|scene| (scene, true)).map_err(|e| e.context(path));
     }
-    let scene = crate::json::Decode::decode(data).map_err(|e| crate::Error::json(path, e))?;
+    let mut scene = crate::json::Decode::decode(data).map_err(|e| crate::Error::json(path, e))?;
+    super::model::anchor(&mut scene, path);
     Ok((scene, false))
 }
 

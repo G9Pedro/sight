@@ -345,6 +345,7 @@ impl Problem {
                 lab(&mut labels, 1, Class::Lens, &|| format!("distortion {}", c.views[v]));
             }
         }
+        self.factor_residuals(c, p, &cams, &mut out, labels.as_deref_mut());
         if held_xy.is_empty() {
             out.push(p[xo + 3 * c.origin_ref] / 1e-3);
             out.push(p[xo + 3 * c.origin_ref + 1] / 1e-3);

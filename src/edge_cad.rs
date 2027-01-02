@@ -7,7 +7,33 @@ use crate::json::{json, Value};
 use crate::linalg::{analyze_normalized_rank, chol_inverse, chol_solve, cholesky, Mat};
 use std::array::from_fn;
 
-pub struct Request {
+pub mod fit;
+
+/// A request naming a `shape` fits that primitive and answers in the
+/// `EdgeSolution` shape. Any other request is the axis-aligned extrusion fit.
+pub enum Request {
+    Extrusion(Extrusion),
+    Shape(Box<fit::Request>),
+}
+
+impl crate::json::Decode for Request {
+    fn decode(v: &Value) -> crate::json::Result<Self> {
+        if v.get("shape").is_some() {
+            Ok(Self::Shape(Box::new(fit::Request::decode(v)?)))
+        } else {
+            Extrusion::decode(v).map(Self::Extrusion)
+        }
+    }
+}
+
+pub fn solve_request(request: Request) -> crate::error::Result<Value> {
+    match request {
+        Request::Extrusion(req) => solve_extrusion(req),
+        Request::Shape(req) => req.run(),
+    }
+}
+
+pub struct Extrusion {
     center_m: V3,
     size_m: V3,
     bore_diameter_m: Option<f64>,
@@ -17,7 +43,7 @@ pub struct Request {
     step_path: Option<String>,
     qc: Option<Qc>,
 }
-crate::json::record!(strict Request {
+crate::json::record!(strict Extrusion {
     center_m: "centerM" field always,
     size_m: "sizeM" field always,
     bore_diameter_m: "boreDiameterM" optional always,
@@ -287,8 +313,7 @@ pub fn run(input: Value) -> crate::error::Result<Value> {
     solve_request(crate::json::from_value(input)?)
 }
 
-pub fn solve_request(request: Request) -> crate::error::Result<Value> {
-    let req = request;
+fn solve_extrusion(req: Extrusion) -> crate::error::Result<Value> {
     let x: Vec<_> = req.center_m.into_iter().chain(req.size_m).chain(req.bore_diameter_m).collect();
     if !(0.0..1.).contains(&req.scale_sigma_rel) {
         return Err("scaleSigmaRel must be a fractional standard deviation in [0,1)".into());

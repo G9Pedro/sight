@@ -132,9 +132,13 @@ pub(super) fn write_plan_dxf(path: &Path, plan: &GeoModelPlan) -> R<()> {
 }
 
 pub(super) fn write_plan_geojson(path: &Path, plan: &GeoModelPlan) -> R<()> {
+    let frame = plan.origin.map(|o| o.frame());
     let to_out = |p: V2| -> [f64; 2] {
-        match plan.origin {
-            Some(o) => o.to_lon_lat(p[0], p[1]),
+        match frame {
+            Some(f) => {
+                let [lon, lat, _] = f.to_geo_at_height(p[0], p[1], f.origin()[2]);
+                [lon, lat]
+            }
             None => [r4(p[0]), r4(p[1])],
         }
     };

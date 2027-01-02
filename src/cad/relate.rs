@@ -1,4 +1,7 @@
+mod missed;
+
 use super::outline::{distance_to_loop, inside};
+use super::reject::{Reason, Rejected};
 use super::{BoxPrim, BoxSigma, CylinderPrim, Dimension, PlanePrim, Relationship, SpherePrim};
 use crate::geom::{add, cross, dot, norm, sub, unit, V3};
 use crate::linalg::solve_small;
@@ -27,8 +30,20 @@ pub fn boxes(
     oriented: bool,
     up: &V3,
 ) -> Vec<BoxPrim> {
+    assemble(planes, points, cell, oriented, up).0
+}
+
+/// Assemble boxes and explain the adjoining faces that did not form one.
+pub(super) fn assemble(
+    planes: &mut [PlanePrim],
+    points: &[Vec<V3>],
+    cell: f64,
+    oriented: bool,
+    up: &V3,
+) -> (Vec<BoxPrim>, Vec<Rejected>) {
     let n = planes.len();
     let mut corners = vec![];
+    let mut missed = missed::Missed::default();
     for i in 0..n {
         for j in i + 1..n {
             if (90. - angle_deg(&planes[i].normal, &planes[j].normal)).abs() > PERPENDICULAR_DEG {
@@ -45,14 +60,24 @@ pub fn boxes(
                 let rhs: Vec<f64> = f.iter().map(|p| planes[*p].offset).collect();
                 let Some(x) = solve_small(&rows, &rhs) else { continue };
                 let x = [x[0], x[1], x[2]];
-                let near = f.iter().all(|p| {
+                let gap = f.iter().find_map(|p| {
                     let pl = &planes[*p];
                     let d = sub(&x, &pl.point);
                     let uv = [dot(&d, &pl.u), dot(&d, &pl.v)];
                     let reach = (4. * cell).max(0.15 * pl.size[1]);
-                    inside(&pl.outline.outer, &uv) || distance_to_loop(&pl.outline.outer, &uv) <= reach
+                    if inside(&pl.outline.outer, &uv) {
+                        return None;
+                    }
+                    let away = distance_to_loop(&pl.outline.outer, &uv);
+                    (!away.le(&reach)).then_some((*p, away, reach))
                 });
-                if !near {
+                if let Some((p, away, reach)) = gap {
+                    missed.note(f, Reason::CornerGap, || {
+                        format!(
+                            "their corner is {away:.4} from the outline of {} (limit {reach:.4})",
+                            planes[p].id
+                        )
+                    });
                     continue;
                 }
                 let mut outward = [[0.; 3]; 3];
@@ -77,6 +102,8 @@ pub fn boxes(
                         outward,
                         score: f.iter().map(|p| planes[*p].inliers).sum(),
                     });
+                } else {
+                    missed.note(f, Reason::ConcaveCorner, || "their corner is concave".into());
                 }
             }
         }
@@ -85,6 +112,7 @@ pub fn boxes(
     let mut out: Vec<BoxPrim> = vec![];
     for corner in corners {
         if corner.faces.iter().any(|p| planes[*p].part_of.is_some()) {
+            missed.note(corner.faces, Reason::FaceTaken, || "a face already belongs to another box".into());
             continue;
         }
         let a1 = corner.outward[0];
@@ -155,6 +183,9 @@ pub fn boxes(
         }
         let size: [f64; 3] = std::array::from_fn(|m| hi[m] - lo[m]);
         if size.iter().any(|s| !(*s).ge(&(3. * cell))) {
+            let thin = size.iter().copied().fold(f64::INFINITY, f64::min);
+            missed
+                .note(corner.faces, Reason::BoxTooThin, || format!("one side is {thin:.4}, under 3 voxels"));
             continue;
         }
         let plausible = (0..3).all(|m| {
@@ -163,6 +194,9 @@ pub fn boxes(
             area >= 0.3 * face && area <= 1.6 * face
         });
         if !plausible {
+            missed.note(corner.faces, Reason::FaceAreaMismatch, || {
+                "a plane covers under 30% or over 160% of its box face".into()
+            });
             continue;
         }
         let size_sigma: [f64; 3] =
@@ -218,7 +252,8 @@ pub fn boxes(
         }
         out.push(b);
     }
-    out
+    let rejected = missed.into_rejected(planes, cell, out.len());
+    (out, rejected)
 }
 
 fn angle_tolerance(base: f64, a: f64, b: f64) -> f64 {

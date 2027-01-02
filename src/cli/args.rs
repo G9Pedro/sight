@@ -31,6 +31,7 @@ const SWITCHES: &[&str] = &[
     "report",
     "progress",
     "frame-lenses",
+    "sparse-only",
     "no-cameras",
     "no-cad",
     "no-grid",
@@ -38,6 +39,8 @@ const SWITCHES: &[&str] = &[
     "json",
     "apply",
     "splat",
+    "joint",
+    "ffmpeg",
 ];
 
 pub fn parse(args: &[String]) -> Args {

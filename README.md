@@ -61,6 +61,12 @@ sight auto --input capture --out reconstruction
 
 Read `reconstruction/result.json` for camera poses, warnings and the relative path to any PLY geometry. A result with `status` equal to `unavailable` explains why the reconstruction failed. Check `runtime.geometrySource` for stereo, silhouette and sparse reconstruction details. The silhouette IoU measures the hull before stereo fusion.
 
+[`model.json`](docs/model-json.md) beside it holds the solved lenses with distortion, camera poses with covariance and timestamps, and the sparse tracks with their observed pixels. `--sparse-only` solves those without building a dense cloud. [`sight solve scene.json --model reconstruction`](docs/warm-start.md) starts a survey solve from those cameras.
+
+To reconstruct one structure from a long capture, pass `--roi roi.json`. See [region of interest](docs/dense-roi.md).
+
+A stereo cloud comes with one uncertainty value and one view count per point, named by `geometry.sigmaFile` and `geometry.supportFile`. See [dense evidence](docs/dense-evidence.md) for the format and its limits.
+
 ## Measure a known feature
 
 Use `sight look frame.png` to locate pixels. For a bar with vertical edges near x = 60 and x = 84, try
@@ -73,7 +79,7 @@ The result estimates separation in pixels. Choose edges that correspond to the p
 
 ## Interpret accuracy
 
-Geometry in an `arbitrary_scale` frame has no fixed conversion to meters. A known length or other metric constraint is needed for physical measurements. Where reported, `errorM` estimates one standard deviation under the model assumptions. Pixel residuals, point density and silhouette overlap alone cannot establish sub-inch accuracy. Verify against independent dimensions at the working distance and resolution.
+Geometry in an `arbitrary_scale` frame has no fixed conversion to meters. A known length or other metric constraint is needed for physical measurements. Where reported, `errorM` estimates one standard deviation under the model assumptions. Pixel residuals, point density and silhouette overlap alone cannot establish sub-inch accuracy. Verify against independent dimensions at the working distance and resolution. `subInchReady` is true only when `errorM` is at most 25.4 mm and at least five independent held-out checks of the same kind pass. [Sub-inch claims](docs/claims.md) describes how to supply them.
 
 The same build and input give the same cameras, points and planes on every run, at any thread count. That is repeatability, not accuracy: a slightly different set of photos can still change which planes are found.
 
@@ -91,6 +97,10 @@ sight auto --input capture --out comparison --frame-lenses
 `solve` and `explain` share the same fit and uncertainty envelope. Invalid covariance gives a null error and a reason. Check warnings, `scaleResiduals` and rank diagnostics even when reprojection errors look small. Two claims about the same distance separated by more than five combined standard deviations stop the solve. A single incorrect reference may leave no pixel evidence.
 
 Inspect `runtime.captureDiagnostics` for per-view lens values, residual patterns and repetitive features. For unmasked captures, Sight tests focal drift and optical-center shifts after subpixel alignment. The default treats supplied intrinsics as nominal. Set `"fixed": true` in `intrinsics.json` to lock them. The optional `--frame-lenses` flag (MCP `frameLenses`) also tests joint focal and center changes earlier in the solve on uncalibrated inputs. A selected adjustment triggers a review warning. See [calibration selection and its limits](docs/native-media.md#automatic-lens-drift-checks).
+
+`--control control.json` (MCP `control`) registers the solve to surveyed points, planes, scale bars and plumb lines picked in the frames. `sight register` does the same for cameras solved earlier, and with `--joint` adjusts cameras, lenses and tracks against the control. See [registering a solve to control](docs/control.md).
+
+Without intrinsics, Sight compares several focal hypotheses and reports a verdict per lens in `runtime.captureDiagnostics.calibration`. A focal length the images cannot determine blocks reliability with `focalUnobservable`. `--focal-prior 5100:3%` (MCP `focalPrior`) supplies an independent estimate. See [self-calibration](docs/solver.md#self-calibration-of-unknown-lenses).
 
 ## Benchmark against known geometry
 
@@ -133,9 +143,11 @@ sight auto --video take1.mp4 --video take2.mp4 --out scene     # each file is a 
 sight auto --video clips/ --out scene                          # every video in a directory
 ```
 
-Use local MP4/MOV files. URL downloads are unsupported. The decoder selects independently coded samples, so an exact requested timestamp may fall between available frames.
+Use local MP4/MOV files. URL downloads are unsupported. The decoder selects independently coded samples, so an exact requested timestamp may fall between available frames. Add `--ffmpeg` to decode VP9 or AV1 video in MP4, WebM or MKV through an installed FFmpeg.
 
 `--max-frames N` is the keyframe budget (default 72). Each take gets a share of it by how far its picture moves, is cut into that many slots, and gives the sharpest frame of each slot. Frames that barely differ from the one before (hovering, a static shot) are dropped, and hard cuts inside one video split it into takes (`clip-t01`, `clip-t02`). `warnings` in `result.json` says what was decoded, kept and dropped.
+
+Repeated structure can fold the solved camera path back on itself with low reprojection error. Sight blocks a take with repeated folds (`foldedPath`) and reports each one in `runtime.captureDiagnostics.path`. See [camera path check](docs/native-media.md#camera-path-check).
 
 `result.json` carries a `scene` block that says how to stand the reconstruction upright and frame it. Geometry and camera poses stay in the engine's frame; `scene` only reports the transform.
 
@@ -201,13 +213,17 @@ sight splat run --frames capture/frames --out run/splat --steps 60
 
 ### Floor plans, WGS84 GeoJSON maps & universal 3D model export (`sight map`, `sight model`)
 
-Exact WGS84 ellipsoid ↔ local tangent plane ENU projection (sub-mm roundtrip), scan-to-map Sim(2) georeferencing, vector architectural drafting, and one-command watertight 3D export into 6 industry formats simultaneously:
+Exact WGS84 ↔ local tangent plane ENU conversion through ECEF ([frames](docs/solver.md#geographic-frames)), scan-to-map Sim(2) georeferencing, vector architectural drafting, and one-command watertight 3D export into 6 industry formats simultaneously:
 
 ```bash
 sight map draw run --out run/blueprints                   # floorplan.svg, elevations.svg, floorplan.dxf, floorplan.geojson
 sight map align run --footprints site.geojson --out run   # Sim(2) scan-to-GeoJSON georeferencing
 sight model site.geojson --out model-pack                 # exports .glb, .obj+.mtl, .stl, .usda, .dxf, .geojson + SVGs
+sight map draw site.geojson --origin-height 1500          # frame origin at 1500 m ellipsoidal height
+sight map draw plan.geojson --crs local                   # coordinates already in local metres
 ```
+
+GeoJSON without a declared CRS is read as WGS84 (RFC 7946). Declare `crs` in the file or with `--crs`, and set the frame with `--origin LON,LAT[,H]` or `--origin-height M`.
 
 ### Local video keyframe extraction (`sight grab`)
 
@@ -217,6 +233,12 @@ Select keyframes near timestamps or within time windows from a local movie, writ
 sight grab flyover.mp4 --at 12:34,15:02,18:45 --res native --out frames
 sight grab flyover.mp4 --start 04:10 --end 05:00 --every 3 --res 4k --out frames
 sight auto --video flyover.mp4 --start 04:10 --end 05:00 --out run --cad --render
+```
+
+`--select parallax` splits a movie or frame directory at cuts and spaces keyframes in each shot by overlap and parallax, for the whole frame or per target. See [keyframes](docs/keyframes.md).
+
+```bash
+sight grab flyover.mp4 --select parallax --start 04:10 --end 05:00 --out shots
 ```
 
 ### Self-discovery, preflight and universal inspection

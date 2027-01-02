@@ -10,6 +10,7 @@ struct SmoothingPass {
 type SurfelBuckets = FastMap<(i32, [i64; 3]), Vec<(SurfelAcc, f64)>>;
 
 use super::fusion::{dilated_silhouette_ok, foreground_visible, DilatedMask, FusedTrack};
+use super::sigma::TrackEvidence;
 use super::{dot32, fast_exp_neg, FastMap};
 use crate::auto_types::{CameraPose, DensePoint, MaskImage};
 use crate::geom::{norm, unit};
@@ -79,6 +80,8 @@ struct SurfelAcc {
     best_sigma: f32,
     w_sum: f64,
     sigma_w_sum: f64,
+    evidence: TrackEvidence,
+    evidence_w: f64,
 }
 
 fn run_pn_pass(
@@ -307,9 +310,9 @@ pub(super) fn consolidate_surfels_adaptive(
     plane_prune_mult: f32,
     strict_masks: &[(&CameraPose, &MaskImage)],
     dilated_masks: Option<&[DilatedMask]>,
-) -> Vec<DensePoint> {
+) -> Vec<(DensePoint, TrackEvidence)> {
     if tracks.len() < 32 {
-        return tracks.into_iter().map(|t| t.point).collect();
+        return tracks.into_iter().map(|t| (t.point, t.evidence)).collect();
     }
     let orig_xyz: Vec<[f32; 3]> = tracks.iter().map(|t| t.point.xyz).collect();
     let pitches: Vec<f64> = tracks.iter().map(|t| t.pitch).collect();
@@ -437,6 +440,8 @@ pub(super) fn consolidate_surfels_adaptive(
                     best_sigma: f32::INFINITY,
                     w_sum: 0.0,
                     sigma_w_sum: 0.0,
+                    evidence: t.evidence,
+                    evidence_w: w,
                 },
                 t.pitch,
             ));
@@ -454,10 +459,16 @@ pub(super) fn consolidate_surfels_adaptive(
             entry.best_sigma = p.sigma_m;
             entry.best_normal = p.normal;
         }
+        // Merged tracks share their views, so keep the best-supported one.
+        if w > entry.evidence_w {
+            entry.evidence = t.evidence;
+            entry.evidence_w = w;
+        }
         entry.w_sum += w;
         entry.sigma_w_sum += sw;
     }
     let mut out_pts: Vec<DensePoint> = Vec::with_capacity(merged.len());
+    let mut out_evidence: Vec<TrackEvidence> = Vec::with_capacity(merged.len());
     let mut out_pitches: Vec<f64> = Vec::with_capacity(merged.len());
     for bucket in merged.into_values() {
         for (acc, pitch) in bucket {
@@ -475,6 +486,7 @@ pub(super) fn consolidate_surfels_adaptive(
             let sigma_m = (1.0 / acc.sigma_w_sum.max(1e-14)).sqrt() as f32;
             out_pts.push(DensePoint { xyz, normal, rgb, sigma_m });
             out_pitches.push(pitch);
+            out_evidence.push(acc.evidence);
         }
     }
     if out_pts.len() > 2000 {
@@ -532,7 +544,7 @@ pub(super) fn consolidate_surfels_adaptive(
                     if total_n < 2 || (total_n >= 6 && plane_n < 2) {
                         None
                     } else {
-                        Some(p)
+                        Some((p, out_evidence[i]))
                     }
                 })
                 .collect();
@@ -607,11 +619,11 @@ pub(super) fn consolidate_surfels_adaptive(
                     if total_n < 2 || (total_n >= 6 && plane_n < 2) {
                         None
                     } else {
-                        Some(p)
+                        Some((p, out_evidence[i]))
                     }
                 })
                 .collect();
         }
     }
-    out_pts
+    out_pts.into_iter().zip(out_evidence).collect()
 }

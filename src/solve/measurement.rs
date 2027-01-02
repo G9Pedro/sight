@@ -4,11 +4,26 @@ use super::{arc_widening, cross, dot, norm, Fit, Func, MeasureSpec, R, RAD, V3};
 use crate::Error;
 
 #[derive(Clone, Copy)]
-enum Quantity {
+pub(super) enum Quantity {
     Coordinate { index: usize, origin: Option<usize> },
     Diameter { radius: usize, widening: f64 },
     Length { a: usize, b: usize, planar: bool },
     Angle { a: usize, b: usize, c: usize, planar: bool },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubjectKind {
+    Size,
+    Place,
+    Angle,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct Subject {
+    pub points: Vec<usize>,
+    pub cylinder: Option<usize>,
+    pub kind: SubjectKind,
 }
 
 fn direction(p: &[f64], a: usize, b: usize, planar: bool) -> V3 {
@@ -149,11 +164,52 @@ impl Quantity {
 }
 
 impl Fit {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn resolved_measure(&self, m: &MeasureSpec) -> R<Quantity> {
+        Quantity::resolve(self, m)
+    }
+
     pub fn measure_fn<'a>(&'a self, m: &MeasureSpec) -> R<(Func<'a>, &'static str, f64)> {
         let q = Quantity::resolve(self, m)?;
         let unit = if matches!(q, Quantity::Angle { .. }) { "deg" } else { "m" };
         let widening = if let Quantity::Diameter { widening, .. } = q { widening } else { 1. };
         Ok((Box::new(move |p| q.evaluate(p)), unit, widening))
+    }
+
+    /// The points and outlines a measurement reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn measurement_subject(&self, measure: &MeasureSpec) -> R<Subject> {
+        let point = |k: usize| (k - self.prob.xo) / 3;
+        let points = |list: Vec<usize>, kind| Subject { points: list, cylinder: None, kind };
+        Ok(match Quantity::resolve(self, measure)? {
+            Quantity::Coordinate { index, origin } => match (origin, &measure.b) {
+                (Some(o), Some(_)) => points(vec![point(o), point(index)], SubjectKind::Size),
+                (Some(o), None) => {
+                    let mut list = vec![point(index)];
+                    if point(o) != point(index) {
+                        list.push(point(o));
+                    }
+                    let kind = if measure.kind == "height" { SubjectKind::Size } else { SubjectKind::Place };
+                    points(list, kind)
+                }
+                (None, _) => {
+                    let kind = if measure.kind == "height" { SubjectKind::Size } else { SubjectKind::Place };
+                    points(vec![point(index)], kind)
+                }
+            },
+            Quantity::Length { a, b, .. } => points(vec![point(a), point(b)], SubjectKind::Size),
+            Quantity::Angle { a, b, c, .. } => points(vec![point(a), point(b), point(c)], SubjectKind::Angle),
+            Quantity::Diameter { radius, .. } => {
+                match self.c.circles.iter().position(|x| x.name == measure.a) {
+                    Some(i) => points(vec![self.c.circles[i].r], SubjectKind::Size),
+                    None => Subject {
+                        points: vec![],
+                        cylinder: self.prob.cyl_rad_idx.iter().position(|&k| k == radius),
+                        kind: SubjectKind::Size,
+                    },
+                }
+            }
+        })
     }
 
     /// Exact differential for every named measurement in the scene contract.
