@@ -1,4 +1,5 @@
 //! CAD document types and their stable JSON representation.
+use super::reject::{Histogram, Reason, SearchStop};
 use crate::geom::{V2, V3};
 use crate::json::{Map, Value};
 
@@ -330,12 +331,14 @@ crate::json::record!(write Section {
 #[derive(Clone, Debug)]
 pub struct RejectedFit {
     pub kind: String,
+    pub code: Reason,
     pub reason: String,
     pub inliers: usize,
     pub rms: f64,
 }
 crate::json::record!(write RejectedFit {
     kind: "kind" field always,
+    code: "code" field always,
     reason: "reason" field always,
     inliers: "inliers" field always,
     rms: "rms" field always,
@@ -346,11 +349,15 @@ pub struct FrameInfo {
     pub kind: String,
     pub up: V3,
     pub up_source: String,
+    pub up_method: String,
+    pub up_confidence: Option<f64>,
 }
 crate::json::record!(write FrameInfo {
     kind: "kind" field always,
     up: "up" field always,
     up_source: "upSource" field always,
+    up_method: "upMethod" field always,
+    up_confidence: "upConfidence" optional some,
 });
 
 #[derive(Clone, Debug)]
@@ -409,6 +416,8 @@ pub struct CadModel {
     pub sections: Vec<Section>,
     pub rejected: Vec<RejectedFit>,
     pub rejected_count: usize,
+    pub rejected_by_reason: Histogram,
+    pub search_stop: SearchStop,
     pub unassigned_fraction: f64,
     pub exports: Map<String, Value>,
     pub timings: Map<String, Value>,
@@ -426,6 +435,8 @@ crate::json::record!(write CadModel {
     sections: "sections" field always,
     rejected: "rejected" field always,
     rejected_count: "rejectedCount" field always,
+    rejected_by_reason: "rejectedByReason" field always,
+    search_stop: "searchStop" field always,
     unassigned_fraction: "unassignedFraction" field always,
     exports: "exports" field always,
     timings: "timings" field always,

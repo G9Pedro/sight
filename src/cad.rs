@@ -1,7 +1,9 @@
 //! Fit point clouds and export CAD documents. The CLI and automatic pipeline share these entry points.
 mod assemble;
+mod frame;
 mod model;
 mod output;
+mod reject;
 
 pub mod cloud;
 pub mod detect;
@@ -15,12 +17,14 @@ use crate::auto_types::DensePoint;
 use crate::json::{json, Value};
 use assemble::build_plane;
 pub use assemble::{fit_cloud, CadFit, CadOptions};
+pub use frame::SceneContext;
 pub use model::{
     Bounds, BoxPrim, BoxSigma, CadModel, CylinderPrim, CylinderSigma, Dimension, FrameInfo, PlaneOutline,
     PlaneOutline3, PlanePrim, PlaneSigma, Polyline, Primitive, RejectedFit, Relationship, Section,
     SourceInfo, SpherePrim, SphereSigma, Tolerances,
 };
 pub use output::{dxf_lines, export, section_dxf_lines, summary, to_json, ExportOptions};
+pub use reject::{Histogram, Reason, SearchStop, StopReason};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -42,6 +46,8 @@ pub struct CadArgs {
     pub voxel: Option<f64>,
     pub max_points: Option<usize>,
     pub units: Option<String>,
+    pub scene: Option<PathBuf>,
+    pub up: Option<[f64; 3]>,
 }
 
 pub fn parse_args(
@@ -86,7 +92,18 @@ pub fn parse_args(
         Some(u) => return Err(crate::Error::InvalidInput(format!("--units \"{u}\": use m or arbitrary"))),
         None => None,
     };
+    let given = |k: &str| -> crate::error::Result<Option<&str>> {
+        match flags.get(k) {
+            Some(Some(v)) if !v.is_empty() => Ok(Some(v.as_str())),
+            Some(_) => Err(crate::Error::InvalidInput(format!("--{k} needs a value"))),
+            None => Ok(None),
+        }
+    };
+    let scene = given("scene")?.map(PathBuf::from);
+    let up = given("up")?.map(frame::parse_up).transpose()?;
     Ok(CadArgs {
+        scene,
+        up,
         input,
         out,
         export: ExportOptions {
@@ -111,22 +128,57 @@ fn units_of(frame_kind: &str) -> &'static str {
     }
 }
 
-fn resolve(input: &Path) -> crate::error::Result<(PathBuf, String)> {
-    let frame_of = |result: &Path| -> Option<(Value, String)> {
-        let v: Value = crate::json::from_str(&std::fs::read_to_string(result).ok()?).ok()?;
-        let kind = v.get("frame")?.as_str()?.to_string();
-        Some((v, kind))
+fn read_result(result: &Path) -> Option<(Value, String)> {
+    let v: Value = crate::json::from_str(&std::fs::read_to_string(result).ok()?).ok()?;
+    let kind = v.get("frame")?.as_str()?.to_string();
+    Some((v, kind))
+}
+
+struct Input {
+    path: PathBuf,
+    frame_kind: String,
+    scene: SceneContext,
+}
+
+fn resolve(input: &Path, scene: Option<&Path>) -> crate::error::Result<Input> {
+    let (path, found) = locate(input)?;
+    let found = match scene {
+        Some(s) => {
+            let result = if s.is_dir() { s.join(crate::auto::RESULT_FILE) } else { s.to_path_buf() };
+            let (v, kind) = read_result(&result).ok_or_else(|| {
+                crate::Error::InvalidInput(format!(
+                    "--scene {}: no readable result.json with a frame",
+                    s.display()
+                ))
+            })?;
+            if SceneContext::from_result(&v).is_empty() {
+                return Err(crate::Error::InvalidInput(format!(
+                    "--scene {}: no scene up or oriented cameras",
+                    result.display()
+                )));
+            }
+            Some((v, kind))
+        }
+        None => found,
     };
+    let (scene, frame_kind) = match found {
+        Some((v, kind)) => (SceneContext::from_result(&v), kind),
+        None => (SceneContext::default(), "unknown".to_string()),
+    };
+    Ok(Input { path, frame_kind, scene })
+}
+
+fn locate(input: &Path) -> crate::error::Result<(PathBuf, Option<(Value, String)>)> {
     if input.is_dir() {
         let result = input.join(crate::auto::RESULT_FILE);
-        let (v, kind) = frame_of(&result).ok_or_else(|| {
+        let (v, kind) = read_result(&result).ok_or_else(|| {
             format!("{}: no readable result.json with a frame; pass the .ply itself", input.display())
         })?;
         let name = v
             .pointer("/geometry/path")
             .and_then(|p| p.as_str())
             .ok_or_else(|| format!("{}: this run produced no geometry", result.display()))?;
-        return Ok((input.join(name), kind));
+        return Ok((input.join(name), Some((v, kind))));
     }
     if !input.is_file() {
         return Err(crate::Error::InvalidInput(format!("{}: no such file or directory", input.display())));
@@ -139,13 +191,12 @@ fn resolve(input: &Path) -> crate::error::Result<(PathBuf, String)> {
             beside.insert(0, dir.join(format!("{prefix}result.json")));
         }
     }
-    let kind = beside.iter().find_map(|p| frame_of(p)).map_or("unknown".to_string(), |f| f.1);
-    Ok((input.to_path_buf(), kind))
+    Ok((input.to_path_buf(), beside.iter().find_map(|p| read_result(p))))
 }
 
 pub fn run(args: &CadArgs) -> crate::error::Result<Value> {
     let start = Instant::now();
-    let (path, frame_kind) = resolve(&args.input)?;
+    let Input { path, frame_kind, scene } = resolve(&args.input, args.scene.as_deref())?;
     let points = cloud::read_ply(&path)?;
     let load = start.elapsed().as_secs_f64();
     let opts = CadOptions {
@@ -157,6 +208,8 @@ pub fn run(args: &CadArgs) -> crate::error::Result<Value> {
         units: args.units.clone().unwrap_or_else(|| units_of(&frame_kind).to_string()),
         frame_kind,
         source_path: path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
+        up: args.up,
+        scene: (!scene.is_empty()).then_some(scene),
         ..Default::default()
     };
     let mut fit = fit_cloud(&points, &opts)?;
@@ -171,17 +224,19 @@ pub fn run_for_auto(
     out: &Path,
     frame_kind: &str,
     geometry: &str,
+    scene: SceneContext,
 ) -> crate::error::Result<Value> {
     let opts = CadOptions {
         units: units_of(frame_kind).to_string(),
         frame_kind: frame_kind.to_string(),
         source_path: geometry.to_string(),
+        scene: (!scene.is_empty()).then_some(scene),
         ..Default::default()
     };
     let mut fit = fit_cloud(points, &opts)?;
     export(&mut fit, out, &ExportOptions { step: true, dxf: true, ply: false })?;
     let s = summary(&fit.model, out);
     Ok(
-        json!({ "path": JSON_FILE, "schema": SCHEMA, "step": STEP_FILE, "dxf": DXF_FILE, "units": fit.model.units, "counts": s["counts"], "relationships": s["relationships"], "dimensions": s["dimensions"], "rejected": s["rejected"] }),
+        json!({ "path": JSON_FILE, "schema": SCHEMA, "step": STEP_FILE, "dxf": DXF_FILE, "units": fit.model.units, "counts": s["counts"], "relationships": s["relationships"], "dimensions": s["dimensions"], "rejected": s["rejected"], "rejectedByReason": s["rejectedByReason"] }),
     )
 }

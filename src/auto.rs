@@ -362,7 +362,8 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let cad = match &geometry {
         Some(g) if args.cad => {
             let r = st.time("cad", || {
-                crate::cad::run_for_auto(&cloud.points, &args.out, model.frame.as_str(), &g.path)
+                let context = crate::cad::SceneContext::new(scene.clone(), &cams);
+                crate::cad::run_for_auto(&cloud.points, &args.out, model.frame.as_str(), &g.path, context)
             });
             st.soft("cad", r)
         }
