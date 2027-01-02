@@ -33,7 +33,7 @@ pub fn checks(scene: &Scene, cams: &[Cam]) -> Vec<Check> {
                 .filter_map(|(j, d)| {
                     let q = d.proj(&hit.x)?;
                     let inside = q[0] > 0. && q[1] > 0. && q[0] < d.w as f64 && q[1] < d.h as f64;
-                    (inside && scene.at(d, q)?.id == hit.id).then_some((j, q))
+                    (inside && scene.sees(d, &hit.x)).then_some((j, q))
                 })
                 .collect();
             let ray = |i: usize| unit(&sub(&cams[obs[i].0].c(), &hit.x));

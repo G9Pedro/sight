@@ -1,6 +1,6 @@
 //! Ray-traced industrial site: ground, boxes and tanks with procedural texture.
 use sight::ba::{project_px_aspect, undistort_aspect};
-use sight::geom::{add, dot, mv3, tr3, unit, Camera, Rng, M3, V2, V3};
+use sight::geom::{add, dot, mv3, norm, sub, tr3, unit, Camera, Rng, M3, V2, V3};
 use sight::image::Img;
 use sight::scheduler::prelude::*;
 
@@ -102,7 +102,7 @@ pub struct Scene {
 pub struct Hit {
     pub x: V3,
     n: V3,
-    pub id: u32,
+    id: u32,
     pub t: f64,
 }
 impl Scene {
@@ -197,6 +197,15 @@ impl Scene {
     }
     pub fn at(&self, c: &Cam, p: V2) -> Option<Hit> {
         self.hit(&c.c(), &c.ray(p[0], p[1]))
+    }
+    /// Whether nothing stands between the camera and the surface point `x`.
+    /// Comparing surface ids alone would see through a tank, whose wall has
+    /// one id all around.
+    pub fn sees(&self, c: &Cam, x: &V3) -> bool {
+        const SLACK_M: f64 = 1e-3;
+        let o = c.c();
+        let to = sub(x, &o);
+        self.hit(&o, &unit(&to)).is_none_or(|h| h.t > norm(&to) - SLACK_M)
     }
     pub fn render(&self, c: &Cam, noise: f64, seed: u64) -> Img {
         let o = c.c();

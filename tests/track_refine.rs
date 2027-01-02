@@ -174,6 +174,28 @@ fn inconsistent_view_is_dropped() {
 }
 
 #[test]
+fn inconsistent_two_view_track_is_rejected() {
+    const SHIFT: usize = 4;
+    let f = fixture(40, 0.2, 0.005);
+    let mut p = f.problem.clone();
+    // The first 30 tracks avoid camera 5 and hold the gate at its minimum.
+    // The rest pair cameras 0 and 5 only.
+    p.obs.retain(|o| if o.point < 30 { o.cam < 5 } else { o.cam == 0 || o.cam == 5 });
+    let pairs = |tracks: &[RefinedTrack]| tracks.iter().filter(|t| t.point >= 30).count();
+    assert!(pairs(&ba::refine_tracks(&p, &f.grays)) >= 8);
+
+    // Move the content of camera 5 across the epipolar lines.
+    let mut grays = f.grays.clone();
+    let g = grays[5].as_ref().unwrap();
+    let v = g.v.iter().copied().cycle().skip(SHIFT * W).take(W * H).collect();
+    grays[5] = Some(Arc::new(Gray { w: W, h: H, v }));
+    p.obs.iter_mut().filter(|o| o.cam == 5).for_each(|o| o.px[1] -= SHIFT as f64);
+    let tracks = ba::refine_tracks(&p, &grays);
+    assert!(tracks.len() >= 27);
+    assert_eq!(pairs(&tracks), 0);
+}
+
+#[test]
 fn unusable_input_yields_no_tracks() {
     let f = fixture(10, 0.3, 0.0);
     assert!(ba::refine_tracks(&f.problem, &[]).is_empty());

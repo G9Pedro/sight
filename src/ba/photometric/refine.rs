@@ -210,20 +210,24 @@ fn consensus(cx: &Context, m: &mut Model, reference: usize, aligned: &mut Vec<Al
     Some(())
 }
 
+/// Remove the worst observation until all pass the gate. Fails when the last
+/// two still disagree, since neither can be singled out.
 fn drop_outliers(cx: &Context, m: &mut Model, aligned: &mut Vec<Aligned>) -> Option<()> {
-    while aligned.len() > 2 {
+    loop {
         let (worst, e) = aligned
             .iter()
             .enumerate()
             .map(|(i, a)| (i, cx.error(a.s.cam, &m.x, a.px)))
             .max_by(|a, b| a.1.total_cmp(&b.1))?;
         if e < cx.gate {
-            break;
+            return Some(());
+        }
+        if aligned.len() <= 2 {
+            return None;
         }
         aligned.remove(worst);
         m.x = cx.fit_point(aligned, m.x)?;
     }
-    Some(())
 }
 
 fn refine_one(cx: &Context, point: usize, ids: &[usize], anchors: &[V2]) -> Option<RefinedTrack> {
