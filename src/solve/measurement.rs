@@ -11,6 +11,21 @@ enum Quantity {
     Angle { a: usize, b: usize, c: usize, planar: bool },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubjectKind {
+    Size,
+    Place,
+    Angle,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct Subject {
+    pub points: Vec<usize>,
+    pub cylinder: Option<usize>,
+    pub kind: SubjectKind,
+}
+
 fn direction(p: &[f64], a: usize, b: usize, planar: bool) -> V3 {
     [p[a] - p[b], p[a + 1] - p[b + 1], if planar { 0. } else { p[a + 2] - p[b + 2] }]
 }
@@ -154,6 +169,42 @@ impl Fit {
         let unit = if matches!(q, Quantity::Angle { .. }) { "deg" } else { "m" };
         let widening = if let Quantity::Diameter { widening, .. } = q { widening } else { 1. };
         Ok((Box::new(move |p| q.evaluate(p)), unit, widening))
+    }
+
+    /// The points and outlines a measurement reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn measurement_subject(&self, measure: &MeasureSpec) -> R<Subject> {
+        let point = |k: usize| (k - self.prob.xo) / 3;
+        let points = |list: Vec<usize>, kind| Subject { points: list, cylinder: None, kind };
+        Ok(match Quantity::resolve(self, measure)? {
+            Quantity::Coordinate { index, origin } => match (origin, &measure.b) {
+                (Some(o), Some(_)) => points(vec![point(o), point(index)], SubjectKind::Size),
+                (Some(o), None) => {
+                    let mut list = vec![point(index)];
+                    if point(o) != point(index) {
+                        list.push(point(o));
+                    }
+                    let kind = if measure.kind == "height" { SubjectKind::Size } else { SubjectKind::Place };
+                    points(list, kind)
+                }
+                (None, _) => {
+                    let kind = if measure.kind == "height" { SubjectKind::Size } else { SubjectKind::Place };
+                    points(vec![point(index)], kind)
+                }
+            },
+            Quantity::Length { a, b, .. } => points(vec![point(a), point(b)], SubjectKind::Size),
+            Quantity::Angle { a, b, c, .. } => points(vec![point(a), point(b), point(c)], SubjectKind::Angle),
+            Quantity::Diameter { radius, .. } => {
+                match self.c.circles.iter().position(|x| x.name == measure.a) {
+                    Some(i) => points(vec![self.c.circles[i].r], SubjectKind::Size),
+                    None => Subject {
+                        points: vec![],
+                        cylinder: self.prob.cyl_rad_idx.iter().position(|&k| k == radius),
+                        kind: SubjectKind::Size,
+                    },
+                }
+            }
+        })
     }
 
     /// Exact differential for every named measurement in the scene contract.

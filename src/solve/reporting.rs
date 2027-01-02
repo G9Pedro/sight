@@ -336,7 +336,13 @@ pub(super) fn report_with_fit(
     if only_catalog_bar {
         warnings.push("UNVERIFIED OBJECT SCALE: catalog dimensions alone fix the scale. Pixels alone cannot detect a misidentified object. Supply an independent anchor".into());
     }
-    let mut assessment = crate::reliability::Assessment::fit(&fit, runaway, !scale_witnesses.is_empty());
+    let mut verdicts = fit.assess(&sc.measures);
+    let camera_blocks = runaway && (!rank_verified || verdicts.cameras_block());
+    let mut assessment =
+        crate::reliability::Assessment::fit(&fit, camera_blocks, !scale_witnesses.is_empty());
+    if runaway && !camera_blocks {
+        assessment.review("cameraFlagged");
+    }
     let reference =
         c.bars.iter().map(|b| b.l).chain(c.rects.iter().map(|r| r.w.max(r.h))).fold(0.0, f64::max);
     let mut measures = vec![];
@@ -465,7 +471,9 @@ pub(super) fn report_with_fit(
         lens_scan = json!(all);
     }
 
-    for (item, (label, value, local_error, unit)) in measures.iter_mut().zip(&values) {
+    for ((item, (label, value, local_error, unit)), verdict) in
+        measures.iter_mut().zip(&values).zip(&mut verdicts.verdicts)
+    {
         let key = if *unit == "deg" { "errorDeg" } else { "errorM" };
         let sigma = item[key].as_f64().unwrap_or(f64::NAN);
         let valid = super::evidence::resolved(*value, *local_error, sigma);
@@ -482,11 +490,23 @@ pub(super) fn report_with_fit(
             assessment.review("extremeScaleRatio");
             warnings.push(format!("{label} is over 10,000 times the largest reference dimension. Check units, depth and camera geometry."));
         }
+        verdict.recheck(sigma);
         if item["value"].is_null() {
             assessment.block("unresolvedMeasurement");
+            verdict.withhold("the report withholds this value (see cannotTell)");
+        } else if verdict.status == status::Status::Unobservable {
+            assessment.review("unobservableMeasurement");
         }
-        item["subInchReady"] =
-            json!(!extreme && valid && *unit == "m" && item["value"].is_number() && sigma < 0.025);
+        verdict.write(item);
+        item["subInchReady"] = json!(
+            !extreme
+                && valid
+                && verdict.eligible()
+                && !runaway
+                && *unit == "m"
+                && item["value"].is_number()
+                && sigma < 0.025
+        );
     }
 
     if !warnings.is_empty() {
@@ -498,7 +518,7 @@ pub(super) fn report_with_fit(
         }
     }
 
-    let views: Vec<Value> = (0..nv)
+    let mut views: Vec<Value> = (0..nv)
         .map(|v| {
             let cam = &cams[v];
             let mine: Vec<f64> = c
@@ -520,6 +540,8 @@ pub(super) fn report_with_fit(
         })
         .collect();
 
+    views.iter_mut().zip(&verdicts.cameras).for_each(|(view, check)| check.write(view));
+
     let mut out = json!({
         "ok": true,
         "reliability": assessment.json(),
@@ -533,6 +555,9 @@ pub(super) fn report_with_fit(
         "scaleResiduals": scale_witnesses,
         "warnings": warnings,
     });
+    if let Some(o) = verdicts.json() {
+        out["observability"] = o;
+    }
     if !rank_info.is_null() {
         out["diagnostics"] = rank_info;
     }

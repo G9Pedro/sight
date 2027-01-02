@@ -20,6 +20,9 @@ mod optimize;
 mod planning;
 #[path = "solve/reporting.rs"]
 mod reporting;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/status/mod.rs"]
+pub mod status;
 #[path = "solve/uncertainty.rs"]
 mod uncertainty;
 
