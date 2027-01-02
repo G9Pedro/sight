@@ -387,12 +387,12 @@ pub(super) fn search_known(
     probe.reset_tracks(split.train);
     probe.min_angle *= gate_scale(probe.focal_over_side());
     let rivals = diverse_starts(&probe.start_candidates(matches), matches, n, STARTS);
-    if rivals.is_empty() {
+    let Some(first) = pairs.iter().copied().find(|p| p.0 == init_k).filter(|_| !rivals.is_empty()) else {
         return Ok(usual);
-    }
-    let Some((score, r, t)) = probe.evaluate_pair(&matches[init_k]) else { return Ok(usual) };
-    let first = (init_k, score, r, t);
-    // The usual start grows again on the same tracks, so that none has seen the withheld ones.
+    };
+    // The usual start grows again on the same tracks. It keeps the pose that
+    // produced the reconstruction on trial: a refitted pose can land in
+    // another basin and vouch for a start that was never judged.
     let starts: Vec<Vec<Ranked>> = std::iter::once(vec![first]).chain(single(rivals)).collect();
     let runs: Vec<Option<(Recon, usize)>> = starts.par_iter().map(|s| probe.grow_from(matches, s)).collect();
     if runs[0].is_none() {
