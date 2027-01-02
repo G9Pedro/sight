@@ -4,31 +4,37 @@ use super::state::State;
 use crate::geom::{add, cross, dist2, dot, norm, sub, unit, V2, V3};
 use std::sync::Arc;
 
-fn with_offset(nodes: Vec<Node>, offset: Option<usize>) -> Vec<Node> {
-    nodes.into_iter().chain(offset.map(Node::Var)).collect()
+fn with_offsets(p: usize, offsets: &[usize]) -> Vec<Node> {
+    std::iter::once(Node::Point(p)).chain(offsets.iter().map(|&o| Node::Var(o))).collect()
 }
 
-fn shifted(s: &State, p: usize, offset: Option<usize>) -> V3 {
-    match offset.and_then(|o| s.vars.get(o)) {
-        Some(v) if v.value.len() == 3 => add(&s.points[p], &[v.value[0], v.value[1], v.value[2]], 1.),
-        _ => s.points[p],
-    }
+/// Sum of the three-dimensional offsets held by variables `offsets`.
+pub fn total_offset(s: &State, offsets: &[usize]) -> V3 {
+    offsets.iter().fold([0.; 3], |sum, &o| match s.vars.get(o).map(|v| &v.value[..]) {
+        Some(&[x, y, z]) => add(&sum, &[x, y, z], 1.),
+        _ => sum,
+    })
 }
 
-/// Position of a point along the first `axes` world axes, plus a shared offset when given.
-pub fn position(p: usize, at: V3, axes: usize, offset: Option<usize>) -> Arc<dyn Measure> {
+/// Position of a point, moved by the sum of `offsets`, along the first `axes` world axes.
+pub fn position(p: usize, at: V3, axes: usize, offsets: &[usize]) -> Arc<dyn Measure> {
     let axes = axes.min(3);
-    Measured::shared(with_offset(vec![Node::Point(p)], offset), axes, move |s, r| {
-        let x = shifted(s, p, offset);
+    let nodes = with_offsets(p, offsets);
+    let offsets = offsets.to_vec();
+    Measured::shared(nodes, axes, move |s, r| {
+        let x = add(&s.points[p], &total_offset(s, &offsets), 1.);
         (0..axes).for_each(|k| r[k] = x[k] - at[k]);
         true
     })
 }
 
-/// Signed distance of a point from a plane.
-pub fn on_plane(p: usize, origin: V3, normal: V3, offset: Option<usize>) -> Arc<dyn Measure> {
-    Measured::shared(with_offset(vec![Node::Point(p)], offset), 1, move |s, r| {
-        r[0] = dot(&normal, &sub(&shifted(s, p, offset), &origin));
+/// Signed distance of a point, moved by the sum of `offsets`, from a plane.
+pub fn on_plane(p: usize, origin: V3, normal: V3, offsets: &[usize]) -> Arc<dyn Measure> {
+    let nodes = with_offsets(p, offsets);
+    let offsets = offsets.to_vec();
+    Measured::shared(nodes, 1, move |s, r| {
+        let x = add(&s.points[p], &total_offset(s, &offsets), 1.);
+        r[0] = dot(&normal, &sub(&x, &origin));
         true
     })
 }

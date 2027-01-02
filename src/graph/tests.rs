@@ -59,7 +59,7 @@ fn control(g: &mut Graph, truth: &[V3], n: usize) {
             "survey",
             &format!("g{i}"),
             vec![0.01; 3],
-            position(p, truth[p], 3, None),
+            position(p, truth[p], 3, &[]),
         ));
     }
 }
@@ -213,7 +213,7 @@ fn edges_silhouettes_and_bounds() {
     }
     for p in [a, b] {
         let at = g.state.points[p];
-        g.add_factor(Factor::new("z", "z", "z", vec![0.01], on_plane(p, at, [0., 0., 1.], None)));
+        g.add_factor(Factor::new("z", "z", "z", vec![0.01], on_plane(p, at, [0., 0., 1.], &[])));
         g.state.points[p][0] += 0.2;
     }
     g.state.vars[r].value[0] = 1.2;
@@ -234,7 +234,7 @@ fn unit2(v: V3) -> V3 {
 #[test]
 fn rejects_factors_without_provenance() {
     let (mut g, truth) = scene(0., [false; LENS_TERMS]);
-    g.add_factor(Factor::new("x", "", "g", vec![1.; 3], position(0, truth[0], 3, None)));
+    g.add_factor(Factor::new("x", "", "g", vec![1.; 3], position(0, truth[0], 3, &[])));
     assert!(g.solve(&Settings::default()).is_err());
 }
 
@@ -253,11 +253,11 @@ fn loose_control_moves_a_stiff_scene_at_once() {
 fn placing_the_scene_respects_held_directions() {
     let (mut g, truth) = scene(0., [false; LENS_TERMS]);
     for i in 0..6 {
-        let m = position(i * 7, truth[i * 7], 2, None);
+        let m = position(i * 7, truth[i * 7], 2, &[]);
         g.add_factor(Factor::new("c", "map", "g", vec![0.01; 2], m));
     }
     g.gauge = Some(Gauge::axes([0.; 3], &[false, false, true, false, false, false, false]));
-    Gauge::apply(&mut g.state, &[0.; 3], &[3., -2., 1., 0., 0., 0.05, 0.02]);
+    Gauge::apply(&mut g.state, &[0.; 3], &[3., -2., 1., 0., 0., 0.05, 0.]);
     g.solve(&Settings { max_iterations: 6, ..Settings::default() }).unwrap();
     let d = sub(&g.state.points[100], &truth[100]);
     assert!(d[0].hypot(d[1]) < 1e-4 && (d[2] - 1.).abs() < 1e-3, "{d:?}");

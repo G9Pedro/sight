@@ -114,7 +114,7 @@ A top-level `joint` section in the control file sets options. The similarity fit
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `lens` | from the model | Terms to adjust in every lens: `fixed`, or terms joined by `+` from `f`, `cx`, `cy`, `c` (both), `k1`, `k2`, `p1`, `p2`, `p` (both) |
-| `sharedSigmaM` | none | Maps a source name to a sigma (number or `{h, v}`) for one offset shared by every point and plane that lists the source in `sources` |
+| `sharedSigmaM` | none | Maps a source name to a sigma (number or `{h, v}`) for one offset shared by every point and plane that lists the source in `sources`. An item listing several such sources takes the sum of their offsets |
 | `holdout` | `true` | `false` skips the refits without each group, which marks the result for review |
 
 The report has the same form, with these differences:

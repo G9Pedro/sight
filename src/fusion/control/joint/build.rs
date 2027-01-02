@@ -24,7 +24,7 @@ pub(super) struct Entry {
     pub factors: Vec<usize>,
     /// Whether the points have depth of their own.
     pub located: bool,
-    pub offset: Option<usize>,
+    pub offsets: Vec<usize>,
 }
 
 pub(super) struct Built {
@@ -227,7 +227,8 @@ impl Built {
         }
         for item in items {
             let cited = sources.get(item.id.as_str()).map_or(&[][..], |c| &c.sources[..]);
-            let offset = cited.iter().find_map(|c| self.shared.iter().find(|s| &s.0 == c)).map(|s| s.1);
+            let offsets: Vec<usize> =
+                self.shared.iter().filter(|s| cited.contains(&s.0)).map(|s| s.1).collect();
             let source = if cited.is_empty() { "control".to_string() } else { cited.join("+") };
             let class = self.graph.add_class(Class::new(&source, &item.group, Loss::Squared));
             let mut a = Adder {
@@ -237,9 +238,9 @@ impl Built {
                 source,
                 group: item.group.clone(),
                 class,
-                e: Entry { points: vec![], factors: vec![], located: true, offset: None },
+                e: Entry { points: vec![], factors: vec![], located: true, offsets: vec![] },
             };
-            add_item(&mut a, item, offset);
+            add_item(&mut a, item, &offsets);
             let e = a.e;
             self.entries.push(e);
         }
@@ -264,7 +265,7 @@ pub(super) fn enable(g: &mut Graph, e: &Entry, on: bool) {
     }
 }
 
-fn add_item(a: &mut Adder, item: &Item, offset: Option<usize>) {
+fn add_item(a: &mut Adder, item: &Item, offsets: &[usize]) {
     match &item.factor {
         Control::Point { seen, at, cov, plan_only } => {
             let p = match seen {
@@ -276,13 +277,13 @@ fn add_item(a: &mut Adder, item: &Item, offset: Option<usize>) {
                 }
             };
             let sigma: Vec<f64> = (0..if *plan_only { 2 } else { 3 }).map(|k| cov[4 * k].sqrt()).collect();
-            a.e.offset = offset;
-            a.factor(sigma.clone(), graph::position(p, *at, sigma.len(), offset));
+            a.e.offsets = offsets.to_vec();
+            a.factor(sigma.clone(), graph::position(p, *at, sigma.len(), offsets));
         }
         Control::Plane { origin, normal, sigma, .. } => {
-            a.e.offset = offset;
+            a.e.offsets = offsets.to_vec();
             for p in a.located(item) {
-                a.factor(vec![*sigma], graph::on_plane(p, *origin, *normal, offset));
+                a.factor(vec![*sigma], graph::on_plane(p, *origin, *normal, offsets));
             }
         }
         Control::Bar { length, sigma, .. } => {

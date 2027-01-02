@@ -5,8 +5,8 @@ use super::super::math::*;
 use super::super::observe::{Located, Sighting};
 use super::super::score::{raw, Score, White, Whitener};
 use super::build::Entry;
-use crate::geom::{add, V3};
-use crate::graph::{Covariance, Gradient, Node, State};
+use crate::geom::add;
+use crate::graph::{total_offset, Covariance, Gradient, Node, State};
 
 /// Least share of variance an in-sample residual keeps.
 const MIN_KEPT: f64 = 0.1;
@@ -22,23 +22,21 @@ fn now(s: &State, q: &Sighting) -> Option<Sighting> {
     })
 }
 
-fn offset(s: &State, e: &Entry) -> V3 {
-    match e.offset.map(|o| &s.vars[o].value[..]) {
-        Some(&[x, y, z]) => [x, y, z],
-        _ => [0.; 3],
-    }
-}
-
 /// The item's control factor as seen through the adjusted state.
 fn seen_through(item: &Item, e: &Entry, s: &State) -> Option<Control> {
-    let shift = offset(s, e);
+    let shift = total_offset(s, &e.offsets);
     let at = |k: usize| Located { at: add(&s.points[e.points[k]], &shift, 1.), cov: [0.; 9] };
     let rays = |r: &[Sighting]| r.iter().map(|q| now(s, q)).collect::<Option<Vec<_>>>();
+    let shifted = |r: &[Sighting]| {
+        let mut r = rays(r)?;
+        r.iter_mut().for_each(|q| q.origin = add(&q.origin, &shift, 1.));
+        Some(r)
+    };
     Some(match &item.factor {
         Control::Point { seen, at: target, cov, plan_only } => Control::Point {
             seen: match seen {
                 Seen3::At { dir, range, .. } => Seen3::At { point: at(0), dir: *dir, range: *range },
-                Seen3::Rays(r) => Seen3::Rays(rays(r)?),
+                Seen3::Rays(r) => Seen3::Rays(shifted(r)?),
             },
             at: *target,
             cov: *cov,
@@ -74,7 +72,7 @@ fn block(item: &Item, e: &Entry, s: &State, f: &Frame) -> Option<Block> {
 
 fn nodes(item: &Item, e: &Entry) -> Vec<Node> {
     let mut n: Vec<Node> = e.points.iter().map(|&p| Node::Point(p)).collect();
-    n.extend(e.offset.map(Node::Var));
+    n.extend(e.offsets.iter().map(|&o| Node::Var(o)));
     match &item.factor {
         Control::Point { seen: Seen3::Rays(r), .. } | Control::Horizon { rays: r, .. } => {
             n.extend(r.iter().map(|q| Node::Camera(q.view)))

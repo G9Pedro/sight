@@ -300,3 +300,32 @@ fn calibration_models_may_carry_notes() {
     assert_eq!(read("fixed(unobservable)").as_deref(), Some("fixed"));
     assert_eq!(read("fisheye"), None);
 }
+
+#[test]
+fn shared_offsets_add_up_and_reach_single_rays() {
+    let mut f = Flight::new(5);
+    let (m, truth) = f.model(LENS);
+    let mut points = f.control(8, 0.02);
+    points.iter_mut().for_each(|p| p["sources"] = json!([]));
+    for (i, at) in [[-90., 0., 2.], [-30., -6., 4.], [40., 6., 1.], [90., 0., 3.]].into_iter().enumerate() {
+        let mut seen = f.picks(at);
+        if i % 2 == 0 {
+            seen = vec![seen[seen.len() / 2].clone()];
+        }
+        // The order of the sources must not matter.
+        let sources = if i < 2 { ["map", "tile"] } else { ["tile", "map"] };
+        points.push(json!({ "id": format!("m{i}"), "group": format!("m{i}"), "sources": sources,
+            "at": [at[0] + 0.6, at[1] + 0.4, at[2]], "sigmaM": 0.03, "seen": seen }));
+    }
+    let j = run(&m, json!({ "points": points, "joint": { "sharedSigmaM": { "map": 1.0, "tile": 1.0 } } }));
+    let r = &j.registration;
+    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    let sum: [f64; 2] = std::array::from_fn(|k| j.summary.shared.iter().map(|s| s.1[k]).sum());
+    assert!((sum[0] - 0.6).abs() < 0.1 && (sum[1] - 0.4).abs() < 0.1, "{sum:?}");
+    assert!(j.summary.shared.iter().all(|s| s.1[0] > 0.2), "{:?}", j.summary.shared);
+    for x in r.residuals.iter().filter(|x| x.control.starts_with('m')) {
+        assert!(x.used && x.score.residual_m < 0.15, "{x:?}");
+        assert!(x.held_out.is_some_and(|h| h.residual_m < 0.2), "{x:?}");
+    }
+    assert!(errors(&m, &j, &truth).1 < 0.1);
+}
