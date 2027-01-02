@@ -139,24 +139,10 @@ struct Action {
 }
 
 fn gain(scov: &SchurCov, vf: f64, us: &[Vec<f64>], rows: &[Vec<(usize, f64)>]) -> Vec<f64> {
-    let k = rows.len();
-    let p = scov.part.p;
-    let ca: Vec<Vec<f64>> = rows
-        .iter()
-        .map(|r| {
-            let mut v = vec![0.0; p];
-            for &(j, val) in r {
-                v[j] = val;
-            }
-            scov.mul_vec(&v)
-        })
-        .collect();
     let dot_sparse = |r: &Vec<(usize, f64)>, x: &[f64]| r.iter().map(|(j, v)| v * x[*j]).sum::<f64>();
-    let mut s = vec![vec![0.0; k]; k];
-    for i in 0..k {
-        for j in 0..k {
-            s[i][j] = dot_sparse(&rows[i], &ca[j]) + if i == j { 1.0 } else { 0.0 };
-        }
+    let mut s = scov.gram(rows);
+    for (i, row) in s.iter_mut().enumerate() {
+        row[i] += 1.0;
     }
     us.iter()
         .map(|u| {
@@ -377,17 +363,7 @@ fn new_view_variance(fit: &Fit, cam: &Camera, gs: &[Vec<f64>]) -> Option<Vec<f64
     let c = &fit.c;
     let p0 = fit.p.len();
     let pn = p0 + 7;
-    if pn > 420 {
-        return None;
-    }
-    let sys0 = SchurSystem::assemble(fit.prob.partition.clone(), &fit.rows);
-    let info = sys0.to_dense_normal();
-    let mut big = Mat::zeros(pn);
-    for i in 0..p0 {
-        for j in 0..p0 {
-            big.a[i * pn + j] = info.a[i * p0 + j];
-        }
-    }
+    let mut rows = fit.rows.clone();
     let xo = fit.prob.xo;
     for r in 0..c.n() {
         let Some(projection) = cam.linearize_visible(WorldPoint(fit.at(r)), 0.) else {
@@ -410,24 +386,20 @@ fn new_view_variance(fit: &Fit, cam: &Camera, gs: &[Vec<f64>]) -> Option<Vec<f64
                 };
                 (column, derivative / c.click)
             });
-            for &(i, a) in &row {
-                for &(j, b) in &row {
-                    big.a[i * pn + j] += a * b;
-                }
-            }
+            rows.push(SparseRow { res: 0.0, weight: 1.0, entries: row.to_vec() });
         }
     }
-    for j in 0..7 {
-        big.a[(p0 + j) * pn + p0 + j] += 1e-6;
+    rows.extend((0..7).map(|j| SparseRow { res: 0.0, weight: 1e-3, entries: vec![(p0 + j, 1.0)] }));
+    let cov = direct::SparseCov::new(&direct::SparseSym::normal(pn, &rows).0)?;
+    if cov.dropped > 0 {
+        return None;
     }
-    let (lb, _) = cholesky_ridged(&big)?;
     Some(
         gs.iter()
             .map(|g| {
                 let mut gg = g.clone();
                 gg.resize(pn, 0.0);
-                let x = chol_solve(&lb, &gg);
-                fit.vf * gg.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>()
+                fit.vf * cov.quad_form(&gg)
             })
             .collect(),
     )
