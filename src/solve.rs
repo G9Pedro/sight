@@ -12,10 +12,18 @@ use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "solve/claims.rs"]
 pub mod claims;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/correspondence.rs"]
+mod correspondence;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/elevation.rs"]
+mod elevation;
 #[path = "solve/evidence.rs"]
 mod evidence;
 #[path = "solve/initialize.rs"]
 mod initialize;
+#[path = "solve/leverage.rs"]
+mod leverage;
 #[path = "solve/measurement.rs"]
 mod measurement;
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +40,12 @@ mod search;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "solve/status/mod.rs"]
 pub mod status;
+#[path = "solve/statistics.rs"]
+pub mod statistics;
+#[path = "solve/support.rs"]
+mod support;
+#[path = "solve/tails.rs"]
+pub mod tails;
 #[path = "solve/uncertainty.rs"]
 mod uncertainty;
 
@@ -305,7 +319,8 @@ fn fit_from(
         }
     }
     search.starts += tried.get();
-    let (st, mut prob, mut p, _) = best;
+    let (mut st, mut prob, mut p, _) = best;
+    support::release(&c, &mut st, &mut prob, &mut p, !inner);
     if c.robust && !c.obs.is_empty() {
         for _ in 0..5 {
             let (w, any) = irls_weights(&c, &prob, &p, false);

@@ -135,12 +135,12 @@ pub(super) fn report_with_fit(
     priors: &Priors,
     full: bool,
 ) -> R<(Report, Fit)> {
-    let val_rep = crate::connect::validate_scene_correspondences(sc);
     let warm = sc.state.as_ref();
     let (fit, gone) = fit_rejecting(sc, sizes, priors, warm)?;
     let c = &fit.c;
     let nv = c.nv();
-    let mut warnings: Vec<String> = val_rep.issues.iter().map(|i| i.message.clone()).collect();
+    let stats = fit.residual_statistics();
+    let mut warnings = correspondence::adjudicate(sc, sizes, priors, &gone, &fit, &stats);
     warnings.extend(fit.notes.clone());
     for (name, d) in &gone {
         warnings.push(format!("set aside the map position of \"{name}\": the rest disagree with it (chi-squared drops {d:.0} without it). It is probably matched to a look-alike corner, or the corner moved: zoom on it in the frame and on the map, fix its match, or give \"reject\": false to keep it"));
@@ -154,19 +154,19 @@ pub(super) fn report_with_fit(
     let (diag_msgs, rank_info) = fit.geometry_diagnostics();
     warnings.extend(diag_msgs);
     let cams: Vec<Camera> = (0..nv).map(|v| fit.cam(v)).collect();
-    let sigma_limit = 3.0 * fit.vf.sqrt();
     let mut worst: Vec<(f64, String)> = vec![];
     for o in &c.obs {
         let q = cams[o.v].project(&fit.at(o.r)).0;
         let px = dist2(&q, &o.q);
         worst.push((px, format!("{}@{}", c.refs[o.r], c.views[o.v])));
-        let [rx, ry] = o.residual(q);
-        if rx.hypot(ry) > sigma_limit.max(3.5) && px > 3.0 {
-            warnings.push(format!(
-                "\"{}\" in view \"{}\" is {:.1} px from where the fit puts it ({:.0}, {:.0}): re-pick it, or run `sight pick {}@{}=-` to drop it if it is not the same feature as in the other views",
-                c.refs[o.r], c.views[o.v], px, q[0], q[1], c.refs[o.r], c.views[o.v]
-            ));
-        }
+    }
+    for outlier in &stats.outliers {
+        let o = &c.obs[outlier.obs];
+        let q = cams[o.v].project(&fit.at(o.r)).0;
+        warnings.push(format!(
+            "\"{}\" in view \"{}\" is {:.1} px from where the fit puts it ({:.0}, {:.0}): re-pick it, or run `sight pick {}@{}=-` to drop it if it is not the same feature as in the other views",
+            c.refs[o.r], c.views[o.v], outlier.px, q[0], q[1], c.refs[o.r], c.views[o.v]
+        ));
     }
     worst.sort_by(|a, b| b.0.total_cmp(&a.0));
     if fit.vf > 4.0 {
@@ -286,37 +286,11 @@ pub(super) fn report_with_fit(
             warnings.push(format!("TILT NOT FIXED: view {}. Long-lens views from two directions leave the tilt open, and every height and length along a view with it. Add a view from a third direction, a vertical pair of known rise, a known rectangle (`sight rect`), or `--tilt 0 --tilt-sigma 2` on a straight-down frame", loose.join(", ")));
         }
     }
-    for b in &c.bars {
-        let only: Vec<usize> =
-            (0..nv).filter(|v| c.seen[*v].contains_key(&b.a) || c.seen[*v].contains_key(&b.b)).collect();
-        if only.len() != 1 || !c.seen[only[0]].contains_key(&b.a) || !c.seen[only[0]].contains_key(&b.b) {
-            continue;
-        }
-        let stated = |r: usize| c.levels.iter().position(|l| l.refs.contains(&r) && l.z.is_some());
-        if let (Some(x), Some(y)) = (stated(b.a), stated(b.b)) {
-            if x != y {
-                continue;
-            }
-        }
-        if c.angles.iter().any(|t| t.contains(&b.a) && t.contains(&b.b)) {
-            continue;
-        }
-        let fwd = row(&cams[only[0]].r, 2);
-        let fh = fwd[0].hypot(fwd[1]);
-        let (pa, pb) = (fit.at(b.a), fit.at(b.b));
-        let plan = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
-        if fh < 1e-6 || plan < 1e-6 {
-            continue;
-        }
-        let along = (((pb[0] - pa[0]) * fwd[0] + (pb[1] - pa[1]) * fwd[1]) / (plan * fh)).abs();
-        let per_m = fh / fwd[2].abs().max(0.05) * along;
-        if per_m > 0.4 {
-            warnings.push(format!("BAR ALONG THE VIEW: bar \"{}\" is in view \"{}\" alone and runs along it: every 0.1 m its ends differ in height changes it by {:.2} m ({:.1}%), and every length scaled from it. Pick both ends at one height (tyres on the ground, both ends of a roof), put each end in a level group with its z, or take the scale from an object across the view", b.name, c.views[only[0]], per_m * 0.1, per_m * 10.0 / b.l));
-        }
-    }
+    warnings.extend(elevation::bar_warnings(&fit, &cams));
+    let scale_gate = fit.scale_gate();
     for b in &c.bars {
         let fitted = norm(&sub(&fit.at(b.a), &fit.at(b.b)));
-        if (fitted - b.l).abs() > 3.0 * b.sigma {
+        if (fitted - b.l).abs() > scale_gate * b.sigma {
             warnings.push(format!("bar \"{}\" is {} m but the fit makes it {:.2} m: the scale objects disagree, or this one is not what it was taken for", b.name, b.l, fitted));
         }
     }
@@ -326,7 +300,9 @@ pub(super) fn report_with_fit(
         .rows
         .iter()
         .zip(&fit.labels)
-        .filter(|(row, label)| matches!(label.class, Class::Scale | Class::Rect) && row.res.abs() > 3.0)
+        .filter(|(row, label)| {
+            matches!(label.class, Class::Scale | Class::Rect) && row.res.abs() > scale_gate
+        })
         .map(|(row, label)| json!({"source":label.item,"residualSigma":row.res}))
         .collect();
     if !scale_witnesses.is_empty() {
@@ -546,6 +522,7 @@ pub(super) fn report_with_fit(
         "measures": measures,
         "fit": { "chi2": r3(fit.chi2), "dof": fit.dof, "varianceFactor": r3(fit.vf) },
         "views": views,
+        "residualStatistics": stats.json(),
         "worstPx": worst.iter().take(3).map(|(px, n)| json!([n, r3(*px)])).collect::<Vec<_>>(),
         "scaleFusion": fit.scale_fusion_json(),
         "scaleResiduals": scale_witnesses,
