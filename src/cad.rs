@@ -4,6 +4,7 @@ mod frame;
 mod model;
 mod output;
 mod reject;
+mod solids;
 
 pub mod cloud;
 pub mod detect;
@@ -48,6 +49,7 @@ pub struct CadArgs {
     pub units: Option<String>,
     pub scene: Option<PathBuf>,
     pub up: Option<[f64; 3]>,
+    pub roi: Option<([f64; 3], [f64; 3])>,
 }
 
 pub fn parse_args(
@@ -101,7 +103,9 @@ pub fn parse_args(
     };
     let scene = given("scene")?.map(PathBuf::from);
     let up = given("up")?.map(frame::parse_up).transpose()?;
+    let roi = given("roi")?.map(solids::parse_roi).transpose()?;
     Ok(CadArgs {
+        roi,
         scene,
         up,
         input,
@@ -209,6 +213,7 @@ pub fn run(args: &CadArgs) -> crate::error::Result<Value> {
         frame_kind,
         source_path: path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
         up: args.up,
+        roi: args.roi,
         scene: (!scene.is_empty()).then_some(scene),
         ..Default::default()
     };
@@ -237,6 +242,6 @@ pub fn run_for_auto(
     export(&mut fit, out, &ExportOptions { step: true, dxf: true, ply: false })?;
     let s = summary(&fit.model, out);
     Ok(
-        json!({ "path": JSON_FILE, "schema": SCHEMA, "step": STEP_FILE, "dxf": DXF_FILE, "units": fit.model.units, "counts": s["counts"], "relationships": s["relationships"], "dimensions": s["dimensions"], "rejected": s["rejected"], "rejectedByReason": s["rejectedByReason"] }),
+        json!({ "path": JSON_FILE, "schema": SCHEMA, "step": STEP_FILE, "dxf": DXF_FILE, "units": fit.model.units, "counts": s["counts"], "relationships": s["relationships"], "dimensions": s["dimensions"], "rejected": s["rejected"], "rejectedByReason": s["rejectedByReason"], "solids": s["solids"] }),
     )
 }

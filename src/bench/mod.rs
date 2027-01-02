@@ -2,6 +2,7 @@
 mod engine;
 mod options;
 mod report;
+mod solids;
 pub use engine::read_ply_xyz;
 use engine::{list_frames, prepare_frames, run_engine, Calibration};
 pub use options::USAGE;
@@ -211,11 +212,18 @@ pub fn run(argv: &[String]) -> R<Value> {
                 }
                 extra = vec!["--masks".to_string(), plain(&masks), "--intrinsics".to_string(), plain(&kfile)];
             }
+            let scored = name == render::TANKS;
+            if scored && !bin.extra.iter().any(|a| a == "--cad") {
+                extra.push("--cad".into());
+            }
             let mut runs = vec![];
             for rep in 0..o.repeats {
                 say(format!("synthetic/{name}: {} repeat {}", bin.label, rep + 1));
                 let out = run_dir(&card.name, bin, rep, "");
-                let run = run_engine(bin, &fed, &out, &extra);
+                let mut run = run_engine(bin, &fed, &out, &extra);
+                if scored {
+                    solids::score(&scene, &truth, &out, &mut run);
+                }
                 let m = run.score(
                     &truth,
                     Calibration {

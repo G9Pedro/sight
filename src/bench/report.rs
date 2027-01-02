@@ -100,6 +100,10 @@ fn specs(kind: Kind, thresholds: &[f64], runs: &[Metrics]) -> Vec<Spec> {
         stages(&mut s);
         return s;
     }
+    for (key, label, dir, share) in super::solids::ROWS {
+        let digits = if key.ends_with('M') { 3 } else { 0 };
+        s.push(if share { pct(key, label, dir) } else { spec(key, label, dir, 0.05, 0.01, digits) });
+    }
     s.push(spec("gsdMm", "pixel footprint at subject, GSD (mm)", 0, 0.0, 0.0, 2));
     s.push(pct("viewsRegisteredShare", "views registered (%)", 1));
     s.push(spec("camPosMeanMm", "camera position error, mean (mm)", -1, 0.05, 0.1, 2));
@@ -328,10 +332,13 @@ fn markdown(o: &Opts, cards: &[Card], seconds: f64) -> String {
         }
         for (label, runs) in &c.rows {
             for (i, m) in runs.iter().enumerate() {
-                for key in ["failed", "cloudProblem", "halvesProblem", "icpProblem"] {
+                for key in ["failed", "cloudProblem", "halvesProblem", "icpProblem", "solidsProblem"] {
                     if let Some(why) = m.get(key).and_then(Value::as_str) {
                         md += &format!("\n- `{label}` repeat {}: {key}: {why}", i + 1);
                     }
+                }
+                for line in super::solids::details(m) {
+                    md += &format!("\n- `{label}` repeat {}: {line}", i + 1);
                 }
             }
         }

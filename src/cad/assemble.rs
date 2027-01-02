@@ -31,6 +31,8 @@ pub struct CadOptions {
     pub up: Option<V3>,
     /// Capture orientation and cameras, used to choose up.
     pub scene: Option<SceneContext>,
+    /// Box in which to look for solid candidates.
+    pub roi: Option<(V3, V3)>,
 }
 
 impl Default for CadOptions {
@@ -47,6 +49,7 @@ impl Default for CadOptions {
             source_path: String::new(),
             up: None,
             scene: None,
+            roi: None,
         }
     }
 }
@@ -331,6 +334,26 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
     }
     lap("sectionSeconds", &mut timings);
 
+    let scene = opts.scene.as_ref();
+    let solids = super::solids::fit(
+        points,
+        &super::solids::Request {
+            up,
+            up_unsigned: up_method == frame::UP_LARGEST_PLANE,
+            views: scene.map_or(&[], |s| s.views.as_slice()),
+            half_view: scene.and_then(|s| s.half_view),
+            // Only a focus where the optical axes meet marks the subject.
+            focus: scene
+                .and_then(|s| s.scene.as_ref())
+                .filter(|s| s.focus_method == crate::orient::FOCUS_AXES)
+                .map(|s| s.focus),
+            roi: opts.roi,
+            min_points: opts.min_inliers,
+            seed: opts.seed,
+        },
+    );
+    lap("solidsSeconds", &mut timings);
+
     let rejected = reject::summarize(rejected);
     let model = CadModel {
         schema: SCHEMA.into(),
@@ -356,6 +379,7 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
         rejected_by_reason: rejected.histogram,
         search_stop: stop,
         unassigned_fraction: 1. - assigned as f64 / w.len().max(1) as f64,
+        solids,
         exports: Map::new(),
         timings,
     };

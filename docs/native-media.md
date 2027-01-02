@@ -71,7 +71,7 @@ These predictions use tracks already selected by SfM. They cannot establish
 absolute scale or independently verify the calibration.
 
 Inspect `runtime.captureDiagnostics.opticalDriftAdjusted`, each view's
-`lens.focalPx` and `lens.principalPx`, and the evidence in `runtime.notes`.
+`lens.focalPx`, `lens.principalPx` and `lens.imagePx`, and the evidence in `runtime.notes`.
 An adjustment requests review. Independent controls remain necessary for
 metric use, especially where focal length and depth are hard to distinguish.
 This model cannot undo arbitrary nonrigid stabilization or rolling shutter.

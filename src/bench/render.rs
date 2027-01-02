@@ -3,6 +3,7 @@ mod cache;
 mod geometry;
 mod material;
 mod scenes;
+mod tanks;
 use crate::geom::{dot, norm, sub, M3, V3};
 use crate::image::Img;
 use crate::json::{json, Value};
@@ -10,7 +11,8 @@ use crate::scheduler::prelude::*;
 pub use cache::{ensure_rendered, read_samples_ply, save_jpeg, shrink, write_masks, write_samples_ply};
 pub use geometry::look_at;
 use material::{albedo, hash};
-pub use scenes::{build, default_frames, SCENES};
+pub use scenes::{build, default_frames, known_scenes, SCENES};
+pub use tanks::TANKS;
 
 pub const RENDER_VERSION: u32 = 5;
 
@@ -298,7 +300,7 @@ impl Scene {
         json!({ "focal": i.f / d, "principal": [centre(i.cx), centre(i.cy)], "size": [i.w / divisor, i.h / divisor] })
     }
 
-    fn views_seeing(&self, p: &V3, n: &V3) -> usize {
+    pub fn views_seeing(&self, p: &V3, n: &V3) -> usize {
         let (w, h) = (self.intr.w as f64, self.intr.h as f64);
         self.cams
             .iter()

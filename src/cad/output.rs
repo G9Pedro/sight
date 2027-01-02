@@ -202,6 +202,7 @@ pub fn summary(model: &CadModel, out: &Path) -> Value {
         "rejectedByReason": model.rejected_by_reason,
         "searchStop": model.search_stop,
         "unassignedFraction": model.unassigned_fraction,
+        "solids": super::solids::brief(&model.solids),
         "timings": model.timings,
     });
     round_floats(&mut v);

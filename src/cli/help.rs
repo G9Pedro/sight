@@ -99,6 +99,7 @@ JSON is already a scene.
         [--min-inliers N] [--tolerance M]              (x=, y=, z=, up=H above the ground, or n=nx,ny,nz,d)
         [--voxel LENGTH] [--max-points N] [--units m|arbitrary]
         [--scene <auto-dir|result.json>] [--up X,Y,Z]
+        [--roi X0,Y0,Z0,X1,Y1,Z1]
   sight tile --input <cloud.ply> --out <dir>           point cloud to a streaming level-of-detail tile set
         [--normals] [--node-points N] [--memory-mb N]  (docs/tiles.md; view it with web/tiles-demo.html)
   sight bench --bin [label=]<sight binary>...          score binaries on accuracy, completeness and speed against

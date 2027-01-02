@@ -79,7 +79,7 @@ fn corner() -> Cloud {
 }
 
 fn context(views: &[View]) -> SceneContext {
-    SceneContext { scene: orient::estimate(views, &[]), views: views.to_vec() }
+    SceneContext { scene: orient::estimate(views, &[]), views: views.to_vec(), half_view: None }
 }
 
 fn with(scene: SceneContext) -> CadOptions {
