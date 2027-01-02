@@ -24,8 +24,14 @@ mod optimize;
 mod planning;
 #[path = "solve/reporting.rs"]
 mod reporting;
+<<<<<<< HEAD
 #[path = "solve/search.rs"]
 mod search;
+=======
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/status/mod.rs"]
+pub mod status;
+>>>>>>> origin/cursor/sight-verdicts-status-20ae
 #[path = "solve/uncertainty.rs"]
 mod uncertainty;
 
