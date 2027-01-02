@@ -338,7 +338,8 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
     if best.gain <= 1e-12 * var || best.gain >= var {
         return Err("no numerically reliable variance reduction".into());
     }
-    let interval = |gain: f64| 2.0 * widen * ((var - gain) * fit.vf).sqrt();
+    let added = fit.systematic.variance(&g, var * fit.vf);
+    let interval = |gain: f64| 2.0 * widen * ((var - gain) * fit.vf + added).sqrt();
     if !interval(0.0).is_finite() {
         return Err("unbounded metric uncertainty".into());
     }

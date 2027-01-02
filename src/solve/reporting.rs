@@ -172,6 +172,7 @@ pub(super) fn report_with_fit(
     if fit.vf > 4.0 {
         warnings.push(format!("the picks and constraints disagree by {:.1} times their stated sigmas; every error is widened by that. Look at the largest residuals first", fit.vf.sqrt()));
     }
+    warnings.extend(fit.systematic.warning());
     let mut runaway = false;
     for (v, current_camera) in cams[..nv].iter().enumerate() {
         if c.specs[v].fov_deg.is_none() {
@@ -350,7 +351,9 @@ pub(super) fn report_with_fit(
         let gradient = fit.measurement_gradient(m).ok();
         let err = gradient
             .as_ref()
-            .and_then(|g| fit.scov.as_ref().map(|cov| (fit.vf * cov.quad_form(g)).sqrt() * widen))
+            .and_then(|g| {
+                fit.scov.as_ref().map(|cov| fit.with_systematic(g, fit.vf * cov.quad_form(g)).sqrt() * widen)
+            })
             .unwrap_or(f64::NAN);
         values.push((m.label(), value, err, unit));
         let dom = gradient.map(|g| fit.dominant_gradient(&g, 3)).unwrap_or_default();
@@ -533,6 +536,9 @@ pub(super) fn report_with_fit(
         "scaleResiduals": scale_witnesses,
         "warnings": warnings,
     });
+    if let Some(found) = fit.systematic.json() {
+        out["fit"]["systematic"] = found;
+    }
     if !rank_info.is_null() {
         out["diagnostics"] = rank_info;
     }
