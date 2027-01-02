@@ -1,6 +1,16 @@
 //! Propagation, measurement functions, observability and scale diagnostics.
 use super::*;
 
+fn deviation(variance: f64) -> f64 {
+    // A negative or non-finite variance is a failed uncertainty estimate.
+    // Clamping it to zero would imply perfect measurement precision.
+    if variance.is_finite() && variance >= 0. {
+        variance.sqrt()
+    } else {
+        f64::NAN
+    }
+}
+
 impl Fit {
     /// Numerical fallback for caller-supplied scalar functions. Preserve
     /// invalid differences so callers can distinguish them from zero slope.
@@ -34,31 +44,44 @@ impl Fit {
         self.gradient_error(&self.grad(f))
     }
 
-    fn gradient_error(&self, g: &[f64]) -> f64 {
+    /// Variance of the functional with gradient `g`: the noise model scaled
+    /// by the variance factor, plus the systematic error found after the fit.
+    pub fn variance(&self, g: &[f64]) -> Option<f64> {
         let raw = match &self.scov {
             Some(sc) if g.len() == self.p.len() => sc.quad_form(g),
             _ => {
-                let Some(cg) = self.cov_mul(g) else { return f64::NAN };
+                let cg = self.cov_mul(g)?;
                 g.iter().zip(&cg).map(|(a, b)| a * b).sum::<f64>()
             }
         };
-        self.deviation(raw)
+        Some(self.with_systematic(g, self.vf * raw))
     }
 
-    fn deviation(&self, raw: f64) -> f64 {
-        let variance = self.vf * raw;
-        // A negative or non-finite variance is a failed uncertainty estimate.
-        // Clamping it to zero would imply perfect measurement precision.
-        if variance.is_finite() && variance >= 0. {
-            variance.sqrt()
+    /// Add the systematic share to a nominal variance of `g`.
+    pub(crate) fn with_systematic(&self, g: &[f64], nominal: f64) -> f64 {
+        if nominal > 0.0 && nominal.is_finite() {
+            nominal + self.systematic.variance(g, nominal)
         } else {
-            f64::NAN
+            nominal
         }
+    }
+
+    fn sparse_variance(&self, sc: &SchurCov, row: &[(usize, f64)]) -> f64 {
+        let nominal = self.vf * sc.quad_sparse(row);
+        if nominal > 0.0 && nominal.is_finite() {
+            nominal + self.systematic.variance_sparse(row, nominal)
+        } else {
+            nominal
+        }
+    }
+
+    fn gradient_error(&self, g: &[f64]) -> f64 {
+        self.variance(g).map_or(f64::NAN, deviation)
     }
 
     pub fn parameter_error(&self, parameter: usize) -> f64 {
         if let Some(sc) = self.scov.as_ref().filter(|_| parameter < self.p.len()) {
-            return self.deviation(sc.quad_sparse(&[(parameter, 1.0)]));
+            return deviation(self.sparse_variance(sc, &[(parameter, 1.0)]));
         }
         let mut g = vec![0.; self.p.len()];
         let Some(component) = g.get_mut(parameter) else { return f64::NAN };
@@ -88,7 +111,7 @@ impl Fit {
         let sc = self.scov.as_ref()?;
         let mut sigma = [0.; 2];
         for (dst, row) in sigma.iter_mut().zip(&projected.rows) {
-            let variance = self.vf * sc.quad_sparse(row);
+            let variance = self.sparse_variance(sc, row);
             if !variance.is_finite() || variance < 0.0 {
                 return None;
             }
@@ -140,8 +163,12 @@ impl Fit {
             };
             *by.entry((l.class, item)).or_insert(0.0) += v;
         }
+        let added = self.systematic.variance(gradient, total);
         let mut v: Vec<(String, String, f64)> =
-            by.into_iter().map(|((c, i), x)| (c.name().to_string(), i, x / total)).collect();
+            by.into_iter().map(|((c, i), x)| (c.name().to_string(), i, x / (total + added))).collect();
+        if added > 0.0 {
+            v.push(("systematic".into(), self.systematic.source().into(), added / (total + added)));
+        }
         v.sort_by(|a, b| b.2.total_cmp(&a.2));
         v.truncate(top);
         v

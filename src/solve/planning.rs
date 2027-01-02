@@ -58,9 +58,16 @@ pub fn explain(
             };
             *by_item.entry((l.class, item)).or_insert(0.0) += v;
         }
-        let mut classes: Vec<(Class, f64)> = by_class.into_iter().collect();
+        let added = fit.systematic.variance(&g, total);
+        let total = total + added;
+        let mut classes: Vec<(&str, f64)> = by_class.into_iter().map(|(c, v)| (c.name(), v)).collect();
+        let mut items: Vec<((&str, String), f64)> =
+            by_item.into_iter().map(|((c, i), v)| ((c.name(), i), v)).collect();
+        if added > 0.0 {
+            classes.push(("systematic", added));
+            items.push((("systematic", fit.systematic.source().into()), added));
+        }
         classes.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut items: Vec<((Class, String), f64)> = by_item.into_iter().collect();
         items.sort_by(|a, b| b.1.total_cmp(&a.1));
         let chain: Vec<Value> = items
             .iter()
@@ -69,7 +76,7 @@ pub fn explain(
             .map(|((cl, it), v)| {
                 let local = (total - 0.75 * v).max(0.0).sqrt() * widen;
                 let halved = if err > total.sqrt() * widen * (1.0 + 1e-6) { err } else { local };
-                json!({ "source": format!("{}: {}", cl.name(), it), "share": r3(v / total), "ifHalved": r3(halved) })
+                json!({ "source": format!("{}: {}", cl, it), "share": r3(v / total), "ifHalved": r3(halved) })
             })
             .collect();
         let scale: Vec<Value> = fit
@@ -117,7 +124,7 @@ pub fn explain(
         o["byClass"] = json!(classes
             .iter()
             .filter(|(_, v)| *v / total > 0.005)
-            .map(|(c, v)| json!([c.name(), r3(v / total)]))
+            .map(|(c, v)| json!([c, r3(v / total)]))
             .collect::<Vec<_>>());
         o["chain"] = json!(chain);
         o["scaleFrom"] = json!(scale);
@@ -319,6 +326,8 @@ pub fn next(
         });
     }
 
+    // New picks shrink the noise share; systematic error found here stays.
+    let added: Vec<f64> = gs.iter().zip(&var0).map(|(g, v)| fit.with_systematic(g, *v) - v).collect();
     let scored: Vec<(f64, Vec<f64>, usize)> = acts
         .par_iter()
         .enumerate()
@@ -331,8 +340,12 @@ pub fn next(
                     .map(|(g, v)| (v - g).max(0.0))
                     .collect(),
             };
-            let score: f64 =
-                new.iter().zip(&var0).map(|(n, v)| if *v > 0.0 { 1.0 - (n / v).sqrt() } else { 0.0 }).sum();
+            let score: f64 = new
+                .iter()
+                .zip(&var0)
+                .zip(&added)
+                .map(|((n, v), a)| if *v > 0.0 { 1.0 - ((n + a) / (v + a)).sqrt() } else { 0.0 })
+                .sum();
             (score, new, i)
         })
         .collect();
@@ -348,8 +361,10 @@ pub fn next(
                 .iter()
                 .zip(new)
                 .zip(&funcs)
-                .zip(&var0)
-                .map(|(((m, n), (_, w)), v0)| json!([m.label(), r3(v0.sqrt() * w), r3(n.sqrt() * w)]))
+                .zip(var0.iter().zip(&added))
+                .map(|(((m, n), (_, w)), (v0, a))| {
+                    json!([m.label(), r3((v0 + a).sqrt() * w), r3((n + a).sqrt() * w)])
+                })
                 .collect();
             json!({ "do": a.what, "cmd": a.cmd, "gain": r3(*score), "errorM": after })
         })

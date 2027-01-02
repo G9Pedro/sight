@@ -46,6 +46,8 @@ pub mod statistics;
 mod support;
 #[path = "solve/tails.rs"]
 pub mod tails;
+#[path = "solve/systematic.rs"]
+mod systematic;
 #[path = "solve/uncertainty.rs"]
 mod uncertainty;
 
@@ -58,6 +60,7 @@ pub use reporting::fit_rejecting;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reporting::report;
 pub use search::StartReport;
+pub use systematic::{CrossValidation, Pattern, Systematic};
 
 use crate::error::Result as R;
 pub type Func<'a> = Box<dyn Fn(&[f64]) -> f64 + Sync + 'a>;
@@ -79,6 +82,9 @@ pub struct Fit {
     pub ms: f64,
     /// Set when the scene names a `model`.
     pub start: Option<StartReport>,
+    /// Error found after the fit that `vf * scov` leaves out. Read the
+    /// total through `Fit::variance`.
+    pub systematic: Systematic,
 }
 
 struct Cand {
@@ -363,11 +369,7 @@ fn fit_from(
     } else {
         vec![]
     };
-    #[cfg(target_arch = "wasm32")]
-    let ms = 0.0;
-    #[cfg(not(target_arch = "wasm32"))]
-    let ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    Ok(Fit {
+    let mut out = Fit {
         notes: st.notes.clone(),
         c,
         prob,
@@ -381,9 +383,18 @@ fn fit_from(
         cols,
         labels,
         data_rows,
-        ms,
+        ms: 0.0,
         start: None,
-    })
+        systematic: Systematic::default(),
+    };
+    if !inner {
+        out.systematic = systematic::analyse(&out);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        out.ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    }
+    Ok(out)
 }
 
 pub struct Report {

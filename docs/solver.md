@@ -10,6 +10,7 @@
 | Measurement status | `src/solve/status/` | Each measurement is judged on evidence without the solver's guesses. See [measurement status](measurement-status.md). |
 | Sub-inch claims | `src/solve/claims.rs`, `src/solve/claims/` | [Held-out checks](claims.md) never enter the fit. `subInchReady` needs a passing group of at least five independent checks. A new `Class` needs a role in `claims/graph.rs` and a new resolved quantity a class in `claims/subject.rs`. |
 | Post-fit checks | `src/solve/correspondence.rs`, `src/solve/support.rs`, `src/solve/statistics.rs` | Judge correspondences, depth priors and outliers from the fit. See [post-fit checks](verdicts.md). |
+| Systematic error | `src/solve/systematic.rs`, `src/solve/systematic/` | Fitted values stay put. Read total uncertainty through `Fit::variance`; `vf * scov` holds only the noise share. |
 | Output | `src/solve/reporting.rs`, `src/solve/planning.rs` | Explain reuses the report fit and lens scan. Attribution describes the local linear fit. |
 | Automatic cameras | `src/sfm.rs`, `src/ba/bundle.rs`, `src/ba/frame_lenses.rs` | Compare alternative lens fits on reserved observations. Keep original observation order for final refinement. |
 | Control registration | `src/fusion/control.rs`, `src/fusion/control/` | Every control item states sigma and group. Holdout drops whole groups. See [control](control.md). |
@@ -64,6 +65,21 @@ Points files accept the same `geoOrigin`. With a declared height, `sight eval` p
 `sight auto` reads `location.originHeightM` beside `location.lngLat` in `inputs.json` and matches footprints at that height.
 
 `sight map` and `sight model` read GeoJSON as WGS84 unless a CRS is declared with `--crs`, a top-level `crs` (a name or the legacy GeoJSON object) or `properties.crs`. Accepted values are `EPSG:4326`, `EPSG:4979`, `CRS84`, `WGS84` and `local`. The origin comes from `--origin LON,LAT[,H]` or an `origin` object `{latDeg, lonDeg, altM}`, and its height from `--origin-height` or `originHeightM`. Flags override the file. Without a declared origin the frame is centred on the coordinates at height 0. Plan coordinates are computed at the origin's height.
+
+## Systematic error
+
+A smooth error shared by many picks, such as undeclared lens distortion, is mostly absorbed by the fitted geometry. The global chi-squared test then stays near one while reported errors are too small. After every full fit with at least two views and eight redundant rows, `src/solve/systematic.rs` looks for that error and widens the uncertainty. Fitted values do not change.
+
+- **Residual structure** (`systematic/structure.rs`). Views with the same frame size and video, or a declared shared lens, form one group. For each candidate displacement field the check computes the part the fit cannot absorb and regresses the residuals on it. Undeclared radial distortion, per group and shared across groups, contributes its empirical Bayes estimate whenever it exceeds noise. Higher-order radial, decentring, aspect and skew, and drift of radial distortion or aspect over capture order enter only past a 1% family-wise false alarm rate. The joint posterior is carried back into every parameter along the response of the fit.
+- **Cross-validation** (`systematic/crossval.rs`). Up to six contiguous segments of views, ordered by `t` when every view has one, are held out in turn. The shift of spread-out distances and rises is compared with the shift noise alone predicts. Past a 1% false alarm rate, with degrees of freedom taken from the correlation among those probes, the remaining variance is scaled by that ratio.
+
+Isolated picks beyond six robust standard deviations are left out of both checks. Rank-deficient and regularized fits are skipped.
+
+`sight solve` reports findings under `fit.systematic` and adds a `SYSTEMATIC ERROR` warning when one is significant. `patterns[]` gives `pattern`, the first `view` of the group, `views`, `chi2`, `dof` and `cornerFraction`, the displacement at the image corner as a fraction of the half diagonal. `crossValidation` gives `segments`, `varianceRatio` and the `inflation` applied to standard deviations. Attribution in `limitedBy` and `sight explain` lists the added share as `systematic`. `sight next`, capture guidance and proof intervals include it, and planning assumes new picks reduce only the noise share.
+
+Library callers read the total through `Fit::variance` or `Fit::error`. `Fit::systematic` exposes the findings and the added covariance.
+
+To measure coverage through the CLI, run `python bench/systematic_replay.py target/release/sight --check`. `--k1 0` gives the clean control.
 
 ## Input ownership
 
