@@ -156,6 +156,16 @@ impl<'a> Params<'a> {
                         ("res", "res", Text),
                         ("every", "every", Number),
                         ("maxFrames", "max-frames", Count),
+                        ("select", "select", Text),
+                        ("offset", "offset", Number),
+                        ("parallax", "parallax", Number),
+                        ("overlap", "overlap", Number),
+                        ("minFrames", "min-frames", Count),
+                        ("focal", "focal", Number),
+                        ("review", "review", Text),
+                        ("target", "target", Text),
+                        ("mask", "mask", Text),
+                        ("spec", "spec", Text),
                     ],
                 )
             }

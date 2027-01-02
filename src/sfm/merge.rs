@@ -626,6 +626,7 @@ pub(super) fn try_merge_component(
             }
         }
         let mut merged = main.clone();
+        merged.adopt_lenses(other);
         let mut main_mask = vec![false; merged.views.len()];
         for (v, in_main) in main_mask[..merged.views.len()].iter_mut().enumerate() {
             *in_main = merged.views[v].reg;

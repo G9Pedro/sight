@@ -65,7 +65,7 @@ JSON is already a scene.
         [--video <file|dir> ...] [--start TS --end TS] [--max-frames N] [--video-height PX]
         [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra]
         [--tiles] [--render] [--report] [--splat] [--progress]
-  sight grab <video> --out <dir>                   select local video keyframes
+  sight grab <video> --out <dir>                   select local video keyframes (--select parallax for shots)
         [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080|720] [--max-frames N]
   sight render <cloud.ply | auto-dir> [--out <png|dir>] zero-GPU 3D contact sheets, diagnostic modes & turntables
         [--views sheet|modes|hero|top|front|side|turntable] [--color shaded|rgb|height|normal|cad]

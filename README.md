@@ -219,6 +219,12 @@ sight grab flyover.mp4 --start 04:10 --end 05:00 --every 3 --res 4k --out frames
 sight auto --video flyover.mp4 --start 04:10 --end 05:00 --out run --cad --render
 ```
 
+`--select parallax` splits a movie or frame directory at cuts and spaces keyframes in each shot by overlap and parallax, for the whole frame or per target. See [keyframes](docs/keyframes.md).
+
+```bash
+sight grab flyover.mp4 --select parallax --start 04:10 --end 05:00 --out shots
+```
+
 ### Self-discovery, preflight and universal inspection
 
 ```bash
