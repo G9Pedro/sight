@@ -3,7 +3,7 @@ use super::input::read_json;
 use super::math::{quat_of, rot_of, Similarity};
 use super::report::outcome;
 use super::{register, CameraModel, Control, Mode, Registration};
-use crate::auto_types::{AutoArgs, AutoControl, FrameKind, IngestedPacket, SparseModel};
+use crate::auto_types::{AutoArgs, AutoControl, FrameKind, IngestedPacket, SparseModel, VisualHull};
 use crate::error::{Error, Result};
 use crate::geom::{mul3, mv3, tr3};
 use crate::json::{json, Decode, IndexMap, Value};
@@ -25,7 +25,37 @@ impl Stage {
         Ok(Stage { control, report: None, placed: vec![] })
     }
 
+    /// Whether control should wait for the hull stage, which may recover cameras still unsolved.
+    pub fn waits_for_hull(&self, packet: &IngestedPacket, model: &SparseModel) -> bool {
+        self.control.is_some()
+            && packet.has_masks
+            && packet
+                .masks
+                .iter()
+                .enumerate()
+                .any(|(i, m)| m.is_some() && !model.poses.iter().any(|p| p.frame_idx == i && p.registered))
+    }
+
     pub fn run(&mut self, packet: &IngestedPacket, model: &mut SparseModel) -> Result<()> {
+        self.apply(packet, model, None)
+    }
+
+    /// Registers after the hull stage and carries the hull along with the model.
+    pub fn run_after_hull(
+        &mut self,
+        packet: &IngestedPacket,
+        model: &mut SparseModel,
+        hull: Option<&mut VisualHull>,
+    ) -> Result<()> {
+        self.apply(packet, model, hull)
+    }
+
+    fn apply(
+        &mut self,
+        packet: &IngestedPacket,
+        model: &mut SparseModel,
+        hull: Option<&mut VisualHull>,
+    ) -> Result<()> {
         let Some(control) = &self.control else {
             return super::super::fuse_multimodal(packet, model);
         };
@@ -33,6 +63,9 @@ impl Stage {
         self.report = Some(outcome(&result));
         let r = result.map_err(|e| Error::Geometry(format!("control not applied: {}", e.reason)))?;
         move_model(model, &r);
+        if let Some(h) = hull {
+            move_hull(h, &r.transform);
+        }
         if !packet.scale_hints.is_empty() || !packet.footprints.is_empty() {
             model.notes.push("Packet scale hints and footprints were ignored in favor of control.".into());
         }
@@ -105,6 +138,15 @@ fn move_model(model: &mut SparseModel, r: &Registration) {
         r.rejected.len()
     ));
     model.notes.push(format!("{}{}", super::super::SCALE_SIGMA_NOTE, r.scale_sigma));
+}
+
+fn move_hull(hull: &mut VisualHull, t: &Similarity) {
+    for p in &mut hull.cloud.points {
+        p.xyz = t.apply(&p.xyz.map(f64::from)).map(|x| x as f32);
+        p.normal = mv3(&t.rot, &p.normal.map(f64::from)).map(|x| x as f32);
+        p.sigma_m *= t.scale as f32;
+    }
+    hull.voxel_size_m *= t.scale;
 }
 
 fn write(path: &Path, v: &Value) -> Result<()> {

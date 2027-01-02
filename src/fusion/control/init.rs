@@ -3,6 +3,7 @@ use super::evidence::Item;
 use super::factor::{Factor, Seen};
 use super::math::*;
 use super::model::{CameraModel, Space};
+use super::search;
 use crate::geom::{add, dot, mul3, mv3, norm, sub, unit, Rng, M3, V3};
 use crate::linalg::chol_solve_lower;
 use crate::orient;
@@ -337,8 +338,10 @@ pub(super) fn absolute_starts(model: &CameraModel, items: &[Item], a: &Anchor) -
             out.push(settle(items, t, [false, false, true]));
         }
     }
-    if all.len() < 2 {
-        let scale = bars.or((model.space != Space::Arbitrary).then_some(1.));
+    let scale = bars.or((model.space != Space::Arbitrary).then_some(1.));
+    if solid.len() < 3 && search::has_rays(items) {
+        out.extend(search::starts(items, &level, measured.is_none(), scale, a));
+    } else if all.len() < 2 {
         out.extend(plane_starts(items, &level, scale, a));
     }
     out.retain(|t| t.scale.is_finite() && t.scale > 0. && finite3(&t.offset));

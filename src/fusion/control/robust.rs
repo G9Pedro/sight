@@ -98,6 +98,20 @@ pub(super) fn clean(
     Ok(Cleaned { fit, dropped, kept })
 }
 
+/// Whether fit `a` explains `items` better than `b`. Each item costs its squared deviate up to the
+/// rejection limit, and items left out cost that limit, so a wrong fit that keeps everything cannot
+/// beat a right one that drops an outlier.
+pub(super) fn explains_better(items: &[Item], a: &Fit, b: &Fit, limit: f64) -> bool {
+    let cap = threshold(limit, items.len());
+    let l = level(&scores(a)).min(level(&scores(b)));
+    let cost = |f: &Fit| -> f64 {
+        let kept: f64 = scores(f).iter().map(|s| s.deviate(l).clamp(0., cap).powi(2)).sum();
+        kept + (items.len() - f.used.len()) as f64 * cap * cap
+    };
+    let (x, y) = (cost(a), cost(b));
+    x < y || (x == y && a.chi2 < b.chi2)
+}
+
 /// Robust warm-up, then a plain fit to the items that agree with it.
 fn screened(
     items: &[Item],

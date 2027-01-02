@@ -1,6 +1,9 @@
 use super::math::*;
 use super::*;
-use crate::auto_types::{AutoArgs, CameraPose, FrameEntry, FrameKind, IngestedPacket, SparseModel, Track3D};
+use crate::auto_types::{
+    AutoArgs, CameraPose, DenseCloud, DensePoint, FrameEntry, FrameKind, IngestedPacket, MaskImage,
+    SparseModel, Track3D, VisualHull,
+};
 use crate::cli::{exec_value, Ctx};
 use crate::geom::{add, cross, mul3, mv3, rodrigues, sub, tr3, unit, Rng};
 use crate::json::{json, Decode, Value};
@@ -110,6 +113,56 @@ impl Site {
     fn plumb(&mut self, id: &str, base: V3) -> Value {
         let top = add(&base, &UP, 15.);
         json!({ "id": id, "group": id, "sigmaRad": 0.002, "bottom": self.seen(base), "top": self.seen(top) })
+    }
+
+    fn sparse(&self, mark: &V3) -> (IngestedPacket, SparseModel) {
+        let packet = IngestedPacket {
+            frames: self
+                .model
+                .views
+                .iter()
+                .map(|v| FrameEntry { id: v.frame.clone(), width: 1600, height: 1200, ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        let model = SparseModel {
+            poses: self
+                .model
+                .views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| CameraPose {
+                    frame_idx: i,
+                    id: v.frame.clone(),
+                    r_w2c: v.r_w2c,
+                    t_w2c: mv3(&v.r_w2c, &v.center).map(|x| -x),
+                    focal: 1200.,
+                    cx: 800.,
+                    cy: 600.,
+                    k1: -0.05,
+                    k2: 0.01,
+                    p1: 0.001,
+                    p2: -0.001,
+                    registered: true,
+                    ..Default::default()
+                })
+                .collect(),
+            tracks: vec![Track3D { xyz: self.truth.invert(mark), ..Default::default() }],
+            ..Default::default()
+        };
+        (packet, model)
+    }
+
+    /// Control points each picked in a single frame.
+    fn rays(&mut self, n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let at = self.spot();
+                let mut p = self.point(&format!("r{i}"), &format!("g{}", i / 2), at, 0.05);
+                p["seen"] = json!([(0..16).find_map(|k| self.px((3 * i + k) % 16, &at)).unwrap()]);
+                p
+            })
+            .collect()
     }
 
     fn run(&self, doc: Value) -> Result<Registration, Refusal> {
@@ -447,41 +500,8 @@ fn auto_stage_moves_the_model_into_the_site_frame() {
     let dir = temp("auto");
     let path = dir.join("control.json");
     std::fs::write(&path, json!({ "points": s.points(10, 0.05) }).to_string()).unwrap();
-    let packet = IngestedPacket {
-        frames: s
-            .model
-            .views
-            .iter()
-            .map(|v| FrameEntry { id: v.frame.clone(), width: 1600, height: 1200, ..Default::default() })
-            .collect(),
-        ..Default::default()
-    };
     let mark = [10., -6., 4.];
-    let mut model = SparseModel {
-        poses: s
-            .model
-            .views
-            .iter()
-            .enumerate()
-            .map(|(i, v)| CameraPose {
-                frame_idx: i,
-                id: v.frame.clone(),
-                r_w2c: v.r_w2c,
-                t_w2c: mv3(&v.r_w2c, &v.center).map(|x| -x),
-                focal: 1200.,
-                cx: 800.,
-                cy: 600.,
-                k1: -0.05,
-                k2: 0.01,
-                p1: 0.001,
-                p2: -0.001,
-                registered: true,
-                ..Default::default()
-            })
-            .collect(),
-        tracks: vec![Track3D { xyz: s.truth.invert(&mark), ..Default::default() }],
-        ..Default::default()
-    };
+    let (packet, mut model) = s.sparse(&mark);
     let args = AutoArgs { control: Some(path), out: dir.clone(), ..Default::default() };
     let mut stage = Stage::load(&args).unwrap();
     stage.run(&packet, &mut model).unwrap();
@@ -536,4 +556,98 @@ fn documented_example_parses() {
     let example = doc.split("```json").nth(1).unwrap().split("```").next().unwrap();
     let control = Control::parse(&crate::json::from_str(example).unwrap()).unwrap();
     assert_eq!(control.items.len(), 5);
+}
+
+#[test]
+fn control_seen_once_each_registers() {
+    let mut s = Site::new(17);
+    let mut points = s.rays(12);
+    shift(&mut points[5], [6., -4., 3.]);
+    let r = s.run(json!({ "points": points })).unwrap();
+    assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
+    assert!(rejected(&r, "r5").is_some());
+    assert!(s.error(&r) < 0.3, "{}", s.error(&r));
+
+    // A wrong guess of up does not prevent the start.
+    s.model.up = Some(truth_dir(&s.truth, &unit(&[1., 0.2, -0.3])));
+    let points = s.rays(8);
+    let r = s.run(json!({ "points": points })).unwrap();
+    assert!(s.error(&r) < 0.3, "{}", s.error(&r));
+
+    s.model.up = None;
+    let mut points = s.rays(4);
+    points.push(s.point("both", "both", [0., 5., 3.], 0.05));
+    let r = s.run(json!({ "points": points })).unwrap();
+    assert!(s.error(&r) < 0.5, "{}", s.error(&r));
+}
+
+#[test]
+fn a_fit_that_drops_an_outlier_beats_a_wrong_fit_that_keeps_all() {
+    for seed in 100..106 {
+        let mut s = Site::arc(seed, 120., 80.);
+        s.model.up = Some(unit(&[s.rng.gauss(), s.rng.gauss(), s.rng.gauss()]));
+        let mut points = s.rays(10);
+        shift(&mut points[2], [8., -5., 4.]);
+        let r = s.run(json!({ "points": points })).unwrap();
+        assert!(s.error(&r) < 1., "seed {seed}: {}", s.error(&r));
+        assert!(rejected(&r, "r2").is_some());
+    }
+}
+
+#[test]
+fn plan_only_rays_register_with_a_ground_plane() {
+    let mut s = Site::new(18);
+    let mut points = s.rays(10);
+    for p in &mut points {
+        p["planOnly"] = json!(true);
+    }
+    let ground = s.ground();
+    let r = s.run(json!({ "points": points, "planes": [ground] })).unwrap();
+    assert!(s.error(&r) < 0.4, "{}", s.error(&r));
+}
+
+#[test]
+fn rays_from_one_camera_cannot_fix_scale() {
+    let mut s = Site::new(19);
+    let mut points = s.rays(8);
+    for p in &mut points {
+        let at: V3 = Decode::decode(&p["at"]).unwrap();
+        p["seen"] = json!([s.px(0, &at).unwrap()]);
+    }
+    assert!(s.run(json!({ "points": points })).is_err());
+}
+
+#[test]
+fn control_waits_for_recovered_cameras_and_moves_the_hull() {
+    let mut s = Site::new(20);
+    let dir = temp("hull");
+    let path = dir.join("control.json");
+    std::fs::write(&path, json!({ "points": s.points(10, 0.05) }).to_string()).unwrap();
+    let mark = [10., -6., 4.];
+    let (mut packet, mut model) = s.sparse(&mark);
+    let args = AutoArgs { control: Some(path), out: dir.clone(), ..Default::default() };
+    let mut stage = Stage::load(&args).unwrap();
+    packet.has_masks = true;
+    packet.masks = vec![Some(MaskImage { width: 1, height: 1, foreground: vec![1] }); 16];
+    assert!(!stage.waits_for_hull(&packet, &model));
+    model.poses.iter_mut().for_each(|p| p.registered = false);
+    assert!(stage.waits_for_hull(&packet, &model));
+    assert!(!Stage::load(&AutoArgs::default()).unwrap().waits_for_hull(&packet, &model));
+
+    model.poses.iter_mut().for_each(|p| p.registered = true);
+    let point = DensePoint {
+        xyz: s.truth.invert(&mark).map(|x| x as f32),
+        normal: truth_dir(&s.truth, &UP).map(|x| x as f32),
+        rgb: [0; 3],
+        sigma_m: 0.1,
+    };
+    let cloud = DenseCloud { points: vec![point], ..Default::default() };
+    let mut hull = VisualHull { cloud, silhouette_iou: 1., voxel_size_m: 0.2 };
+    stage.run_after_hull(&packet, &mut model, Some(&mut hull)).unwrap();
+    let moved = &hull.cloud.points[0];
+    assert!(dist(&moved.xyz.map(f64::from), &model.tracks[0].xyz) < 1e-3);
+    assert!(dist(&moved.xyz.map(f64::from), &mark) < 0.2);
+    assert!(angle(&moved.normal.map(f64::from), &UP) < 0.01);
+    assert!((moved.sigma_m - 0.75).abs() < 0.01 && (hull.voxel_size_m - 1.5).abs() < 0.02);
+    std::fs::remove_dir_all(dir).unwrap();
 }

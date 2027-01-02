@@ -18,6 +18,7 @@ mod read;
 mod report;
 mod robust;
 mod score;
+mod search;
 #[cfg(test)]
 mod tests;
 
@@ -37,7 +38,7 @@ use factor::{Factor, Frame, Seen};
 use fit::{evaluate, system, undetermined, Setup, Spectrum};
 use init::Anchor;
 use math::{dist, mean, median, rms, var_along};
-use robust::{clean, Cleaned, Policy};
+use robust::{clean, explains_better, Cleaned, Policy};
 
 /// Normalized held-out RMS above which the stated sigmas are called into question.
 const MAX_NORMALIZED_RMS: f64 = 2.;
@@ -208,11 +209,10 @@ fn absolute(
     for start in init::absolute_starts(model, &g.items, anchor) {
         match attempt(g, start, false, &policy) {
             Ok(a) => {
-                let better = best.as_ref().is_none_or(|b| {
-                    let (x, y) = (&a.cleaned.fit, &b.cleaned.fit);
-                    x.used.len() > y.used.len() || (x.used.len() == y.used.len() && x.chi2 < y.chi2)
-                });
-                if better {
+                if best
+                    .as_ref()
+                    .is_none_or(|b| explains_better(&g.items, &a.cleaned.fit, &b.cleaned.fit, policy.limit))
+                {
                     best = Some(a);
                 }
             }

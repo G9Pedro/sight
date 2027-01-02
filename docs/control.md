@@ -7,7 +7,7 @@ sight auto --input frames --out run --control control.json
 sight register model.json --control control.json --out registration.json
 ```
 
-`sight auto --control` (MCP `control`) checks the file before reconstruction and applies it in place of automatic scale fusion. It moves cameras and points into the site frame, sets `frame` to `reference` (`local` for relative output), lists the placed control points in `controls`, and writes the report to `registration.json` and to `control` in `result.json`. When registration is refused the solve keeps its own frame and the command exits with an error.
+`sight auto --control` (MCP `control`) checks the file before reconstruction and applies it in place of automatic scale fusion. It moves cameras and points into the site frame, sets `frame` to `reference` (`local` for relative output), lists the placed control points in `controls`, and writes the report to `registration.json` and to `control` in `result.json`. When masks are given and some masked frames have no solved camera, registration waits until the silhouette stage has recovered them, and the hull moves with the model. When registration is refused the solve keeps its own frame and the command exits with an error.
 
 `sight register` reads solved cameras in the form `lenses[{id, width, height, fx, fy, cx, cy, k1, k2, k3, p1, p2}]` and `cameras[{frame, at?, lens, center, quat, reprojPx?, poseSigmaPx?, cov?}]`, with optional `capture`, `space` (`arbitrary`, `metric` or `site`), `reprojPx`, `up` and `focus`. `quat` is `[x, y, z, w]` from camera to world. The report adds the lenses and the moved cameras. Each camera's `cov` is carried through the transform and stays separate from the registration covariance.
 
@@ -71,6 +71,8 @@ A pick is `{frame | at, px, sigmaPx?, size?, capture?}`. `frame` is a frame id a
 ## Fitting
 
 Each picked point is triangulated with a covariance from its picks. The transform minimizes the summed squared misses, each weighted by the combined covariance of control and triangulation.
+
+Control points seen in one frame each can register a solve on their own when their rays come from different cameras.
 
 Absolute output needs every one of the seven parameters determined to better than the extent of the evidence. Plan-only points therefore need a plane or a point with known height. With top-level `"relativeOnly": true`, a solve that cannot be placed may still get metric scale from scale bars. Whatever control leaves open is then assumed and listed in `assumed`.
 
