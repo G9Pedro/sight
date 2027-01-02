@@ -114,6 +114,13 @@ def measurements(exe, root, trials):
                 rmsZ=math.sqrt(sum(r["z"]**2 for r in rows) / n), rows=rows)
 
 
+def withheld_as_expected(name, measure):
+    """No control carries held-out checks. Only the clean fit is withheld for that alone."""
+    why = (measure.get("subInch") or {}).get("withheld", "")
+    reason = "0 independent held-out checks" if name == "clean" else "the fit does not support"
+    return measure["subInchReady"] is False and reason in why
+
+
 def controls(exe, root, fixture):
     results = {}
     for case in ("clean", "zero", "one_ray", "catalog", "conflict", "reverse"):
@@ -133,7 +140,7 @@ def controls(exe, root, fixture):
         path.write_text(json.dumps(scene))
         status, result = run(exe, "solve", path, "--dry")
         explain_status, explanation = run(exe, "explain", path)
-        keys = ("value", "errorM", "subInchReady", "cannotTell")
+        keys = ("value", "errorM", "subInchReady", "subInch", "cannotTell")
         solved = result.get("measures", [{}])[0]
         explained = explanation.get("explain", [{}])[0]
         results[case] = dict(exit=status, explainExit=explain_status,
@@ -267,7 +274,7 @@ def regressions(new, old):
         if name in ("conflict", "reverse"):
             if not (item["exit"] and item["explainExit"] and "conflicting scale" in (item["error"] or "")):
                 yield f"{name} conflicting scale ignored"
-        elif item["measure"]["subInchReady"] != (name == "clean"):
+        elif not withheld_as_expected(name, item["measure"]):
             yield f"{name} readiness"
     for i, (before, after) in enumerate(zip(old["cad"]["coverage"], new["cad"]["coverage"], strict=True)):
         for mm, recall in before.items():

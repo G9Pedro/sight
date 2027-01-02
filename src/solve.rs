@@ -8,6 +8,9 @@ use crate::problem::*;
 use crate::scene::*;
 use crate::scheduler::prelude::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "solve/claims.rs"]
+pub mod claims;
 #[path = "solve/evidence.rs"]
 mod evidence;
 #[path = "solve/initialize.rs"]

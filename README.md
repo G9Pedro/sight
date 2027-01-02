@@ -73,7 +73,7 @@ The result estimates separation in pixels. Choose edges that correspond to the p
 
 ## Interpret accuracy
 
-Geometry in an `arbitrary_scale` frame has no fixed conversion to meters. A known length or other metric constraint is needed for physical measurements. Where reported, `errorM` estimates one standard deviation under the model assumptions. Pixel residuals, point density and silhouette overlap alone cannot establish sub-inch accuracy. Verify against independent dimensions at the working distance and resolution.
+Geometry in an `arbitrary_scale` frame has no fixed conversion to meters. A known length or other metric constraint is needed for physical measurements. Where reported, `errorM` estimates one standard deviation under the model assumptions. Pixel residuals, point density and silhouette overlap alone cannot establish sub-inch accuracy. Verify against independent dimensions at the working distance and resolution. `subInchReady` is true only when `errorM` is at most 25.4 mm and at least five independent held-out checks of the same kind pass. [Sub-inch claims](docs/claims.md) describes how to supply them.
 
 The same build and input give the same cameras, points and planes on every run, at any thread count. That is repeatability, not accuracy: a slightly different set of photos can still change which planes are found.
 
