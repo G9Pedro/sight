@@ -10,6 +10,7 @@ sight cad <cloud.ply | auto-output-dir> --out <dir>
           [--section axis=value ...]
           [--min-inliers N] [--tolerance M]
           [--voxel M] [--max-points N] [--units m|arbitrary]
+          [--scene <auto-output-dir | result.json>] [--up X,Y,Z]
 
 sight auto <input> --out <dir> --cad      # run it at the end of the pipeline
 ```
@@ -20,19 +21,22 @@ sight auto <input> --out <dir> --cad      # run it at the end of the pipeline
 | `--step` | also write `cad.step` (ISO 10303-21, AP214 B-rep) |
 | `--dxf` | also write `cad.dxf` (ASCII R12) and one 2D `section-<n>-<label>.dxf` per section |
 | `--ply` | also write `cad-segments.ply`, the working cloud coloured by primitive |
-| `--section axis=value` | repeatable. `x=1.5`, `y=..`, `z=..` cut on a frame axis; `up=H` cuts `H` above the dominant plane, along its normal; `n=nx,ny,nz,d` cuts on the plane `n.x = d` |
+| `--section axis=value` | repeatable. `x=1.5`, `y=..`, `z=..` cut on a frame axis; `up=H` cuts `H` above the ground, across `frame.up` (see Up axis); `n=nx,ny,nz,d` cuts on the plane `n.x = d` |
 | `--tolerance M` | inlier distance, in cloud units. Default: 3 x the measured noise, clamped to 0.1 .. 1.5 voxels |
 | `--min-inliers N` | smallest accepted primitive, in working points. Default: max(50, working points / 400) |
 | `--voxel M` | working voxel size. Default: chosen so the working cloud has about `--max-points` points |
 | `--max-points N` | working cloud size target, default 300000. Raise it to resolve smaller features, at a cost in time |
 | `--units` | override the unit label. Default: `m` when the cloud's frame is metric, else `arbitrary` |
+| `--scene` | the `sight auto` run that produced the cloud, for a cloud stored elsewhere, such as a crop. Its frame, `scene` and `cameras` are used. Fails if it holds neither a scene up nor oriented cameras |
+| `--up X,Y,Z` | use this direction in the cloud's frame as up |
 
 Given an `auto` output directory, the cloud and its frame come from `result.json`. Given a PLY, a
-`result.json` (or `<name>-result.json` for `<name>-dense.ply`) beside it supplies the frame.
+`result.json` (or `<name>-result.json` for `<name>-dense.ply`) beside it supplies the frame and
+the capture's orientation.
 
 `sight auto --cad` writes `cad.json`, `cad.step` and `cad.dxf` into the run's output directory and
 adds a `cad` object to `result.json`: `{ path, schema, step, dxf, units, counts, relationships,
-dimensions, rejected }`. A CAD failure does not fail the run.
+dimensions, rejected, rejectedByReason }`. A CAD failure does not fail the run.
 
 ## Conventions
 
@@ -55,15 +59,17 @@ dimensions, rejected }`. A CAD failure does not fail the run.
 | `schema` | string | `"sight.cad/1"` |
 | `generator` | string | e.g. `"sight 0.1.0"` |
 | `units` | string | `"m"` or `"arbitrary"` |
-| `frame` | object | `kind`: the cloud's frame as `sight auto` reported it (`local` and `reference` are metric), or `unknown` when no result.json was found. `up`: unit vector used for `up=` sections. `upSource`: where it came from, e.g. `"normal of plane-1"` |
+| `frame` | object | `kind`: the cloud's frame as `sight auto` reported it (`local` and `reference` are metric), or `unknown` when no result.json was found. `up`: unit vector used for `up=` sections and to orient cylinders and boxes. `upSource`: where it came from in prose, e.g. `"normal of plane-1"`. `upMethod`: the same as a code. `upConfidence`: 0 to 1, absent for `given`, `largest-plane` and `default`. See Up axis |
 | `source` | object | `path`, `points` (in the file), `workingPoints` (after voxel averaging), `voxelSize`, `noiseSigma` (median local surface roughness), `orientedNormals` (whether the cloud carried usable normals), `bounds` `{min, max}` |
 | `tolerances` | object | `distance` (inlier distance used), `minInliers`, `angleDeg` (base tolerance for parallel/perpendicular) |
 | `primitives` | array | see below |
 | `relationships` | array | see below |
 | `dimensions` | array | see below |
 | `sections` | array | one per `--section` |
-| `rejected` | array | the 40 largest candidate fits that were refused, `{kind, reason, inliers, rms}` |
+| `rejected` | array | up to 40 refused candidates, largest first, `{kind, code, reason, inliers, rms}`. The largest example of every `code` is kept. See What gets rejected |
 | `rejectedCount` | number | how many were refused in all |
+| `rejectedByReason` | object | every refusal counted by `kind`, then by `code`: `{"cylinder": {"shortArc": 6}, "box": {"tooFewFaces": 1}}`. The counts sum to `rejectedCount` |
+| `searchStop` | object | why the search for primitives ended, `{reason, rounds, remainingPoints}` |
 | `unassignedFraction` | number | share of working points that belong to no primitive |
 | `exports` | object | files written beside this one (see Exports) |
 | `timings` | object | seconds per stage: `loadSeconds`, `voxelSeconds`, `detectSeconds`, `modelSeconds`, `sectionSeconds`, `exportSeconds` |
@@ -221,19 +227,65 @@ to about the working resolution.
 - **section-`<n>`-`<label>`.dxf** is the same section flattened to its own `u, v` plane, on layers
   `CLOUD` and `MODEL`, for direct use as a 2D drawing.
 
+## Up axis
+
+`frame.up` is the first of these that applies:
+
+1. `--up` (`upMethod: "given"`).
+2. The capture's `scene.up`, unchanged, when it was measured from the camera rig with confidence
+   of at least 0.5. `upMethod` and `upConfidence` repeat the capture's values.
+3. For any other `scene.up`, a joint fit to the fitted surfaces near it (`joint-structure`).
+   Level planes and upright cylinders run along up, walls run across it, and camera roll is a
+   weak hint. `upConfidence` is at most 0.9, and at most 0.4 when the surfaces leave one tilt
+   free, as a single wall does. If no surface agrees, `scene.up` is used as it is.
+4. With no capture, the normal of the largest plane (`largest-plane`), or +z when no plane was
+   fitted (`default`).
+
+A `result.json` with cameras and no `scene` has its `scene` estimated from them.
+
+`up=H` is measured from the largest plane within 10 degrees of level. Without one, it is measured
+from the capture's `groundHeight` when that is confident and near the cloud, else from the 1st
+percentile of the cloud's heights. With `largest-plane` it is measured from that plane.
+
 ## What gets rejected
 
-A candidate is dropped, and listed under `rejected` with its reason, when any of these holds:
+A candidate is dropped, counted in `rejectedByReason` under its `code` and described in `reason`,
+when any of these holds:
 
-- fewer than `minInliers` connected inliers;
-- RMS residual over 0.5 x the tolerance (planes) or 0.42 x (cylinders, spheres): the points
-  spread across the whole inlier band instead of concentrating on the surface;
-- local normals scatter more than 18 degrees about the surface;
-- contrast under 0.6;
-- plane: a sliver, or a facet of a surface that a quadric fits markedly better;
-- cylinder: under 100 degrees of arc, too shallow to tell from a plane, shorter than 3 voxels,
-  radius sigma over 2% of the radius, or axis sigma over 1.5 degrees;
-- sphere: under 12% coverage or radius sigma over 2% of the radius.
+| code | meaning |
+| --- | --- |
+| `undersizedPatch` | in a round where nothing reached `minInliers`, the largest connected patch of this kind had at least 40% of it. Each region counts once per kind |
+| `fewInliers` | fewer than `minInliers` connected inliers after refinement |
+| `refinementFailed` | least-squares refinement did not converge |
+| `highResidual` | RMS residual over 0.5 x the tolerance (planes) or 0.42 x (cylinders, spheres): the points spread across the whole inlier band instead of concentrating on the surface |
+| `normalSpread` | local normals scatter more than 18 degrees about the surface |
+| `lowContrast` | contrast under 0.6 |
+| `sliver`, `curvedFacet` | plane: too narrow, or a facet of a surface that a quadric fits markedly better |
+| `noOutline`, `residualLayer` | plane: no outline could be traced, or it lies on a plane already fitted |
+| `shortArc`, `shallowArc`, `shortAxis` | cylinder: under 100 degrees of arc, too shallow to tell from a plane, or shorter than 3 voxels |
+| `uncertainFit` | radius sigma over 2% of the radius, or axis sigma over 1.5 degrees |
+| `planeExplains` | cylinder: a plane fits the same points as well |
+| `lowCoverage` | sphere: under 12% coverage |
+
+Kind `box` explains faces that formed no box. One candidate is a pair of free planes that meet
+along an edge within 20 degrees of square. It gets the code of the furthest stage any corner
+through that pair reached, and `inliers` and `rms` pool its faces.
+
+| code | meaning |
+| --- | --- |
+| `tooFewFaces` | fewer than three planes were fitted (one entry for the model) |
+| `noMeetingFaces` | no box was made and no two planes meet (one entry for the model) |
+| `offSquare` | the pair is more than 6 degrees off square |
+| `missingThirdFace` | no third plane is square to both, as with walls and no roof |
+| `cornerGap` | the corner of the three planes lies too far from an outline |
+| `concaveCorner` | the faces turn inward, as in a room |
+| `faceTaken` | the third face belongs to another box |
+| `boxTooThin` | one side is under 3 voxels |
+| `faceAreaMismatch` | a plane covers under 30% or over 160% of its box face |
+
+`searchStop.reason` is `exhausted` (fewer than `minInliers` points remain), `stalled` (four rounds
+in a row found no patch of `minInliers` points; lowering `--min-inliers` may find more) or
+`roundLimit` (the 240-round budget ran out).
 
 On rough natural scenes this is most of what is found: expect a high `unassignedFraction` and a
 long `rejected` list rather than invented geometry.

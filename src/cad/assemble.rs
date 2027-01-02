@@ -1,9 +1,11 @@
 //! Convert fitted supports into oriented primitives and assemble their relationships.
 use super::fit::Shape;
+use super::frame::{self, SceneContext};
 use super::model::{
     Bounds, CadModel, CylinderPrim, CylinderSigma, FrameInfo, PlaneOutline, PlaneOutline3, PlanePrim,
-    PlaneSigma, Primitive, RejectedFit, SourceInfo, SpherePrim, SphereSigma, Tolerances,
+    PlaneSigma, Primitive, SourceInfo, SpherePrim, SphereSigma, Tolerances,
 };
+use super::reject::{self, Reason, Rejected};
 use super::{cloud, detect, outline, relate, section, ANGLE_TOLERANCE_DEG, SCHEMA};
 use crate::auto_types::DensePoint;
 use crate::geom::{add, cross, dot, sub, unit, V2, V3};
@@ -25,6 +27,10 @@ pub struct CadOptions {
     pub units: String,
     pub frame_kind: String,
     pub source_path: String,
+    /// Up axis to use as given.
+    pub up: Option<V3>,
+    /// Capture orientation and cameras, used to choose up.
+    pub scene: Option<SceneContext>,
 }
 
 impl Default for CadOptions {
@@ -39,6 +45,8 @@ impl Default for CadOptions {
             units: "arbitrary".into(),
             frame_kind: "unknown".into(),
             source_path: String::new(),
+            up: None,
+            scene: None,
         }
     }
 }
@@ -216,6 +224,9 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
             return Err(crate::Error::InvalidInput(format!("--tolerance {t} must be a positive length")));
         }
     }
+    if let Some(up) = opts.up.filter(|u| frame::direction(u).is_none()) {
+        return Err(crate::Error::InvalidInput(format!("up {up:?} must be a nonzero direction")));
+    }
     let w = cloud::build(points, opts.voxel, opts.max_points.max(1000))?;
     lap("voxelSeconds", &mut timings);
     let tol = opts.tolerance.unwrap_or_else(|| (3. * w.noise).clamp(0.1 * w.cell, 1.5 * w.cell));
@@ -227,8 +238,8 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
         cos_loose: 40f64.to_radians().cos(),
         seed: opts.seed,
     };
-    let (mut found, mut rejected) =
-        if opts.tolerance.is_none() { detect::detect_automatic(&w, &par) } else { detect::detect(&w, &par) };
+    let detect::Detection { mut found, mut rejected, stop } =
+        detect::search(&w, &par, opts.tolerance.is_none());
     let boundaries = if opts.tolerance.is_none() {
         detect::footprints(&w, &par, &mut found, &mut rejected)
     } else {
@@ -236,10 +247,6 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
     };
     lap("detectSeconds", &mut timings);
 
-    let mut rejected: Vec<RejectedFit> = rejected
-        .into_iter()
-        .map(|r| RejectedFit { kind: r.kind.into(), reason: r.reason, inliers: r.inliers, rms: r.rms })
-        .collect();
     let mut planes: Vec<(PlanePrim, Vec<V3>, usize)> = vec![];
     for (at, f) in found.iter().enumerate() {
         if f.fit.shape.kind() != 0 {
@@ -247,8 +254,9 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
         }
         match plane_with_boundary(&w, f, boundaries.get(at).map_or(&[], Vec::as_slice)) {
             Ok((p, pts)) => planes.push((p, pts, at)),
-            Err(reason) => rejected.push(RejectedFit {
-                kind: "plane".into(),
+            Err(reason) => rejected.push(Rejected {
+                kind: "plane",
+                code: Reason::NoOutline,
                 reason: reason.to_string(),
                 inliers: f.idx.len(),
                 rms: f.fit.rms,
@@ -261,11 +269,9 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
         p.0.id = format!("plane-{}", i + 1);
         owner[p.2] = Some(p.0.id.clone());
     }
-    let (up, up_source) = match planes.first() {
-        Some(p) => (p.0.normal, format!("normal of {}", p.0.id)),
-        None => ([0., 0., 1.], "default +z: no plane was fitted".to_string()),
-    };
-    let ground = planes.first().map(|p| p.0.point);
+    let ranked: Vec<&PlanePrim> = planes.iter().map(|p| &p.0).collect();
+    let frame::Frame { up, source: up_source, method: up_method, confidence: up_confidence, ground } =
+        frame::choose(opts.up, opts.scene.as_ref(), &ranked, &found, &w);
     let mut cylinders: Vec<(CylinderPrim, usize)> =
         found.iter().enumerate().filter_map(|(at, f)| build_cylinder(&w, f, &up).map(|c| (c, at))).collect();
     cylinders.sort_by_key(|b| std::cmp::Reverse(b.0.inliers));
@@ -284,7 +290,8 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
     let mut planes: Vec<PlanePrim> = planes.into_iter().map(|p| p.0).collect();
     let cylinders: Vec<CylinderPrim> = cylinders.into_iter().map(|c| c.0).collect();
     let spheres: Vec<SpherePrim> = spheres.into_iter().map(|s| s.0).collect();
-    let boxes = relate::boxes(&mut planes, &plane_points, w.cell, w.oriented, &up);
+    let (boxes, missed) = relate::assemble(&mut planes, &plane_points, w.cell, w.oriented, &up);
+    rejected.extend(missed);
     let relationships = relate::relationships(&planes, &cylinders, &spheres, ANGLE_TOLERANCE_DEG, tol);
     let dimensions = relate::dimensions(&planes, &cylinders, &spheres, &boxes, &relationships);
 
@@ -324,14 +331,12 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
     }
     lap("sectionSeconds", &mut timings);
 
-    rejected.sort_by_key(|b| std::cmp::Reverse(b.inliers));
-    let rejected_count = rejected.len();
-    rejected.truncate(40);
+    let rejected = reject::summarize(rejected);
     let model = CadModel {
         schema: SCHEMA.into(),
         generator: format!("sight {}", env!("CARGO_PKG_VERSION")),
         units: opts.units.clone(),
-        frame: FrameInfo { kind: opts.frame_kind.clone(), up, up_source },
+        frame: FrameInfo { kind: opts.frame_kind.clone(), up, up_source, up_method, up_confidence },
         source: SourceInfo {
             path: opts.source_path.clone(),
             points: w.source_points,
@@ -346,8 +351,10 @@ pub fn fit_cloud(points: &[DensePoint], opts: &CadOptions) -> crate::error::Resu
         relationships,
         dimensions,
         sections,
-        rejected,
-        rejected_count,
+        rejected: rejected.listed,
+        rejected_count: rejected.count,
+        rejected_by_reason: rejected.histogram,
+        search_stop: stop,
         unassigned_fraction: 1. - assigned as f64 / w.len().max(1) as f64,
         exports: Map::new(),
         timings,
