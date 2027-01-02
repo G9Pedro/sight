@@ -1,6 +1,7 @@
 //! Silhouette checks, stereo track formation and carving votes.
 
 use super::evidence::{back_projection, evidence_subpixel};
+use super::sigma::{track_evidence, Sighting, TrackEvidence};
 use super::{world_point, HullBounds, MvsConfig, Plane, Source, View, LEVELS};
 use crate::auto_types::{CameraPose, DensePoint, MaskImage};
 use crate::geom::{dot, mv3, sub, unit, V3};
@@ -246,6 +247,7 @@ pub(super) struct FusedTrack {
     pub(super) pitch: f64,
     pub(super) conf: f64,
     pub(super) support: u32,
+    pub(super) evidence: TrackEvidence,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -475,7 +477,10 @@ pub(super) fn stereo_fuse(
             }
             let mean_cost = cost_sum / n_obs;
             let conf = n_obs.powf(1.6) / ((min_pitch * (0.14 + mean_cost)).powi(2)).max(1e-18);
+            let seed = Sighting { view: vi, pixel: i, point: world };
+            let evidence = track_evidence(views, maps, level, &p_final, seed, &obs);
             tracks.push(FusedTrack {
+                evidence,
                 point: DensePoint {
                     xyz: xyz_f32,
                     normal: n_final.map(|v| -v as f32),

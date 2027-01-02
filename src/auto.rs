@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod cloud_evidence;
 mod diagnostics;
 pub mod export;
 mod sparse;
@@ -304,11 +305,13 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         st.soft("fusion", r);
     }
     let mut roi_report = None;
+    let mut evidence = cloud_evidence::CloudEvidence::default();
     let (hull, dense) = if let Some(spec) = &roi {
         // A requested region never falls back to the whole scene.
         if model.registered_count() >= 1 {
             let (cloud, report) = st.time("dense", || {
-                crate::dense::reconstruct_dense_in_roi(&packet, &model, args.quality, spec)
+                crate::dense::reconstruct_dense_in_roi_with_evidence(&packet, &model, args.quality, spec)
+                    .map(|(c, r)| (evidence.take(c), r))
             })?;
             roi_report = Some(report);
             (None, Some(cloud))
@@ -328,7 +331,8 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         let dense = if model.registered_count() >= 2 {
             if let Some(h) = hull.as_ref() {
                 let r = st.time("dense", || {
-                    crate::dense::reconstruct_dense_with_hull(&packet, &model, h, args.quality)
+                    crate::dense::reconstruct_dense_with_hull_evidence(&packet, &model, h, args.quality)
+                        .map(|(c, note)| (evidence.take(c), note))
                 });
                 st.soft("dense", r).and_then(|(c, note)| {
                     if !note.is_empty() {
@@ -337,7 +341,10 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
                     (!c.points.is_empty()).then_some(c)
                 })
             } else {
-                let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model, args.quality));
+                let r = st.time("dense", || {
+                    crate::dense::reconstruct_dense_with_evidence(&packet, &model, args.quality)
+                        .map(|c| evidence.take(c))
+                });
                 st.soft("dense", r).filter(|c| !c.points.is_empty())
             }
         } else {
@@ -346,7 +353,10 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         (hull, dense)
     } else {
         let dense = if model.registered_count() >= 2 && !args.sparse_only {
-            let r = st.time("dense", || crate::dense::reconstruct_dense(&packet, &model, args.quality));
+            let r = st.time("dense", || {
+                crate::dense::reconstruct_dense_with_evidence(&packet, &model, args.quality)
+                    .map(|c| evidence.take(c))
+            });
             st.soft("dense", r).filter(|c| !c.points.is_empty())
         } else {
             None
@@ -400,6 +410,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         let r = st.time("write", || write_ply(&args.out.join(name), &cloud.points, &cloud.faces));
         st.soft("geometry", r).map(|_| AutoGeometry { path: name.into(), kind: geometry_kind.into() })
     };
+    evidence.write(st, &args.out, &cloud, geometry.as_ref());
     let mesh = if args.mesh && geometry.is_some() {
         let r = st.time("mesh", || surface_mesh(&cloud, &args.out.join(MESH_FILE)));
         st.soft("mesh", r)
@@ -459,6 +470,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     if let Some(report) = roi_report {
         result["runtime"]["roi"] = report;
     }
+    evidence.describe(&mut result);
     control.attach(&args.out, &mut result)?;
     Ok(result)
 }
@@ -477,6 +489,7 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
             v
         }
         Err(reason) => {
+            let _ = crate::dense::clear_evidence(&args.out);
             let mut result = unavailable(&st, reason.to_string());
             result["errorCode"] = json!(reason.code());
             result

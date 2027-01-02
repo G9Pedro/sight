@@ -9,11 +9,18 @@ mod neighbours;
 mod pipeline;
 mod pyramid;
 mod roi;
+mod sidecar;
+mod sigma;
 mod specimen;
 mod surfels;
 
 pub use pipeline::{reconstruct_dense, reconstruct_dense_with_hull};
-pub use roi::{reconstruct_dense_in_roi, PickFrame, RoiPick, RoiShape, RoiSpacing, RoiSpec, ROI_FILE};
+pub use roi::{reconstruct_dense_in_roi, reconstruct_dense_in_roi_with_evidence, PickFrame, RoiPick, RoiShape, RoiSpacing, RoiSpec, ROI_FILE};
+pub use pipeline::{reconstruct_dense_with_evidence, reconstruct_dense_with_hull_evidence};
+pub use sidecar::{
+    clear_evidence, read_evidence, write_evidence, EvidenceCloud, PointEvidence, WrittenEvidence, SIGMA_FILE,
+    SUPPORT_FILE,
+};
 
 use crate::auto_types::CameraPose;
 use crate::geom::{mv3, tr3, V3};

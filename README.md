@@ -65,6 +65,8 @@ Read `reconstruction/result.json` for camera poses, warnings and the relative pa
 
 To reconstruct one structure from a long capture, pass `--roi roi.json`. See [region of interest](docs/dense-roi.md).
 
+A stereo cloud comes with one uncertainty value and one view count per point, named by `geometry.sigmaFile` and `geometry.supportFile`. See [dense evidence](docs/dense-evidence.md) for the format and its limits.
+
 ## Measure a known feature
 
 Use `sight look frame.png` to locate pixels. For a bar with vertical edges near x = 60 and x = 84, try

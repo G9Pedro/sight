@@ -10,10 +10,10 @@ mod tests;
 pub use spec::{PickFrame, RoiPick, RoiShape, RoiSpacing, RoiSpec, ROI_FILE};
 
 use super::neighbours::{count_shared, fusion_peers, region_neighbours, region_peers};
-use super::pipeline::{solve_and_fuse, usable_poses, Plan};
+use super::pipeline::{evidence_cloud, solve_and_fuse, usable_poses, Plan};
 use super::pyramid::image_bounds;
-use super::{DenseQuality, HullBounds, Level, View, LEVELS};
-use crate::auto_types::{CameraPose, DenseCloud, IngestedPacket, MaskImage, SparseModel, Track3D};
+use super::{DenseQuality, EvidenceCloud, HullBounds, Level, View, LEVELS};
+use crate::auto_types::{CameraPose, IngestedPacket, MaskImage, SparseModel, Track3D};
 use crate::error::{Error, Result};
 use crate::geom::{mv3, V2, V3};
 use crate::json::{json, Value};
@@ -172,7 +172,17 @@ pub fn reconstruct_dense_in_roi(
     model: &SparseModel,
     quality: DenseQuality,
     spec: &RoiSpec,
-) -> Result<(DenseCloud, Value)> {
+) -> Result<(crate::auto_types::DenseCloud, Value)> {
+    reconstruct_dense_in_roi_with_evidence(packet, model, quality, spec).map(|(c, r)| (c.cloud, r))
+}
+
+/// [`reconstruct_dense_in_roi`] with per-point sigma and support.
+pub fn reconstruct_dense_in_roi_with_evidence(
+    packet: &IngestedPacket,
+    model: &SparseModel,
+    quality: DenseQuality,
+    spec: &RoiSpec,
+) -> Result<(EvidenceCloud, Value)> {
     let cameras: Vec<Camera> =
         usable_poses(packet, model).into_iter().filter_map(|p| Camera::new(packet, p)).collect();
     if cameras.len() < 2 {
@@ -225,7 +235,7 @@ pub fn reconstruct_dense_in_roi(
         .collect();
     let plan = Plan { ranges, sources, peers, masks, bounds: Some(&bounds) };
     let mut points = solve_and_fuse(&views, plan, false);
-    points.retain(|p| region.contains(&p.xyz.map(f64::from)));
+    points.retain(|(p, _)| region.contains(&p.xyz.map(f64::from)));
     if points.is_empty() {
         return Err(Error::Geometry(format!(
             "roi: no dense points survived inside the region from {} views",
@@ -256,5 +266,5 @@ pub fn reconstruct_dense_in_roi(
     report["viewsSeeing"] = json!(offered);
     report["views"] = Value::Array(used);
     report["points"] = json!(points.len());
-    Ok((DenseCloud { points, faces: Vec::new(), kind: "dense MVS".into() }, report))
+    Ok((evidence_cloud(points, model), report))
 }

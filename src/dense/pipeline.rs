@@ -9,6 +9,8 @@ use super::hull::rasterize_hull_bounds;
 use super::matching::{refine_gc_level, solve_level};
 use super::neighbours::{depth_range, fusion_peers, neighbours, shared_tracks, specimen_neighbours};
 use super::pyramid::image_bounds;
+use super::sidecar::EvidenceCloud;
+use super::sigma::{finish_evidence, TrackEvidence};
 use super::specimen::{fuse_specimen_cloud, select_specimen_views, MAX_SPECIMEN_VIEWS};
 use super::surfels::consolidate_surfels_adaptive;
 use super::{DenseQuality, HullBounds, Level, MvsConfig, Plane, Source, View, LEVELS};
@@ -32,6 +34,16 @@ pub fn reconstruct_dense_with_hull(
     hull: &VisualHull,
     quality: DenseQuality,
 ) -> crate::error::Result<(DenseCloud, String)> {
+    reconstruct_dense_with_hull_evidence(packet, model, hull, quality).map(|(c, note)| (c.cloud, note))
+}
+
+/// [`reconstruct_dense_with_hull`] with per-point sigma and support.
+pub fn reconstruct_dense_with_hull_evidence(
+    packet: &IngestedPacket,
+    model: &SparseModel,
+    hull: &VisualHull,
+    quality: DenseQuality,
+) -> crate::error::Result<(EvidenceCloud, String)> {
     let widths = quality.specimen_widths();
     let last_level = LEVELS - 1;
     let config = MvsConfig::SPECIMEN;
@@ -198,7 +210,9 @@ pub fn reconstruct_dense_with_hull(
     retain_depth_votes(&mut verified_depths, &kept_flags);
     let dense_points =
         consolidate_surfels_adaptive(uncarved, 3.6, 3.3, 0.42, 1.65, &empty_masks, Some(&dilated_masks));
-    Ok(fuse_specimen_cloud(dense_points, &verified_depths, &views, hull, cell))
+    let (dense_points, evidence, shared_sigma) = finish_evidence(dense_points, model);
+    let (cloud, note) = fuse_specimen_cloud(dense_points, &verified_depths, &views, hull, cell);
+    Ok((EvidenceCloud::with_hull_fill(cloud, evidence, shared_sigma, hull.voxel_size_m), note))
 }
 
 pub(super) fn usable_poses<'m>(packet: &IngestedPacket, model: &'m SparseModel) -> Vec<&'m CameraPose> {
@@ -230,6 +244,15 @@ pub fn reconstruct_dense(
     model: &SparseModel,
     quality: DenseQuality,
 ) -> crate::error::Result<DenseCloud> {
+    reconstruct_dense_with_evidence(packet, model, quality).map(|c| c.cloud)
+}
+
+/// [`reconstruct_dense`] with per-point sigma and support.
+pub fn reconstruct_dense_with_evidence(
+    packet: &IngestedPacket,
+    model: &SparseModel,
+    quality: DenseQuality,
+) -> crate::error::Result<EvidenceCloud> {
     let widths = quality.widths();
     let registered = usable_poses(packet, model);
     if registered.len() < 2 {
@@ -261,11 +284,17 @@ pub fn reconstruct_dense(
     let peers = (0..views.len()).into_par_iter().map(|i| fusion_peers(&views, i, None)).collect();
     let gpu = !packet.has_masks;
     let points = solve_and_fuse(&views, Plan { ranges, sources, peers, masks, bounds: None }, gpu);
-    Ok(DenseCloud { points, faces: Vec::new(), kind: "dense MVS".into() })
+    Ok(evidence_cloud(points, model))
+}
+
+pub(super) fn evidence_cloud(points: Vec<(DensePoint, TrackEvidence)>, model: &SparseModel) -> EvidenceCloud {
+    let (points, evidence, shared_sigma) = finish_evidence(points, model);
+    let cloud = DenseCloud { points, faces: Vec::new(), kind: "dense MVS".into() };
+    EvidenceCloud { cloud, evidence, shared_sigma }
 }
 
 /// Solve every view's depth map and fuse them into one cloud.
-pub(super) fn solve_and_fuse(views: &[View<'_>], plan: Plan<'_>, gpu: bool) -> Vec<DensePoint> {
+pub(super) fn solve_and_fuse(views: &[View<'_>], plan: Plan<'_>, gpu: bool) -> Vec<(DensePoint, TrackEvidence)> {
     let Plan { ranges, sources, peers, masks, bounds } = plan;
     let last_level = LEVELS - 1;
     let config = MvsConfig::STANDARD;
