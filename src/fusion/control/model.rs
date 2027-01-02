@@ -41,7 +41,7 @@ impl Lens {
     }
 
     /// Pixel of a camera-frame point and d(pixel)/d(point).
-    pub(super) fn project(&self, c: &V3) -> Option<(V2, [V3; 2])> {
+    pub(crate) fn project(&self, c: &V3) -> Option<(V2, [V3; 2])> {
         if c[2] <= 1e-12 {
             return None;
         }
@@ -57,7 +57,7 @@ impl Lens {
     }
 
     /// Unit camera-frame ray through a pixel.
-    pub(super) fn ray(&self, px: &V2) -> Option<V3> {
+    pub(crate) fn ray(&self, px: &V2) -> Option<V3> {
         let target = [(px[0] - self.cx) / self.fx, (px[1] - self.cy) / self.fy];
         let mut q = target;
         for _ in 0..30 {

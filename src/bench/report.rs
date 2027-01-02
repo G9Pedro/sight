@@ -9,6 +9,7 @@ pub(super) enum Kind {
     Eth3d,
     Synthetic,
     Real,
+    Control,
 }
 impl Kind {
     fn key(self) -> &'static str {
@@ -16,6 +17,7 @@ impl Kind {
             Self::Eth3d => "eth3d",
             Self::Synthetic => "synthetic",
             Self::Real => "real",
+            Self::Control => "control",
         }
     }
 }
@@ -72,6 +74,9 @@ fn specs(kind: Kind, thresholds: &[f64], runs: &[Metrics]) -> Vec<Spec> {
             s.push(spec(&format!("stage.{st}"), &format!("stage {st} (s)"), -1, 0.1, 0.3, 1));
         }
     };
+    if kind == Kind::Control {
+        return super::control::METRICS.iter().map(|&(k, l, d, n)| spec(k, l, d, 0.05, 0.1, n)).collect();
+    }
     if kind == Kind::Real {
         s.push(pct("viewsRegisteredShare", "views registered (%)", 1));
         s.push(spec("meanReprojPx", "mean reprojection (px)", -1, 0.03, 0.01, 3));
@@ -253,7 +258,8 @@ fn markdown(o: &Opts, cards: &[Card], seconds: f64) -> String {
         );
     }
     md += &format!("- {} repeat(s) of every run; cells are the mean ± half the range between repeats; whole suite took {:.0} s\n\n", o.repeats, seconds);
-    let metric: Vec<&Card> = cards.iter().filter(|c| c.kind != Kind::Real).collect();
+    let metric: Vec<&Card> =
+        cards.iter().filter(|c| matches!(c.kind, Kind::Eth3d | Kind::Synthetic)).collect();
     if !metric.is_empty() {
         md += "## Sub-inch verdict (ground truth in millimetres)\n\nWorst repeat of each binary. A point's error is its distance to the true surface after aligning the reconstruction to the reference camera positions only (no fitting of the cloud to the truth).\n\n";
         md += "| scene | binary | GSD | within 1 in | within 1/2 in | median error | P90 error | complete at 1 in | verdict | weakest regions |\n|---|---|---|---|---|---|---|---|---|---|\n";
@@ -291,6 +297,7 @@ fn markdown(o: &Opts, cards: &[Card], seconds: f64) -> String {
             Kind::Eth3d => "laser-scan ground truth",
             Kind::Synthetic => "rendered, exact ground truth",
             Kind::Real => "no ground truth: repeatability",
+            Kind::Control => "registration to control",
         };
         md += &format!("## {} ({kind})\n\n{}\n\n", c.name, c.about);
         for n in &c.notes {
@@ -362,7 +369,7 @@ impl Card {
                     })
                     .collect();
                 let mut row = json!({ "bin": label, "summary": summary, "runs": runs });
-                if self.kind != Kind::Real {
+                if matches!(self.kind, Kind::Eth3d | Kind::Synthetic) {
                     let (text, v) = verdict(runs);
                     row["verdict"] =
                         json!({ "text": text, "detail": v, "weakestRegions": worst_regions(runs) });

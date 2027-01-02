@@ -10,7 +10,7 @@ use std::collections::HashMap;
 /// Chance of rejecting any good item when many are tested.
 const FAMILY_TAIL: f64 = 1e-3;
 /// Fewest items among which an outlier can be told apart.
-const MIN_ITEMS: usize = 4;
+pub(super) const MIN_ITEMS: usize = 4;
 /// Share of the limit a group must reach inside the fit before it is tried outside.
 const SUSPECT: f64 = 0.6;
 
@@ -28,11 +28,11 @@ pub(super) struct Cleaned {
 }
 
 /// Typical size of the misses relative to their stated sigma, never below one.
-fn level(scores: &[Score]) -> f64 {
+pub(super) fn level(scores: &[Score]) -> f64 {
     median(scores.iter().map(Score::level).collect()).max(1.)
 }
 
-fn threshold(limit: f64, tests: usize) -> f64 {
+pub(super) fn threshold(limit: f64, tests: usize) -> f64 {
     limit.max(deviate_of_tail(FAMILY_TAIL / tests.max(1) as f64))
 }
 
@@ -43,7 +43,7 @@ fn cauchy(blocks: &[White]) -> Vec<f64> {
 }
 
 impl Policy {
-    fn enough(&self, items: &[Item], used: &[usize]) -> bool {
+    pub fn enough(&self, items: &[Item], used: &[usize]) -> bool {
         used.iter().filter(|&&i| items[i].kind == self.kind).count() >= self.keep
     }
 }

@@ -59,12 +59,24 @@ There are three kinds of scene:
 
 | Kind | Flag | Compared with |
 | --- | --- | --- |
-| Rendered | `--scenes tower,yard,model,mug,drum` | the exact surface, in millimetres |
+| Rendered | `--scenes tower,yard,model,mug,drum,strip` | the exact surface, in millimetres |
 | Laser scanned | `--eth3d <scene dir>` | a laser scan, in millimetres |
 | Photo sequence | `--real <frames dir>` | itself: the even frames against the odd ones |
 
 `mug` and `drum` are small masked objects on a turntable, given with masks and lens intrinsics. The
 drum is round, so only its surface pattern shows how far it has turned.
+
+`strip` is an 800 m row of buildings flown once by a drone, in 100 frames. It runs only when named.
+
+`--control surveyed,coarse,map` adds a comparison of [registration to control](control.md) for each
+rendered scene. Eight control points get noise of 10/15 mm, 0.3/0.5 m or 1/1 m (horizontal/vertical).
+The binary registers its solve with `sight register` and with `sight register --joint`, and up to 60
+check points that neither fit saw are triangulated through both sets of cameras. Values are means
+over three draws of control. For example:
+
+```sh
+sight bench --bin ./target/release/sight --engine-args "--sparse-only" --scenes strip --width 960 --repeats 1 --control surveyed
+```
 
 Rendered and scanned scenes are aligned to the reference by the camera centres before scoring. The
 surface is also scored after a second alignment of the cloud itself, which separates a shape error

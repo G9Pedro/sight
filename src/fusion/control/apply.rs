@@ -149,7 +149,7 @@ fn move_hull(hull: &mut VisualHull, t: &Similarity) {
     hull.voxel_size_m *= t.scale;
 }
 
-fn write(path: &Path, v: &Value) -> Result<()> {
+pub(super) fn write(path: &Path, v: &Value) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     }
@@ -158,6 +158,12 @@ fn write(path: &Path, v: &Value) -> Result<()> {
 
 /// `sight register <model.json> --control <control.json> [--out <file>]`
 pub fn register_file(model: &str, flags: &IndexMap<String, Option<String>>) -> Result<Value> {
+    if flags.contains_key("joint") {
+        return super::register_joint_file(model, flags);
+    }
+    if flags.contains_key("tracks") {
+        return Err("--tracks needs --joint".into());
+    }
     let flag = |k: &str| -> Result<Option<&str>> {
         match flags.get(k) {
             None => Ok(None),

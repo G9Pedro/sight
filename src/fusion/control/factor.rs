@@ -20,6 +20,7 @@ pub(super) struct Edge {
     pub span: f64,
     pub sigma_rad: f64,
     pub origin: V3,
+    pub ends: [Sighting; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -148,7 +149,7 @@ fn nearest_on_rays(rays: &[Sighting], t: &Similarity, target: &V3) -> Option<(V3
 }
 
 /// Height at which the rays pass the vertical through `at`.
-fn on_vertical(rays: &[Sighting], t: &Similarity, at: &V3) -> Option<V3> {
+pub(super) fn on_vertical(rays: &[Sighting], t: &Similarity, at: &V3) -> Option<V3> {
     let (mut z, mut w) = (0., 0.);
     for s in rays {
         let (o, d) = (t.apply(&s.origin), t.direction(&s.dir));
@@ -252,7 +253,7 @@ fn edges(edges: &[Edge], sigma: f64, t: &Similarity, f: &Frame) -> Block {
     Block { residual_m: combined(&r, &lever), r, j, noise: Noise::Shared { var, common } }
 }
 
-fn horizon_miss(s: &Sighting, level_z: f64, t: &Similarity) -> f64 {
+pub(super) fn horizon_miss(s: &Sighting, level_z: f64, t: &Similarity) -> f64 {
     let from_center = sub(&t.apply(&s.origin), &[0., 0., level_z - EARTH_RADIUS_M]);
     let radius = norm(&from_center);
     let elevation = (dot(&t.direction(&s.dir), &from_center) / radius).clamp(-1., 1.).asin();
@@ -291,5 +292,11 @@ pub(super) fn edge_of(bottom: &Sighting, top: &Sighting) -> Option<Edge> {
     let normal = direction(&cross(&bottom.dir, &top.dir))?;
     let span = angle(&bottom.dir, &top.dir);
     let len = (top.px[0] - bottom.px[0]).hypot(top.px[1] - bottom.px[1]);
-    Some(Edge { normal, span, sigma_rad: bottom.sigma_px.hypot(top.sigma_px) / len, origin: bottom.origin })
+    Some(Edge {
+        normal,
+        span,
+        sigma_rad: bottom.sigma_px.hypot(top.sigma_px) / len,
+        origin: bottom.origin,
+        ends: [*bottom, *top],
+    })
 }

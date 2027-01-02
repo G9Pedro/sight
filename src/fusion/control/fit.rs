@@ -93,6 +93,13 @@ impl Spectrum {
             info > self.open_below
         })
     }
+    /// The open directions, in perturbation units.
+    pub fn open_directions(&self) -> Vec<Row> {
+        (0..DOF)
+            .filter(|&i| self.is_open(i))
+            .map(|i| std::array::from_fn(|k| self.vectors[i][k] * self.unit[k]))
+            .collect()
+    }
     /// Inverse over the determined directions.
     pub fn covariance(&self) -> M7 {
         let mut c = [0.; DOF * DOF];

@@ -94,7 +94,7 @@ sight auto --input capture --out comparison --frame-lenses
 
 Inspect `runtime.captureDiagnostics` for per-view lens values, residual patterns and repetitive features. For unmasked captures, Sight tests focal drift and optical-center shifts after subpixel alignment. The default treats supplied intrinsics as nominal. Set `"fixed": true` in `intrinsics.json` to lock them. The optional `--frame-lenses` flag (MCP `frameLenses`) also tests joint focal and center changes earlier in the solve on uncalibrated inputs. A selected adjustment triggers a review warning. See [calibration selection and its limits](docs/native-media.md#automatic-lens-drift-checks).
 
-`--control control.json` (MCP `control`) registers the solve to surveyed points, planes, scale bars and plumb lines picked in the frames. `sight register` does the same for cameras solved earlier. See [registering a solve to control](docs/control.md).
+`--control control.json` (MCP `control`) registers the solve to surveyed points, planes, scale bars and plumb lines picked in the frames. `sight register` does the same for cameras solved earlier, and with `--joint` adjusts cameras, lenses and tracks against the control. See [registering a solve to control](docs/control.md).
 
 ## Benchmark against known geometry
 

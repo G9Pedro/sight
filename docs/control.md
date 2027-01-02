@@ -1,6 +1,6 @@
 # Registering a solve to control
 
-Sight can tie a camera solve to known site geometry with one weighted similarity transform: scale, rotation and offset. Control is given in site metres (east, north, up) and located by pixels picked in the frames. The shape of the solve stays fixed.
+Sight can tie a camera solve to known site geometry with one weighted similarity transform: scale, rotation and offset. Control is given in site metres (east, north, up) and located by pixels picked in the frames. By default the shape of the solve stays fixed. [Joint adjustment](#joint-adjustment) also corrects that shape.
 
 ```sh
 sight auto --input frames --out run --control control.json
@@ -53,7 +53,7 @@ For `plumb` edges and `horizon`, `sigmaRad` is one error shared by all picks of 
 
 A pick is `{frame | at, px, sigmaPx?, size?, capture?}`. `frame` is a frame id and `at` a time in seconds. Pixel centres are at whole numbers. `size` is the frame size `px` refers to when it differs from the solved frame. Picks of another capture are skipped when the file or the model names `capture`.
 
-`sources` and the provenance fields `what`, `lineage`, `evidence`, `validFrom`, `validTo` and `record`, and the top-level `schema`, `site`, `lineage` and `localShift`, are accepted and not used. Filtering reserved or outdated control, datum transforms and sigma floors are left to the caller. Other unknown fields are refused.
+`sources`, a list of source names on an item, is used only by joint adjustment. The provenance fields `what`, `lineage`, `evidence`, `validFrom`, `validTo` and `record`, and the top-level `schema`, `site`, `lineage` and `localShift`, are accepted and not used. Filtering reserved or outdated control, datum transforms and sigma floors are left to the caller. Other unknown fields are refused.
 
 ### Settings
 
@@ -95,6 +95,38 @@ With four or more items, up to a third may be rejected as outliers. The threshol
 
 A refusal is `{ok: false, reason, rejected, ignoredPicks, reliability}` with status `blocked`.
 
+## Joint adjustment
+
+```sh
+sight register model.json --control control.json --joint --out registration.json --tracks tracks.json
+```
+
+`--joint` starts from the similarity fit and then adjusts camera poses, lenses, tracks and control together in one sparse least-squares solve. It helps when control is about as precise as the drift inside the solve, as with surveyed points along a long strip. With control good to 0.3–1 m the result stays close to the similarity fit.
+
+The model must carry its tracks, as the `model.json` that `sight auto` writes does: `tracks[{id, at, seen[{frame, px, sigmaPx?}]}]`, inline or as the path of a file beside the model. Tracks seen by fewer than two cameras are skipped. Every kind of control above takes part, with its picks entering as observations.
+
+The solve first settles the tracks alone. It estimates the noise of the tracks from their residuals and widens it when clusters of tracks disagree more than independent noise explains. Control keeps its stated sigma. An item the similarity fit rejected returns when it agrees with the adjusted solve, and an item that stands out is dropped under the same limits. Each group is then left out in turn and the solve refitted.
+
+Lenses adjust the terms named in the model's `calibration[].model`, such as `f+k1`. Without that, focal length and any term the lens already uses are free. A lens shared by fewer than three cameras, or with verdict `unobservable`, stays fixed. A `prior` verdict adds `focalSigmaRel` as a prior on focal length. Per-frame lenses within 5% in focal length move together.
+
+A top-level `joint` section in the control file sets options. The similarity fit ignores it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `lens` | from the model | Terms to adjust in every lens: `fixed`, or terms joined by `+` from `f`, `cx`, `cy`, `c` (both), `k1`, `k2`, `p1`, `p2`, `p` (both) |
+| `sharedSigmaM` | none | Maps a source name to a sigma (number or `{h, v}`) for one offset shared by every point and plane that lists the source in `sources` |
+| `holdout` | `true` | `false` skips the refits without each group, which marks the result for review |
+
+The report has the same form, with these differences:
+
+- `refined` is `true`. `cameras` and `lenses` hold the adjusted poses and lenses, and `transform` is the similarity that best fits the adjusted tracks.
+- Each camera's `cov` includes the error of the placement, and its `reprojPx` is in full-frame pixels when the model gives `solvedScale`.
+- `registration.sigmaM` and `covariance` describe the placement of the adjusted tracks.
+- `joint` holds `converged`, `iterations`, `initialCost`, `cost`, `tracks`, `reprojPx`, `trackScale` and `clusterScale` (the factors applied to track sigma), `bendM` (RMS distance of the tracks from `transform`), `relativeSigmaM` (error of the camera centres apart from placement), `heldOutM{rigid, joint}` (RMS leave-one-out miss of both fits over the same items), `lenses[{lens, model, focalChangeRel, focalSigmaRel?, terms}]`, `shared[{source, offsetM}]` and `rigid`, the report of the similarity fit.
+- `--tracks` writes the adjusted tracks in the site frame.
+
+`sight auto` does not run the joint solve. Run `sight register --joint` on its `model.json`.
+
 ## Limits
 
-The fit cannot correct bending or drift inside a solve. Items are treated as independent, so many points sharing one survey error give an optimistic sigma unless holding out groups exposes it. On narrow arcs the reported depth sigma is the formal one and is likely optimistic.
+The similarity fit cannot correct bending or drift inside a solve. It treats items as independent, so many points sharing one survey error give an optimistic sigma unless holding out groups exposes it. On narrow arcs the reported depth sigma is the formal one and is likely optimistic.

@@ -60,6 +60,7 @@ pub const SCENES: [&str; 5] = ["tower", "yard", "model", "mug", "drum"];
 pub fn default_frames(name: &str) -> usize {
     match name {
         "tower" => 60,
+        super::STRIP => super::strip::STRIP_FRAMES,
         "mug" | "drum" => 84,
         _ => 48,
     }
@@ -88,6 +89,7 @@ pub fn build(name: &str, seed: u64, width: usize, frames: usize) -> crate::error
     let (lawn, sun, roi, about);
     let mut scale = 1.0;
     match name {
+        super::STRIP => return Ok(super::strip::build(seed, intr, frames)),
         "tower" => {
             lawn = [7.0, -24.0, 25.0, -6.0];
             sun = sun_dir(215.0, 42.0);
@@ -249,8 +251,9 @@ pub fn build(name: &str, seed: u64, width: usize, frames: usize) -> crate::error
         }
         _ => {
             return Err(crate::Error::InvalidInput(format!(
-                "bench scene \"{name}\": known scenes are {}",
-                SCENES.join(", ")
+                "bench scene \"{name}\": known scenes are {}, {}",
+                SCENES.join(", "),
+                super::STRIP
             )))
         }
     }

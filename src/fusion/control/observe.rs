@@ -18,6 +18,8 @@ pub(super) struct Sighting {
     pub view: usize,
     pub px: V2,
     pub sigma_px: f64,
+    /// Sigma of the pick alone, without the pose's share.
+    pub pick_px: f64,
     pub origin: V3,
     pub dir: V3,
     /// Angular sigma of the ray.
@@ -105,6 +107,7 @@ impl<'a> Index<'a> {
             view: i,
             px,
             sigma_px,
+            pick_px: p.sigma_px * kx,
             origin: v.center,
             dir: v.to_world(&ray),
             sigma_rad: sigma_px / (v.lens.fx * v.lens.fy).sqrt(),
@@ -214,7 +217,7 @@ pub(super) enum Fix {
     Diverging,
 }
 
-fn locate(index: &Index, s: &[Sighting]) -> Fix {
+pub(super) fn locate(index: &Index, s: &[Sighting]) -> Fix {
     let dirs: Vec<V3> = spread(s, 100).iter().map(|s| s.dir).collect();
     if s.len() < 2 || widest(&dirs) < MIN_PARALLAX_RAD {
         return Fix::Loose;

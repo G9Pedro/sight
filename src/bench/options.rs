@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 pub const USAGE: &str = r#"sight bench: score sight binaries on accuracy, completeness and speed
   sight bench --bin [label=]<sight binary> [--engine-args "<flags>"] [--frame-scale 0.5]
               [--bin ...]                      more binaries: the first is the baseline of the deltas
-              [--scenes tower,yard,model,mug,drum|none] rendered scenes with exact ground truth (default: all)
+              [--scenes tower,yard,model,mug,drum,strip|none] rendered scenes with exact ground truth
+                                               (default: all but strip)
+              [--control surveyed,coarse,map]  also compare post-hoc and joint registration to control
               [--eth3d <scene dir>]...         unpacked ETH3D scenes (laser-scan ground truth)
               [--eth3d-divisor 3]              ETH3D photos are fed shrunk by this whole factor
               [--real <frames dir>]...         frame sequences without ground truth (repeatability)
@@ -35,6 +37,7 @@ pub(super) struct Opts {
     pub(super) out: PathBuf,
     pub(super) cache: PathBuf,
     pub(super) keep_runs: bool,
+    pub(super) control: Vec<super::control::Grade>,
 }
 
 pub(super) fn parse_opts(argv: &[String]) -> R<Opts> {
@@ -53,6 +56,7 @@ pub(super) fn parse_opts(argv: &[String]) -> R<Opts> {
         out: PathBuf::new(),
         cache: root.clone(),
         keep_runs: false,
+        control: vec![],
     };
     let mut out = None;
     let mut i = 0;
@@ -117,13 +121,19 @@ pub(super) fn parse_opts(argv: &[String]) -> R<Opts> {
             "--scenes" => {
                 o.scenes =
                     val.split(',').filter(|s| !s.is_empty() && *s != "none").map(str::to_string).collect();
-                if let Some(bad) = o.scenes.iter().find(|s| !render::SCENES.contains(&s.as_str())) {
+                if let Some(bad) = o
+                    .scenes
+                    .iter()
+                    .find(|s| !render::SCENES.contains(&s.as_str()) && s.as_str() != render::STRIP)
+                {
                     return Err(crate::Error::InvalidInput(format!(
-                        "--scenes: no scene \"{bad}\" (have {})",
-                        render::SCENES.join(", ")
+                        "--scenes: no scene \"{bad}\" (have {}, {})",
+                        render::SCENES.join(", "),
+                        render::STRIP
                     )));
                 }
             }
+            "--control" => o.control = super::control::parse_grades(&val)?,
             "--eth3d" => o.eth3d.push(PathBuf::from(&val)),
             "--eth3d-divisor" => o.eth3d_divisor = (num("a whole number")? as usize).max(1),
             "--real" => o.real.push(PathBuf::from(&val)),

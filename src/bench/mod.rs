@@ -1,4 +1,5 @@
 //! Run engines against reference data and interleaved real captures.
+mod control;
 mod engine;
 mod options;
 mod report;
@@ -190,6 +191,7 @@ pub fn run(argv: &[String]) -> R<Value> {
             ],
             rows: vec![],
         };
+        let mut controlled = control::cards(&scene, &o.control);
         for bin in &o.bins {
             let fed = if bin.divisor > 1 {
                 let d = dir.join(format!("frames_div{}", bin.divisor));
@@ -223,12 +225,17 @@ pub fn run(argv: &[String]) -> R<Value> {
                         focal_px: scene.intr.f / bin.divisor as f64,
                     },
                 );
+                for (c, &g) in controlled.iter_mut().zip(&o.control) {
+                    say(format!("{}: {}", c.name, bin.label));
+                    control::add(c, g, &scene, &samples, bin, &out);
+                }
                 tidy(&out);
                 runs.push(m);
             }
             card.rows.push((bin.label.clone(), runs));
         }
         cards.push(card);
+        cards.extend(controlled);
     }
 
     for dir in &o.real {

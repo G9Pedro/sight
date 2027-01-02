@@ -16,6 +16,8 @@ pub(super) struct Item {
     pub group: String,
     pub kind: Kind,
     pub factor: Factor,
+    /// Picks kept for each located point, in the order of `factor.located()`.
+    pub picks: Vec<Vec<Sighting>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +58,7 @@ struct Collector<'a> {
     index: Index<'a>,
     ignored: Vec<Ignored>,
     current: String,
+    kept: Vec<Vec<Sighting>>,
 }
 
 struct Found {
@@ -110,7 +113,10 @@ impl Collector<'_> {
     }
 
     fn located(&mut self, picks: &[Pick]) -> Result<Located, Why> {
-        settled(self.find(picks)?.fix)?.ok_or_else(no_depth)
+        let found = self.find(picks)?;
+        let point = settled(found.fix)?.ok_or_else(no_depth)?;
+        self.kept.push(found.seen);
+        Ok(point)
     }
 
     fn factor(&mut self, e: &Evidence) -> Result<Factor, Why> {
@@ -118,11 +124,15 @@ impl Collector<'_> {
             Evidence::Point { at, sigma_h, sigma_v, plan_only, seen } => {
                 let found = self.find(seen)?;
                 let seen = match settled(found.fix)? {
-                    Some(point) => Seen::At {
-                        point,
-                        dir: mean_dir(&found.seen),
-                        range: median(found.seen.iter().map(|s| dist(&s.origin, &point.at)).collect()),
-                    },
+                    Some(point) => {
+                        let seen = Seen::At {
+                            point,
+                            dir: mean_dir(&found.seen),
+                            range: median(found.seen.iter().map(|s| dist(&s.origin, &point.at)).collect()),
+                        };
+                        self.kept.push(found.seen);
+                        seen
+                    }
                     None => Seen::Rays(found.seen),
                 };
                 let (h, v) = (sigma_h * sigma_h, sigma_v * sigma_v);
@@ -169,12 +179,13 @@ impl Collector<'_> {
 
     fn plumb(&mut self, sigma: f64, bottom: &[Pick], top: &[Pick]) -> Result<Factor, Why> {
         let (a, b) = (self.sightings(bottom, true)?, self.sightings(top, true)?);
-        let (lo, _, lo_strays) = locate_robust(&self.index, &a);
-        let (hi, _, hi_strays) = locate_robust(&self.index, &b);
+        let (lo, lo_kept, lo_strays) = locate_robust(&self.index, &a);
+        let (hi, hi_kept, hi_strays) = locate_robust(&self.index, &b);
         if let (Ok(Some(bottom)), Ok(Some(top))) = (settled(lo), settled(hi)) {
             if dist(&bottom.at, &top.at) > 0. {
                 self.ignore_strays(&lo_strays);
                 self.ignore_strays(&hi_strays);
+                self.kept.extend([lo_kept, hi_kept]);
                 return Ok(Factor::Plumb { bottom, top, sigma });
             }
         }
@@ -221,15 +232,21 @@ pub(super) fn gather(model: &CameraModel, control: &Control) -> Gathered {
         index: Index::new(model, &control.settings, control.capture.as_deref()),
         ignored: vec![],
         current: String::new(),
+        kept: vec![],
     };
     let (mut items, mut rejected) = (vec![], vec![]);
     for item in &control.items {
         c.current = item.id.clone();
         let mark = c.ignored.len();
+        c.kept.clear();
         match c.factor(&item.evidence) {
-            Ok(factor) => {
-                items.push(Item { id: item.id.clone(), group: item.group.clone(), kind: item.kind(), factor })
-            }
+            Ok(factor) => items.push(Item {
+                id: item.id.clone(),
+                group: item.group.clone(),
+                kind: item.kind(),
+                factor,
+                picks: std::mem::take(&mut c.kept),
+            }),
             Err(why) => {
                 c.ignored.truncate(mark);
                 rejected.push(reject(item, why));

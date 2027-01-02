@@ -3,6 +3,7 @@ mod cache;
 mod geometry;
 mod material;
 mod scenes;
+mod strip;
 use crate::geom::{dot, norm, sub, M3, V3};
 use crate::image::Img;
 use crate::json::{json, Value};
@@ -11,6 +12,7 @@ pub use cache::{ensure_rendered, read_samples_ply, save_jpeg, shrink, write_mask
 pub use geometry::look_at;
 use material::{albedo, hash};
 pub use scenes::{build, default_frames, SCENES};
+pub use strip::STRIP;
 
 pub const RENDER_VERSION: u32 = 5;
 
@@ -215,6 +217,9 @@ impl Scene {
     }
 
     pub fn sample_spacing(&self) -> f64 {
+        if self.name == STRIP {
+            return strip::SPACING;
+        }
         0.05 * self.tex_scale
     }
 
@@ -305,7 +310,7 @@ impl Scene {
             .filter(|c| {
                 let v = sub(p, &c.center);
                 let dist = norm(&v);
-                if dot(n, &v) > -0.17 * dist {
+                if dot(n, &v) > -0.17 * dist || (self.name == STRIP && dist > strip::REACH) {
                     return false;
                 }
                 let Some((uv, _)) = self.intr.project(c, p) else { return false };
@@ -391,7 +396,7 @@ impl Scene {
         }
         raw.into_par_iter()
             .filter_map(|(p, n, pi)| {
-                if (p[0] - rx).hypot(p[1] - ry) > rr {
+                if (p[0] - rx).hypot(p[1] - ry) > rr || (self.name == STRIP && !strip::covers(&p)) {
                     return None;
                 }
                 let buried = self

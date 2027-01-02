@@ -10,6 +10,7 @@ mod fit;
 mod holdout;
 mod init;
 mod input;
+mod joint;
 mod lean;
 mod math;
 mod model;
@@ -27,6 +28,10 @@ pub(crate) use apply::{summarize, Stage};
 pub use evidence::{Ignored, Rejection};
 pub use holdout::GroupCheck;
 pub use input::{Control, ControlItem, Evidence, FrameRef, Kind, Observation, Pick, Placement, Settings};
+pub(crate) use joint::triangulate;
+pub use joint::{
+    register_joint, register_joint_file, Joint, JointOptions, LensReport, Summary, Tie, TiedModel, Verdict,
+};
 pub use math::Similarity;
 pub use model::{CameraModel, Lens, Space, View};
 pub use score::Score;

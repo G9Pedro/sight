@@ -87,7 +87,7 @@ fn horn(p: &[Pair], w: &[f64]) -> Option<Similarity> {
 }
 
 /// Rotation R that best maps a onto b, from M = sum a b^T.
-fn best_rotation(m: &M3) -> Option<M3> {
+pub(super) fn best_rotation(m: &M3) -> Option<M3> {
     let [xx, xy, xz, yx, yy, yz, zx, zy, zz] = *m;
     let n = [
         xx + yy + zz,

@@ -156,7 +156,10 @@ impl Control {
         let f = Fields::strict(
             v,
             "control",
-            &[&lists, &["schema", "site", "lineage", "localShift", "capture", "relativeOnly", "settings"]],
+            &[
+                &lists,
+                &["schema", "site", "lineage", "localShift", "capture", "relativeOnly", "settings", "joint"],
+            ],
         )?;
         let settings = match f.get("settings") {
             Some(s) => parse_settings(s)?,
