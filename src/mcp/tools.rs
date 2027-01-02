@@ -77,6 +77,7 @@ impl<'a> Params<'a> {
                     &[
                         ("input", "input", Text),
                         ("quality", "quality", Text),
+                        ("focalPrior", "focal-prior", Text),
                         ("frameLenses", "frame-lenses", Switch),
                         ("maxFrames", "max-frames", Count),
                         ("mesh", "mesh", Switch),

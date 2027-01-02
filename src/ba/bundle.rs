@@ -179,6 +179,10 @@ pub fn bundle_adjust_with_frame_lenses(
     }
     let anchor = (0..prob.cameras.len()).min_by_key(|&c| reg[c]).unwrap_or(0);
     fix_gauge(&mut prob, anchor);
+    let session = super::self_cal::Session::new(packet, &lens_of_group)?;
+    if let Some(s) = &session {
+        s.prepare(&mut prob);
+    }
     let mut variable = false;
     if frame_lenses {
         let fixed = packet.intrinsics.as_ref().is_some_and(|k| k.fixed);
@@ -321,6 +325,9 @@ pub fn bundle_adjust_with_frame_lenses(
     } else {
         None
     };
+    if let (false, Some(s)) = (variable, &session) {
+        s.calibrate(&mut prob, model);
+    }
     let second = solve_robust_weighted(
         &mut prob,
         &BaOptions { max_iters: 35, huber_px: 0.5, rel_tol: 1e-10 },
@@ -335,8 +342,12 @@ pub fn bundle_adjust_with_frame_lenses(
             return bundle_adjust(packet, model);
         }
         model.notes.push(super::frame_lenses::summary(&prob));
+        if let Some(s) = &session {
+            s.judge_drift(&prob, model);
+        }
     }
-    if !variable && packet.allow_intrinsics_drift && !packet.has_masks {
+    let drift = session.as_ref().is_none_or(|s| s.allows_drift(model));
+    if !variable && drift && packet.allow_intrinsics_drift && !packet.has_masks {
         let frame =
             packet.frames.get(model.poses[reg[0]].frame_idx).ok_or("registered camera lacks a frame")?;
         let center = packet
@@ -367,7 +378,11 @@ pub fn bundle_adjust_with_frame_lenses(
                         Some(&weights),
                     );
                 }
-                if super::frame_lenses::bounded(&candidate) {
+                if !super::frame_lenses::bounded(&candidate) {
+                    model.notes.push("optical drift reverted: final fit exceeded calibration bounds".into());
+                } else if session.as_ref().is_some_and(|s| !s.accept_drift(&candidate, model)) {
+                    model.notes.push("optical drift reverted: focal length remains unobservable".into());
+                } else {
                     if n > 0 {
                         polished_n = n;
                         polished_med = med;
@@ -378,12 +393,13 @@ pub fn bundle_adjust_with_frame_lenses(
                     model.notes.push(evidence);
                     model.notes.push(super::frame_lenses::summary(&candidate));
                     prob = candidate;
-                } else {
-                    model.notes.push("optical drift reverted: final fit exceeded calibration bounds".into());
                 }
             }
             Err(reason) => model.notes.push(format!("optical drift skipped: {reason}")),
         }
+    }
+    if let Some(s) = &session {
+        s.finish(&prob, model);
     }
     let cov = covariances(&prob, 0.5);
     let errs = obs_errors(&prob);

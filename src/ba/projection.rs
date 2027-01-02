@@ -258,11 +258,17 @@ pub(super) fn linearize_obs(
         let [tx, ty, tz] = prediction.camera.0[i];
         [a, b, c, tx, ty, tz]
     });
+    let mut jl = prediction.lens;
+    if let Some(physical) = &lens.physical {
+        for row in &mut jl {
+            physical.transform_jacobian(&lens.p, &lens.free, row);
+        }
+    }
     Some(ObservationJacobian {
         residual: res,
         weight: loss.weight(e2),
         pose: jc,
-        lens: prediction.lens,
+        lens: jl,
         point: prediction.world.0,
     })
 }

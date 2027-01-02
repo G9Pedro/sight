@@ -9,6 +9,7 @@ struct LinearizationInput<'a> {
 }
 
 mod covariance;
+mod lens_covariance;
 mod optimizer;
 mod reduction;
 
@@ -16,6 +17,8 @@ use super::projection::linearize_obs;
 use super::{BaProblem, PointCsr, RobustLoss};
 use crate::geom::{Pixel, WorldPoint};
 pub use covariance::{covariances, Covariances};
+pub use lens_covariance::{lens_covariance, LensCovariance};
+pub(crate) use lens_covariance::{posterior_sigma, MAX_UNKNOWNS};
 pub use optimizer::{fix_gauge, obs_errors, solve, solve_robust, solve_robust_weighted};
 
 const LENS_FULL: usize = 8;
@@ -367,11 +370,11 @@ fn merge_chunks(
     for (li, lens) in p.lenses.iter().enumerate() {
         for k in 0..LENS_FULL {
             let ga = lay.lens_col[li][k];
-            let sig = lens.sigma_at(k);
-            if ga != usize::MAX && sig > 0.0 {
-                let w = 1.0 / (sig * sig);
-                u_ll[li][k * LENS_FULL + k] += w;
-                g_c[ga] += w * (lens.param(k) - lens.prior_at(k));
+            if ga != usize::MAX {
+                if let Some((w, r)) = lens.prior_term(k) {
+                    u_ll[li][k * LENS_FULL + k] += w;
+                    g_c[ga] += w * r;
+                }
             }
         }
     }

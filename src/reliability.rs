@@ -84,6 +84,14 @@ impl Assessment {
         if runtime["captureDiagnostics"]["fixedIntrinsicsAssumed"] == true {
             check.review("verifyFixedIntrinsicsAcrossFrames");
         }
+        for lens in runtime["captureDiagnostics"]["calibration"].as_array().into_iter().flatten() {
+            match lens["verdict"].as_str() {
+                Some("observed") if lens["splitHalfFocalPx"].is_null() => check.review("focalUnverified"),
+                Some("observed") => {}
+                Some("prior") => check.review("focalPriorDominated"),
+                _ => check.block("focalUnobservable"),
+            }
+        }
         let views = runtime["captureDiagnostics"]["views"].as_array();
         if views.is_none_or(|v| v.is_empty()) {
             check.review("insufficientDiagnostics");
@@ -133,6 +141,24 @@ mod tests {
         assert_eq!(report["cautions"][0], "verifyFixedIntrinsicsAcrossFrames");
         result["runtime"]["captureDiagnostics"]["fixedIntrinsicsAssumed"] = json!(false);
         assert_eq!(Assessment::reconstruction(&result).json()["status"], "conditional");
+    }
+
+    #[test]
+    fn an_unobservable_focal_length_blocks() {
+        let judge = |lens: Value| {
+            let views = json!([{"registered":true,"affine":{},"repeatedDescriptorFraction":0.0,"flags":[]}]);
+            let r = json!({"runtime":{"captureDiagnostics":{"views":views,"calibration":[lens]}}});
+            Assessment::reconstruction(&r).json()
+        };
+        let report = judge(json!({"verdict":"unobservable"}));
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["blockers"], json!(["focalUnobservable"]));
+        assert_eq!(
+            judge(json!({"verdict":"observed","splitHalfFocalPx":[1.0,1.0]}))["status"],
+            "conditional"
+        );
+        assert_eq!(judge(json!({"verdict":"observed"}))["cautions"], json!(["focalUnverified"]));
+        assert_eq!(judge(json!({"verdict":"prior"}))["cautions"], json!(["focalPriorDominated"]));
     }
 
     #[test]

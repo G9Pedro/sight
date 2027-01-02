@@ -21,6 +21,7 @@ pub struct AutoArgs {
     pub quality: crate::dense::DenseQuality,
     pub progress: bool,
     pub frame_lenses: bool,
+    pub focal_prior: Option<crate::ba::FocalPrior>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -200,6 +201,8 @@ pub struct IngestedPacket {
     pub frames: Vec<FrameEntry>,
     pub masks: Vec<Option<MaskImage>>,
     pub intrinsics: Option<Intrinsics>,
+    /// Independent knowledge of the focal length when intrinsics are unknown.
+    pub focal_prior: Option<crate::ba::FocalPrior>,
     pub location: Option<GeoLocation>,
     pub footprints: Vec<FootprintPolygon>,
     pub requests: Vec<MeasurementRequest>,
@@ -338,6 +341,8 @@ pub struct SparseModel {
     pub mean_reproj_px: f64,
     pub inlier_tracks: usize,
     pub notes: Vec<String>,
+    /// Evidence per self-calibrated lens. Empty when intrinsics were supplied.
+    pub calibration: Vec<crate::ba::LensCalibration>,
 }
 
 impl SparseModel {

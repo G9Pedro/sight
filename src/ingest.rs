@@ -105,7 +105,7 @@ fn frame_metadata(meta: Option<&Value>) -> HashMap<String, FrameMeta> {
                     },
                     _ => continue,
                 };
-                let ts = ts.or_else(|| match (start, fps) {
+                let ts = ts.or(match (start, fps) {
                     (Some(s), Some(r)) => Some(s + k as f64 / r),
                     _ => None,
                 });
@@ -813,6 +813,7 @@ pub fn ingest_packet(args: &AutoArgs) -> crate::error::Result<IngestedPacket> {
         frames,
         masks,
         intrinsics,
+        focal_prior: args.focal_prior,
         location,
         footprints,
         requests,

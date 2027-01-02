@@ -214,6 +214,7 @@ pub fn calibrate_lens(
         aspect_free: false,
         aspect_prior: 1.0,
         aspect_sigma: 0.0035 / obs_scale,
+        physical: None,
     };
     if registered >= 3 {
         l.free[0] = true;

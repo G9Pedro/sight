@@ -62,6 +62,7 @@ JSON is already a scene.
   sight eval-points <case.json>                        measure a points file case blind
   sight auto --input <dir> --out <dir>                 automatic reconstruction pipeline
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
+        [--focal-prior PX:SIGMA]
         [--video <file|dir> ...] [--start TS --end TS] [--max-frames N] [--video-height PX]
         [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra]
         [--tiles] [--render] [--report] [--splat] [--progress]

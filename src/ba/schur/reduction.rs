@@ -310,6 +310,15 @@ pub(super) fn apply_compact_step(
     }
     for (li, lens) in q.lenses.iter_mut().enumerate() {
         let lc = &lay.lens_col[li];
+        if let Some(physical) = lens.physical {
+            let delta = std::array::from_fn(|k| if lc[k] != usize::MAX { dc[lc[k]] } else { 0.0 });
+            lens.p = physical.step(&lens.p, &lens.free, &delta);
+            if lc[7] != usize::MAX {
+                let lim = crate::ba::physical_lens::ASPECT_LIMIT;
+                lens.aspect = (lens.aspect + dc[lc[7]]).clamp(1.0 - lim, 1.0 + lim);
+            }
+            continue;
+        }
         for k in 0..7 {
             if lc[k] != usize::MAX {
                 lens.p[k] += dc[lc[k]];

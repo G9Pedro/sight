@@ -92,6 +92,8 @@ sight auto --input capture --out comparison --frame-lenses
 
 Inspect `runtime.captureDiagnostics` for per-view lens values, residual patterns and repetitive features. For unmasked captures, Sight tests focal drift and optical-center shifts after subpixel alignment. The default treats supplied intrinsics as nominal. Set `"fixed": true` in `intrinsics.json` to lock them. The optional `--frame-lenses` flag (MCP `frameLenses`) also tests joint focal and center changes earlier in the solve on uncalibrated inputs. A selected adjustment triggers a review warning. See [calibration selection and its limits](docs/native-media.md#automatic-lens-drift-checks).
 
+Without intrinsics, Sight compares several focal hypotheses and reports a verdict per lens in `runtime.captureDiagnostics.calibration`. A focal length the images cannot determine blocks reliability with `focalUnobservable`. `--focal-prior 5100:3%` (MCP `focalPrior`) supplies an independent estimate. See [self-calibration](docs/solver.md#self-calibration-of-unknown-lenses).
+
 ## Benchmark against known geometry
 
 The [reference benchmark](bench/reference.py) renders twelve 512 × 384 views of four textured rectangular panels. It runs the release CLI twice per seed, with light sensor noise and then with stronger noise, blur and exposure changes. Each input contains only PNG images, fixed lens intrinsics and a known 760 mm camera baseline. The scorer keeps the geometry and camera poses separately.
