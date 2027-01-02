@@ -65,7 +65,8 @@ JSON is already a scene.
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
         [--video <file|dir> ...] [--start TS --end TS] [--max-frames N] [--video-height PX]
         [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra]
-        [--sparse-only] [--tiles] [--render] [--report] [--splat] [--progress]
+        [--sparse-only] [--tiles] [--render] [--report] [--splat] [--progress] [--control <file>]
+  sight register <model.json> --control <file> [--out <file>]  register solved cameras to site control
   sight grab <video> --out <dir>                   select local video keyframes
         [--at TS1,TS2,...] [--start TS --end TS --every S] [--res native|4k|1080|720] [--max-frames N]
   sight render <cloud.ply | auto-dir> [--out <png|dir>] zero-GPU 3D contact sheets, diagnostic modes & turntables

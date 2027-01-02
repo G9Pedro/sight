@@ -82,6 +82,7 @@ impl<'a> Params<'a> {
                     &[
                         ("input", "input", Text),
                         ("quality", "quality", Text),
+                        ("control", "control", Text),
                         ("frameLenses", "frame-lenses", Switch),
                         ("sparseOnly", "sparse-only", Switch),
                         ("maxFrames", "max-frames", Count),

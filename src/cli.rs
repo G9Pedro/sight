@@ -165,6 +165,7 @@ fn dispatch(a: Args, argv: &[String], ctx: &Ctx) -> Result<Value, FailureKind> {
             batch(ctx, &path, &text)?
         }
         "auto" => run_auto(&a.flags, a.videos)?,
+        "register" => crate::fusion::control::register_file(a.need(1, "model.json")?, &a.flags)?,
         "grab" => crate::ingest::run_grab_cli(a.need(1, "local video file")?, &a.flags)?,
         "bench" => crate::bench::run(&argv[1..])?,
         "mesh" => crate::mesh::run_cli(a.need(1, "cloud .ply")?, &a.flags)?,
