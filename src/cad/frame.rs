@@ -211,12 +211,19 @@ fn ground(up: &V3, planes: &[&PlanePrim], prior: Option<&SceneFrame>, w: &Work) 
     let (lo, hi) = (at(0.01), at(0.99));
     let centre =
         w.p.iter().step_by(stride).fold([0.; 3], |c, p| add(&c, p, 1. / heights.len().max(1) as f64));
-    let captured = prior.and_then(|s| {
-        let h = s.ground_height?;
-        // groundHeight is measured along the capture's own up.
-        let shift = dot(&s.focus, up) - dot(&s.focus, &unit(&s.up));
-        let h = h + shift;
-        (s.ground_confidence.unwrap_or(0.) >= TRUSTED && h >= lo - (hi - lo) && h <= hi).then_some(h)
-    });
+    let captured = prior.and_then(|s| captured_ground(up, s)).filter(|h| *h >= lo - (hi - lo) && *h <= hi);
     add(&centre, up, captured.unwrap_or(lo) - dot(&centre, up))
+}
+
+/// Height along `up` of the capture's ground beneath its focus. A ground measured along a
+/// markedly different axis says nothing about this one.
+fn captured_ground(up: &V3, s: &SceneFrame) -> Option<f64> {
+    let h = s.ground_height?;
+    let axis = unit(&s.up);
+    if s.ground_confidence.unwrap_or(0.) < TRUSTED || dot(&axis, up) < LEVEL_DEG.to_radians().cos() {
+        return None;
+    }
+    // groundHeight is measured along the capture's own up.
+    let on_ground = add(&s.focus, &axis, h - dot(&s.focus, &axis));
+    Some(dot(&on_ground, up))
 }

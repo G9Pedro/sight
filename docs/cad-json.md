@@ -244,7 +244,8 @@ to about the working resolution.
 A `result.json` with cameras and no `scene` has its `scene` estimated from them.
 
 `up=H` is measured from the largest plane within 10 degrees of level. Without one, it is measured
-from the capture's `groundHeight` when that is confident and near the cloud, else from the 1st
+from the capture's `groundHeight` when that is confident, near the cloud and measured along an up
+within 10 degrees of `frame.up`, else from the 1st
 percentile of the cloud's heights. With `largest-plane` it is measured from that plane.
 
 ## What gets rejected

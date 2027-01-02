@@ -300,3 +300,26 @@ fn faces_that_form_no_box_say_why() {
     let f = apart.fit(CadOptions::default());
     assert_eq!(count(&f, "box", Reason::NoMeetingFaces), 1, "{:?}", f.model.rejected);
 }
+
+#[test]
+fn captured_ground_applies_only_near_the_captured_up() {
+    let mut c = Cloud::new();
+    c.rot = rodrigues(&[0., 0., 0.]);
+    c.face([0., 0., 0.], [3., 0., 0.], [0., 0., 10.]);
+    let mut ctx = context(&c.orbit());
+    let scene = ctx.scene.as_mut().unwrap();
+    scene.up = [0., 0., 1.];
+    scene.focus = [0., 0., 5.];
+    scene.ground_height = Some(2.);
+    scene.ground_confidence = Some(0.9);
+    let cut_z = |up: V3| {
+        let opts = CadOptions { up: Some(up), sections: vec!["up=0".into()], ..with(ctx.clone()) };
+        c.fit(opts).model.sections[0].point[2]
+    };
+    assert!((cut_z([0., 0., 1.]) - 2.).abs() < 1e-6);
+    let (s, k) = 5f64.to_radians().sin_cos();
+    // The tilted cut passes through the ground point beneath the focus.
+    assert!((cut_z([s, 0., k]) - (2. - 1.5 * s / k)).abs() < 0.05);
+    // A reversed up measures from the other end of the cloud.
+    assert!(cut_z([0., 0., -1.]) > 9.5);
+}
