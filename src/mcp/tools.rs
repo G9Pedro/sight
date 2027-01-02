@@ -84,6 +84,7 @@ impl<'a> Params<'a> {
                         ("quality", "quality", Text),
                         ("control", "control", Text),
                         ("roi", "roi", Text),
+                        ("focalPrior", "focal-prior", Text),
                         ("frameLenses", "frame-lenses", Switch),
                         ("sparseOnly", "sparse-only", Switch),
                         ("maxFrames", "max-frames", Count),

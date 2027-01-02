@@ -100,6 +100,8 @@ Inspect `runtime.captureDiagnostics` for per-view lens values, residual patterns
 
 `--control control.json` (MCP `control`) registers the solve to surveyed points, planes, scale bars and plumb lines picked in the frames. `sight register` does the same for cameras solved earlier, and with `--joint` adjusts cameras, lenses and tracks against the control. See [registering a solve to control](docs/control.md).
 
+Without intrinsics, Sight compares several focal hypotheses and reports a verdict per lens in `runtime.captureDiagnostics.calibration`. A focal length the images cannot determine blocks reliability with `focalUnobservable`. `--focal-prior 5100:3%` (MCP `focalPrior`) supplies an independent estimate. See [self-calibration](docs/solver.md#self-calibration-of-unknown-lenses).
+
 ## Benchmark against known geometry
 
 The [reference benchmark](bench/reference.py) renders twelve 512 × 384 views of four textured rectangular panels. It runs the release CLI twice per seed, with light sensor noise and then with stronger noise, blur and exposure changes. Each input contains only PNG images, fixed lens intrinsics and a known 760 mm camera baseline. The scorer keeps the geometry and camera poses separately.

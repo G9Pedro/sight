@@ -80,6 +80,10 @@ pub fn parse_inputs(
         progress: flags.contains_key("progress"),
         frame_lenses: flags.contains_key("frame-lenses"),
         sparse_only: flags.contains_key("sparse-only"),
+        focal_prior: match flags.get("focal-prior") {
+            Some(v) => Some(crate::ba::FocalPrior::parse(v.as_deref().unwrap_or_default())?),
+            None => None,
+        },
         roi: match flags.get("roi") {
             Some(None) => return Err("--roi needs a JSON file".into()),
             Some(Some(s)) if s.is_empty() => return Err("--roi needs a JSON file".into()),
@@ -163,7 +167,10 @@ fn unregistered_model(packet: &IngestedPacket) -> SparseModel {
             ..Default::default()
         })
         .collect();
-    SparseModel { poses, notes: vec!["texture SfM produced no model".into()], ..Default::default() }
+    let mut model =
+        SparseModel { poses, notes: vec!["texture SfM produced no model".into()], ..Default::default() };
+    crate::ba::self_cal::hold_prior(packet, &mut model);
+    model
 }
 
 fn sparse_cloud(model: &SparseModel) -> DenseCloud {
@@ -275,6 +282,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let mut control = crate::fusion::control::Stage::load(args)?;
     let roi = if args.sparse_only { None } else { load_roi(args)? };
     let packet = st.time("ingest", || crate::ingest::ingest_packet(args))?;
+    crate::ba::self_cal::prior_of(&packet)?;
     if packet.frames.is_empty() {
         return Err("no frames found in the input packet".into());
     }
@@ -366,12 +374,13 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     if outline_start && hull.is_some() {
         st.warnings.push(OUTLINE_WARNING.into());
     }
-    let capture_diagnostics = diagnostics::screen(
+    let mut capture_diagnostics = diagnostics::screen(
         &packet,
         &model,
         fm.as_ref().map_or(&[], |(sets, _)| sets.as_slice()),
         &mut st.warnings,
     );
+    crate::ba::self_cal::publish(&model, &mut capture_diagnostics);
     let cams = cameras(&model);
     if cams.is_empty() {
         return Err(crate::Error::Geometry(format!(
@@ -622,6 +631,19 @@ mod tests {
 
     fn flags(kv: &[(&str, &str)]) -> crate::json::IndexMap<String, Option<String>> {
         kv.iter().map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect()
+    }
+
+    #[test]
+    fn fallback_cameras_hold_the_focal_prior() {
+        let frame = crate::auto_types::FrameEntry { width: 1280, height: 720, ..Default::default() };
+        let packet = IngestedPacket {
+            frames: vec![frame; 2],
+            focal_prior: Some(crate::ba::FocalPrior { focal_px: 3000.0, sigma_rel: 0.03 }),
+            ..Default::default()
+        };
+        let model = unregistered_model(&packet);
+        assert!(model.poses.iter().all(|p| p.focal == 3000.0));
+        assert_eq!(model.calibration[0].verdict, crate::ba::Verdict::PriorDominated);
     }
 
     #[test]

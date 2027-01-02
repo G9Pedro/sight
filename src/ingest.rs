@@ -821,6 +821,7 @@ pub fn ingest_packet(args: &AutoArgs) -> crate::error::Result<IngestedPacket> {
         frames,
         masks,
         intrinsics,
+        focal_prior: args.focal_prior,
         location,
         footprints,
         requests,

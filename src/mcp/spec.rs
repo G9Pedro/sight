@@ -61,6 +61,7 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "quality": { "type": "string", "enum": ["draft", "standard", "high", "ultra"], "description": "Dense reconstruction quality preset (default: standard)" },
                     "control": { "type": "string", "description": "Control file to register the solve to (see docs/control.md)" },
                     "roi": { "type": "string", "description": "Path to a region of interest JSON that confines dense reconstruction" },
+                    "focalPrior": { "type": "string", "description": "Independent focal length in pixels of the decoded frames and its relative sigma, such as 5100:3%" },
                     "frameLenses": { "type": "boolean", "description": "Try per-frame focal length and principal point refinement with held-out validation" },
                     "sparseOnly": { "type": "boolean", "description": "Solve cameras and sparse tracks only, without dense reconstruction or measurement" },
                     "maxFrames": { "type": "integer", "description": "Keyframe budget for video ingest" },

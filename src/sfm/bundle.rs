@@ -1,6 +1,5 @@
 //! Local and global bundle adjustment, filtering and incremental growth.
 
-use super::rotations::rot_angle_between;
 use super::{Recon, NONE};
 use crate::ba::{self, BaCamera, BaLens, BaObs, BaOptions, BaProblem};
 use std::collections::HashMap;
@@ -56,23 +55,8 @@ impl Recon {
         let mut lens_of = vec![usize::MAX; self.lenses.len()];
         let mut point_track = vec![];
         let mut lens_counts = vec![0usize; self.lenses.len()];
-        let active_pts: Vec<[f64; 3]> = self.tracks.iter().filter(|t| t.has).map(|t| t.xyz).collect();
-        let thickness = ba::point_cloud_thickness(&active_pts);
-        let active_obs: usize =
-            self.tracks.iter().filter(|t| t.has).map(|t| t.active.iter().filter(|&&a| a).count()).sum();
-        let mut lens_rots: Vec<Vec<[f64; 9]>> = vec![vec![]; self.lenses.len()];
-        let mut lens_rot_span = vec![0.0f64; self.lenses.len()];
-        for v in &self.views {
-            if v.reg {
-                lens_counts[v.lens] += 1;
-                if let Some(r0) = lens_rots[v.lens].first() {
-                    let a = rot_angle_between(r0, &v.r);
-                    if a > lens_rot_span[v.lens] {
-                        lens_rot_span[v.lens] = a;
-                    }
-                }
-                lens_rots[v.lens].push(v.r);
-            }
+        for v in self.views.iter().filter(|v| v.reg) {
+            lens_counts[v.lens] += 1;
         }
         for (ti, t) in self.tracks.iter().enumerate() {
             if !t.has {
@@ -94,34 +78,8 @@ impl Recon {
                     let l = view.lens;
                     if lens_of[l] == usize::MAX {
                         lens_of[l] = prob.lenses.len();
-                        let (w, h) = self.lens_dims[l];
-                        let span = lens_rot_span[l];
                         prob.lenses.push(if lens_free && !self.lens_known {
-                            let roll = ba::roll_span_rad(&lens_rots[l]);
-                            let mut lens = ba::calibrate_lens(
-                                self.lenses[l],
-                                w,
-                                h,
-                                crate::ba::CalibrationEvidence {
-                                    registered: lens_counts[l],
-                                    rot_span: span,
-                                    roll_span: roll,
-                                    thickness,
-                                    n_obs: active_obs,
-                                },
-                            );
-                            if lens.aspect_free {
-                                lens.aspect = self.lens_aspects[l];
-                            }
-                            if span < 12f64.to_radians() {
-                                let dim = w.max(h).max(1.0);
-                                lens.prior[0] = dim;
-                                lens.sigma[0] = 0.30 * dim;
-                            } else {
-                                lens.prior[0] = self.focal_priors[l];
-                                lens.sigma[0] = 0.35 * lens.prior[0];
-                            }
-                            lens
+                            self.growth_lens(l, lens_counts[l], huber_px)
                         } else {
                             BaLens::fixed_with_aspect(self.lenses[l], self.lens_aspects[l])
                         });
