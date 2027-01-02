@@ -60,6 +60,7 @@ pub(super) fn tools_spec() -> Vec<Value> {
                     "out": { "type": "string", "description": "Output directory" },
                     "quality": { "type": "string", "enum": ["draft", "standard", "high", "ultra"], "description": "Dense reconstruction quality preset (default: standard)" },
                     "frameLenses": { "type": "boolean", "description": "Try per-frame focal length and principal point refinement with held-out validation" },
+                    "sparseOnly": { "type": "boolean", "description": "Solve cameras and sparse tracks only, without dense reconstruction or measurement" },
                     "maxFrames": { "type": "integer", "description": "Keyframe budget for video ingest" },
                     "mesh": { "type": "boolean", "description": "Reconstruct surface mesh (mesh.glb)" },
                     "cad": { "type": "boolean", "description": "Extract scan-to-CAD primitives, STEP, and DXF" },

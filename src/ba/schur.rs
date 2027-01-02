@@ -10,7 +10,11 @@ struct LinearizationInput<'a> {
 
 mod covariance;
 mod optimizer;
+mod pose_covariance;
+mod pose_datum;
+mod pose_spread;
 mod reduction;
+pub(crate) use pose_covariance::pose_uncertainty;
 
 use super::projection::linearize_obs;
 use super::{BaProblem, PointCsr, RobustLoss};

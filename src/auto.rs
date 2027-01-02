@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod diagnostics;
+pub mod export;
+mod sparse;
 
 pub const RESULT_FILE: &str = "result.json";
 const MESH_TARGET_TRIANGLES: usize = 1_000_000;
@@ -54,7 +56,7 @@ pub fn parse_inputs(
         Some(s) => Some(crate::ingest::parse_timestamp_s(s)?),
         None => None,
     };
-    Ok(AutoArgs {
+    let args = AutoArgs {
         input,
         out,
         requests: path("requests"),
@@ -72,7 +74,10 @@ pub fn parse_inputs(
         quality,
         progress: flags.contains_key("progress"),
         frame_lenses: flags.contains_key("frame-lenses"),
-    })
+        sparse_only: flags.contains_key("sparse-only"),
+    };
+    sparse::check_args(&args)?;
+    Ok(args)
 }
 
 struct Stages {
@@ -80,6 +85,7 @@ struct Stages {
     timings: crate::json::Map<String, Value>,
     warnings: Vec<String>,
     progress: bool,
+    model: Option<export::ModelDocument>,
 }
 
 impl Stages {
@@ -252,6 +258,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     if packet.frames.is_empty() {
         return Err("no frames found in the input packet".into());
     }
+    sparse::check_packet(args, &packet)?;
     let fm = st.time("features", || crate::features::extract_and_match(&packet));
     let fm = st.soft("features", fm);
     let sparse = match &fm {
@@ -280,7 +287,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
             crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, None, pre_feats)
         });
         let hull = st.soft("hull", r).flatten().filter(|h| !h.cloud.points.is_empty());
-        let dense = if model.registered_count() >= 2 {
+        let dense = if model.registered_count() >= 2 && !args.sparse_only {
             if let Some(h) = hull.as_ref() {
                 let r = st.time("dense", || {
                     crate::dense::reconstruct_dense_with_hull(&packet, &model, h, args.quality)
@@ -340,7 +347,9 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let geometry_kind = if cloud.kind == "sparse SfM" { "sparse SfM" } else { "dense MVS" };
     let specimen = is_specimen(&packet, &model);
     let scene = crate::orient::scene_frame(&model);
-    let measured = if cloud.points.is_empty() {
+    st.model =
+        export::build(&packet, &model, fm.as_ref().map_or(&[], |(sets, _)| sets.as_slice()), scene.as_ref());
+    let measured = if cloud.points.is_empty() || args.sparse_only {
         None
     } else {
         let r = st.time("measure", || crate::measure::measure_model(&packet, &model, &cloud));
@@ -415,6 +424,7 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
         timings: crate::json::Map::new(),
         warnings: vec![],
         progress: args.progress,
+        model: None,
     };
     let mut out = match pipeline(args, &mut st) {
         Ok(mut v) => {
@@ -428,6 +438,7 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
         }
     };
     out["reliability"] = crate::reliability::Assessment::reconstruction(&out).json();
+    let model = export::publish(&args.out, st.model.take(), &out["reliability"])?;
     let path = args.out.join(RESULT_FILE);
     write_json(&path, &out)?;
     let mut summary = json!({
@@ -443,6 +454,9 @@ pub fn run(args: &AutoArgs) -> crate::error::Result<Value> {
         "reason": out.get("reason"),
         "wallSeconds": out["cost"]["wallSeconds"],
     });
+    if let Some(model) = model {
+        summary["model"] = json!(model);
+    }
     if let Some(code) = out.get("errorCode") {
         summary["errorCode"] = code.clone();
     }

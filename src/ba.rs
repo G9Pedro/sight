@@ -3,6 +3,7 @@
 
 mod bundle;
 mod calibration;
+mod evidence;
 mod frame_lenses;
 mod photometric;
 mod projection;
