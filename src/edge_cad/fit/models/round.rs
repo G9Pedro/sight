@@ -145,6 +145,11 @@ impl Cylinder {
             extent(nl, len, along),
             base(start[2], along, seated),
         ];
+        if let Some(inner) = inner.filter(|r| *r > 0.0) {
+            // Keep a wall around the bore, or half the seed's wall when that is thinner.
+            let floor = inner + (0.01 * inner).min(0.5 * (radius - inner));
+            params[2].min = params[2].min.map(|m| m.max(floor));
+        }
         if opt.tilt {
             for name in ["tilt1Rad", "tilt2Rad"] {
                 let p = EdgeParam::new(name, 0.0, Unit::Radians, None);
@@ -283,6 +288,10 @@ impl ShapeModel for Cylinder {
 
     fn params_mut(&mut self) -> &mut [EdgeParam] {
         &mut self.params
+    }
+
+    fn floor(&self, i: usize) -> Option<f64> {
+        self.inner.filter(|r| i == 2 && *r > 0.0)
     }
 }
 

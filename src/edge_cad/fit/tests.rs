@@ -466,3 +466,35 @@ fn crop_surrounds_the_target() {
     let all = CropRect::around(&proj, &[200.0, 0.0, 0.0], 5.0, 20.0).unwrap();
     assert_eq!(all.cells(), [0, 0, 3840, 2160]);
 }
+
+#[test]
+fn few_views_close_the_loop_only_around_the_target() {
+    let arc = |deg: &[f64]| {
+        let eyes: Vec<V3> =
+            deg.iter().map(|d| [100.0 * d.to_radians().cos(), 100.0 * d.to_radians().sin(), 50.0]).collect();
+        super::solver::arc_of(&eyes, &[0.0; 3]).1
+    };
+    assert!((arc(&[0.0, 1.0]) - 1.0).abs() < 1e-9);
+    assert!((arc(&[0.0, 10.0, 20.0]) - 20.0).abs() < 1e-9);
+    assert!((arc(&[0.0, 60.0, 120.0, 170.0]) - 170.0).abs() < 1e-9);
+    assert_eq!(arc(&[0.0, 120.0, 240.0]), 360.0);
+    assert_eq!(arc(&[0.0, 90.0, 180.0, 270.0]), 360.0);
+}
+
+#[test]
+fn hollow_cylinder_keeps_its_wall() {
+    let (truth, seed, views) = tank(8);
+    let inner = truth[2] + 0.1;
+    let tube = Shape::Cylinder {
+        from: [seed[0], seed[1], 0.0],
+        to: [seed[0], seed[1], seed[3]],
+        radius: truth[2] + 0.2,
+        inner: Some(inner),
+    };
+    let mut m = model(tube);
+    assert!(apply_hold(m.as_mut(), "radius", &Hold { min: Some(inner), ..Default::default() }).is_err());
+    let s = solve(m.as_ref(), &views, &exact()).unwrap();
+    assert_eq!(s.status, Status::Weak, "{:?}", s.reason);
+    assert!(s.reason.unwrap().contains("radius is at its bound"));
+    m.shape_at(&s.values).validate().unwrap();
+}

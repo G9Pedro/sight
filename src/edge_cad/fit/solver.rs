@@ -9,7 +9,7 @@ use super::{EdgeModel, EdgeParam, EdgeSolution, EdgeView, Lens, Unit};
 use crate::error::Result;
 use crate::geom::{dot, sub, unit, V3};
 use std::collections::HashSet;
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 pub const DEFAULT_SEARCH_PX: f64 = 10.0;
 pub const DEFAULT_POSE_SIGMA_PX: f64 = 1.0;
@@ -129,8 +129,10 @@ pub(super) fn arc_of(centers: &[V3], c: &V3) -> (Vec<usize>, f64) {
         }
     }
     idx.rotate_left(at + 1);
-    // A gap no wider than about twice the usual spacing closes the loop.
-    let mut arc = if gap < 2.0 * TAU / n as f64 { TAU } else { TAU - gap };
+    // A gap no wider than about twice the usual spacing closes the loop, provided
+    // the views surround the target. With few views that spacing alone is too lax.
+    let closed = n >= 3 && gap < (2.0 * TAU / n as f64).min(PI);
+    let mut arc = if closed { TAU } else { TAU - gap };
     // Near-nadir views have unstable azimuths; use the widest angle between rays.
     let dirs: Vec<V3> = centers.iter().map(|p| unit(&sub(p, c))).collect();
     if dirs.iter().all(|d| d[2].abs() > 0.97) {

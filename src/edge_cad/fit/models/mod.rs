@@ -76,6 +76,10 @@ pub trait ShapeModel: EdgeModel {
     /// The primitive at `values`.
     fn shape_at(&self, values: &[f64]) -> Shape;
     fn params_mut(&mut self) -> &mut [EdgeParam];
+    /// A value parameter `i` must stay above for the shape to remain valid.
+    fn floor(&self, _i: usize) -> Option<f64> {
+        None
+    }
 }
 
 /// Builds the edge model of a seed shape.
@@ -96,12 +100,17 @@ pub fn model_for(shape: &Shape, opt: &ModelOptions) -> Result<Box<dyn ShapeModel
 
 /// Applies named holds. Giving a prior to a parameter held by default frees it.
 pub fn apply_hold(model: &mut dyn ShapeModel, name: &str, hold: &Hold) -> Result<()> {
-    let params = model.params_mut();
+    let params = model.params();
     let Some(i) = params.iter().position(|p| p.name == name) else {
         let known: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
         return Err(format!("unknown parameter `{name:.40}`; this shape has {}", known.join(", ")).into());
     };
-    let p = &mut params[i];
+    if let (Some(floor), Some(min)) = (model.floor(i), hold.min) {
+        if min <= floor {
+            return Err(format!("min of {name} must exceed {floor}").into());
+        }
+    }
+    let p = &mut model.params_mut()[i];
     if hold.prior_sigma.is_some() {
         p.prior_sigma = hold.prior_sigma;
         p.fixed = false;
