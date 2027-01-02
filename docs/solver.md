@@ -8,6 +8,7 @@
 | Starting from solved cameras | `src/solve/model_start.rs`, `src/problem/known.rs` | A model only chooses the first guess. Points it cannot fix follow the cold initializer's rules. See [warm start](warm-start.md). |
 | Fitting and uncertainty | `src/solve/measurement.rs`, `src/solve/uncertainty.rs`, `src/solve/evidence.rs` | Use analytic measurement gradients where defined. A widened error cannot repair a singular covariance. |
 | Measurement status | `src/solve/status/` | Each measurement is judged on evidence without the solver's guesses. See [measurement status](measurement-status.md). |
+| Sub-inch claims | `src/solve/claims.rs`, `src/solve/claims/` | [Held-out checks](claims.md) never enter the fit. `subInchReady` needs a passing group of at least five independent checks. A new `Class` needs a role in `claims/graph.rs` and a new resolved quantity a class in `claims/subject.rs`. |
 | Output | `src/solve/reporting.rs`, `src/solve/planning.rs` | Explain reuses the report fit and lens scan. Attribution describes the local linear fit. |
 | Automatic cameras | `src/sfm.rs`, `src/ba/bundle.rs`, `src/ba/frame_lenses.rs` | Compare alternative lens fits on reserved observations. Keep original observation order for final refinement. |
 | Control registration | `src/fusion/control.rs`, `src/fusion/control/` | Every control item states sigma and group. Holdout drops whole groups. See [control](control.md). |

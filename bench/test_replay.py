@@ -39,13 +39,23 @@ class DetailReplayTest(unittest.TestCase):
 
 class MetrologyReplayTest(unittest.TestCase):
     def setUp(self):
-        measure = dict(subInchReady=True)
+        measure = dict(subInchReady=False,
+                       subInch=dict(withheld="length checks: 0 independent held-out checks; 5 are needed"))
         self.old = dict(fixtureSha="a", cloudSha="b", trialsSha="c",
                         crossMedia=dict(n=96, medianMm=4, p90Mm=10, maxMm=13, withinInch=96, twoSigma=91),
                         controls=dict(clean=dict(measure=measure, explain=measure)),
                         cad=dict(coverage=[{"5": 0.8}], stepComplete=True, dxfComplete=True, stepErrorMm=0.2))
         self.new = copy.deepcopy(self.old)
         self.assertEqual(list(metrology_replay.regressions(self.new, self.old)), [])
+
+    def test_readiness_needs_checks_and_a_sound_fit(self):
+        blocked = dict(subInchReady=False, subInch=dict(withheld="the fit does not support a claim"))
+        claimed = dict(subInchReady=True, subInch=dict(verdict="provisional"))
+        for measure in (blocked, claimed):
+            self.new["controls"]["clean"] = dict(measure=measure, explain=measure)
+            self.assertEqual(list(metrology_replay.regressions(self.new, self.old)), ["clean readiness"])
+        self.assertTrue(metrology_replay.withheld_as_expected("one_ray", blocked))
+        self.assertFalse(metrology_replay.withheld_as_expected("one_ray", self.old["controls"]["clean"]["measure"]))
 
     def test_missing_controls_and_calibration_loss_fail(self):
         self.new["controls"].clear()

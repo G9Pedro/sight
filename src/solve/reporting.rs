@@ -471,6 +471,7 @@ pub(super) fn report_with_fit(
         lens_scan = json!(all);
     }
 
+    let mut eligible = vec![];
     for ((item, (label, value, local_error, unit)), verdict) in
         measures.iter_mut().zip(&values).zip(&mut verdicts.verdicts)
     {
@@ -498,15 +499,7 @@ pub(super) fn report_with_fit(
             assessment.review("unobservableMeasurement");
         }
         verdict.write(item);
-        item["subInchReady"] = json!(
-            !extreme
-                && valid
-                && verdict.eligible()
-                && !runaway
-                && *unit == "m"
-                && item["value"].is_number()
-                && sigma < 0.025
-        );
+        eligible.push(!extreme && valid && verdict.eligible() && !runaway && item["value"].is_number());
     }
 
     if let Some(w) = crate::problem::geo::curvature_warning(sc) {
@@ -517,10 +510,9 @@ pub(super) fn report_with_fit(
         assessment.review("warnings");
     }
     if assessment.blocked() {
-        for item in &mut measures {
-            item["subInchReady"] = json!(false);
-        }
+        eligible.fill(false);
     }
+    let holdout = super::claims::apply(sc, &fit, &mut measures, &values, &eligible, !lens_scan.is_null())?;
 
     let mut views: Vec<Value> = (0..nv)
         .map(|v| {
@@ -557,6 +549,7 @@ pub(super) fn report_with_fit(
         "worstPx": worst.iter().take(3).map(|(px, n)| json!([n, r3(*px)])).collect::<Vec<_>>(),
         "scaleFusion": fit.scale_fusion_json(),
         "scaleResiduals": scale_witnesses,
+        "holdout": holdout,
         "warnings": warnings,
     });
     if let Some(o) = verdicts.json() {

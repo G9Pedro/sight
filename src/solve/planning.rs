@@ -37,12 +37,12 @@ pub fn explain(
         };
         let g = fit.measurement_gradient(m)?;
         let Some((total, parts)) = fit.gradient_contributions(&g) else {
-            o["subInchReady"] = json!(false);
+            super::claims::withdraw(&mut o);
             out.push(o);
             continue;
         };
         if !total.is_finite() || total <= 0. {
-            o["subInchReady"] = json!(false);
+            super::claims::withdraw(&mut o);
             out.push(o);
             continue;
         }
@@ -127,7 +127,7 @@ pub fn explain(
         out.push(o);
     }
     Ok(
-        json!({ "ok": true, "explain": out, "reliability": report.json["reliability"], "fit": report.json["fit"], "varianceFactor": r3(fit.vf), "scaleFusion": fit.scale_fusion_json(), "diagnostics": report.json["diagnostics"], "warnings": report.json["warnings"], "scaleResiduals":report.json["scaleResiduals"] }),
+        json!({ "ok": true, "explain": out, "reliability": report.json["reliability"], "fit": report.json["fit"], "varianceFactor": r3(fit.vf), "scaleFusion": fit.scale_fusion_json(), "diagnostics": report.json["diagnostics"], "warnings": report.json["warnings"], "scaleResiduals":report.json["scaleResiduals"], "holdout": report.json["holdout"] }),
     )
 }
 

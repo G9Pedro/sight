@@ -8,6 +8,7 @@ use sight::json::IndexMap;
 use sight::look::{look, look_plate, ortho, overlay, rectify};
 use sight::priors::Priors;
 use sight::problem::{Compiled, Problem};
+use sight::scene::holdout::{CheckSpec, Tier};
 use sight::scene::*;
 use sight::snap::{snap_edge_intersect, snap_point, snap_rim};
 use sight::solve;
@@ -502,8 +503,25 @@ fn sparse_schur_large_bundle_handles_outliers_and_sub_inch_recovery() {
     println!("large sparse Schur bundle (8 views, 126 pts, gross outliers): wall={wall_ms:.1} ms, miss={miss_mm:.2} mm, errorM={:.2} mm", err * 1000.0);
     assert!(miss_mm < 15.0, "miss {miss_mm:.2} mm");
     assert!(err < 0.025, "errorM {err:.4} m");
+    let checks = all_pts[6..26]
+        .chunks(2)
+        .map(|pair| CheckSpec {
+            what: format!("{} to {}", pair[0].0, pair[1].0),
+            kind: "distance".into(),
+            a: pair[0].0.clone(),
+            b: Some(pair[1].0.clone()),
+            expected_m: norm(&sub(&pair[0].1, &pair[1].1)),
+            reference_sigma_m: 0.003,
+            lineage: vec!["survey:truth".into()],
+            cluster: pair[0].0.clone(),
+            tier: Tier::A,
+            holdout_id: None,
+            evidence: vec![],
+        })
+        .collect();
+    sc.holdout = Some(HoldoutSpec { lineage: vec!["capture:synthetic".into()], checks });
     let exp = solve::explain(&sc, &szs, &priors, None).unwrap();
-    assert_eq!(exp["explain"][0]["subInchReady"], json!(true));
+    assert_eq!(exp["explain"][0]["subInchReady"], json!(true), "{}", exp["holdout"]);
 }
 
 #[test]
