@@ -170,7 +170,8 @@ pub(super) fn rasterize_hull_bounds(view: &View<'_>, hull: &VisualHull) -> [Hull
             inv_max_fine[i] = 1.0 / zlo;
         }
     }
-    let fine_bounds = HullBounds { inv_min: inv_min_fine, inv_max: inv_max_fine, front_normal: front_n };
+    let fine_bounds =
+        HullBounds { inv_min: inv_min_fine, inv_max: inv_max_fine, front_normal: front_n, on_surface: true };
     let downsample = |coarse: &Level| -> HullBounds {
         let m = coarse.width * coarse.height;
         let mut inv_min = vec![0.0_f32; m];
@@ -222,7 +223,7 @@ pub(super) fn rasterize_hull_bounds(view: &View<'_>, hull: &VisualHull) -> [Hull
                 }
             }
         }
-        HullBounds { inv_min, inv_max, front_normal }
+        HullBounds { inv_min, inv_max, front_normal, on_surface: true }
     };
     let b0 = downsample(&view.levels[0]);
     let b1 = downsample(&view.levels[1]);

@@ -26,6 +26,8 @@ pub struct AutoArgs {
     pub frame_lenses: bool,
     /// Stop after the cameras and sparse tracks are solved.
     pub sparse_only: bool,
+    /// Region of interest for dense reconstruction. Defaults to `roi.json` in `input`.
+    pub roi: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -1,7 +1,7 @@
 //! Depth ranges, view overlap and source selection for matching and fusion.
 
 use super::{world_point, Source, View, MAX_SOURCES};
-use crate::auto_types::SparseModel;
+use crate::auto_types::{SparseModel, Track3D};
 use crate::geom::{dot, mul3, mv3, norm, row, sub, tr3, unit, V3};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -166,16 +166,78 @@ pub(super) fn neighbours(
             }
             angle = dot(&forward, &unit(&sub(&target, &other.center))).clamp(-1.0, 1.0).acos();
         }
-        let degrees = angle.to_degrees();
-        let below = (5.0 - degrees).max(0.0);
-        let above = (degrees - 40.0).max(0.0);
-        let angle_weight = 1.0 / (1.0 + 0.05 * (degrees - 13.0).abs() + 0.24 * below + 0.18 * above);
-        let merit = angle_weight * (0.08 + overlap).sqrt() * (1.0 + 0.22 * (tracks as f64).ln_1p());
-        let rel = mv3(&view.pose.r_w2c, &sub(&other.center, &view.center));
-        let az = rel[1].atan2(rel[0]);
-        candidates.push((merit, az, j));
+        candidates.push(candidate(view, other, j, angle, overlap, tracks));
     }
     select_sources(views, index, candidates, (0.76, 0.24))
+}
+
+fn candidate(
+    view: &View<'_>,
+    other: &View<'_>,
+    j: usize,
+    angle: f64,
+    overlap: f64,
+    tracks: usize,
+) -> (f64, f64, usize) {
+    let degrees = angle.to_degrees();
+    let below = (5.0 - degrees).max(0.0);
+    let above = (degrees - 40.0).max(0.0);
+    let angle_weight = 1.0 / (1.0 + 0.05 * (degrees - 13.0).abs() + 0.24 * below + 0.18 * above);
+    let merit = angle_weight * (0.08 + overlap).sqrt() * (1.0 + 0.22 * (tracks as f64).ln_1p());
+    let rel = mv3(&view.pose.r_w2c, &sub(&other.center, &view.center));
+    let az = rel[1].atan2(rel[0]);
+    (merit, az, j)
+}
+
+fn holds(view: &View<'_>, p: &V3) -> bool {
+    let c = view.pose.to_camera(p);
+    let level = &view.levels[0];
+    let [u, v] = level.pixel(c.map(|x| x as f32));
+    c[2] > 0.0 && level.index(u.round(), v.round()).is_some_and(|i| level.valid[i] != 0)
+}
+
+/// Sources judged on points inside a region of interest.
+pub(super) fn region_neighbours(
+    views: &[View<'_>],
+    index: usize,
+    z: f64,
+    samples: &[V3],
+    shared: &[Vec<usize>],
+) -> Vec<Source> {
+    let view = &views[index];
+    let own: Vec<&V3> = samples.iter().filter(|p| holds(view, p)).collect();
+    let mut candidates = Vec::new();
+    for (j, other) in views.iter().enumerate() {
+        if index == j || norm(&sub(&view.center, &other.center)) < z * 0.0005 {
+            continue;
+        }
+        let (mut common, mut angles) = (0usize, 0.0);
+        for p in own.iter().filter(|p| holds(other, p)) {
+            let a = unit(&sub(p, &view.center));
+            let b = unit(&sub(p, &other.center));
+            common += 1;
+            angles += dot(&a, &b).clamp(-1.0, 1.0).acos();
+        }
+        if common > 0 {
+            let overlap = common as f64 / own.len() as f64;
+            candidates.push(candidate(view, other, j, angles / common as f64, overlap, shared[index][j]));
+        }
+    }
+    select_sources(views, index, candidates, (0.76, 0.24))
+}
+
+/// Fusion peers that look at the region's centre from a compatible side.
+pub(super) fn region_peers(views: &[View<'_>], index: usize, center: V3) -> Vec<Source> {
+    let view = &views[index];
+    let toward = unit(&sub(&center, &view.center));
+    (0..views.len())
+        .filter(|&j| {
+            j != index
+                && dot(&toward, &unit(&sub(&center, &views[j].center))) > 0.25
+                && norm(&sub(&view.center, &views[j].center)) > 1e-7
+        })
+        .map(|j| make_source(views, index, j))
+        .collect()
 }
 
 pub(super) fn specimen_neighbours(views: &[View<'_>], index: usize, hull_center: V3) -> Vec<Source> {
@@ -285,24 +347,81 @@ pub(super) fn fusion_peers(views: &[View<'_>], index: usize, hull_center: Option
     }
 }
 
+/// Number of tracks each pair of views observes in common.
 pub(super) fn shared_tracks(views: &[View<'_>], model: &SparseModel) -> Vec<Vec<usize>> {
+    count_shared(views, model.tracks.iter())
+}
+
+pub(super) fn count_shared<'t>(
+    views: &[View<'_>],
+    tracks: impl Iterator<Item = &'t Track3D>,
+) -> Vec<Vec<usize>> {
     let by_frame: HashMap<_, _> = views.iter().enumerate().map(|(i, v)| (v.pose.frame_idx, i)).collect();
     let mut counts = vec![vec![0; views.len()]; views.len()];
-    for track in &model.tracks {
-        let members =
-            track.obs.iter().fold(0u32, |bits, (frame, _)| bits | by_frame.get(frame).map_or(0, |&i| 1 << i));
-        let mut remaining = members;
-        while remaining != 0 {
-            let i = remaining.trailing_zeros() as usize;
-            remaining &= remaining - 1;
-            let mut others = remaining;
-            while others != 0 {
-                let j = others.trailing_zeros() as usize;
-                others &= others - 1;
+    let mut members = Vec::new();
+    for track in tracks {
+        members.clear();
+        members.extend(track.obs.iter().filter_map(|(frame, _)| by_frame.get(frame).copied()));
+        members.sort_unstable();
+        members.dedup();
+        for (k, &i) in members.iter().enumerate() {
+            for &j in &members[k + 1..] {
                 counts[i][j] += 1;
                 counts[j][i] += 1;
             }
         }
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auto_types::CameraPose;
+    use crate::dense::Level;
+    use crate::image::Img;
+    use std::sync::Arc;
+
+    #[test]
+    fn shared_tracks_count_views_past_the_32nd() {
+        let poses: Vec<CameraPose> = (0..72)
+            .map(|i| CameraPose {
+                frame_idx: i + 5,
+                r_w2c: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+                t_w2c: [-(i as f64) * 0.1, 0., 0.],
+                focal: 20.,
+                cx: 8.,
+                cy: 8.,
+                registered: true,
+                ..CameraPose::default()
+            })
+            .collect();
+        let img = Arc::new(Img::new(16, 16, [90; 3]));
+        let views: Vec<View> = poses
+            .iter()
+            .map(|p| {
+                let levels =
+                    std::array::from_fn(|_| Level::new(&img, None, p, [0., 0., 15., 15.], 16, false));
+                View::new(p, img.clone(), levels)
+            })
+            .collect();
+        let track = |members: &[usize]| Track3D {
+            xyz: [4., 0., 5.],
+            obs: members.iter().map(|&m| (m + 5, 0)).collect(),
+            ..Track3D::default()
+        };
+        // View 8 aliases view 40 in a 32-bit mask; a repeated observation counts once.
+        let model = SparseModel {
+            tracks: vec![track(&[40, 41, 41, 70]), track(&[8, 40, 200])],
+            ..SparseModel::default()
+        };
+        let counts = shared_tracks(&views, &model);
+        let expected = [(40, 41), (40, 70), (41, 70), (8, 40)];
+        for (i, row) in counts.iter().enumerate() {
+            for (j, &c) in row.iter().enumerate() {
+                let hit = expected.contains(&(i.min(j), i.max(j)));
+                assert_eq!(c, usize::from(hit), "views {i} and {j}");
+            }
+        }
+    }
 }

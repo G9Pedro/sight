@@ -11,8 +11,10 @@ use super::neighbours::{depth_range, fusion_peers, neighbours, shared_tracks, sp
 use super::pyramid::image_bounds;
 use super::specimen::{fuse_specimen_cloud, select_specimen_views, MAX_SPECIMEN_VIEWS};
 use super::surfels::consolidate_surfels_adaptive;
-use super::{DenseQuality, Level, MvsConfig, Plane, View, LEVELS};
-use crate::auto_types::{CameraPose, DenseCloud, IngestedPacket, MaskImage, SparseModel, VisualHull};
+use super::{DenseQuality, HullBounds, Level, MvsConfig, Plane, Source, View, LEVELS};
+use crate::auto_types::{
+    CameraPose, DenseCloud, DensePoint, IngestedPacket, MaskImage, SparseModel, VisualHull,
+};
 use crate::scheduler::prelude::*;
 
 /// Level zero has no predecessor. Every later level consumes exactly the
@@ -199,15 +201,8 @@ pub fn reconstruct_dense_with_hull(
     Ok(fuse_specimen_cloud(dense_points, &verified_depths, &views, hull, cell))
 }
 
-pub fn reconstruct_dense(
-    packet: &IngestedPacket,
-    model: &SparseModel,
-    quality: DenseQuality,
-) -> crate::error::Result<DenseCloud> {
-    let widths = quality.widths();
-    let last_level = LEVELS - 1;
-    let config = MvsConfig::STANDARD;
-    let registered: Vec<_> = model
+pub(super) fn usable_poses<'m>(packet: &IngestedPacket, model: &'m SparseModel) -> Vec<&'m CameraPose> {
+    model
         .poses
         .iter()
         .filter(|p| {
@@ -217,7 +212,26 @@ pub fn reconstruct_dense(
                 && p.frame_idx < packet.frames.len()
                 && (!packet.has_masks || packet.masks.get(p.frame_idx).is_some_and(Option::is_some))
         })
-        .collect();
+        .collect()
+}
+
+/// What the standard passes need to know about each view.
+pub(super) struct Plan<'a> {
+    pub ranges: Vec<Option<([f32; 2], f32)>>,
+    pub sources: Vec<Vec<Source>>,
+    pub peers: Vec<Vec<Source>>,
+    pub masks: Vec<(&'a CameraPose, &'a MaskImage)>,
+    /// Per-ray search intervals. `None` searches each view's whole range.
+    pub bounds: Option<&'a [[HullBounds; LEVELS]]>,
+}
+
+pub fn reconstruct_dense(
+    packet: &IngestedPacket,
+    model: &SparseModel,
+    quality: DenseQuality,
+) -> crate::error::Result<DenseCloud> {
+    let widths = quality.widths();
+    let registered = usable_poses(packet, model);
     if registered.len() < 2 {
         return Err("dense: need at least two usable registered views".into());
     }
@@ -244,9 +258,21 @@ pub fn reconstruct_dense(
     let sources: Vec<_> = (0..views.len())
         .map(|i| ranges[i].map_or_else(Vec::new, |(_, seed)| neighbours(&views, i, seed, &shared)))
         .collect();
-    let gpu_maps = if !packet.has_masks {
+    let peers = (0..views.len()).into_par_iter().map(|i| fusion_peers(&views, i, None)).collect();
+    let gpu = !packet.has_masks;
+    let points = solve_and_fuse(&views, Plan { ranges, sources, peers, masks, bounds: None }, gpu);
+    Ok(DenseCloud { points, faces: Vec::new(), kind: "dense MVS".into() })
+}
+
+/// Solve every view's depth map and fuse them into one cloud.
+pub(super) fn solve_and_fuse(views: &[View<'_>], plan: Plan<'_>, gpu: bool) -> Vec<DensePoint> {
+    let Plan { ranges, sources, peers, masks, bounds } = plan;
+    let last_level = LEVELS - 1;
+    let config = MvsConfig::STANDARD;
+    let bounds_of = |i: usize, level: usize| bounds.map(|b| &b[i][level]);
+    let gpu_maps = if gpu {
         crate::gpu::GpuContext::global()
-            .and_then(|gpu| solve_levels_gpu(gpu, &views, &sources, &ranges, last_level).ok())
+            .and_then(|gpu| solve_levels_gpu(gpu, views, &sources, &ranges, last_level).ok())
     } else {
         None
     };
@@ -258,11 +284,11 @@ pub fn reconstruct_dense(
                 .into_par_iter()
                 .map(|i| match ranges[i] {
                     Some(range) if !sources[i].is_empty() => solve_level(
-                        &views,
+                        views,
                         crate::dense::matching::LevelTarget { index: i, sources: &sources[i], level },
                         range,
                         previous,
-                        None,
+                        bounds_of(i, level),
                         config,
                     ),
                     _ => vec![Plane::INVALID; views[i].levels[level].valid.len()],
@@ -273,11 +299,11 @@ pub fn reconstruct_dense(
             .into_par_iter()
             .map(|i| match ranges[i] {
                 Some((r, _)) if !sources[i].is_empty() => refine_gc_level(
-                    &views,
+                    views,
                     crate::dense::matching::LevelTarget { index: i, sources: &sources[i], level: last_level },
                     r,
                     &pass1,
-                    None,
+                    bounds_of(i, last_level),
                     config,
                 ),
                 _ => vec![Plane::INVALID; views[i].levels[last_level].valid.len()],
@@ -291,8 +317,7 @@ pub fn reconstruct_dense(
         .enumerate()
         .map(|(i, map)| filter_depth_map(&views[i].levels[last_level], &map, config))
         .collect();
-    let peers: Vec<_> = (0..views.len()).into_par_iter().map(|i| fusion_peers(&views, i, None)).collect();
-    let (tracks, verified_depths) = stereo_fuse(&views, &peers, &maps, last_level, &masks, None, config);
+    let (tracks, verified_depths) = stereo_fuse(views, &peers, &maps, last_level, &masks, None, config);
     drop(maps);
     let uncarved: Vec<FusedTrack> = tracks
         .into_par_iter()
@@ -333,6 +358,5 @@ pub fn reconstruct_dense(
         })
         .collect();
     drop(verified_depths);
-    let points = consolidate_surfels_adaptive(uncarved, 4.0, 3.6, 0.65, 1.05, &masks, None);
-    Ok(DenseCloud { points, faces: Vec::new(), kind: "dense MVS".into() })
+    consolidate_surfels_adaptive(uncarved, 4.0, 3.6, 0.65, 1.05, &masks, None)
 }

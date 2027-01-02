@@ -64,7 +64,7 @@ JSON is already a scene.
   sight auto --input <dir> --out <dir>                 automatic reconstruction pipeline
         [--requests <file>] [--footprints <file>] [--masks <dir>] [--intrinsics <file>]
         [--video <file|dir> ...] [--start TS --end TS] [--max-frames N] [--video-height PX]
-        [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra]
+        [--mesh] [--cad] [--frame-lenses] [--quality draft|standard|high|ultra] [--roi <file>]
         [--sparse-only] [--tiles] [--render] [--report] [--splat] [--progress] [--control <file>]
   sight register <model.json> --control <file> [--out <file>] [--joint [--tracks <file>]]  register solved cameras to site control
   sight grab <video> --out <dir>                   select local video keyframes

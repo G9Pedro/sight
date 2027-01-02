@@ -79,6 +79,11 @@ pub fn parse_inputs(
         progress: flags.contains_key("progress"),
         frame_lenses: flags.contains_key("frame-lenses"),
         sparse_only: flags.contains_key("sparse-only"),
+        roi: match flags.get("roi") {
+            Some(None) => return Err("--roi needs a JSON file".into()),
+            Some(Some(s)) if s.is_empty() => return Err("--roi needs a JSON file".into()),
+            _ => path("roi"),
+        },
     };
     sparse::check_args(&args)?;
     Ok(args)
@@ -257,8 +262,17 @@ pub fn is_specimen(packet: &IngestedPacket, model: &SparseModel) -> bool {
     packet.full_optical && matches!(model.frame, FrameKind::ArbitraryScale)
 }
 
+fn load_roi(args: &AutoArgs) -> crate::error::Result<Option<crate::dense::RoiSpec>> {
+    args.roi
+        .clone()
+        .or_else(|| args.input.as_ref().map(|r| r.join(crate::dense::ROI_FILE)).filter(|p| p.is_file()))
+        .map(|p| crate::dense::RoiSpec::from_file(&p))
+        .transpose()
+}
+
 fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
     let mut control = crate::fusion::control::Stage::load(args)?;
+    let roi = if args.sparse_only { None } else { load_roi(args)? };
     let packet = st.time("ingest", || crate::ingest::ingest_packet(args))?;
     if packet.frames.is_empty() {
         return Err("no frames found in the input packet".into());
@@ -284,12 +298,24 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         }
         None => unregistered_model(&packet),
     };
-    let late = control.waits_for_hull(&packet, &model);
+    let late = roi.is_none() && control.waits_for_hull(&packet, &model);
     if !late {
         let r = st.time("fusion", || control.run(&packet, &mut model));
         st.soft("fusion", r);
     }
-    let (hull, dense) = if packet.has_masks {
+    let mut roi_report = None;
+    let (hull, dense) = if let Some(spec) = &roi {
+        // A requested region never falls back to the whole scene.
+        if model.registered_count() >= 1 {
+            let (cloud, report) = st.time("dense", || {
+                crate::dense::reconstruct_dense_in_roi(&packet, &model, args.quality, spec)
+            })?;
+            roi_report = Some(report);
+            (None, Some(cloud))
+        } else {
+            (None, None)
+        }
+    } else if packet.has_masks {
         let pre_feats = fm.as_ref().map(|(f, _)| f.as_slice());
         let r = st.time("hull", || {
             crate::hull::solve_silhouette_poses_and_hull_with_features(&packet, &mut model, None, pre_feats)
@@ -421,7 +447,7 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
             "geometryPoints": cloud.points.len(),
             "geometrySource": source,
             "denseQuality": args.quality.as_str(),
-            "computeBackend": crate::gpu::GpuContext::global().map(|g| format!("gpu:{}", g.info.name)).unwrap_or_else(|| "cpu".into()),
+            "computeBackend": crate::gpu::GpuContext::global().filter(|_| roi_report.is_none()).map(|g| format!("gpu:{}", g.info.name)).unwrap_or_else(|| "cpu".into()),
             "silhouetteIouSource": hull_iou.map(|_| "visual hull before stereo fusion"),
             "silhouetteIou": hull_iou.filter(|v| v.is_finite()),
             "stageSeconds": st.timings,
@@ -430,6 +456,9 @@ fn pipeline(args: &AutoArgs, st: &mut Stages) -> crate::error::Result<Value> {
         scene,
     };
     let mut result = crate::json::to_value(&result)?;
+    if let Some(report) = roi_report {
+        result["runtime"]["roi"] = report;
+    }
     control.attach(&args.out, &mut result)?;
     Ok(result)
 }

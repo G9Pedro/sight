@@ -63,6 +63,8 @@ Read `reconstruction/result.json` for camera poses, warnings and the relative pa
 
 [`model.json`](docs/model-json.md) beside it holds the solved lenses with distortion, camera poses with covariance and timestamps, and the sparse tracks with their observed pixels. `--sparse-only` solves those without building a dense cloud. [`sight solve scene.json --model reconstruction`](docs/warm-start.md) starts a survey solve from those cameras.
 
+To reconstruct one structure from a long capture, pass `--roi roi.json`. See [region of interest](docs/dense-roi.md).
+
 ## Measure a known feature
 
 Use `sight look frame.png` to locate pixels. For a bar with vertical edges near x = 60 and x = 84, try
