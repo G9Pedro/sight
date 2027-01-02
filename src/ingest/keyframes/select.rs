@@ -145,27 +145,84 @@ fn nearest(
         .max_by(|&a, &b| score(a).total_cmp(&score(b)).then(b.cmp(&a)))
 }
 
-/// Lay out keyframes evenly between pinned frames and the ends of the path.
-fn around_pins(path: &[f64], ok: &[bool], sharp: &[f64], pinned: &[usize], gap: f64) -> Vec<usize> {
-    let total = path[path.len() - 1];
-    let mut anchors = pinned.to_vec();
-    let end = |goal: f64, after: Option<usize>| nearest(path, ok, sharp, goal, 0.1 * gap, after);
-    if path[pinned[0]] > 0.5 * gap {
-        anchors.splice(0..0, end(0.0, None).filter(|&k| k < pinned[0]));
+/// A stretch of the path between two anchors, or between an anchor and an end of the path.
+struct Stretch {
+    len: f64,
+    /// Frames still wanted here.
+    want: usize,
+    /// Frames granted here.
+    got: usize,
+    /// An end stretch gains one step per frame; an inner one already has one.
+    base: usize,
+}
+
+impl Stretch {
+    fn new(len: f64, want: usize, base: usize) -> Self {
+        Self { len, want, got: 0, base }
     }
-    let tail = pinned[pinned.len() - 1];
-    if total - path[tail] > 0.5 * gap {
-        anchors.extend(end(total, Some(tail)));
+    fn step(&self) -> f64 {
+        self.len / (self.got + self.base).max(1) as f64
+    }
+}
+
+/// Hand out at most `budget` frames, each to the stretch with the widest step.
+fn grant(stretches: &mut [Stretch], budget: usize) {
+    for _ in 0..budget {
+        let next =
+            stretches.iter_mut().filter(|s| s.got < s.want).max_by(|a, b| a.step().total_cmp(&b.step()));
+        let Some(s) = next else { break };
+        s.got += 1;
+    }
+}
+
+/// Lay out keyframes evenly between pinned frames and the ends of the path.
+/// Frames beyond the pinned ones are added only while the total stays within `budget`.
+fn around_pins(
+    path: &[f64],
+    ok: &[bool],
+    sharp: &[f64],
+    pinned: &[usize],
+    gap: f64,
+    budget: usize,
+) -> Vec<usize> {
+    let total = path[path.len() - 1];
+    let (head, tail) = (pinned[0], pinned[pinned.len() - 1]);
+    let end = |goal: f64, after: Option<usize>| nearest(path, ok, sharp, goal, 0.1 * gap, after);
+    let first = end(0.0, None).filter(|&k| k < head && path[head] > 0.5 * gap);
+    let last = end(total, Some(tail)).filter(|_| total - path[tail] > 0.5 * gap);
+    let inner = |a: usize, b: usize| {
+        let len = path[b] - path[a];
+        Stretch::new(len, (len / gap).round().max(1.0) as usize - 1, 1)
+    };
+    let outer = |e: Option<usize>, pin: usize| match e {
+        Some(e) => {
+            let len = (path[e] - path[pin]).abs();
+            Stretch::new(len, (len / gap).round().max(1.0) as usize, 0)
+        }
+        None => Stretch::new(0.0, 0, 0),
+    };
+    let mut stretches = vec![outer(first, head)];
+    stretches.extend(pinned.windows(2).map(|w| inner(w[0], w[1])));
+    stretches.push(outer(last, tail));
+    grant(&mut stretches, budget.saturating_sub(pinned.len()));
+
+    let mut anchors: Vec<usize> = pinned.to_vec();
+    let mut fills: Vec<usize> = stretches[1..=pinned.len() - 1].iter().map(|s| s.got).collect();
+    if let (Some(e), Some(fill)) = (first, stretches[0].got.checked_sub(1)) {
+        anchors.insert(0, e);
+        fills.insert(0, fill);
+    }
+    if let (Some(e), Some(fill)) = (last, stretches[pinned.len()].got.checked_sub(1)) {
+        anchors.push(e);
+        fills.push(fill);
     }
     let mut chosen = vec![anchors[0]];
-    for w in anchors.windows(2) {
+    for (w, fill) in anchors.windows(2).zip(fills) {
         let (a, b) = (w[0], w[1]);
-        let len = path[b] - path[a];
-        let parts = (len / gap).round().max(1.0) as usize;
-        let step = len / parts as f64;
+        let step = (path[b] - path[a]) / (fill + 1) as f64;
         let inside: Vec<bool> = ok.iter().enumerate().map(|(k, &o)| o && k > a && k < b).collect();
         let mut prev = a;
-        for i in 1..parts {
+        for i in 1..=fill {
             if let Some(k) = nearest(path, &inside, sharp, path[a] + step * i as f64, 0.25 * step, Some(prev))
             {
                 chosen.push(k);
@@ -210,7 +267,7 @@ pub(super) fn select(m: &mut Motion, c: &Candidates, s: &Spacing) -> Selection {
     pinned.dedup();
     if !pinned.is_empty() {
         chosen = if count > 1 {
-            around_pins(&path, &ok, sharp, &pinned, total / (count - 1) as f64)
+            around_pins(&path, &ok, sharp, &pinned, total / (count - 1) as f64, s.max_frames)
         } else {
             pinned.clone()
         };
@@ -231,4 +288,25 @@ pub(super) fn select(m: &mut Motion, c: &Candidates, s: &Spacing) -> Selection {
     }
     let wanted = if c.only_pinned { picks.len() } else { wanted };
     Selection { picks, natural, wanted }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::around_pins;
+
+    #[test]
+    fn fill_around_pins_respects_the_budget() {
+        let path: Vec<f64> = (0..40).map(|i| i as f64 / 3.0).collect();
+        let (ok, sharp) = (vec![true; 40], vec![1.0; 40]);
+        let pins = [13, 26];
+        assert_eq!(around_pins(&path, &ok, &sharp, &pins, 6.5, 3).len(), 3);
+        assert_eq!(around_pins(&path, &ok, &sharp, &pins, 6.5, 2), pins);
+        assert_eq!(around_pins(&path, &ok, &sharp, &pins, 6.5, 1), pins);
+        assert_eq!(around_pins(&path, &ok, &sharp, &pins, 6.5, 60), [0, 13, 26, 39]);
+        for budget in 2..30 {
+            let got = around_pins(&path, &ok, &sharp, &pins, 1.0, budget);
+            assert_eq!(got.len(), budget.min(13), "{got:?}");
+            assert!(got.windows(2).all(|w| w[0] < w[1]) && pins.iter().all(|p| got.contains(p)));
+        }
+    }
 }

@@ -31,7 +31,7 @@ Times accept seconds, `MM:SS` or `HH:MM:SS`. Rectangles are `X,Y,W,H` in pixels 
 | `--parallax DEG` | `parallaxDeg` | 2 | Parallax between neighbouring keyframes |
 | `--overlap F` | `minOverlap` | 0.8 | Overlap kept between neighbouring keyframes |
 | `--min-frames N` | `minFrames` | 8 | Fewest keyframes in a moving shot |
-| `--max-frames N` | `maxFrames` | 60 | Most keyframes in a shot |
+| `--max-frames N` | `maxFrames` | 60 | Most keyframes in a shot. Pinned times are all kept, even beyond this |
 | `--focal PX` | `focalPx` | estimated | Focal length used to measure parallax |
 | `--at T1,T2` | `keep` | | Times that must be keyframes |
 | `--review T1,T2` | top-level `review` | | Times held out for review |

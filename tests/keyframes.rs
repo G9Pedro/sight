@@ -236,6 +236,17 @@ fn targets_pins_and_review() {
     }
 }
 
+#[test]
+fn pinned_frames_respect_the_maximum() {
+    let s = samples(orbit_frames().clone());
+    let opts = Options { keep: vec![3.25, 6.5], max_frames: 3, ..known() };
+    let shot = only(choose(&s, &opts).unwrap());
+    assert_eq!(shot.keyframes.len(), 3, "{shot:?}");
+    let pinned: Vec<usize> =
+        shot.keyframes.iter().filter(|k| k.reason == Reason::Pinned).map(|k| k.sample).collect();
+    assert_eq!(pinned, [13, 26]);
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sight-keyframes-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
