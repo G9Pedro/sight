@@ -326,7 +326,7 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
         let value = fun(&f.p);
         let gradient = f.measurement_gradient(m)?;
         let covariance = f.scov.as_ref().ok_or("missing reference covariance")?;
-        let half = 2. * (f.vf * covariance.quad_form(&gradient)).sqrt() * widen;
+        let half = 2. * f.with_systematic(&gradient, f.vf * covariance.quad_form(&gradient)).sqrt() * widen;
         if !value.is_finite() || !half.is_finite() || half <= 0. {
             return Ok(unavailable("undefined measurement variance"));
         }
@@ -404,8 +404,11 @@ pub fn solve_request(request: Request) -> crate::error::Result<Value> {
                 g[k] += x * a.scale
             }
             let cg = f.cov_mul(&g).ok_or("missing reference covariance")?;
+            let nominal: Vec<f64> = cg.iter().map(|v| f.vf * v).collect();
+            let added = f.systematic.mul_vec(&g, &nominal);
             for (j, &jx) in indices.iter().enumerate() {
                 cov[i][j] += f.vf * rows[jx].entries.iter().map(|&(k, x)| x * a.scale * cg[k]).sum::<f64>();
+                cov[i][j] += rows[jx].entries.iter().map(|&(k, x)| x * a.scale * added[k]).sum::<f64>();
             }
         }
         let [x, y] = residual;

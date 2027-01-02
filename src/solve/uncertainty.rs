@@ -34,9 +34,25 @@ impl Fit {
         self.gradient_error(&self.grad(f))
     }
 
+    /// Variance of the functional with gradient `g`: the noise model scaled
+    /// by the variance factor, plus the systematic error found after the fit.
+    pub fn variance(&self, g: &[f64]) -> Option<f64> {
+        let cg = self.cov_mul(g)?;
+        let nominal = self.vf * g.iter().zip(&cg).map(|(a, b)| a * b).sum::<f64>();
+        Some(self.with_systematic(g, nominal))
+    }
+
+    /// Add the systematic share to a nominal variance of `g`.
+    pub(crate) fn with_systematic(&self, g: &[f64], nominal: f64) -> f64 {
+        if nominal > 0.0 && nominal.is_finite() {
+            nominal + self.systematic.variance(g, nominal)
+        } else {
+            nominal
+        }
+    }
+
     fn gradient_error(&self, g: &[f64]) -> f64 {
-        let Some(cg) = self.cov_mul(g) else { return f64::NAN };
-        let variance = self.vf * g.iter().zip(&cg).map(|(a, b)| a * b).sum::<f64>();
+        let Some(variance) = self.variance(g) else { return f64::NAN };
         // A negative or non-finite variance is a failed uncertainty estimate.
         // Clamping it to zero would imply perfect measurement precision.
         if variance.is_finite() && variance >= 0. {
@@ -80,7 +96,7 @@ impl Fit {
             for &(i, value) in row {
                 gradient[i] = value;
             }
-            let variance = self.vf * sc.quad_form(&gradient);
+            let variance = self.with_systematic(&gradient, self.vf * sc.quad_form(&gradient));
             if !variance.is_finite() || variance < 0.0 {
                 return None;
             }
@@ -132,8 +148,12 @@ impl Fit {
             };
             *by.entry((l.class, item)).or_insert(0.0) += v;
         }
+        let added = self.systematic.variance(gradient, total);
         let mut v: Vec<(String, String, f64)> =
-            by.into_iter().map(|((c, i), x)| (c.name().to_string(), i, x / total)).collect();
+            by.into_iter().map(|((c, i), x)| (c.name().to_string(), i, x / (total + added))).collect();
+        if added > 0.0 {
+            v.push(("systematic".into(), self.systematic.source().into(), added / (total + added)));
+        }
         v.sort_by(|a, b| b.2.total_cmp(&a.2));
         v.truncate(top);
         v
