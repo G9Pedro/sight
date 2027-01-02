@@ -78,6 +78,27 @@ This model cannot undo arbitrary nonrigid stabilization or rolling shutter.
 
 Set `SIGHT_THREADS` to control scoped parallel work. The default uses up to eight workers. The WebAssembly kernel runs on one thread. Compare numerical output on the same target and build settings. Floating-point math can differ across platforms. Reprojection error, matched pixels and repeatable output do not certify metric scale. Check the reliability report and verify dimensions against independent measurements.
 
+## Camera path check
+
+Repeated structure, such as the rings of a tunnel lining, lets `sight auto` shift cameras by whole periods while reprojection error stays low. The solved path then folds back for a step or two and resumes its travel. Sight checks each take separately after the solve and leaves the poses unchanged.
+
+The check needs capture order. `--video` and `sight grab` supply it. For other frames, give `timestampS` or `take` in `inputs.json`, either per frame under `frames` or per clip under `clips` with `startS` and `sampleFramesPerSecond`. Frames that have a timestamp and no take form one take. A take whose timestamps are missing or repeated is read in file name order. Put separate shots in separate takes.
+
+A fold is a leg of at most two moving steps that runs more than 120° against the travel before it, or a single such step at either end of the take. A longer leg in the new direction is ordinary motion. Steps shorter than half the local speed, or too short to tell from pose error, are ignored.
+
+`runtime.captureDiagnostics.path` reports `verdict`, the number of `folds`, and one entry per take with the frames around each fold. The overall verdict is the worst take.
+
+| `verdict` | Meaning | `reliability` |
+| --- | --- | --- |
+| `folded` | Two or more folds in one take, at least one inside it | Blocker `foldedPath` |
+| `suspect` | One fold, or folds only at the two ends | Caution `pathFold` |
+| `plausible` | No fold found | Unchanged |
+| `unknown` | No timed frames, or fewer than six registered cameras per take. `reason` says which | Unchanged |
+
+A deliberate back-and-forth of one or two frames per direction looks like a fold. A constant slip, a slip that never reverses the path, and a reversed stretch of three or more steps all pass. To recover from a fold, sample frames more densely or add distinctive features to the scene.
+
+`python bench/path_gate.py target/release/sight --check` renders a drive through a periodic tunnel and compares the verdict with the true path.
+
 ## Explicit fixed per-frame calibration
 
 For a still-image packet with independently calibrated DJI pixel focal lengths, add
