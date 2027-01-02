@@ -155,6 +155,7 @@ const POSITIONAL: &[(&str, &str, &str)] = &[
     ("predict", "predict <scene> [view] [--apply]", "epipolar & 3D correspondence transfer"),
     ("eval", "eval <case.json>...", "check measures against known truth"),
     ("eval-points", "eval-points <case.json>", "measure a points file case blind"),
+    ("register", "register <model.json> --control <file> [--out <file>]", "register solved cameras to site control by weighted similarity"),
     ("version", "version | sight --version", "print the version"),
     ("note", "note <scene> <text...>", "Set the scene note"),
     ("import", "import <points-file> <scene>", "Import a points file into a new scene"),

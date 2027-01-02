@@ -17,6 +17,7 @@ pub fn command_catalog() -> Vec<Value> {
                 "--start": "First video timestamp",
                 "--end": "Last video timestamp",
                 "--splat": "Also train a Gaussian splat model",
+                "--control": "Control file (points, planes, scale bars, plumb lines with sigma and group) to register the solve to",
                 "--frame-lenses": "Validate per-frame focal length and principal point on held-out observations",
                 "--quality": "draft | standard (default) | high | ultra",
                 "--max-frames": "Keyframe budget for video ingest (default 72)",

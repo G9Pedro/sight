@@ -8,6 +8,7 @@ pub struct AutoArgs {
     pub out: PathBuf,
     pub requests: Option<PathBuf>,
     pub footprints: Option<PathBuf>,
+    pub control: Option<PathBuf>,
     pub masks: Option<PathBuf>,
     pub intrinsics: Option<PathBuf>,
     pub video: Option<PathBuf>,
