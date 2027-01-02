@@ -57,6 +57,32 @@ Readout is signed top-to-bottom time in seconds. Gyro time equals video presenta
 
 The image reader accepts 8-bit sequential and progressive grayscale, RGB and YCbCr JPEG, plus PNG including Adam7 and 16-bit samples. The decoder caps images at 100 megapixels. Adobe-tagged CMYK and YCCK use device-space conversion without ICC profiles. Untagged four-component and arithmetic JPEG are unsupported. JPEG feature extraction uses floating-point inverse-transform luma. RGB exports remain eight-bit. Calibrated focal pixels take priority over the 35 mm diagonal estimate. Focal length in millimeters alone is insufficient. Rounded 35 mm equivalents can seed a fit. Only complete calibrated pixel focal tags qualify for the measured model.
 
+## Subpixel track refinement
+
+After the first bundle adjustment, Sight realigns every track on 13×13
+patches of lightly smoothed luma. Each track gets one surface normal, chosen
+from the local plane, the dominant scene plane and the viewing direction and
+then tilted to maximize correlation across the widest views. Views align
+coarse to fine through that plane and once more against the mean of all
+aligned patches. Observations with correlation below 0.75 or inconsistent
+geometry leave their track. Tracks that cannot be refined keep their detected
+positions at about a quarter of the weight. When fewer
+than a quarter of all observations align, Sight falls back to two passes of
+7×7 multi-scale alignment.
+
+`sight::ba::refine_tracks` exposes the same step to library callers. It
+returns refined pixels, the fitted normal and a pixel covariance per
+observation. The covariance comes from the alignment residual and Hessian and
+is inflated by one factor per problem until it agrees with the reprojection
+residuals, so errors in the supplied cameras enlarge it.
+
+`cargo run --release --example flyover_bench -- target/release/sight <work dir> c`
+measures camera accuracy on a rendered oblique flyover. It solves the frames
+with `sight auto`, triangulates noise-free check points through the solved
+cameras and reports their error after a best-fit similarity. Runs `c` and `d`
+add tanks, lower contrast, exposure changes, lens distortion and H.264
+compression, and need `ffmpeg` with libx264. Runs `a` and `b` use JPEG.
+
 ## Automatic lens drift checks
 
 Unmasked captures start with a shared lens for each raster size. The CLI treats
