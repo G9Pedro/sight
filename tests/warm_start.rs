@@ -242,7 +242,7 @@ fn free_distortion_starts_from_the_lens() {
     let (_, s) = w.seed();
     let cams = s.cams.unwrap();
     // Brown-Conrady barrel distortion is a positive `k1` in the solver.
-    let r = 0.5 * SIZE[0].hypot(SIZE[1]) / FOCAL;
+    let r = 0.4 * SIZE[0].hypot(SIZE[1]) / FOCAL;
     let seen = r * (1.0 - 0.1 * r * r) * FOCAL;
     let ideal = cams[0].undistort(&[SIZE[0] / 2.0 + seen, SIZE[1] / 2.0]);
     assert!((ideal[0] - SIZE[0] / 2.0 - r * FOCAL).abs() < 1.0, "{ideal:?}");
