@@ -5,7 +5,12 @@ pub(super) fn check_args(args: &AutoArgs) -> crate::error::Result<()> {
     if !args.sparse_only {
         return Ok(());
     }
-    let needs_dense = [("--masks", args.masks.is_some()), ("--mesh", args.mesh), ("--cad", args.cad), ("--roi", args.roi.is_some())];
+    let needs_dense = [
+        ("--masks", args.masks.is_some()),
+        ("--mesh", args.mesh),
+        ("--cad", args.cad),
+        ("--roi", args.roi.is_some()),
+    ];
     match needs_dense.iter().find(|(_, on)| *on) {
         Some((flag, _)) => Err(format!("--sparse-only cannot be combined with {flag}").into()),
         None => Ok(()),

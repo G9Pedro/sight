@@ -13,6 +13,8 @@ pub(super) enum Role {
     Rim { v: usize, i: usize },
     /// A limb sample of cylinder `i` in view `v`.
     Limb { v: usize, i: usize },
+    /// A sample of edge `i` in one view.
+    Edge { i: usize },
     /// Image evidence or a stated relation between parts of the scene.
     Shape,
     /// A known dimension, which gives the solve its metric scale.
@@ -40,7 +42,7 @@ pub(super) fn classify(fit: &Fit) -> Vec<Role> {
         .iter()
         .zip(&fit.labels)
         .map(|(row, label)| match label.class {
-            Class::Click | Class::Rim | Class::Cylinder | Class::Level | Class::Rect => {
+            Class::Click | Class::Rim | Class::Cylinder | Class::Edge | Class::Level | Class::Rect => {
                 fixed.next().unwrap_or(Role::Shape)
             }
             Class::Lens => lens_role(fit, row),
@@ -58,6 +60,7 @@ pub(super) fn classify(fit: &Fit) -> Vec<Role> {
             | Class::Shadow
             | Class::Curve
             | Class::Bay
+            | Class::Bound
             | Class::Horizon => Role::Shape,
         })
         .collect()
@@ -94,6 +97,15 @@ fn ordered_roles(fit: &Fit) -> Vec<Role> {
     for (i, cylinder) in c.cylinders.iter().enumerate() {
         for limb in &cylinder.limbs {
             out.extend([Role::Limb { v: limb.v, i }; 4]);
+        }
+    }
+    for (i, edge) in c.factors.edges.iter().enumerate() {
+        let count = edge.seen.iter().map(|o| o.px.len()).sum();
+        out.extend(std::iter::repeat_n(Role::Edge { i }, count));
+    }
+    for (i, cylinder) in c.cylinders.iter().enumerate() {
+        for s in &cylinder.silhouettes {
+            out.extend(std::iter::repeat_n(Role::Limb { v: s.obs.v, i }, s.obs.px.len()));
         }
     }
     out

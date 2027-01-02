@@ -5,7 +5,7 @@ use super::share::strongest;
 use super::system::{row, Gradient, System, Units};
 use crate::geom::{add, dot, norm, sub, RAD, V3};
 use crate::linalg::SparseRow;
-use crate::problem::RectOrient;
+use crate::problem::{Cyl, RectOrient};
 use crate::solve::Fit;
 
 /// Below this crossing angle, triangulated depth is not trusted.
@@ -120,9 +120,17 @@ fn targets(fit: &Fit, eyes: &[V3]) -> (Vec<Target>, Vec<Target>) {
     for circle in &c.circles {
         points[circle.r].views.extend(circle.rims.iter().map(|rim| rim.v));
     }
+    for e in &c.factors.edges {
+        for r in [e.a, e.b] {
+            points[r].views.extend(e.seen.iter().map(|o| o.v));
+        }
+    }
+    let seen = |cy: &Cyl| -> Vec<usize> {
+        cy.limbs.iter().map(|l| l.v).chain(cy.silhouettes.iter().map(|s| s.obs.v)).collect()
+    };
     for cy in &c.cylinders {
-        if let Some(r) = cy.axis_point {
-            points[r].views.extend(cy.limbs.iter().map(|l| l.v));
+        for r in cy.axis_point.into_iter().chain(cy.axis_end) {
+            points[r].views.extend(seen(cy));
         }
     }
     let cylinders = c
@@ -130,7 +138,7 @@ fn targets(fit: &Fit, eyes: &[V3]) -> (Vec<Target>, Vec<Target>) {
         .iter()
         .zip(&fit.prob.cyl_xy_idx)
         .map(|(cy, &at)| {
-            let views: Vec<usize> = cy.limbs.iter().map(|l| l.v).collect();
+            let views = seen(cy);
             let z = views.iter().map(|&v| eyes[v][2]).sum::<f64>() / views.len().max(1) as f64;
             Target { at, dims: 2, position: [fit.p[at], fit.p[at + 1], z], views }
         })
@@ -193,6 +201,16 @@ impl Survey<'_> {
                     if self.point_dir[p].is_none() || self.points[p].views.first() == Some(&v) {
                         out.push(r.clone());
                     }
+                }
+                Role::Edge { i } => {
+                    let e = &self.fit.c.factors.edges[i];
+                    let mut kept = r.clone();
+                    for p in [e.a, e.b] {
+                        if let Some(d) = &self.point_dir[p] {
+                            kept = without_depth(&kept, self.points[p].at, d);
+                        }
+                    }
+                    out.push(kept);
                 }
                 Role::Limb { v, i } => {
                     let keep = match self.fit.c.cylinders[i].axis_point {
@@ -294,7 +312,8 @@ pub(super) fn survey(
         cylinders.iter().map(|t| describe(t, &rays(&eyes, &dedup(t.views.clone()), &t.position))).unzip();
 
     let axes: Vec<Option<usize>> = fit.c.cylinders.iter().map(|cy| cy.axis_point).collect();
-    let wanted_axes = wanted_cylinders.iter().filter_map(|&i| axes[i]);
+    let wanted_axes =
+        wanted_cylinders.iter().flat_map(|&i| axes[i].into_iter().chain(fit.c.cylinders[i].axis_end));
     let asked: Vec<usize> = dedup(wanted.iter().copied().chain(wanted_axes).collect())
         .into_iter()
         .filter(|&p| point_dir[p].is_some())

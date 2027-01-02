@@ -302,6 +302,20 @@ fn blunders(fit: &Fit, samples: &[Sample]) -> Vec<usize> {
     found
 }
 
+/// The fit's rows plus the bounds that hold it. Without those the fit is
+/// away from equilibrium, and every refit would drift the same way.
+fn held_rows(fit: &Fit) -> (Vec<SparseRow>, bool) {
+    let mut rows = fit.rows.clone();
+    for b in &fit.c.factors.bounds {
+        let (res, entries) = fit.prob.bound_row(&fit.c, &fit.p, b);
+        if !entries.is_empty() {
+            rows.push(SparseRow { res, weight: 1.0, entries });
+        }
+    }
+    let held = rows.len() > fit.rows.len();
+    (rows, held)
+}
+
 /// Refit linearly without the blunders. `None` when they hold the geometry.
 fn without_blunders<'a>(
     fit: &'a Fit,
@@ -309,7 +323,7 @@ fn without_blunders<'a>(
     samples: &[Sample],
     bad: &[usize],
 ) -> Option<Linear<'a>> {
-    let mut rows = fit.rows.clone();
+    let (mut rows, _) = held_rows(fit);
     for &i in bad {
         rows[i].weight = 0.0;
         rows[i + 1].weight = 0.0;
@@ -347,15 +361,23 @@ fn linear(fit: &Fit) -> Option<Linear<'_>> {
     }
     let bad = blunders(fit, &samples);
     let cleaned = if bad.is_empty() { None } else { without_blunders(fit, nominal, &samples, &bad) };
-    let lin = cleaned.unwrap_or_else(|| Linear {
-        fit,
-        rows: fit.rows.clone(),
-        residual: fit.rows.iter().map(|r| r.res * r.weight).collect(),
-        rebuilt: None,
-        nominal,
-        samples,
-        noise: fit.vf,
-    });
+    let lin = match cleaned {
+        Some(lin) => lin,
+        None => {
+            let (rows, held) = held_rows(fit);
+            let rebuilt = if held {
+                let cov = SchurCov::build(&SchurSystem::assemble(fit.prob.partition.clone(), &rows), false)?;
+                if cov.ridge != 0.0 {
+                    return None;
+                }
+                Some(cov)
+            } else {
+                None
+            };
+            let residual = rows.iter().map(|r| r.res * r.weight).collect();
+            Linear { fit, rows, residual, rebuilt, nominal, samples, noise: fit.vf }
+        }
+    };
     (lin.samples.len() >= MIN_SAMPLES && lin.residual.iter().all(|r| r.is_finite())).then_some(lin)
 }
 

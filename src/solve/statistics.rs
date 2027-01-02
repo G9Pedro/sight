@@ -104,7 +104,7 @@ fn standardized(r: [f64; 2], q: [f64; 3]) -> (f64, usize) {
     (chi2, dof)
 }
 
-fn test_pick(lev: &mut Leverage, x: &SparseRow, y: &SparseRow) -> PickTest {
+fn test_pick(lev: &Leverage, x: &SparseRow, y: &SparseRow) -> PickTest {
     let r = [x.res, y.res];
     if x.entries.is_empty() || !r.iter().all(|v| v.is_finite()) {
         // Behind the camera: the penalty is the evidence.
@@ -131,9 +131,9 @@ fn test_pick(lev: &mut Leverage, x: &SparseRow, y: &SparseRow) -> PickTest {
 fn pick_tests(cov: &SchurCov, rows: &[SparseRow], picks: usize) -> Vec<PickTest> {
     const CHUNK: usize = 256;
     let chunks = striped_map(picks.div_ceil(CHUNK), 1, |chunk| {
-        let mut lev = Leverage::new(cov);
+        let lev = Leverage::new(cov);
         (chunk * CHUNK..picks.min((chunk + 1) * CHUNK))
-            .map(|i| test_pick(&mut lev, &rows[2 * i], &rows[2 * i + 1]))
+            .map(|i| test_pick(&lev, &rows[2 * i], &rows[2 * i + 1]))
             .collect::<Vec<_>>()
     });
     chunks.into_iter().flatten().collect()
@@ -165,7 +165,7 @@ fn components(
         const CHUNK: usize = 128;
         let n = rows.len() - first;
         striped_map(n.div_ceil(CHUNK), 1, |chunk| {
-            let mut lev = Leverage::new(cov);
+            let lev = Leverage::new(cov);
             (first + chunk * CHUNK..rows.len().min(first + (chunk + 1) * CHUNK))
                 .map(|i| {
                     let row = &rows[i];

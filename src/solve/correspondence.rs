@@ -280,7 +280,7 @@ fn seen_from_opposite_sides(ev: &Evidence, points: &[usize], views: [usize; 2]) 
     let Some(cov) = &fit.scov else { return false };
     let xs: Vec<V3> = points.iter().map(|&r| fit.at(r)).collect();
     let Some(plane) = Plane::through(&xs) else { return false };
-    let mut lev = Leverage::new(cov);
+    let lev = Leverage::new(cov);
     let noise = points
         .iter()
         .map(|&r| {

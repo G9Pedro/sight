@@ -185,7 +185,7 @@ impl Problem {
         b.excess(self.bounded_value(c, p, b.quantity)) / b.sigma
     }
 
-    pub(super) fn bound_row(&self, c: &Compiled, p: &[f64], b: &Bound) -> (f64, Vec<(usize, f64)>) {
+    pub(crate) fn bound_row(&self, c: &Compiled, p: &[f64], b: &Bound) -> (f64, Vec<(usize, f64)>) {
         let (value, mut g) = self.bounded(c, p, b.quantity, true);
         let excess = b.excess(value);
         if excess == 0.0 {

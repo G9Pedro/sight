@@ -41,7 +41,7 @@ impl Sets {
 fn constrains(class: Class) -> bool {
     match class {
         // Picks in the images are what the checks test.
-        Class::Click | Class::Rim | Class::Cylinder => false,
+        Class::Click | Class::Rim | Class::Cylinder | Class::Edge => false,
         // These act on cameras and reach geometry only through picks.
         Class::Horizon | Class::Lens | Class::Tilt => false,
         // Gauge rows only choose where the frame sits.
@@ -60,6 +60,7 @@ fn constrains(class: Class) -> bool {
         | Class::Curve
         | Class::Bay
         | Class::Depth
+        | Class::Bound
         | Class::Control
         | Class::Datum => true,
     }
@@ -79,6 +80,13 @@ fn constraint_rows(scene: &Scene, fit: &Fit) -> Option<Vec<Row>> {
         }
         let row = tidy(row.entries.clone());
         if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    // A bound that holds its quantity constrains it, though fits drop its row.
+    for b in &fit.c.factors.bounds {
+        let row = tidy(fit.prob.bound_row(&fit.c, &fit.p, b).1);
+        if !row.is_empty() && row.iter().all(|e| e.1.is_finite()) {
             rows.push(row);
         }
     }

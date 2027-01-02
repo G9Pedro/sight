@@ -123,10 +123,11 @@ fn held_rows(setup: &Setup, k: usize) -> Vec<usize> {
             rows.extend([s.row, s.row + 1]);
         }
     }
-    // Silhouettes, horizons and rim spread of the same views go with them.
+    // Silhouettes, edges, horizons and rim spread of the same views go with them.
     let cameras = 7 * fit.c.nv();
     for (i, row) in lin.rows[..fit.data_rows].iter().enumerate() {
-        let image = matches!(fit.labels[i].class, Class::Rim | Class::Cylinder | Class::Horizon);
+        let image =
+            matches!(fit.labels[i].class, Class::Rim | Class::Cylinder | Class::Edge | Class::Horizon);
         if image && !sampled[i] && row.entries.iter().any(|&(j, _)| j < cameras && inside(j / 7)) {
             rows.push(i);
         }

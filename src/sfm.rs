@@ -9,8 +9,8 @@ mod pose;
 mod registration;
 mod relative_pose;
 mod rotations;
-mod starts;
 mod shot_lenses;
+mod starts;
 mod tracks;
 mod two_view;
 

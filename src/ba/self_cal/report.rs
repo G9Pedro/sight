@@ -1,4 +1,5 @@
 //! Inputs and published evidence of self-calibration.
+use crate::auto_types::evidence as exported;
 use crate::json::{json, Value};
 
 /// Independent knowledge of a focal length, such as a datasheet or a solved
@@ -178,6 +179,32 @@ impl LensCalibration {
             v["prior"] = prior.json();
         }
         v
+    }
+
+    /// The record `model.json` carries, under the exported lens group `lens`.
+    pub(crate) fn exported(&self, lens: usize) -> exported::LensCalibration {
+        exported::LensCalibration {
+            lens,
+            model: self.model.clone(),
+            verdict: match self.verdict {
+                Verdict::Observed => exported::CalibrationVerdict::Observed,
+                Verdict::PriorDominated => exported::CalibrationVerdict::Prior,
+                Verdict::Unobservable => exported::CalibrationVerdict::Unobservable,
+            },
+            reasons: self.reasons.clone(),
+            focal_sigma_rel: Some(self.focal_sigma_rel),
+            split_half_focal_px: self.split_half_focal_px,
+            hypotheses: self
+                .hypotheses
+                .iter()
+                .map(|h| exported::FocalHypothesis {
+                    focal_px: h.focal_px,
+                    held_out_px: h.held_out_px,
+                    registered: Some(h.registered),
+                })
+                .collect(),
+            parallax_deg: Some(self.parallax_deg),
+        }
     }
 
     pub(crate) fn hypotheses_summary(&self, held_out: usize) -> String {

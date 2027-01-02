@@ -106,7 +106,7 @@ A blocked run still writes its cameras and geometry.
 
 **Focal prior.** `--focal-prior 5100:3%` (MCP `focalPrior`, Rust `IngestedPacket::focal_prior`) gives an independent focal length in pixels of the decoded frames and one standard deviation as a fraction. It applies to captures with one image size and no intrinsics. Cameras recovered from outlines alone hold its focal length. Only a prior of 5% or tighter can carry an otherwise unobservable lens.
 
-**Output.** `runtime.captureDiagnostics.calibration` holds one entry per lens, in pixels of the decoded frames. Unmeasured values are omitted.
+**Output.** `runtime.captureDiagnostics.calibration` holds one entry per lens, in pixels of the decoded frames. `model.json` carries the same verdicts under `calibration`. Unmeasured values are omitted.
 
 ```json
 {

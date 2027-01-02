@@ -41,17 +41,17 @@ mod planning;
 mod reporting;
 #[path = "solve/search.rs"]
 mod search;
+#[path = "solve/statistics.rs"]
+pub mod statistics;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "solve/status/mod.rs"]
 pub mod status;
-#[path = "solve/statistics.rs"]
-pub mod statistics;
 #[path = "solve/support.rs"]
 mod support;
-#[path = "solve/tails.rs"]
-pub mod tails;
 #[path = "solve/systematic.rs"]
 mod systematic;
+#[path = "solve/tails.rs"]
+pub mod tails;
 #[path = "solve/uncertainty.rs"]
 mod uncertainty;
 

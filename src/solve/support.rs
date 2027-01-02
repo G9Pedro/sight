@@ -3,7 +3,7 @@
 use super::leverage::Leverage;
 use super::{cost_of, lm_sparse};
 use crate::geom::{add, sub, Camera, V3};
-use crate::linalg::{sym_eig, SchurCov, SchurSystem};
+use crate::linalg::{sym_eig, SchurCov};
 use crate::problem::{Compiled, Problem, RectOrient, Start, LOOSE_M};
 
 /// Sigma of the depth prior on an orphan point in `Problem::residuals`.
@@ -128,8 +128,9 @@ fn without(c: &Compiled, prob: &Problem, freed: &[usize]) -> Problem {
 }
 
 fn covariance(c: &Compiled, prob: &Problem, p: &[f64], rank: bool) -> Option<SchurCov> {
-    let (rows, _, _) = prob.linearize_sparse(c, p, false);
-    SchurCov::build(&SchurSystem::assemble(prob.partition.clone(), &rows), rank)
+    let (mut rows, mut labels, data_rows) = prob.linearize_sparse(c, p, false);
+    prob.take_bounds(c, &mut rows, &mut labels, data_rows);
+    SchurCov::from_rows(&prob.partition, &rows, rank)
 }
 
 fn missing_rank(cov: &SchurCov) -> usize {
@@ -138,7 +139,7 @@ fn missing_rank(cov: &SchurCov) -> usize {
 
 /// Largest standard deviation of a point over its principal axes.
 fn spread(cov: &SchurCov, k: usize) -> f64 {
-    let mut lev = Leverage::new(cov);
+    let lev = Leverage::new(cov);
     let axis = |i: usize| [(k + i, 1.0)];
     let [xx, xy, yy] = lev.two(&axis(0), &axis(1));
     let [_, xz, zz] = lev.two(&axis(0), &axis(2));

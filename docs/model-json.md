@@ -14,7 +14,8 @@ sight auto --input capture --out run --sparse-only
 `--sparse-only` (MCP `sparseOnly`) stops after the cameras and tracks are solved. It skips dense
 reconstruction and measurement and writes `sparse.ply`. The cameras, `model.json` and the capture
 diagnostics are the same as in a full run. `--quality` is accepted and has no effect. The flag
-cannot be combined with masks, measurement requests, `--mesh` or `--cad`.
+cannot be combined with masks, measurement requests, `--roi`, `--mesh` or `--cad`. It ignores a
+`roi.json` in the input directory.
 
 ## Layout
 
@@ -118,7 +119,7 @@ from one target. It is at most 180° and is left out when no camera sees ten tra
 `{lens, model, verdict, reasons?, focalSigmaRel?, splitHalfFocalPx?, hypotheses?, parallaxDeg?}`.
 `verdict` is `observed`, `prior`, `unverified` or `unobservable`. `model` names the freed terms, such
 as `f+k1`. Each hypothesis is `{focalPx, heldOutPx?, registered?}`. `parallaxDeg` is the 90th
-percentile of track parallax. The key is absent when the solver reached no verdict.
+percentile of track parallax. Self-calibration fills it. The key is absent when the solver reached no verdict, as with supplied intrinsics.
 
 ## Rust interface
 

@@ -30,7 +30,10 @@ fn shared_frame(fit: &Fit, roles: &[Role], units: &Units) -> Vec<SparseRow> {
     placed.dedup();
     let others: Vec<usize> = (0..c.n()).filter(|&r| steady(r)).collect();
     let anchors = frame::spread(fit, &placed, &others);
-    let tilt = !frame::shape_fixes_up(fit);
+    // Control that levels the scene more tightly than its geometry does
+    // still only places the frame.
+    let leveled = c.controls.iter().filter(|k| k.z.is_some() && steady(k.r)).count() >= 3;
+    let tilt = leveled || !frame::shape_fixes_up(fit);
     let scale = !roles.contains(&Role::Dimension);
     frame::hold(fit, &anchors, units.extent, Freedoms { tilt, scale })
 }

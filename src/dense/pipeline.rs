@@ -294,7 +294,11 @@ pub(super) fn evidence_cloud(points: Vec<(DensePoint, TrackEvidence)>, model: &S
 }
 
 /// Solve every view's depth map and fuse them into one cloud.
-pub(super) fn solve_and_fuse(views: &[View<'_>], plan: Plan<'_>, gpu: bool) -> Vec<(DensePoint, TrackEvidence)> {
+pub(super) fn solve_and_fuse(
+    views: &[View<'_>],
+    plan: Plan<'_>,
+    gpu: bool,
+) -> Vec<(DensePoint, TrackEvidence)> {
     let Plan { ranges, sources, peers, masks, bounds } = plan;
     let last_level = LEVELS - 1;
     let config = MvsConfig::STANDARD;

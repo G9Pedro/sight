@@ -361,3 +361,28 @@ fn publishing_and_rescaling_manage_only_exports() {
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&other).unwrap();
 }
+
+#[test]
+fn self_calibration_reaches_the_exported_lenses() {
+    let (packet, mut model, features) = fixture();
+    model.evidence.cameras = model
+        .poses
+        .iter()
+        .map(|p| CameraEvidence { frame_idx: p.frame_idx, lens: 1 + p.frame_idx / 3, ..Default::default() })
+        .collect();
+    model.calibration = vec![crate::ba::LensCalibration {
+        model: "f+k1+per-frame".into(),
+        focal_sigma_rel: 0.02,
+        parallax_deg: 30.,
+        verdict: crate::ba::Verdict::PriorDominated,
+        ..Default::default()
+    }];
+    crate::ba::self_cal::export(&packet, &mut model);
+    let doc = build(&packet, &model, &features, None).unwrap();
+    assert_eq!(doc.calibration.len(), 2);
+    for c in &doc.calibration {
+        assert_eq!(c.verdict, CalibrationVerdict::Prior);
+        assert_eq!(c.model, "f+k1+per-frame");
+        assert_eq!(c.focal_sigma_rel, Some(0.02));
+    }
+}

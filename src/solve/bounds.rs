@@ -33,7 +33,14 @@ impl ActiveSet {
         &self.model
     }
 
-    pub fn step(&mut self, c: &Compiled, prob: &Problem, p: &[f64], lambda: f64, plan: &mut direct::Plan) -> Option<Vec<f64>> {
+    pub fn step(
+        &mut self,
+        c: &Compiled,
+        prob: &Problem,
+        p: &[f64],
+        lambda: f64,
+        plan: &mut direct::Plan,
+    ) -> Option<Vec<f64>> {
         let mut active: Vec<bool> = self.sides.iter().map(|s| s.row.res < 0.0).collect();
         // A limit joins at most once and then stays, which rules out cycling.
         let mut joined = vec![false; active.len()];

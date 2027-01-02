@@ -482,6 +482,7 @@ pub fn bundle_adjust_with_frame_lenses(
         },
         model,
     );
+    super::self_cal::export(packet, model);
     model.tracks = tracks;
     model.inlier_tracks = model.tracks.len();
     model.mean_reproj_px = if count > 0 { sum / count as f64 } else { f64::NAN };

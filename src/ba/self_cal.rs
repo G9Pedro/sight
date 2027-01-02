@@ -54,6 +54,26 @@ pub(crate) fn publish(model: &SparseModel, diagnostics: &mut crate::json::Value)
     }
 }
 
+/// Carry each verdict to the lens groups of the recorded evidence. A lens
+/// that was split per frame gives its verdict to every part.
+pub(crate) fn export(packet: &IngestedPacket, model: &mut SparseModel) {
+    if model.calibration.is_empty() {
+        return;
+    }
+    let groups = crate::sfm::lens_groups(packet);
+    let mut out: Vec<crate::auto_types::evidence::LensCalibration> = Vec::new();
+    for cam in &model.evidence.cameras {
+        if out.iter().any(|c| c.lens == cam.lens) {
+            continue;
+        }
+        let group = groups.get(cam.frame_idx);
+        if let Some(c) = model.calibration.iter().find(|c| Some(&c.lens) == group) {
+            out.push(c.exported(cam.lens));
+        }
+    }
+    model.evidence.calibration = out;
+}
+
 /// The supplied prior, which describes a single lens.
 pub(crate) fn prior_of(packet: &IngestedPacket) -> crate::error::Result<Option<FocalPrior>> {
     let Some(prior) = packet.focal_prior else { return Ok(None) };
