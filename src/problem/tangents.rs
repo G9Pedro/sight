@@ -65,6 +65,13 @@ impl ViewPlane {
         Some(Self { eye: cam.center(), normal, ray: unit(&mean) })
     }
 
+    /// The plane through the camera centre, one sample and a known point on the edge.
+    pub fn through(cam: &Camera, q: &V2, known: &V3) -> Option<Self> {
+        let (eye, ray) = (cam.center(), cam.ray(q));
+        let n = cross(&ray, &unit(&sub(known, &eye)));
+        (norm(&n) > 1e-6).then(|| Self { eye, normal: unit(&n), ray })
+    }
+
     pub fn offset(&self, x: &V3) -> f64 {
         dot(&self.normal, &sub(x, &self.eye))
     }

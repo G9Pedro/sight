@@ -251,6 +251,27 @@ fn edges_in_other_views_give_a_single_pick_its_depth() {
     assert!(norm(&sub(&at(&f, "p1"), &truth("p1"))) < 0.01, "{:?}", at(&f, "p1"));
 }
 
+#[test]
+fn single_pixels_on_an_edge_give_a_single_pick_its_depth() {
+    let lone = |a: &str, b: &str| {
+        let mut e = edge(a, b);
+        for (v, _) in cameras() {
+            e["seen"][v]["px"] = e["seen"][v]["px"][1].clone();
+        }
+        e
+    };
+    let mut s = scene_json(0.0);
+    s["points"]["p1"].as_object_mut().unwrap().retain(|k, _| k == "A");
+    s["edges"] = json!([lone("p0", "p1")]);
+    let f = fit(&s);
+    assert!(f.prob.orphans.is_empty());
+    assert!(norm(&sub(&at(&f, "p1"), &truth("p1"))) < 0.01, "{:?}", at(&f, "p1"));
+
+    // Two single picks joined only to each other leave both depths open.
+    s["points"]["p0"].as_object_mut().unwrap().retain(|k, _| k == "A");
+    assert_eq!(fit(&s).prob.orphans.len(), 2);
+}
+
 fn bounded(noise: f64, bound: Value) -> Value {
     let mut s = scene_json(noise);
     s["bounds"] = json!([bound]);

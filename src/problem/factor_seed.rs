@@ -139,30 +139,75 @@ impl Problem {
             return;
         }
         let mut planes: Vec<Vec<ViewPlane>> = vec![vec![]; c.n()];
+        // Single pixels, as (endpoint to place, other endpoint, view, pixel).
+        let mut singles: Vec<(usize, usize, usize, V2)> = vec![];
+        let mut on_edge = vec![false; c.n()];
         for e in &c.factors.edges {
+            on_edge[e.a] = true;
+            on_edge[e.b] = true;
             for o in &e.seen {
-                let Some(plane) = ViewPlane::fit(&cams[o.v], o) else { continue };
-                planes[e.a].push(plane);
-                planes[e.b].push(plane);
+                if let Some(plane) = ViewPlane::fit(&cams[o.v], o) {
+                    planes[e.a].push(plane);
+                    planes[e.b].push(plane);
+                } else {
+                    singles.extend([(e.a, e.b, o.v, o.px[0]), (e.b, e.a, o.v, o.px[0])]);
+                }
             }
         }
+        let supported = c.edge_supported();
         let free: Vec<usize> = (0..c.n())
-            .filter(|&r| !planes[r].is_empty() && (c.unpicked.contains(&r) || c.edge_depth(r)))
+            .filter(|&r| on_edge[r] && (c.unpicked.contains(&r) || supported.contains(&r)))
             .collect();
-        for &r in &free {
-            let x = self.at(p, r);
-            let off = planes[r].iter().map(|pl| pl.offset(&x).abs()).fold(0.0, f64::max);
-            let reach = norm(&sub(&x, &planes[r][0].eye)).max(1.0);
-            if off < 0.01 * reach {
-                continue;
+        let mut pending = vec![false; c.n()];
+        free.iter().for_each(|&r| pending[r] = true);
+        let mut patient = true;
+        loop {
+            let mut placed = false;
+            for &r in &free {
+                if !pending[r] {
+                    continue;
+                }
+                let mine = singles.iter().filter(|s| s.0 == r);
+                if patient && mine.clone().any(|s| pending[s.1]) {
+                    continue;
+                }
+                let mut rows = planes[r].clone();
+                for &(_, other, v, q) in mine {
+                    if !pending[other] {
+                        rows.extend(ViewPlane::through(&cams[v], &q, &self.at(p, other)));
+                    }
+                }
+                if rows.is_empty() {
+                    continue;
+                }
+                self.place_on_planes(c, p, r, &rows, &free);
+                pending[r] = false;
+                placed = true;
             }
-            let mut rows: Vec<(V3, f64)> =
-                planes[r].iter().map(|pl| (pl.normal, dot(&pl.normal, &pl.eye))).collect();
-            rows.extend(self.held_rows(c, p, r, &free));
-            let seed = nearest_on(&rows, &x);
-            if planes[r].iter().all(|pl| dot(&sub(&seed, &pl.eye), &pl.ray) > 0.0) {
-                p[self.xo + 3 * r..self.xo + 3 * r + 3].copy_from_slice(&seed);
+            if !placed {
+                if !patient {
+                    return;
+                }
+                patient = false;
+            } else {
+                patient = true;
             }
+        }
+    }
+
+    fn place_on_planes(&self, c: &Compiled, p: &mut [f64], r: usize, planes: &[ViewPlane], free: &[usize]) {
+        let x = self.at(p, r);
+        let off = planes.iter().map(|pl| pl.offset(&x).abs()).fold(0.0, f64::max);
+        let reach = norm(&sub(&x, &planes[0].eye)).max(1.0);
+        if off < 0.01 * reach {
+            return;
+        }
+        let mut rows: Vec<(V3, f64)> =
+            planes.iter().map(|pl| (pl.normal, dot(&pl.normal, &pl.eye))).collect();
+        rows.extend(self.held_rows(c, p, r, free));
+        let seed = nearest_on(&rows, &x);
+        if planes.iter().all(|pl| dot(&sub(&seed, &pl.eye), &pl.ray) > 0.0) {
+            p[self.xo + 3 * r..self.xo + 3 * r + 3].copy_from_slice(&seed);
         }
     }
 

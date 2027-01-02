@@ -3,7 +3,7 @@ use super::{bounds::Bound, Circ, Compiled, Cyl, CylLimb, R};
 use crate::geom::*;
 use crate::scene::factors::Samples;
 use crate::scene::{CylinderSpec, Scene};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Pixels on one image edge in one view, each worth one residual row.
 #[derive(Clone, Debug)]
@@ -260,23 +260,51 @@ impl Compiled {
         out
     }
 
-    /// Whether `r`, picked in one view only, gets its depth from an edge seen in another.
-    pub(super) fn edge_depth(&self, r: usize) -> bool {
+    /// Points picked in one view only whose depth comes from edges seen in other views.
+    /// A spanned edge fixes depth by itself. A single pixel does so once the other
+    /// endpoint is located, so support spreads along chains of edges.
+    pub(super) fn edge_supported(&self) -> HashSet<usize> {
+        let mut supported = HashSet::new();
         if self.factors.edges.is_empty() {
-            return false;
+            return supported;
         }
-        let picked: Vec<usize> = (0..self.nv()).filter(|&v| self.seen[v].contains_key(&r)).collect();
-        let tied = self.levels.iter().any(|l| l.refs.contains(&r))
+        let mut picks: Vec<Vec<usize>> = vec![vec![]; self.n()];
+        for (v, seen) in self.seen.iter().enumerate() {
+            for &r in seen.keys() {
+                picks[r].push(v);
+            }
+        }
+        let mut located: Vec<bool> =
+            (0..self.n()).map(|r| picks[r].len() > 1 || self.held_by_constraints(r)).collect();
+        loop {
+            let mut grew = false;
+            for e in &self.factors.edges {
+                for (r, other) in [(e.a, e.b), (e.b, e.a)] {
+                    if located[r] {
+                        continue;
+                    }
+                    let helps = e
+                        .seen
+                        .iter()
+                        .any(|o| !picks[r].contains(&o.v) && (located[other] || o.span().is_some()));
+                    if helps {
+                        located[r] = true;
+                        grew = true;
+                        if picks[r].len() == 1 {
+                            supported.insert(r);
+                        }
+                    }
+                }
+            }
+            if !grew {
+                return supported;
+            }
+        }
+    }
+
+    fn held_by_constraints(&self, r: usize) -> bool {
+        self.levels.iter().any(|l| l.refs.contains(&r))
             || self.verticals.iter().any(|&(a, b, _)| a == r || b == r)
-            || self.rects.iter().any(|rc| rc.pts.contains(&r));
-        if picked.len() != 1 || tied {
-            return false;
-        }
-        self.factors
-            .edges
-            .iter()
-            .filter(|e| e.a == r || e.b == r)
-            .flat_map(|e| &e.seen)
-            .any(|o| !picked.contains(&o.v) && o.span().is_some())
+            || self.rects.iter().any(|rc| rc.pts.contains(&r))
     }
 }
