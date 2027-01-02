@@ -251,6 +251,10 @@ macro_rules! record {
         crate::json::record!(write $t {$($fields)*});
         crate::json::record!(read $t {$($fields)*});
     };
+    (exact $t:ident {$($fields:tt)*}) => {
+        crate::json::record!(write $t {$($fields)*});
+        crate::json::record!(strict $t {$($fields)*});
+    };
     (write $t:ident {$($f:ident : $key:literal $read:ident $write:ident $($alias:literal)?,)*}) => {
         impl crate::json::Encode for $t {
             fn encode(&self) -> crate::json::Value {

@@ -4,7 +4,7 @@ use super::{arc_widening, cross, dot, norm, Fit, Func, MeasureSpec, R, RAD, V3};
 use crate::Error;
 
 #[derive(Clone, Copy)]
-enum Quantity {
+pub(super) enum Quantity {
     Coordinate { index: usize, origin: Option<usize> },
     Diameter { radius: usize, widening: f64 },
     Length { a: usize, b: usize, planar: bool },
@@ -149,6 +149,11 @@ impl Quantity {
 }
 
 impl Fit {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn resolved_measure(&self, m: &MeasureSpec) -> R<Quantity> {
+        Quantity::resolve(self, m)
+    }
+
     pub fn measure_fn<'a>(&'a self, m: &MeasureSpec) -> R<(Func<'a>, &'static str, f64)> {
         let q = Quantity::resolve(self, m)?;
         let unit = if matches!(q, Quantity::Angle { .. }) { "deg" } else { "m" };

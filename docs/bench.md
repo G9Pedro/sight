@@ -23,7 +23,9 @@ python bench/check_determinism.py ./new/sight --threads 1 2 8
 ```
 
 The first command replays 96 dimensions, six readiness and refusal controls,
-then CAD extraction on a common baseline cloud. The CAD gate compares
+then CAD extraction on a common baseline cloud. The controls carry no held-out
+checks, so the clean one must be withheld only for that reason and the others
+because the fit itself is unsound. The CAD gate compares
 per-panel depth coverage, plane count relative to the four known panels,
 and projected silhouette precision, recall and intersection over union.
 A 2.5 mm grid covers the target and the surrounding empty space. Filling

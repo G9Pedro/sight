@@ -2,6 +2,10 @@ use crate::geom::{Camera, V2, V3};
 use crate::json::IndexMap;
 use crate::json::Value;
 
+#[path = "scene/holdout.rs"]
+pub mod holdout;
+pub use holdout::HoldoutSpec;
+
 #[derive(Clone, Copy, Debug)]
 pub struct EdgePick {
     pub xy: V2,
@@ -393,6 +397,7 @@ pub struct Scene {
     pub datum: Option<String>,
     pub x_axis: Option<String>,
     pub measures: Vec<MeasureSpec>,
+    pub holdout: Option<HoldoutSpec>,
     pub robust: Option<String>,
     pub state: Option<State>,
 }
@@ -428,6 +433,7 @@ crate::json::record!(both Scene {
     datum: "datum" optional some,
     x_axis: "xAxis" optional some,
     measures: "measures" optional nonempty,
+    holdout: "holdout" optional some,
     robust: "robust" optional some,
     state: "state" optional some,
 });

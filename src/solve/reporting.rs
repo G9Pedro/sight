@@ -465,6 +465,7 @@ pub(super) fn report_with_fit(
         lens_scan = json!(all);
     }
 
+    let mut eligible = vec![];
     for (item, (label, value, local_error, unit)) in measures.iter_mut().zip(&values) {
         let key = if *unit == "deg" { "errorDeg" } else { "errorM" };
         let sigma = item[key].as_f64().unwrap_or(f64::NAN);
@@ -485,18 +486,16 @@ pub(super) fn report_with_fit(
         if item["value"].is_null() {
             assessment.block("unresolvedMeasurement");
         }
-        item["subInchReady"] =
-            json!(!extreme && valid && *unit == "m" && item["value"].is_number() && sigma < 0.025);
+        eligible.push(!extreme && valid && item["value"].is_number());
     }
 
     if !warnings.is_empty() {
         assessment.review("warnings");
     }
     if assessment.blocked() {
-        for item in &mut measures {
-            item["subInchReady"] = json!(false);
-        }
+        eligible.fill(false);
     }
+    let holdout = super::claims::apply(sc, &fit, &mut measures, &values, &eligible, !lens_scan.is_null())?;
 
     let views: Vec<Value> = (0..nv)
         .map(|v| {
@@ -531,6 +530,7 @@ pub(super) fn report_with_fit(
         "worstPx": worst.iter().take(3).map(|(px, n)| json!([n, r3(*px)])).collect::<Vec<_>>(),
         "scaleFusion": fit.scale_fusion_json(),
         "scaleResiduals": scale_witnesses,
+        "holdout": holdout,
         "warnings": warnings,
     });
     if !rank_info.is_null() {
