@@ -112,7 +112,11 @@ pub(in crate::dense) fn solve_level(
                     if !(lo > 0.0 && hi >= lo) {
                         continue;
                     }
-                    ([lo, hi], 0.5 * (lo + hi), Some((hi, b.front_normal[i])))
+                    if b.on_surface {
+                        ([lo, hi], 0.5 * (lo + hi), Some((hi, b.front_normal[i])))
+                    } else {
+                        ([lo, hi], global_seed.max(lo).min(hi), None)
+                    }
                 } else {
                     (global_range, global_seed, None)
                 };

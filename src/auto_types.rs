@@ -21,6 +21,8 @@ pub struct AutoArgs {
     pub quality: crate::dense::DenseQuality,
     pub progress: bool,
     pub frame_lenses: bool,
+    /// Region of interest for dense reconstruction. Defaults to `roi.json` in `input`.
+    pub roi: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
