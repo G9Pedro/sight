@@ -137,12 +137,29 @@ impl<'a> Params<'a> {
             "sight_gpu_bench" => ("gpu-bench", &[("n", "n", Count)]),
             "sight_map" => {
                 positional.extend([self.required("action")?, self.required("input")?]);
-                ("map", &[("footprints", "footprints", Text), ("out", "out", Text)])
+                (
+                    "map",
+                    &[
+                        ("footprints", "footprints", Text),
+                        ("out", "out", Text),
+                        ("crs", "crs", Text),
+                        ("origin", "origin", Text),
+                        ("originHeight", "origin-height", Number),
+                    ],
+                )
             }
             "sight_model" => {
                 positional.push(self.required("input")?);
                 argv.push(format!("--out={}", self.required("out")?));
-                ("model", &[("formats", "formats", Text)])
+                (
+                    "model",
+                    &[
+                        ("formats", "formats", Text),
+                        ("crs", "crs", Text),
+                        ("origin", "origin", Text),
+                        ("originHeight", "origin-height", Number),
+                    ],
+                )
             }
             "sight_grab" => {
                 positional.push(self.required("source")?);

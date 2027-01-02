@@ -489,6 +489,10 @@ pub(super) fn report_with_fit(
             json!(!extreme && valid && *unit == "m" && item["value"].is_number() && sigma < 0.025);
     }
 
+    if let Some(w) = crate::problem::geo::curvature_warning(sc) {
+        assessment.review("earthCurvature");
+        warnings.push(w);
+    }
     if !warnings.is_empty() {
         assessment.review("warnings");
     }

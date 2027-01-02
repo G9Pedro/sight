@@ -1,8 +1,8 @@
 //! Resolve named observations, constraints, scale anchors and per-view metadata.
 
 use super::{
-    enu, Bar, Bay, Circ, Compiled, Coplanar, Ctl, Curve, CurveKind, Cyl, CylLimb, Level, Obs, Pair, Plane,
-    Rect, RectOrient, Rim, RobustMode, Shadow, R,
+    geo::SceneFrame, Bar, Bay, Circ, Compiled, Coplanar, Ctl, Curve, CurveKind, Cyl, CylLimb, Level, Obs,
+    Pair, Plane, Rect, RectOrient, Rim, RobustMode, Shadow, R,
 };
 use crate::geom::*;
 use crate::json::IndexMap;
@@ -534,32 +534,17 @@ impl Compiled {
                 same_lens.push((v, u, sp.lens_sigma.unwrap_or(0.02)));
             }
         }
-        let geo_origin = sc.geo_origin.or_else(|| {
-            let ll: Vec<V2> = sc.control.iter().filter_map(|k| k.lng_lat).collect();
-            (!ll.is_empty()).then(|| {
-                [
-                    ll.iter().map(|q| q[0]).sum::<f64>() / ll.len() as f64,
-                    ll.iter().map(|q| q[1]).sum::<f64>() / ll.len() as f64,
-                ]
-            })
-        });
+        let geo = SceneFrame::of(sc)?;
         let datums: Vec<(String, f64)> = sc.datums.iter().map(|(k, v)| (k.clone(), *v)).collect();
         let mut controls = vec![];
         for k in &sc.control {
             let Some(&r) = ref_index.get(&k.point) else { continue };
-            let xy = k.xy.or_else(|| Some(enu(geo_origin.as_ref()?, k.lng_lat.as_ref()?)));
+            let (xy, z) = SceneFrame::control(geo.as_ref(), k);
             let datum = match &k.datum {
                 Some(d) => Some(datums.iter().position(|x| &x.0 == d).ok_or_else(|| format!("control \"{}\": datum \"{d}\" is not in \"datums\" (give \"datums\": {{\"{d}\": <sigma m>}})", k.point))?),
                 None => None,
             };
-            controls.push(Ctl {
-                r,
-                xy,
-                z: k.z,
-                sigma: k.sigma,
-                z_sigma: k.z_sigma.unwrap_or(k.sigma),
-                datum,
-            });
+            controls.push(Ctl { r, xy, z, sigma: k.sigma, z_sigma: k.z_sigma.unwrap_or(k.sigma), datum });
         }
         let k1: Vec<Option<f64>> = specs
             .iter()
@@ -590,7 +575,7 @@ impl Compiled {
             k1_fixed,
             controls,
             datums,
-            geo_origin,
+            geo_origin: geo.map(|g| g.origin()),
             k1,
             views,
             specs,

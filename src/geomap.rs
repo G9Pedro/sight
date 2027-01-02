@@ -9,6 +9,7 @@
 //! - Publication-grade multi-sheet vector SVG floor plans + elevations, layered R12 DXF, and GeoJSON
 //! - One-command watertight 3D model synthesis & universal export (GLB, OBJ+MTL, STL, USDA, DXF, GeoJSON)
 
+use crate::geom::geodesy::EnuFrame;
 use crate::geom::{cross, mv3, norm, sub, unit, V2, V3};
 use crate::json::IndexMap;
 use crate::json::{json, Value};
@@ -20,9 +21,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::error::Result as R;
-
-const WGS84_A: f64 = 6_378_137.0;
-const WGS84_E2: f64 = 0.006_694_379_990_141_316;
 
 #[derive(Clone, Copy, Debug)]
 pub struct GeoOrigin {
@@ -37,29 +35,19 @@ crate::json::record!(both GeoOrigin {
 });
 
 impl GeoOrigin {
-    /// Exact WGS84 ellipsoid local tangent plane ENU projection (sub-millimeter within 10 km).
-    pub fn to_enu(&self, lon_deg: f64, lat_deg: f64) -> V2 {
-        let lat0 = self.lat_deg.to_radians();
-        let sin_l = lat0.sin();
-        let cos_l = lat0.cos();
-        let denom = (1.0 - WGS84_E2 * sin_l * sin_l).sqrt();
-        let n_rad = WGS84_A / denom;
-        let m_rad = WGS84_A * (1.0 - WGS84_E2) / (denom * denom * denom);
-        let d_lat = (lat_deg - self.lat_deg).to_radians();
-        let d_lon = (lon_deg - self.lon_deg).to_radians();
-        [d_lon * n_rad * cos_l, d_lat * m_rad]
+    /// Tangent frame at this origin. `alt_m` is ellipsoidal height.
+    pub fn frame(&self) -> EnuFrame {
+        EnuFrame::new([self.lon_deg, self.lat_deg, self.alt_m])
     }
 
-    /// Exact inverse local ENU (meters) -> WGS84 `(lon_deg, lat_deg)`.
+    /// WGS84 to `[east, north]` for a point at the origin's height.
+    pub fn to_enu(&self, lon_deg: f64, lat_deg: f64) -> V2 {
+        self.frame().to_en([lon_deg, lat_deg])
+    }
+
+    /// `[east, north]` to WGS84 `[lon_deg, lat_deg]` for a point at the origin's height.
     pub fn to_lon_lat(&self, east_m: f64, north_m: f64) -> [f64; 2] {
-        let lat0 = self.lat_deg.to_radians();
-        let sin_l = lat0.sin();
-        let cos_l = lat0.cos().max(1e-9);
-        let denom = (1.0 - WGS84_E2 * sin_l * sin_l).sqrt();
-        let n_rad = WGS84_A / denom;
-        let m_rad = WGS84_A * (1.0 - WGS84_E2) / (denom * denom * denom);
-        let lat = self.lat_deg + (north_m / m_rad).to_degrees();
-        let lon = self.lon_deg + (east_m / (n_rad * cos_l)).to_degrees();
+        let [lon, lat, _] = self.frame().to_geo_at_height(east_m, north_m, self.alt_m);
         [lon, lat]
     }
 }
@@ -193,8 +181,11 @@ fn ensure_ccw(mut poly: Vec<V2>) -> Vec<V2> {
     poly
 }
 
+mod crs;
+pub use crs::{Crs, GeoInput};
+
 mod input;
-pub use input::load_plan_or_geojson;
+pub use input::{load_plan_or_geojson, load_plan_with};
 
 mod scan;
 pub use scan::plan_from_scan;
@@ -205,13 +196,14 @@ pub use extrusion::build_3d_mesh;
 mod export;
 use export::{write_blueprint_svgs, write_obj_mtl, write_plan_dxf, write_plan_geojson, write_usda};
 
-fn load_any_plan(input: &Path) -> R<GeoModelPlan> {
+fn load_any_plan(input: &Path, geo: &GeoInput) -> R<GeoModelPlan> {
     if input.is_dir()
         || input.extension().and_then(|s| s.to_str()).map(|e| e.eq_ignore_ascii_case("ply")).unwrap_or(false)
     {
+        geo.reject_for("a scan")?;
         plan_from_scan(input)
     } else {
-        load_plan_or_geojson(input)
+        load_plan_with(input, geo)
     }
 }
 
@@ -223,6 +215,7 @@ pub fn run_map(pos: &[String], flags: &IndexMap<String, Option<String>>) -> R<Va
         .map(PathBuf::from)
         .or_else(|| flags.get("input").and_then(|v| v.as_deref()).map(PathBuf::from))
         .ok_or("sight map: give <draw|align|inspect> <scan-dir | plan.json | map.geojson> [--out <dir>]")?;
+    let geo = GeoInput::from_flags(flags)?;
 
     match sub {
         "draw" | "plan" | "blueprint" => {
@@ -236,7 +229,7 @@ pub fn run_map(pos: &[String], flags: &IndexMap<String, Option<String>>) -> R<Va
                     }
                 });
             std::fs::create_dir_all(&out_dir).map_err(|e| crate::Error::io(&out_dir, e))?;
-            let plan = load_any_plan(&input)?;
+            let plan = load_any_plan(&input, &geo)?;
             let (fp_svg, el_svg) = write_blueprint_svgs(&out_dir, &plan)?;
             let dxf = out_dir.join("floorplan.dxf");
             let geo = out_dir.join("floorplan.geojson");
@@ -280,7 +273,7 @@ pub fn run_map(pos: &[String], flags: &IndexMap<String, Option<String>>) -> R<Va
             std::fs::create_dir_all(&out_dir).map_err(|e| crate::Error::io(&out_dir, e))?;
 
             let mut scan_plan = plan_from_scan(&input)?;
-            let map_plan = load_plan_or_geojson(&map_path)?;
+            let map_plan = load_plan_with(&map_path, &geo)?;
             // Align centroids and principal scale of scan footprints to map footprints (Sim(2))
             let centroid_span = |p: &GeoModelPlan| -> (V2, f64) {
                 let pts: Vec<V2> = p.footprints.iter().flat_map(|f| f.polygon.iter().copied()).collect();
@@ -370,7 +363,7 @@ pub fn run_map(pos: &[String], flags: &IndexMap<String, Option<String>>) -> R<Va
             }))
         }
         "inspect" => {
-            let plan = load_any_plan(&input)?;
+            let plan = load_any_plan(&input, &geo)?;
             let total_area: f64 = plan.footprints.iter().map(|f| poly_area_perim(&f.polygon).0).sum();
             Ok(json!({
                 "ok": true,
@@ -400,6 +393,7 @@ pub fn run_model(pos: &[String], flags: &IndexMap<String, Option<String>>) -> R<
         .map(PathBuf::from)
         .or_else(|| flags.get("input").and_then(|v| v.as_deref()).map(PathBuf::from))
         .ok_or("sight model: give <plan.json | map.geojson | scan-dir> --out <dir> [--formats glb,obj,stl,usda,dxf,geojson]")?;
+    let geo = GeoInput::from_flags(flags)?;
     let out_dir = flags.get("out").and_then(|v| v.as_deref()).map(PathBuf::from).unwrap_or_else(|| {
         if input.is_dir() {
             input.join("model-export")
@@ -417,7 +411,7 @@ pub fn run_model(pos: &[String], flags: &IndexMap<String, Option<String>>) -> R<
             vec!["glb".into(), "obj".into(), "stl".into(), "usda".into(), "dxf".into(), "geojson".into()]
         });
 
-    let plan = load_any_plan(&input)?;
+    let plan = load_any_plan(&input, &geo)?;
     let mesh = build_3d_mesh(&plan);
     if mesh.triangles.is_empty() {
         return Err("sight model: source produced 0 triangles".into());

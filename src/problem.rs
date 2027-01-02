@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 // The browser kernel imports this file by path, outside the native module tree.
 #[path = "problem/compile.rs"]
 mod compile;
+#[path = "problem/geo.rs"]
+pub mod geo;
 #[path = "problem/initialize.rs"]
 mod initialize;
 #[path = "problem/layout.rs"]
@@ -284,7 +286,7 @@ pub struct Compiled {
     pub robust_mode: RobustMode,
     pub controls: Vec<Ctl>,
     pub datums: Vec<(String, f64)>,
-    pub geo_origin: Option<V2>,
+    pub geo_origin: Option<crate::scene::GeoOriginSpec>,
     pub k1: Vec<Option<f64>>,
     pub k1_fixed: Vec<f64>,
 }
@@ -299,21 +301,9 @@ pub struct Ctl {
     pub datum: Option<usize>,
 }
 
-pub const EARTH_R: f64 = 6378137.0;
-
 const RING: usize = 96;
 const TAU: f64 = std::f64::consts::TAU;
 pub const RIM_SPREAD: f64 = 0.3;
-
-pub fn enu(origin: &V2, ll: &V2) -> V2 {
-    let k = std::f64::consts::PI / 180.0;
-    [(ll[0] - origin[0]) * k * EARTH_R * (origin[1] * k).cos(), (ll[1] - origin[1]) * k * EARTH_R]
-}
-
-pub fn lnglat(origin: &V2, xy: &V2) -> V2 {
-    let k = std::f64::consts::PI / 180.0;
-    [origin[0] + xy[0] / (k * EARTH_R * (origin[1] * k).cos()), origin[1] + xy[1] / (k * EARTH_R)]
-}
 
 use crate::error::Result as R;
 
